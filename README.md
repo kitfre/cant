@@ -64,7 +64,11 @@ Both lifecycle commands discard the old daemon’s in-memory REPL bindings and j
 
 ## Using it in Pi
 
-In Pi, Cant defaults to strict mode, which replaces the built-in file, bash, and `mcp__*` tools with the `repl` tool. It also adds a few commands:
+In Pi, Cant defaults to strict mode, which replaces the built-in file, bash, and `mcp__*` tools with the `repl` tool.
+
+If Pi's `codemode` tool is also active, prefer direct `repl` for ongoing workspace work and use codemode for Pi-specific tools or JavaScript orchestration. `tools.repl(...)` reaches the same Steel workspace as a direct call; codemode's `store()` and `load()` are separate. In Pi's `codemode.mode: "only"`, call Cant through `tools.repl(...)`.
+
+Cant also adds a few commands:
 
 - `/repl` opens an interactive Steel window attached to the same workspace the agent is using (`:vars`, `:history`, `:load <id>`, `:reset`).
 - `/jobs` (or `/delegates`) opens the jobs overlay. Enter follows the selected job’s recent output. Press ↑ or Page Up to pause and scroll back, End to resume following, or Esc to return to the list. When the running-jobs footer is visible and the prompt is empty, press ↓ to open the overlay.
