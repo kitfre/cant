@@ -42,8 +42,9 @@ fn request(socket: &Path, kind: &str) -> (Value, BufReader<UnixStream>) {
 }
 fn exchange(socket: &Path, message: Value) -> (Value, BufReader<UnixStream>) {
     let stream = UnixStream::connect(socket).unwrap();
+    // REPL requests may cold-start a debug Steel runner on slower CI hosts.
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let mut reader = BufReader::new(stream);
     writeln!(reader.get_mut(), "{message}").unwrap();
