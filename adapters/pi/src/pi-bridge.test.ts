@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
-import { extractMcpCapabilities, sanitizeSegment } from "./pi-bridge.ts";
+import type { CantClient } from "./client.ts";
+import { extractMcpCapabilities, PiBridge, sanitizeSegment } from "./pi-bridge.ts";
 
 function fakeLoadout(
 	tools: Array<{ name: string; label: string; namespace?: string; callable?: boolean }>,
@@ -55,4 +56,43 @@ test("extractMcpCapabilities sanitizes hyphenated server/tool names and disambig
 			["list_mcp_resources", ["mcp", "resources", "list_mcp_resources"]],
 		],
 	);
+});
+
+test("PiBridge notifies onCapabilitiesChanged only when attached capabilities actually change", async () => {
+	let updates = 0;
+	let notifications = 0;
+	const fakeClient = {
+		attachAdapter: async () => ({
+			adapterId: "a1",
+			updateCapabilities: () => {
+				updates++;
+			},
+			close: () => {},
+		}),
+	} as unknown as CantClient;
+	const bridge = new PiBridge(fakeClient, "s1", () => {
+		notifications++;
+	});
+
+	const empty = fakeLoadout([]);
+	const withSlack = fakeLoadout([
+		{ name: "mcp__slack__send", label: "slack/send", namespace: "mcp__slack" },
+	]);
+
+	// Before attach, nothing should trigger updates or notifications.
+	bridge.observeLoadout(empty);
+	assert.equal(updates, 0);
+	assert.equal(notifications, 0);
+
+	await bridge.attach();
+	// Unchanged empty loadout after attach is a no-op.
+	bridge.observeLoadout(empty);
+	assert.equal(updates, 0);
+	assert.equal(notifications, 0);
+
+	// Adding an MCP server pushes capabilities and notifies once.
+	bridge.observeLoadout(withSlack);
+	bridge.observeLoadout(withSlack);
+	assert.equal(updates, 1);
+	assert.equal(notifications, 1);
 });

@@ -59,7 +59,9 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		let startupTools: string[] | undefined;
 		let connecting: Promise<void> | undefined;
 
-		const bridge = new PiBridge(client, sessionId);
+		const bridge = new PiBridge(client, sessionId, () => {
+			void refreshDescription();
+		});
 		const jobsUi = registerJobsUi(pi, client, sessionId);
 
 		const workspaceKey = (cwd: string) => ({
@@ -164,10 +166,12 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		};
 		pi.registerTool(replTool);
 
+		let refreshSeq = 0;
 		const refreshDescription = async () => {
+			const seq = ++refreshSeq;
 			try {
 				const { description } = await client.toolInfo({ language, disabledNamespaces, sessionId });
-				if (!description || description === replTool.description) return;
+				if (seq !== refreshSeq || !description || description === replTool.description) return;
 				// Publish the base description so codemode can decorate or embed it.
 				// Pi may reactivate CLI-allowlisted tools when refreshing the registry.
 				const active = new Set(pi.getActiveTools());

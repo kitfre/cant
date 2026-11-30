@@ -127,12 +127,13 @@ export class PiBridge {
 	private activeToolCtx?: ExtensionToolContext;
 	private activeEval?: { ctx: ExtensionContext; signal: AbortSignal; cancel: AbortController };
 	private providers = new Map<string, ReplCapability>();
-	private lastMcpSignature = "";
+	private lastMcpSignature = "[]";
 	private latestCapabilities: ExternalCapabilitySpec[] = [];
 
 	constructor(
 		private readonly client: CantClient,
 		private readonly sessionId: string,
+		private readonly onCapabilitiesChanged?: () => void,
 	) {}
 
 	setContext(ctx: ExtensionContext): void {
@@ -151,7 +152,10 @@ export class PiBridge {
 
 	setProviders(providers: ReplCapability[]): void {
 		this.providers = new Map(providers.map(provider => [provider.spec.toolName, provider]));
-		this.handle?.updateCapabilities(this.capabilities());
+		if (this.handle) {
+			this.handle.updateCapabilities(this.capabilities());
+			this.onCapabilitiesChanged?.();
+		}
 	}
 
 	private capabilities(): ExternalCapabilitySpec[] {
@@ -164,7 +168,10 @@ export class PiBridge {
 		if (sig === this.lastMcpSignature) return;
 		this.lastMcpSignature = sig;
 		this.latestCapabilities = specs;
-		this.handle?.updateCapabilities(this.capabilities());
+		if (this.handle) {
+			this.handle.updateCapabilities(this.capabilities());
+			this.onCapabilitiesChanged?.();
+		}
 	}
 
 	async attach(): Promise<void> {
