@@ -1,29 +1,11 @@
-# Background jobs and delegates
+# Background jobs in Antigravity
 
-Use a background job when a process should keep running after a submission returns:
+To run a long command, call the `background` MCP tool (`mcp_cant_cant_background`) with these arguments, **not** the `repl` tool:
 
-```scheme
-(define build (background/start "cargo" '("test" "--workspace")))
-;; After completion, or when you need diagnostics:
-(background/output (get build 'id))
+```json
+{"op": "run", "script": "cargo", "args": ["test", "--workspace"]}
 ```
 
-Use a delegate for a task that needs a coding agent rather than a single command:
+Antigravity runs the call in the background and wakes the conversation with the final status and output tail. There is no need to poll. To inspect or stop a running command, use `(jobs/list #:active-only #t)` in the REPL, then pass its job ID to `jobs/tail` or `jobs/cancel`.
 
-```scheme
-(define review (delegate/start "Review the README examples for accuracy" #:name "docs"))
-;; After completion:
-(delegate/result (get review 'id))
-```
-
-Use the unified `jobs/*` capabilities to inspect or cancel across background scripts, delegates, and agent flows in one place:
-
-```scheme
-(jobs/list)                       ;; all session jobs (active first)
-(jobs/list #:active-only #t)      ;; only queued/running jobs
-(jobs/list #:kind "flow")         ;; filter by "script", "delegate", or "flow"
-(jobs/tail (get review 'id))      ;; non-destructive status + live monitor/output tail
-(jobs/cancel (get review 'id))    ;; cancel any job kind owned by this session
-```
-
-Starting a job returns a receipt, not the result. Use completion notifications where supported instead of polling. For structured agent tasks and flows, discover the available calls with `(capabilities/list #:namespace "agents")`.
+For work that needs another agent rather than a shell command, use Antigravity’s native `invoke_subagent` tool. The bundled configuration disables Cant’s `background/start`, `delegate/*`, and `agents/*` REPL bindings.
