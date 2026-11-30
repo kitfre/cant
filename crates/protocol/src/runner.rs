@@ -78,6 +78,21 @@ pub struct Bindings {
     pub language_bindings: Value,
 }
 
+/// Validates a capability `api_path` against the runner binding segment contract
+/// (`[A-Za-z_$][A-Za-z0-9_$]*` per segment, non-empty path).
+pub fn is_valid_api_path(path: &[String]) -> bool {
+    !path.is_empty()
+        && path.iter().all(|segment| {
+            !segment.is_empty()
+                && segment.bytes().enumerate().all(|(index, byte)| {
+                    byte.is_ascii_alphabetic()
+                        || byte == b'_'
+                        || byte == b'$'
+                        || (index > 0 && byte.is_ascii_digit())
+                })
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerExecution {

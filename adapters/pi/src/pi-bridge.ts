@@ -16,14 +16,34 @@ import type { ReplCapability } from "./repl-providers.ts";
 
 const RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
 
-function sanitizeSegment(raw: string): string {
-	return raw
-		.replace(/[^A-Za-z0-9_$-]/g, "_")
+export function sanitizeSegment(raw: string): string {
+	const cleaned = raw
+		.replace(/[^A-Za-z0-9_$]/g, "_")
 		.replace(/^([^A-Za-z_$])/, "_$1");
+	return cleaned || "_";
 }
 
-function extractMcpCapabilities(loadout: ToolLoadout): ExternalCapabilitySpec[] {
+function uniqueApiPath(base: string[], seen: Set<string>): string[] {
+	const key = JSON.stringify(base);
+	if (!seen.has(key)) {
+		seen.add(key);
+		return base;
+	}
+	const prefix = base.slice(0, -1);
+	const leaf = base[base.length - 1]!;
+	for (let suffix = 2; ; suffix++) {
+		const candidate = [...prefix, `${leaf}_${suffix}`];
+		const candidateKey = JSON.stringify(candidate);
+		if (!seen.has(candidateKey)) {
+			seen.add(candidateKey);
+			return candidate;
+		}
+	}
+}
+
+export function extractMcpCapabilities(loadout: ToolLoadout): ExternalCapabilitySpec[] {
 	const callable = new Set(loadout.callable.map((t) => t.name));
+	const seen = new Set<string>();
 	const specs: ExternalCapabilitySpec[] = [];
 	for (const tool of loadout.registered) {
 		if (!callable.has(tool.name)) continue;
@@ -31,7 +51,7 @@ function extractMcpCapabilities(loadout: ToolLoadout): ExternalCapabilitySpec[] 
 		if (RESOURCE_TOOLS.has(tool.name)) {
 			specs.push({
 				toolName: tool.name,
-				apiPath: ["mcp", "resources", sanitizeSegment(tool.name)],
+				apiPath: uniqueApiPath(["mcp", "resources", sanitizeSegment(tool.name)], seen),
 				description: tool.description,
 				paramsSchema: tool.parameters ?? { type: "object", additionalProperties: false, properties: {} },
 				resultSchema: tool.outputSchema ?? {},
@@ -45,7 +65,7 @@ function extractMcpCapabilities(loadout: ToolLoadout): ExternalCapabilitySpec[] 
 		const original = sanitizeSegment(tool.label.slice(slash + 1));
 		specs.push({
 			toolName: tool.name,
-			apiPath: ["mcp", server, original],
+			apiPath: uniqueApiPath(["mcp", server, original], seen),
 			description: tool.description,
 			paramsSchema: tool.parameters ?? { type: "object", additionalProperties: false, properties: {} },
 			resultSchema: tool.outputSchema ?? {},
