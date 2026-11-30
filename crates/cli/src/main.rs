@@ -7,7 +7,9 @@ use cant_host::config::CantConfig;
 use cant_host::daemon::{
     default_socket_path, restart_daemon, run_daemon, send_daemon_request, shutdown_daemon,
 };
-use cant_host::jobs::driver::{codex::CodexWorkerDriver, AgyWorkerDriver, WorkerDriverRegistry};
+use cant_host::jobs::driver::{
+    agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, AgyPrintWorkerDriver, WorkerDriverRegistry,
+};
 use cant_host::jobs::JobManager;
 use cant_host::language::LanguageRegistry;
 use cant_host::mcp::{run_mcp_stdio, McpOptions};
@@ -212,8 +214,9 @@ fn build_manager(cfg: &CantConfig) -> Arc<ReplManager> {
 
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
+    drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(
-        AgyWorkerDriver::default().with_default_model(cfg.worker_model.clone()),
+        AgyPrintWorkerDriver::default().with_default_model(cfg.worker_model.clone()),
     ));
     drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(AdapterWorkerDriver::new(

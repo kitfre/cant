@@ -1,5 +1,5 @@
 //! Delegated fresh-context workers (`delegate/*`) and structured agent DAGs (`agents/*`),
-//! powered by the pluggable `WorkerDriver` (default: `agy --print` on your Google subscription).
+//! powered by the pluggable `WorkerDriver` (default: `agy acp` on your Google subscription).
 
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
