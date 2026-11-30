@@ -269,6 +269,25 @@ mod tests {
     }
 
     #[test]
+    fn colliding_native_names_keep_both_dotted_paths_and_their_call_modes() {
+        // Both paths would be `demo/read-many` in native Steel syntax.
+        let object = meta(&["demo", "readMany"]);
+        let mut spread = meta(&["demo", "read_many"]);
+        spread.argument_mode = ArgumentMode::Spread;
+        let projected = SteelLanguage::new().project_bindings(&[object, spread]);
+        let bindings = projected.as_array().unwrap();
+        for (method, name, mode) in [
+            ("readMany", "tools.demo.readMany", "single"),
+            ("read_many", "tools.demo.read_many", "spread"),
+        ] {
+            let path = json!(["demo", method]);
+            let binding = bindings.iter().find(|b| b["path"] == path).unwrap();
+            assert_eq!(binding["name"], name, "{path}");
+            assert_eq!(binding["mode"], mode, "{path}");
+        }
+    }
+
+    #[test]
     fn tool_description_omits_disabled_delegate_and_agent_references() {
         let lang = SteelLanguage::new();
         let metas = vec![
