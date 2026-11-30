@@ -36,6 +36,10 @@ ln -s "$(pwd)/adapters/antigravity" ~/.gemini/config/plugins/cant
 
 Start Antigravity with `cant` on its `PATH`; both the MCP server and the hooks use it.
 
+Cant runs `agy` workers in a fresh local `agy acp --stdio` session (tested with Antigravity CLI 1.5.20). It selects Antigravity's `default` permission mode and denies permission requests sent to Cant, without prompting or remembering a decision. It uses `agy` on the daemon's `PATH` or `CANT_AGY_BIN`. For model overrides, use a model ID advertised by Antigravity.
+
+ACP workers reject `#:capabilities` and `#:output-schema` rather than treating them as suggestions. For jobs that need Antigravity's native `--json-schema` support, explicitly select `#:driver "agy-print"`. That legacy driver auto-approves tool permission requests; only use it for trusted jobs. Cant never falls back to it automatically.
+
 ### Codex
 
 See [the Codex plugin](adapters/codex/) to install the Cant REPL and Steel skill in Codex. To use your local Codex login for a delegated worker without installing the plugin:
@@ -142,7 +146,7 @@ Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:co
 
 ## Security & notes
 
-**Use Cant only with trusted projects and agents.** Steel runs in a separate process with a cleared environment, private working directory, and resource limits. This is not a filesystem sandbox. Linux additionally filters the runner’s system calls with seccomp; macOS does not. Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. Antigravity workers launch `agy` with `--dangerously-skip-permissions`. Pi strict mode routes tools through Cant; it is not a security boundary.
+**Use Cant only with trusted projects and agents.** Steel runs in a separate process with a cleared environment, private working directory, and resource limits. This is not a filesystem sandbox. Linux additionally filters the runner’s system calls with seccomp; macOS does not. Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
 
 ## Config
 

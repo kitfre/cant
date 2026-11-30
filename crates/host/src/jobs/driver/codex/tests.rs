@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{fs, sync::Arc};
 
 // A real pipe and child process, but no Codex account, network, or model.
 struct Fixture(std::path::PathBuf);
@@ -9,7 +9,6 @@ impl Fixture {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("codex");
         fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         Self(dir)
     }
     async fn run(
@@ -30,10 +29,13 @@ impl Fixture {
             channels: Vec::new(),
         };
         let driver = CodexWorkerDriver {
-            executable: self.0.join("codex").into_os_string(),
+            executable: "/bin/sh".into(),
             default_model: Some("driver-default".into()),
         };
-        driver.run(spec, progress, cancel).await
+        // Read the fixture as a script instead of exec'ing a freshly written inode.
+        let mut cmd = Command::new(&driver.executable);
+        cmd.arg(self.0.join("codex"));
+        driver.run_command(cmd, spec, progress, cancel).await
     }
 }
 impl Drop for Fixture {

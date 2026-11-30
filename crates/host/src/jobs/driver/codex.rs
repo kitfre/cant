@@ -213,7 +213,19 @@ impl WorkerDriver for CodexWorkerDriver {
         progress: ProgressCallback,
         cancel: CancellationToken,
     ) -> Result<WorkerOutcome, String> {
-        let mut cmd = Command::new(&self.executable);
+        self.run_command(Command::new(&self.executable), spec, progress, cancel)
+            .await
+    }
+}
+
+impl CodexWorkerDriver {
+    async fn run_command(
+        &self,
+        mut cmd: Command,
+        spec: WorkerSpec,
+        progress: ProgressCallback,
+        cancel: CancellationToken,
+    ) -> Result<WorkerOutcome, String> {
         cmd.args(["app-server", "--stdio"])
             .current_dir(&spec.cwd)
             .kill_on_drop(true)
@@ -225,7 +237,7 @@ impl WorkerDriver for CodexWorkerDriver {
         cmd.process_group(0);
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("starting Codex ({:?}): {e}", self.executable))?;
+            .map_err(|e| format!("starting Codex ({:?}): {e}", cmd.as_std().get_program()))?;
         let mut stderr = child.stderr.take().expect("piped stderr");
         let diagnostics = tokio::spawn(async move {
             let mut buf = [0; 4096];

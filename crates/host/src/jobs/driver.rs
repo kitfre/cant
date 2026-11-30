@@ -1,8 +1,9 @@
-//! Pluggable LLM worker driver trait + built-in `AgyWorkerDriver` (`agy --print`).
+//! Pluggable LLM worker drivers.
 //!
 //! Additional drivers (e.g. `claude -p` or reverse-RPC SDK workers)
 //! simply implement `WorkerDriver` and register into `WorkerDriverRegistry`.
 
+pub mod agy_acp;
 pub mod codex;
 
 use async_trait::async_trait;
@@ -85,15 +86,14 @@ impl WorkerDriverRegistry {
     }
 }
 
-/// Runs delegated workers via Antigravity CLI (`agy --output-format stream-json --dangerously-skip-permissions`)
-/// so delegated jobs and DAG flows run on your Google subscription.
+/// Legacy Antigravity print mode. Only available by explicit selection.
 #[derive(Debug)]
-pub struct AgyWorkerDriver {
+pub struct AgyPrintWorkerDriver {
     pub executable: String,
     pub default_model: Option<String>,
 }
 
-impl Default for AgyWorkerDriver {
+impl Default for AgyPrintWorkerDriver {
     fn default() -> Self {
         Self {
             executable: std::env::var("CANT_AGY_BIN").unwrap_or_else(|_| "agy".into()),
@@ -102,7 +102,7 @@ impl Default for AgyWorkerDriver {
     }
 }
 
-impl AgyWorkerDriver {
+impl AgyPrintWorkerDriver {
     pub fn with_default_model(mut self, model: Option<String>) -> Self {
         self.default_model = model;
         self
@@ -149,9 +149,9 @@ fn kill_pg(pid: u32) {
 }
 
 #[async_trait]
-impl WorkerDriver for AgyWorkerDriver {
+impl WorkerDriver for AgyPrintWorkerDriver {
     fn id(&self) -> &'static str {
-        "agy"
+        "agy-print"
     }
 
     async fn run(
