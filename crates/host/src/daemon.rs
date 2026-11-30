@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscription_flushes_queued_channel_messages_on_connect() {
+    async fn queued_channel_message_survives_job_only_subscription_for_next_channel_subscriber() {
         use crate::comms::OpenChannelOpts;
         use cant_protocol::daemon::HarnessKind;
 
@@ -1126,6 +1126,26 @@ mod tests {
                 },
             )
             .unwrap();
+
+        // A background job waiter for the same session connects and leaves first.
+        let (server, client) = UnixStream::pair().unwrap();
+        let waiter = tokio::spawn(handle_client(
+            server,
+            Arc::clone(&manager),
+            CancellationToken::new(),
+        ));
+        let ack = exchange_on_stream(
+            client,
+            &DaemonRequest::Subscribe {
+                session_id: Some("pi-2".into()),
+                include_channels: false,
+                include_output: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ack, DaemonResponse::Ok));
+        waiter.await.unwrap();
 
         let (server, client) = UnixStream::pair().unwrap();
         let (srv_r, srv_w) = server.into_split();
