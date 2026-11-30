@@ -56,8 +56,6 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		let language = options.defaultLanguage ?? "steel";
 		let workerDriver = options.defaultDriver ?? "pi";
 		const disabledNamespaces = options.disabledNamespaces ?? [];
-		let cachedDescription =
-			"A persistent Steel Scheme REPL hosted by the local cant daemon. Call with op='eval', 'inspect', 'search', 'describe', 'history', 'reset', or 'close'.";
 		let startupTools: string[] | undefined;
 		let connecting: Promise<void> | undefined;
 
@@ -92,25 +90,16 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			pi.setActiveTools(hybrid);
 		};
 
-		const refreshDescription = async () => {
-			try {
-				const info = await client.toolInfo({ language, disabledNamespaces, sessionId });
-				if (info.description) cachedDescription = info.description;
-			} catch {
-				// Daemon might not be started yet; first call will auto-start it.
-			}
-		};
-
 		const replOverlay = registerReplOverlayCommand(pi, {
 			language: () => language,
 			transcript,
 			run: (request, ctx, signal) => client.repl(workspaceKey(ctx.cwd), request, signal),
 		});
 
-		pi.registerTool({
+		let replTool: ToolDefinition<typeof REPL_PARAMETERS> = {
 			name: "repl",
 			label: "Cant Steel REPL",
-			description: cachedDescription,
+			description: "A persistent Steel Scheme REPL hosted by the local cant daemon. Call with op='eval', 'inspect', 'search', 'describe', 'history', 'reset', or 'close'.",
 			promptSnippet: "Evaluate and inspect persistent session-local Steel definitions via cant daemon",
 			promptGuidelines: [
 				"REPL compounds iterative work by retaining parsed data, query results, narrowed candidates, definitions, and helpers across turns.",
@@ -122,9 +111,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			executionMode: "sequential",
 			prepareLoadout: (loadout) => {
 				bridge.observeLoadout(loadout);
-				return {
-					descriptions: { repl: cachedDescription },
-				};
+				return undefined;
 			},
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 				await connecting;
@@ -174,7 +161,26 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 					return [...lines.slice(0, 12), ...new Text(theme.fg("muted", keyHint("app.tools.expand", "show full output")), 0, 0).render(width)];
 				});
 			},
-		} as ToolDefinition<typeof REPL_PARAMETERS>);
+		};
+		pi.registerTool(replTool);
+
+		const refreshDescription = async () => {
+			try {
+				const { description } = await client.toolInfo({ language, disabledNamespaces, sessionId });
+				if (!description || description === replTool.description) return;
+				// Publish the base description so codemode can decorate or embed it.
+				// Pi may reactivate CLI-allowlisted tools when refreshing the registry.
+				const active = new Set(pi.getActiveTools());
+				replTool = { ...replTool, description };
+				pi.registerTool(replTool);
+				const refreshed = pi.getActiveTools();
+				if (refreshed.length !== active.size || refreshed.some((name) => !active.has(name))) {
+					pi.setActiveTools([...active]);
+				}
+			} catch {
+				// Daemon might not be started yet; first call will auto-start it.
+			}
+		};
 
 		const cantCommandHandler = async (args: string, ctx: ExtensionContext) => {
 			bridge.setContext(ctx);
@@ -241,15 +247,25 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		};
 
 		pi.on("before_agent_start", ({ systemPromptOptions: prompt }) => {
-			if (mode !== "strict" || !prompt || prompt.sections.skills) return;
-			const hasDirectTool = (name: string) => prompt.selectedTools.includes(name) && !prompt.hiddenTools.includes(name);
-			if (!hasDirectTool("repl") || hasDirectTool("read") || hasDirectTool("bash")) return;
-			if (disabledNamespaces.some((name) => ["files", "files.read"].includes(name.trim().replaceAll("/", ".")))) return;
+			if (mode === "off" || !prompt) return;
+			const selected = (name: string) => prompt.selectedTools.includes(name);
+			const declared = (name: string) => selected(name) && !prompt.hiddenTools.includes(name);
+			const directRepl = declared("repl");
+			const codemode = declared("codemode");
+			if (directRepl && codemode) {
+				prompt.promptGuidelines.push(
+					"Prefer direct repl for ongoing workspace work. Use Pi codemode for Pi-specific tools or JavaScript orchestration when useful. Codemode's tools.repl shares the Steel workspace; store()/load() do not.",
+				);
+			}
 
-			// Pi omits its default skills section when neither read nor bash is active.
+			// Pi handles skills when read or bash is selected, even behind codemode.
+			if (prompt.sections.skills || selected("read") || selected("bash")) return;
+			if (!selected("repl") || (!directRepl && !codemode)) return;
+			if (disabledNamespaces.some((name) => ["files", "files.read"].includes(name.trim().replaceAll("/", ".")))) return;
 			const skills = formatSkillsForPrompt(prompt.skills, "indirect").trim();
 			if (!skills) return;
-			prompt.sections.skills = `Use repl with op="eval" and files/read to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
+			const reader = directRepl ? "repl" : "Pi codemode to call tools.repl";
+			prompt.sections.skills = `Use ${reader} with op="eval" and files/read to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
 		});
 
 		pi.on("session_start", (_event, ctx) => {
