@@ -2,7 +2,8 @@
 
 use crate::adapter::AdapterHub;
 use crate::capability::{
-    is_path_disabled, ArgumentMode, CallContext, CapabilityCatalog, FileCoverageLedger,
+    is_path_disabled, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta,
+    FileCoverageLedger,
 };
 use crate::comms::CommsHub;
 use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
@@ -10,11 +11,11 @@ use crate::jobs::JobManager;
 use crate::language::{GuestLanguage, LanguageRegistry};
 use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary};
 use cant_protocol::runner::{
-    Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, MAX_INPUTS_BYTES,
-    MAX_SOURCE_BYTES,
+    is_valid_api_path, Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp,
+    MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -412,13 +413,11 @@ impl ReplWorkspace {
         };
 
         let extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
-        let mut metas = self.catalog.metas_filtered(&self.disabled_namespaces);
-        for cap in &extra_capabilities {
-            let m = cap.meta();
-            if !is_path_disabled(&m.api_path, &self.disabled_namespaces) {
-                metas.push(m.clone());
-            }
-        }
+        let metas = merge_session_metas(
+            self.catalog.metas_filtered(&self.disabled_namespaces),
+            &extra_capabilities,
+            &self.disabled_namespaces,
+        );
         let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
         let spread_api_paths: Vec<Vec<String>> = metas
             .iter()
@@ -863,15 +862,14 @@ impl ReplManager {
             .languages
             .get(language_id)
             .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
-        let mut metas = self.catalog.metas_filtered(disabled_namespaces);
-        if let Some(sid) = session_id {
-            for cap in self.adapters.capabilities_for_session(sid) {
-                let m = cap.meta();
-                if !is_path_disabled(&m.api_path, disabled_namespaces) {
-                    metas.push(m.clone());
-                }
-            }
-        }
+        let extras = session_id
+            .map(|sid| self.adapters.capabilities_for_session(sid))
+            .unwrap_or_default();
+        let metas = merge_session_metas(
+            self.catalog.metas_filtered(disabled_namespaces),
+            &extras,
+            disabled_namespaces,
+        );
         let description = lang.tool_description(&metas);
         let schema = json!({
             "type": "object",
@@ -950,6 +948,36 @@ impl ReplManager {
             let _ = guard.drop_executor().await;
         }
     }
+}
+
+fn merge_session_metas(
+    mut metas: Vec<CapabilityMeta>,
+    extras: &[Arc<dyn Capability>],
+    disabled_namespaces: &[String],
+) -> Vec<CapabilityMeta> {
+    let mut seen: HashSet<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
+    for cap in extras {
+        let m = cap.meta();
+        if is_path_disabled(&m.api_path, disabled_namespaces) {
+            continue;
+        }
+        if !is_valid_api_path(&m.api_path) {
+            eprintln!(
+                "[cantd] skipping external capability {:?} with invalid api_path {:?}",
+                m.tool_name, m.api_path
+            );
+            continue;
+        }
+        if !seen.insert(m.api_path.clone()) {
+            eprintln!(
+                "[cantd] skipping external capability {:?} with duplicate api_path {:?}",
+                m.tool_name, m.api_path
+            );
+            continue;
+        }
+        metas.push(m.clone());
+    }
+    metas
 }
 
 #[cfg(test)]
@@ -1062,5 +1090,50 @@ mod tests {
         let after_reset = mgr.list_workspaces().await;
         assert_eq!(after_reset[0].generation, 2);
         assert!(!after_reset[0].active);
+    }
+
+    #[test]
+    fn merge_session_metas_skips_invalid_and_duplicate_external_paths() {
+        use crate::capability::CapabilityError;
+        use async_trait::async_trait;
+
+        struct StubCap(CapabilityMeta);
+        #[async_trait]
+        impl Capability for StubCap {
+            fn meta(&self) -> &CapabilityMeta {
+                &self.0
+            }
+            async fn call(&self, _: &CallContext, _: Value) -> Result<Value, CapabilityError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let meta = |tool: &str, path: &[&str]| CapabilityMeta {
+            tool_name: tool.into(),
+            api_path: path.iter().map(|s| (*s).into()).collect(),
+            description: String::new(),
+            params_schema: json!({}),
+            result_schema: json!({}),
+            argument_mode: ArgumentMode::Single,
+            language_hints: serde_json::Map::new(),
+        };
+
+        let base = vec![meta("files_read", &["files", "read"])];
+        let extras: Vec<Arc<dyn Capability>> = vec![
+            Arc::new(StubCap(meta(
+                "bad_hyphen",
+                &["mcp", "agentic-review", "get"],
+            ))),
+            Arc::new(StubCap(meta("shadow_builtin", &["files", "read"]))),
+            Arc::new(StubCap(meta("good_a", &["mcp", "agentic_review", "get"]))),
+            Arc::new(StubCap(meta(
+                "dup_extra",
+                &["mcp", "agentic_review", "get"],
+            ))),
+        ];
+
+        let merged = merge_session_metas(base, &extras, &[]);
+        let tools: Vec<&str> = merged.iter().map(|m| m.tool_name.as_str()).collect();
+        assert_eq!(tools, vec!["files_read", "good_a"]);
     }
 }

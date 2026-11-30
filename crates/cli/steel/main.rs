@@ -53,19 +53,11 @@ fn install(
     }
     let mut seen = std::collections::HashSet::new();
     for path in &bindings.api_paths {
-        if path.is_empty()
-            || path.iter().any(|segment| {
-                segment.is_empty()
-                    || !segment.bytes().enumerate().all(|(index, byte)| {
-                        byte.is_ascii_alphabetic()
-                            || byte == b'_'
-                            || byte == b'$'
-                            || (index > 0 && byte.is_ascii_digit())
-                    })
-            })
-            || !seen.insert(path.clone())
-        {
-            return Err(json::error("Invalid or duplicate binding path"));
+        if !cant_protocol::runner::is_valid_api_path(path) {
+            return Err(json::error(format!("Invalid binding path: {path:?}")));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(json::error(format!("Duplicate binding path: {path:?}")));
         }
     }
     if bindings
