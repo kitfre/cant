@@ -8,6 +8,7 @@ use cant_host::capability::CapabilityMeta;
 use cant_host::language::{GuestLanguage, LanguageIdentity};
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Debug, Default)]
@@ -86,7 +87,23 @@ impl GuestLanguage for SteelLanguage {
     }
 
     fn tool_description(&self, metas: &[CapabilityMeta]) -> String {
-        let mut caps: Vec<String> = metas.iter().map(|m| self.signature(metas, m)).collect();
+        let resolved = bindings::resolve_steel_bindings(metas);
+        let by_path: HashMap<&[String], &bindings::SteelBinding> =
+            resolved.iter().map(|b| (b.path.as_slice(), b)).collect();
+        let mut caps = Vec::new();
+        let mut mcp_namespaces = BTreeSet::new();
+        for m in metas {
+            if m.api_path.first().map(String::as_str) == Some("mcp") {
+                let ns = match m.api_path.get(1) {
+                    Some(server) => format!("mcp/{}", bindings::kebab(server)),
+                    None => "mcp".to_string(),
+                };
+                mcp_namespaces.insert(ns);
+                continue;
+            }
+            let binding = by_path.get(m.api_path.as_slice()).copied();
+            caps.push(presentation::signature(binding, m));
+        }
         caps.sort();
 
         let has_ns = |ns: &str| {
@@ -166,13 +183,26 @@ impl GuestLanguage for SteelLanguage {
             constructors.push("`(agents/artifact-from node name)`");
         }
 
+        let mcp_section = if mcp_namespaces.is_empty() {
+            String::new()
+        } else {
+            let list = mcp_namespaces.into_iter().collect::<Vec<_>>().join(", ");
+            if has_path(&["capabilities", "search"]) {
+                format!(
+                    "\n\nMCP namespaces (discover via `(capabilities/search \"...\" #:namespace \"mcp\")`): {list}."
+                )
+            } else {
+                format!("\n\nMCP namespaces: {list}.")
+            }
+        };
+
         format!(
             "A persistent local Steel Scheme REPL workspace for {}. Retain parsed files, query results, narrowed candidates, definitions, and helper functions across evaluations.\n\n\
             Operations (`op`): `eval` (execute Scheme expressions in `code`, with optional literal string map `inputs` accessed via `(input 'key)`), `inspect`, `search`, `describe`, `history`, `reset`, `close`.\n\n\
             The last expression is your result. To show a command’s stdout, end with `(get result 'stdout)`. Use `print` only for intermediate output.\n\n\
             Prefer native slash/kebab-case procedures with positional primary arguments and `#:kebab-case` keyword options.{examples_clause} Use `(parallel-calls #:limit 4 ...)` for concurrent independent calls.\n\n\
             Pure constructors: {}. Use `(let-fields ([text sha256] file) ...)`, `json-parse`, `(split-many text sep)`, and `map`/`filter`/`->`/`->>`.\n\n\
-            Available capabilities:\n{}",
+            Available capabilities:\n{}{mcp_section}",
             join_prose(&purposes),
             constructors.join(", "),
             caps.iter()
@@ -381,5 +411,27 @@ mod tests {
         assert!(desc.contains("peer discovery and agent channels"));
         assert!(desc.contains("(peers/list)"));
         assert!(desc.contains("(channels/open #:to \"frontend\" #:message \"...\")"));
+        assert!(!desc.contains("MCP namespaces"));
+    }
+
+    #[test]
+    fn tool_description_summarizes_mcp_namespaces_instead_of_inlining_tools() {
+        let lang = SteelLanguage::new();
+        let metas = vec![
+            meta(&["files", "read"]),
+            meta(&["capabilities", "search"]),
+            meta(&["example", "inspect"]),
+            meta(&["mcp", "slack", "slack_send_message"]),
+            meta(&["mcp", "agentic_review", "get_findings"]),
+            meta(&["mcp", "agentic_review", "get_status"]),
+        ];
+        let desc = lang.tool_description(&metas);
+        assert!(desc.contains("- (files/read)"));
+        assert!(desc.contains("- (example/inspect)"));
+        assert!(!desc.contains("slack-send-message"));
+        assert!(!desc.contains("get-findings"));
+        assert!(desc.contains(
+            "MCP namespaces (discover via `(capabilities/search \"...\" #:namespace \"mcp\")`): mcp/agentic-review, mcp/slack."
+        ));
     }
 }
