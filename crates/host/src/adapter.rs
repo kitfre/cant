@@ -155,7 +155,6 @@ impl Capability for ExternalAdapterCapability {
 
 #[derive(Default)]
 struct HubInner {
-    version: u64,
     by_adapter_id: HashMap<String, Arc<AdapterSession>>,
     /// Maps session_id -> active adapter_id
     by_session: HashMap<String, String>,
@@ -171,10 +170,6 @@ pub struct AdapterHub {
 impl AdapterHub {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn version(&self) -> u64 {
-        self.inner.read().unwrap().version
     }
 
     pub fn attach(
@@ -203,7 +198,6 @@ impl AdapterHub {
         if let Some(driver) = driver_name {
             g.by_driver.insert(driver, adapter_id);
         }
-        g.version += 1;
         session
     }
 
@@ -217,7 +211,6 @@ impl AdapterHub {
             .cloned();
         if let Some(a) = adapter {
             a.set_capabilities(specs);
-            self.inner.write().unwrap().version += 1;
         }
     }
 
@@ -234,7 +227,6 @@ impl AdapterHub {
                         g.by_driver.remove(drv);
                     }
                 }
-                g.version += 1;
             }
             removed
         };

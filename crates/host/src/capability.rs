@@ -59,7 +59,7 @@ pub enum ArgumentMode {
     Spread,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityMeta {
     pub tool_name: String,
     pub api_path: Vec<String>,

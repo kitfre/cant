@@ -76,6 +76,11 @@ impl WorkspaceMeta {
     }
 }
 
+struct WorkspaceCatalog {
+    builtin_version: u64,
+    external: Vec<CapabilityMeta>,
+}
+
 pub struct ReplWorkspace {
     workspace_id: String,
     session_id: String,
@@ -90,7 +95,7 @@ pub struct ReplWorkspace {
     meta: Arc<WorkspaceMeta>,
     file_coverage: Arc<FileCoverageLedger>,
     executor: Option<RunnerExecutor>,
-    catalog_version: Option<(u64, u64)>,
+    installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
     next_submission: u64,
     history: VecDeque<Submission>,
@@ -135,7 +140,7 @@ impl ReplWorkspace {
             meta,
             file_coverage: Arc::new(FileCoverageLedger::default()),
             executor: None,
-            catalog_version: None,
+            installed_catalog: None,
             generation: 1,
             next_submission: 0,
             history: VecDeque::new(),
@@ -167,7 +172,7 @@ impl ReplWorkspace {
         if let Some(mut exec) = self.executor.take() {
             exec.dispose().await;
         }
-        self.catalog_version = None;
+        self.installed_catalog = None;
         self.history.clear();
         self.retained_bytes = 0;
         self.generation += 1;
@@ -318,24 +323,31 @@ impl ReplWorkspace {
             _ => {}
         }
 
-        let current_version = (self.catalog.version(), self.adapters.version());
-        if let Some(prev) = self.catalog_version {
-            if prev != current_version {
-                let (from, to) = self.drop_executor().await;
-                let text = format!(
-                    "repl · {} · g{} · lost\n\nWorkspace restarted: g{} → g{} (catalog_changed). Retained bindings and history were discarded.\n\nThis request wasn't executed. Continue explicitly in the new workspace.",
-                    self.workspace_id, to, from, to
-                );
-                return ReplToolResponse {
-                    text,
-                    is_error: true,
-                    workspace_id: self.workspace_id.clone(),
-                    generation: to,
-                    submission_id: None,
-                    status: "lost".into(),
-                    raw_value: None,
-                };
-            }
+        // The runner freezes its bindings, but calls dispatch through this submission's
+        // snapshot, so replacing a connection with identical metadata needn't drop state.
+        let extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
+        let builtin_version = self.catalog.version();
+        let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
+        let builtin_count = builtins.len();
+        let metas = merge_session_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
+        let external = &metas[builtin_count..];
+        if self.installed_catalog.as_ref().is_some_and(|prev| {
+            prev.builtin_version != builtin_version || prev.external.as_slice() != external
+        }) {
+            let (from, to) = self.drop_executor().await;
+            let text = format!(
+                "repl · {} · g{} · lost\n\nWorkspace restarted: g{} → g{} (catalog_changed). Retained bindings and history were discarded.\n\nThis request wasn't executed. Continue explicitly in the new workspace.",
+                self.workspace_id, to, from, to
+            );
+            return ReplToolResponse {
+                text,
+                is_error: true,
+                workspace_id: self.workspace_id.clone(),
+                generation: to,
+                submission_id: None,
+                status: "lost".into(),
+                raw_value: None,
+            };
         }
 
         let (source, inputs, runner_op, eval_source, describe_name) = match request {
@@ -412,12 +424,6 @@ impl ReplWorkspace {
             None
         };
 
-        let extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
-        let metas = merge_session_metas(
-            self.catalog.metas_filtered(&self.disabled_namespaces),
-            &extra_capabilities,
-            &self.disabled_namespaces,
-        );
         let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
         let spread_api_paths: Vec<Vec<String>> = metas
             .iter()
@@ -448,7 +454,10 @@ impl ReplWorkspace {
                 }
             };
             self.executor = Some(RunnerExecutor::new(command));
-            self.catalog_version = Some(current_version);
+            self.installed_catalog = Some(WorkspaceCatalog {
+                builtin_version,
+                external: external.to_vec(),
+            });
             self.sync_meta();
         }
 

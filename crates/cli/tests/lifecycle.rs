@@ -1,4 +1,6 @@
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,16 +37,22 @@ fn cli(socket: &Path, cmd: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
-fn request(socket: &Path, kind: &str) -> (serde_json::Value, BufReader<UnixStream>) {
-    let mut stream = UnixStream::connect(socket).unwrap();
+fn request(socket: &Path, kind: &str) -> (Value, BufReader<UnixStream>) {
+    exchange(socket, json!({"type": kind}))
+}
+fn exchange(socket: &Path, message: Value) -> (Value, BufReader<UnixStream>) {
+    let stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    writeln!(stream, "{{\"type\":\"{kind}\"}}").unwrap();
     let mut reader = BufReader::new(stream);
+    writeln!(reader.get_mut(), "{message}").unwrap();
+    (read_frame(&mut reader), reader)
+}
+fn read_frame(reader: &mut BufReader<UnixStream>) -> Value {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    (serde_json::from_str(&line).unwrap(), reader)
+    serde_json::from_str(&line).unwrap()
 }
 #[test]
 fn shutdown_idle_creates_nothing() {
@@ -125,4 +133,114 @@ fn restart_idle_then_live_with_subscribers() {
     cli(&socket, "shutdown");
     assert!(!socket.exists());
     cli(&socket, "shutdown");
+}
+
+fn eval(socket: &Path, code: &str) -> Value {
+    exchange(socket, json!({
+        "type": "repl",
+        "key": {"sessionId": "session-a", "cwd": socket.parent().unwrap(), "disabledNamespaces": ["ignored"]},
+        "request": {"op": "eval", "code": code},
+    })).0
+}
+
+fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufReader<UnixStream> {
+    let (ack, adapter) = exchange(
+        socket,
+        json!({
+            "type": "attach_adapter", "session_id": session, "adapter_id": id, "capabilities": capabilities,
+        }),
+    );
+    assert_eq!(ack["type"], "adapter_attached", "{ack}");
+    adapter
+}
+
+fn detach(mut adapter: BufReader<UnixStream>) {
+    adapter.get_ref().shutdown(Shutdown::Write).unwrap();
+    assert_eq!(adapter.read_line(&mut String::new()).unwrap(), 0);
+}
+
+fn assert_eval(reply: Value, generation: u64, preview: &str) {
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(reply["generation"], generation, "{reply}");
+    assert_eq!(reply["rawValue"]["preview"], preview, "{reply}");
+}
+
+#[test]
+fn unrelated_adapter_lifecycle_preserves_workspace() {
+    let dir = TestDir::new("catalog-unrelated");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    assert_eval(eval(&socket, "(define retained 41) retained"), 1, "41");
+    let other = attach(&socket, "session-b", "adapter-b", json!([]));
+    assert_eval(eval(&socket, "retained"), 1, "41");
+    detach(other);
+    assert_eval(eval(&socket, "retained"), 1, "41");
+}
+
+#[test]
+fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes() {
+    let dir = TestDir::new("catalog-visible");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let capabilities = |result, ignored_description| {
+        json!([
+            {"toolName": "echo", "apiPath": ["fixture", "echo"], "description": "Echo a string.",
+             "paramsSchema": {"type": "object", "properties": {"message": {"type": "string"}}},
+             "steelPositional": ["message"], "resultSchema": {"type": result}},
+            {"toolName": "ignored", "apiPath": ["ignored", "fixture"], "description": ignored_description,
+             "paramsSchema": {"type": "object"}},
+        ])
+    };
+    let original = attach(
+        &socket,
+        "session-a",
+        "original",
+        capabilities("string", "Before"),
+    );
+    assert_eval(eval(&socket, "(define retained 41) retained"), 1, "41");
+
+    let mut replacement_capabilities = capabilities("string", "After");
+    replacement_capabilities.as_array_mut().unwrap().extend([
+        json!({"toolName": "invalid", "apiPath": ["fixture", "bad-path"],
+               "description": "Invalid binding path.", "paramsSchema": {"type": "object"}}),
+        json!({"toolName": "duplicate", "apiPath": ["fixture", "echo"],
+               "description": "Duplicate binding path.", "paramsSchema": {"type": "object"}}),
+    ]);
+    let mut replacement = attach(
+        &socket,
+        "session-a",
+        "replacement",
+        replacement_capabilities,
+    );
+    detach(original);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let invocation = read_frame(&mut replacement);
+            assert_eq!(invocation["type"], "invoke_capability");
+            assert_eq!(invocation["args"], json!({"message":"hello"}));
+            let response = json!({"type":"adapter_result", "call_id":invocation["call_id"],
+                "ok":true, "value":"new adapter"});
+            writeln!(replacement.get_mut(), "{response}").unwrap();
+        });
+        assert_eval(
+            eval(&socket, "(list retained (fixture/echo \"hello\"))"),
+            1,
+            "(41 \"new adapter\")",
+        );
+    });
+
+    let changed = attach(
+        &socket,
+        "session-a",
+        "changed",
+        capabilities("number", "After"),
+    );
+    detach(replacement);
+    let lost = eval(&socket, "(fixture/echo \"do not execute\")");
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert_eq!(lost["generation"], 2);
+    assert!(lost.get("submissionId").is_none());
+    assert!(lost["text"].as_str().unwrap().contains("catalog_changed"));
+    assert_eval(eval(&socket, "42"), 2, "42");
+    detach(changed);
 }
