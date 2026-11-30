@@ -167,6 +167,11 @@ impl JobManager {
         drained
     }
 
+    pub fn dismiss_notice(&self, session_id: &str, job_id: &str) {
+        let mut q = self.notices.lock().unwrap();
+        q.retain(|item| !(item.session_id == session_id && item.notice.job_id == job_id));
+    }
+
     pub fn list_all_jobs(&self, session_filter: Option<&str>) -> Vec<JobSummary> {
         let mut out = Vec::new();
         for job in self.scripts.lock().unwrap().values() {

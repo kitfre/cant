@@ -2,10 +2,28 @@
   "mcpServers": {
     "cant": {
       "command": "cant",
-      "args": ["mcp", "--disable", "web", "--disable", "delegate", "--disable", "agents", "--driver", "agy"],
+      "args": [
+        "mcp",
+        "--disable",
+        "web",
+        "--disable",
+        "delegate",
+        "--disable",
+        "agents",
+        "--disable",
+        "background.start",
+        "--background-tool",
+        "--driver",
+        "agy"
+      ],
+      "timeoutSeconds": -1,
       "tools": {
         "repl": {
           "eager": true
+        },
+        "background": {
+          "eager": true,
+          "background": "always"
         }
       }
     }

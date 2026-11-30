@@ -4,7 +4,9 @@
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
-use crate::jobs::{truncate_head_utf8, truncate_tail_utf8, NotifyMode, MAX_OUTPUT_REPLY_BYTES};
+use crate::jobs::{
+    truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode, MAX_OUTPUT_REPLY_BYTES,
+};
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, JobSummary};
 use regex::Regex;
@@ -139,6 +141,229 @@ fn resolve_script_command(cwd: &Path, script: &str) -> String {
     script.to_string()
 }
 
+pub fn start_script_job(
+    jobs: &Arc<JobManager>,
+    session_id: String,
+    cwd: PathBuf,
+    script: String,
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    notify: NotifyMode,
+) -> Result<(JobSummary, Option<u32>), CapabilityError> {
+    if script.trim().is_empty() {
+        return Err(CapabilityError::invalid_args(
+            "background.start",
+            "Missing 'script'.",
+        ));
+    }
+
+    {
+        let map = jobs.scripts.lock().unwrap();
+        let active = map.values().filter(|j| !j.lock().unwrap().settled).count();
+        if active >= MAX_ACTIVE_SCRIPTS {
+            return Err(CapabilityError::exec(
+                "JobLimitError",
+                format!(
+                    "At most {MAX_ACTIVE_SCRIPTS} unsettled background scripts may run concurrently."
+                ),
+            ));
+        }
+    }
+
+    let resolved_cmd = resolve_script_command(&cwd, &script);
+    let mut cmd = Command::new(&resolved_cmd);
+    cmd.args(&argv)
+        .current_dir(&cwd)
+        .envs(&env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| CapabilityError::exec("ProcessSpawnError", format!("{script}: {e}")))?;
+    let pid = child.id();
+    let id = format!("bgsh_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let cancel_token = CancellationToken::new();
+
+    let job = Arc::new(Mutex::new(ScriptJob {
+        id: id.clone(),
+        session_id: session_id.clone(),
+        script: script.clone(),
+        args: argv,
+        cwd,
+        notify,
+        status: ScriptStatus::Running,
+        settled: false,
+        exit_code: None,
+        signal: None,
+        pid,
+        started_at: Instant::now(),
+        finished_ms: None,
+        buffer: String::new(),
+        total_written: 0,
+        dropped_bytes: 0,
+        cursor: 0,
+        cancel_token: cancel_token.clone(),
+        cancelled_explicitly: false,
+    }));
+
+    jobs.scripts
+        .lock()
+        .unwrap()
+        .insert(id.clone(), Arc::clone(&job));
+
+    let initial_summary = job.lock().unwrap().summary();
+    jobs.emit_event(
+        &session_id,
+        cant_protocol::daemon::DaemonEvent::JobUpdated {
+            job: initial_summary.clone(),
+        },
+    );
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let job_out = Arc::clone(&job);
+    let jobs_ev_out = Arc::clone(jobs);
+    let sid_out = session_id.clone();
+    let id_out = id.clone();
+    let t_out = tokio::spawn(async move {
+        let mut r = stdout;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            job_out.lock().unwrap().append(&text);
+            jobs_ev_out.emit_event(
+                &sid_out,
+                cant_protocol::daemon::DaemonEvent::JobOutput {
+                    id: id_out.clone(),
+                    chunk: text,
+                },
+            );
+        }
+    });
+    let job_err = Arc::clone(&job);
+    let jobs_ev_err = Arc::clone(jobs);
+    let sid_err = session_id.clone();
+    let id_err = id.clone();
+    let t_err = tokio::spawn(async move {
+        let mut r = stderr;
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = r.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            job_err.lock().unwrap().append(&text);
+            jobs_ev_err.emit_event(
+                &sid_err,
+                cant_protocol::daemon::DaemonEvent::JobOutput {
+                    id: id_err.clone(),
+                    chunk: text,
+                },
+            );
+        }
+    });
+
+    let jobs_mgr = Arc::clone(jobs);
+    let job_wait = Arc::clone(&job);
+    tokio::spawn(async move {
+        let status_res = tokio::select! {
+            res = child.wait() => res.ok(),
+            _ = cancel_token.cancelled() => {
+                if let Some(p) = pid {
+                    kill_pg(p);
+                }
+                let _ = child.start_kill();
+                child.wait().await.ok()
+            }
+        };
+        let _ = t_out.await;
+        let _ = t_err.await;
+
+        let (notice_opt, final_session) = {
+            let mut g = job_wait.lock().unwrap();
+            let code = status_res.and_then(|s| s.code());
+            #[cfg(unix)]
+            let sig = {
+                use std::os::unix::process::ExitStatusExt;
+                status_res.and_then(|s| s.signal())
+            };
+            #[cfg(not(unix))]
+            let sig: Option<i32> = None;
+
+            g.exit_code = code;
+            g.signal = sig;
+            g.finished_ms = Some(g.started_at.elapsed().as_millis() as u64);
+            g.settled = true;
+            if g.cancelled_explicitly {
+                g.status = ScriptStatus::Cancelled;
+            } else if code == Some(0) {
+                g.status = ScriptStatus::Succeeded;
+            } else {
+                g.status = ScriptStatus::Failed;
+            }
+
+            let notice = if g.cancelled_explicitly || g.notify == NotifyMode::Off {
+                None
+            } else {
+                let tail_preview: String = g
+                    .tail(400)
+                    .lines()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                Some(CompletionNotice {
+                    job_id: g.id.clone(),
+                    kind: "script".into(),
+                    name: g.script.clone(),
+                    status: g.status_str().into(),
+                    notify: g.notify.as_str().into(),
+                    summary: format!(
+                        "`{}` {} (exit={:?}, {}ms){}",
+                        g.script,
+                        g.status_str(),
+                        g.exit_code,
+                        g.elapsed_ms(),
+                        if tail_preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {tail_preview}")
+                        }
+                    ),
+                    completion_token: None,
+                })
+            };
+            (notice, session_id)
+        };
+
+        let final_summary = job_wait.lock().unwrap().summary();
+        jobs_mgr.emit_event(
+            &final_session,
+            cant_protocol::daemon::DaemonEvent::JobUpdated { job: final_summary },
+        );
+        if let Some(n) = notice_opt {
+            jobs_mgr.push_notice(final_session, n);
+        }
+    });
+
+    Ok((initial_summary, pid))
+}
+
 struct BackgroundStart(CapabilityMeta);
 
 #[async_trait]
@@ -152,8 +377,8 @@ impl Capability for BackgroundStart {
             .get("script")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| CapabilityError::invalid_args("background.start", "Missing 'script'."))?
-            .to_string();
+            .ok_or_else(|| CapabilityError::invalid_args("background.start", "Missing 'script'."))
+            .map(ToString::to_string)?;
         let argv: Vec<String> = args
             .get("args")
             .and_then(Value::as_array)
@@ -191,212 +416,19 @@ impl Capability for BackgroundStart {
         let notify = NotifyMode::parse(args.get("notify").and_then(Value::as_str))
             .map_err(|e| CapabilityError::invalid_args("background.start", e))?;
 
-        {
-            let map = ctx.jobs.scripts.lock().unwrap();
-            let active = map.values().filter(|j| !j.lock().unwrap().settled).count();
-            if active >= MAX_ACTIVE_SCRIPTS {
-                return Err(CapabilityError::exec(
-                    "JobLimitError",
-                    format!("At most {MAX_ACTIVE_SCRIPTS} unsettled background scripts may run concurrently."),
-                ));
-            }
-        }
-
-        let resolved_cmd = resolve_script_command(&cwd, &script);
-        let mut cmd = Command::new(&resolved_cmd);
-        cmd.args(&argv)
-            .current_dir(&cwd)
-            .envs(&env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CapabilityError::exec("ProcessSpawnError", format!("{script}: {e}")))?;
-        let pid = child.id();
-        let id = format!("bgsh_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let cancel_token = CancellationToken::new();
-
-        let job = Arc::new(Mutex::new(ScriptJob {
-            id: id.clone(),
-            session_id: ctx.session_id.clone(),
-            script: script.clone(),
-            args: argv.clone(),
-            cwd: cwd.clone(),
+        let (summary, pid) = start_script_job(
+            &ctx.jobs,
+            ctx.session_id.clone(),
+            cwd,
+            script,
+            argv,
+            env,
             notify,
-            status: ScriptStatus::Running,
-            settled: false,
-            exit_code: None,
-            signal: None,
-            pid,
-            started_at: Instant::now(),
-            finished_ms: None,
-            buffer: String::new(),
-            total_written: 0,
-            dropped_bytes: 0,
-            cursor: 0,
-            cancel_token: cancel_token.clone(),
-            cancelled_explicitly: false,
-        }));
-
-        ctx.jobs
-            .scripts
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::clone(&job));
-
-        ctx.jobs.emit_event(
-            &ctx.session_id,
-            cant_protocol::daemon::DaemonEvent::JobUpdated {
-                job: job.lock().unwrap().summary(),
-            },
-        );
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let job_out = Arc::clone(&job);
-        let jobs_ev_out = Arc::clone(&ctx.jobs);
-        let sid_out = ctx.session_id.clone();
-        let id_out = id.clone();
-        let t_out = tokio::spawn(async move {
-            let mut r = stdout;
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = r.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                job_out.lock().unwrap().append(&text);
-                jobs_ev_out.emit_event(
-                    &sid_out,
-                    cant_protocol::daemon::DaemonEvent::JobOutput {
-                        id: id_out.clone(),
-                        chunk: text,
-                    },
-                );
-            }
-        });
-        let job_err = Arc::clone(&job);
-        let jobs_ev_err = Arc::clone(&ctx.jobs);
-        let sid_err = ctx.session_id.clone();
-        let id_err = id.clone();
-        let t_err = tokio::spawn(async move {
-            let mut r = stderr;
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = r.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                job_err.lock().unwrap().append(&text);
-                jobs_ev_err.emit_event(
-                    &sid_err,
-                    cant_protocol::daemon::DaemonEvent::JobOutput {
-                        id: id_err.clone(),
-                        chunk: text,
-                    },
-                );
-            }
-        });
-
-        let jobs_mgr = Arc::clone(&ctx.jobs);
-        let job_wait = Arc::clone(&job);
-        let session_id = ctx.session_id.clone();
-        tokio::spawn(async move {
-            let status_res = tokio::select! {
-                res = child.wait() => res.ok(),
-                _ = cancel_token.cancelled() => {
-                    if let Some(p) = pid {
-                        kill_pg(p);
-                    }
-                    let _ = child.start_kill();
-                    child.wait().await.ok()
-                }
-            };
-            let _ = t_out.await;
-            let _ = t_err.await;
-
-            let (notice_opt, final_session) = {
-                let mut g = job_wait.lock().unwrap();
-                let code = status_res.and_then(|s| s.code());
-                #[cfg(unix)]
-                let sig = {
-                    use std::os::unix::process::ExitStatusExt;
-                    status_res.and_then(|s| s.signal())
-                };
-                #[cfg(not(unix))]
-                let sig: Option<i32> = None;
-
-                g.exit_code = code;
-                g.signal = sig;
-                g.finished_ms = Some(g.started_at.elapsed().as_millis() as u64);
-                g.settled = true;
-                if g.cancelled_explicitly {
-                    g.status = ScriptStatus::Cancelled;
-                } else if code == Some(0) {
-                    g.status = ScriptStatus::Succeeded;
-                } else {
-                    g.status = ScriptStatus::Failed;
-                }
-
-                let notice = if g.cancelled_explicitly || g.notify == NotifyMode::Off {
-                    None
-                } else {
-                    let tail_preview: String = g
-                        .tail(400)
-                        .lines()
-                        .rev()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    Some(CompletionNotice {
-                        job_id: g.id.clone(),
-                        kind: "script".into(),
-                        name: g.script.clone(),
-                        status: g.status_str().into(),
-                        notify: g.notify.as_str().into(),
-                        summary: format!(
-                            "`{}` {} (exit={:?}, {}ms){}",
-                            g.script,
-                            g.status_str(),
-                            g.exit_code,
-                            g.elapsed_ms(),
-                            if tail_preview.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" — {tail_preview}")
-                            }
-                        ),
-                        completion_token: None,
-                    })
-                };
-                (notice, session_id)
-            };
-
-            let final_summary = job_wait.lock().unwrap().summary();
-            jobs_mgr.emit_event(
-                &final_session,
-                cant_protocol::daemon::DaemonEvent::JobUpdated { job: final_summary },
-            );
-            if let Some(n) = notice_opt {
-                jobs_mgr.push_notice(final_session, n);
-            }
-        });
+        )?;
 
         Ok(json!({
-            "id": id,
-            "status": "running",
+            "id": summary.id,
+            "status": summary.status,
             "pid": pid,
             "notify": notify.as_str(),
         }))

@@ -8,7 +8,7 @@ use crate::capability::{
 };
 use crate::jobs::MAX_OUTPUT_REPLY_BYTES;
 use async_trait::async_trait;
-use cant_protocol::daemon::{JobSummary, WorkspaceSummary};
+use cant_protocol::daemon::{ChannelNotice, CompletionNotice, JobSummary, WorkspaceSummary};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -64,6 +64,48 @@ impl JobsToolRequest {
         if let Some(obj) = value.as_object_mut() {
             if !obj.contains_key("op") {
                 obj.insert("op".into(), Value::String("list".into()));
+            }
+        }
+        serde_json::from_value(value)
+    }
+}
+
+fn default_watch_channels() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum BackgroundToolRequest {
+    Run {
+        script: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default, rename = "maxBytes")]
+        max_bytes: Option<usize>,
+    },
+    Watch {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default = "default_watch_channels")]
+        channels: bool,
+        #[serde(default, rename = "maxBytes")]
+        max_bytes: Option<usize>,
+    },
+}
+
+impl BackgroundToolRequest {
+    pub fn from_value(mut value: Value) -> Result<Self, serde_json::Error> {
+        if let Some(obj) = value.as_object_mut() {
+            if !obj.contains_key("op") {
+                let default_op = if obj.contains_key("script") {
+                    "run"
+                } else {
+                    "watch"
+                };
+                obj.insert("op".into(), Value::String(default_op.into()));
             }
         }
         serde_json::from_value(value)
@@ -317,6 +359,105 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
                     "description": "Optional working directory (injected automatically by hook)."
                 }
             }
+        }
+    })
+}
+
+pub fn format_watched_notices(notices: &[CompletionNotice], channels: &[ChannelNotice]) -> String {
+    let mut sections = Vec::new();
+    if !notices.is_empty() {
+        let mut lines = vec!["Cant background job completions:".to_string()];
+        for n in notices {
+            lines.push(format!("- [{} {}] {}", n.kind, n.job_id, n.summary));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if !channels.is_empty() {
+        let mut lines = vec!["Cant channel messages:".to_string()];
+        for m in channels {
+            let label = m
+                .channel_name
+                .as_deref()
+                .map(|n| format!("#{n}"))
+                .unwrap_or_else(|| m.channel_id.clone());
+            let trunc = if m.truncated { " (truncated)" } else { "" };
+            lines.push(format!(
+                "- [{label} from {}]{trunc} {}",
+                m.from_handle, m.body
+            ));
+            lines.push(format!(
+                "  Reply with: (channels/send \"{}\" \"...\")",
+                m.channel_id
+            ));
+        }
+        sections.push(lines.join("\n"));
+    }
+    sections.join("\n\n")
+}
+
+pub fn background_tool_entry(worker_driver: &str) -> Value {
+    let mut properties = json!({
+        "op": {
+            "type": "string",
+            "enum": ["run", "watch"],
+            "description": "Operation: 'run' starts a command in the Cant daemon and returns its status + bounded tail when it finishes (default when 'script' is provided); 'watch' waits for an existing job 'id' or incoming peer channel messages."
+        },
+        "script": {
+            "type": "string",
+            "description": "Executable or script path to run (for op='run'). For shell syntax/pipelines, pass script='bash' with args=['-c', '...']."
+        },
+        "args": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Command-line arguments passed to 'script' (for op='run')."
+        },
+        "env": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Optional extra environment variables for 'script' (for op='run')."
+        },
+        "id": {
+            "type": "string",
+            "description": "Optional existing Cant job ID to wait on (for op='watch')."
+        },
+        "channels": {
+            "type": "boolean",
+            "description": "When true (default for op='watch' without id), also wake on incoming peer channel messages."
+        },
+        "maxBytes": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": MAX_OUTPUT_REPLY_BYTES,
+            "description": "Maximum output tail bytes to return upon completion (default: 8192)."
+        },
+        "sessionId": {
+            "type": "string",
+            "description": "Optional workspace session ID (injected automatically by hook)."
+        },
+        "cwd": {
+            "type": "string",
+            "description": "Optional working directory (injected automatically by hook)."
+        }
+    });
+    if worker_driver == "agy" {
+        if let Some(props) = properties.as_object_mut() {
+            props.insert(
+                "toolSummary".into(),
+                json!({
+                    "type": "string",
+                    "description": "Brief 2-5 word noun phrase summarizing this background task (e.g. 'Cargo workspace tests', 'Watch peer channels')."
+                }),
+            );
+        }
+    }
+    json!({
+        "name": "background",
+        "title": "Cant Background",
+        "description": "Run a background shell command/script in the Cant daemon (op='run') or wait for an existing job or incoming peer channel message (op='watch'). Executed as a native background task that wakes you automatically with the result on completion; inspect live output anytime via (jobs/tail id) or the jobs tool.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties
         }
     })
 }

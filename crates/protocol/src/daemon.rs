@@ -227,10 +227,25 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    StartScriptJob {
+        session_id: String,
+        cwd: String,
+        script: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default = "default_notify_mode")]
+        notify: String,
+    },
     CancelJob {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+    },
+    DismissNotice {
+        session_id: String,
+        job_id: String,
     },
     DrainNotices {
         session_id: String,
@@ -272,6 +287,10 @@ pub enum DaemonRequest {
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        #[serde(default = "default_true")]
+        include_channels: bool,
+        #[serde(default = "default_true")]
+        include_output: bool,
     },
     /// Attach a persistent bidirectional harness adapter (e.g. Pi) for reverse-RPC capabilities & workers.
     AttachAdapter {
@@ -309,6 +328,14 @@ fn default_tail_bytes() -> usize {
 
 fn default_channel_read_limit() -> usize {
     50
+}
+
+fn default_notify_mode() -> String {
+    "active".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +412,11 @@ pub enum DaemonResponse {
     },
     Jobs {
         jobs: Vec<JobSummary>,
+    },
+    ScriptJobStarted {
+        job: JobSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
     },
     JobTail {
         id: String,

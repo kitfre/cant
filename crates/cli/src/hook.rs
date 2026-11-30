@@ -214,7 +214,8 @@ fn strict_redirect_reason(tool_name: &str) -> &'static str {
         "grep_search" => "Strict Cant mode: use cant repl with (files/grep pattern ...) instead.",
         "find_by_name" => "Strict Cant mode: use cant repl with (files/find pattern ...) instead.",
         "list_dir" => "Strict Cant mode: use cant repl with (files/list path ...) instead.",
-        "run_command" | "Bash" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), (scripts/run ...), or (background/start ...) instead.",
+        "run_command" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), or (scripts/run ...), or the cant background tool for long-running background commands.",
+        "Bash" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), (scripts/run ...), or (background/start ...) instead.",
         _ => "Strict Cant mode: use the cant repl tool instead.",
     }
 }
@@ -241,7 +242,9 @@ fn is_cant_tool_suffix(tool_name: &str, suffix: &str) -> bool {
 }
 
 fn is_cant_mcp_tool_name(tool_name: &str) -> bool {
-    is_cant_tool_suffix(tool_name, "repl") || is_cant_tool_suffix(tool_name, "jobs")
+    is_cant_tool_suffix(tool_name, "repl")
+        || is_cant_tool_suffix(tool_name, "jobs")
+        || is_cant_tool_suffix(tool_name, "background")
 }
 
 fn process_codex_pre_tool(payload: &Value, strict: bool) -> Value {
@@ -311,7 +314,7 @@ fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
         };
         let is_cant_tool = matches!(
             args.get("ToolName").and_then(Value::as_str),
-            Some("repl" | "jobs")
+            Some("repl" | "jobs" | "background")
         ) && args
             .get("ServerName")
             .and_then(Value::as_str)
@@ -830,6 +833,54 @@ mod tests {
             process_pre_tool_for_host(&other_codex, true, HookHost::Auto),
             json!({})
         );
+    }
+
+    #[test]
+    fn injects_session_and_cwd_into_cant_background_mcp_tool_for_agy() {
+        let agy_eager = json!({
+            "conversationId": "conv-bg-1",
+            "cwd": "/workspace/demo",
+            "toolCall": {
+                "name": "mcp_cant_cant_background",
+                "args": { "op": "run", "script": "cargo", "args": ["test"] }
+            }
+        });
+        let out = process_pre_tool_for_host(&agy_eager, true, HookHost::Auto);
+        assert_eq!(out["decision"], "allow");
+        assert_eq!(out["overwrite"]["sessionId"], "conv-bg-1");
+        assert_eq!(out["overwrite"]["cwd"], "/workspace/demo");
+
+        let agy_lazy = json!({
+            "conversationId": "conv-bg-1",
+            "cwd": "/workspace/demo",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "cant_cant",
+                    "ToolName": "background",
+                    "Arguments": { "op": "watch" }
+                }
+            }
+        });
+        let lazy_out = process_pre_tool_for_host(&agy_lazy, true, HookHost::Auto);
+        assert_eq!(lazy_out["decision"], "allow");
+        assert_eq!(lazy_out["overwrite"]["Arguments"]["sessionId"], "conv-bg-1");
+        assert_eq!(lazy_out["overwrite"]["Arguments"]["cwd"], "/workspace/demo");
+
+        let blocked_run = json!({
+            "conversationId": "conv-bg-1",
+            "cwd": "/workspace/demo",
+            "toolCall": {
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test" }
+            }
+        });
+        let denied = process_pre_tool_for_host(&blocked_run, true, HookHost::Auto);
+        assert_eq!(denied["decision"], "deny");
+        assert!(denied["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cant background tool"));
     }
 
     #[test]

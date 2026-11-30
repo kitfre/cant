@@ -53,6 +53,9 @@ enum Commands {
         /// Default guest language (default: steel)
         #[arg(long, default_value = "steel")]
         language: String,
+        /// Expose the MCP `background` tool (for hosts with native background MCP tools)
+        #[arg(long)]
+        background_tool: bool,
     },
     /// Antigravity lifecycle hook helpers
     Hook {
@@ -252,6 +255,7 @@ async fn main() {
             disable,
             driver,
             language,
+            background_tool,
         } => {
             let options = McpOptions {
                 disabled_namespaces: merge_disabled(&cfg, disable),
@@ -259,6 +263,7 @@ async fn main() {
                     .or_else(|| cfg.worker_driver.clone())
                     .unwrap_or_else(|| "agy".into()),
                 default_language: language,
+                enable_background_tool: background_tool,
             };
             run_mcp_stdio(&socket, options).await
         }

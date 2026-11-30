@@ -4,19 +4,27 @@
 //! to the auto-started local `cant` daemon over its Unix socket. When running with
 //! `--driver codex`, also serves the Codex CLI custom statusline resource (`ui://cant/statusline`).
 
-use crate::daemon::{send_daemon_request, send_daemon_request_if_running};
+use crate::capability::is_path_disabled;
+use crate::comms::infer_harness;
+use crate::daemon::{open_subscription, send_daemon_request, send_daemon_request_if_running};
 use crate::jobs::unified::{
-    format_job_tail, format_status_markdown, jobs_tool_entry, JobsToolRequest, DEFAULT_TAIL_BYTES,
+    background_tool_entry, format_job_tail, format_status_markdown, format_watched_notices,
+    is_active_status, jobs_tool_entry, BackgroundToolRequest, JobsToolRequest, DEFAULT_TAIL_BYTES,
 };
 use crate::statusline::{
     codex_statusline_session, render_statusline, CantStatusSnapshot, STATUSLINE_META_KEY,
     STATUSLINE_RESOURCE_URI,
 };
-use cant_protocol::daemon::{DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey};
+use cant_protocol::daemon::{
+    DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
+};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const STATUSLINE_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
@@ -26,6 +34,7 @@ pub struct McpOptions {
     pub disabled_namespaces: Vec<String>,
     pub worker_driver: String,
     pub default_language: String,
+    pub enable_background_tool: bool,
 }
 
 impl Default for McpOptions {
@@ -34,7 +43,16 @@ impl Default for McpOptions {
             disabled_namespaces: Vec::new(),
             worker_driver: "agy".into(),
             default_language: "steel".into(),
+            enable_background_tool: false,
         }
+    }
+}
+
+fn request_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
     }
 }
 
@@ -70,6 +88,8 @@ where
             .unwrap_or_else(|_| "/tmp".into()),
     );
     let mut in_flight: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let in_flight_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         // Reap any completed tasks without blocking reads.
@@ -105,18 +125,58 @@ where
             }
         };
 
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            if let Some(key) = msg
+                .get("params")
+                .and_then(|p| p.get("requestId"))
+                .and_then(request_id_key)
+            {
+                if let Some(tok) = in_flight_cancels.lock().unwrap().remove(&key) {
+                    tok.cancel();
+                }
+            }
+            continue;
+        }
+
+        let req_key = msg.get("id").and_then(request_id_key);
+        let cancel = CancellationToken::new();
+        if let Some(ref key) = req_key {
+            in_flight_cancels
+                .lock()
+                .unwrap()
+                .insert(key.clone(), cancel.clone());
+        }
+
         let sock = socket_path.clone();
         let opts = std::sync::Arc::clone(&options);
         let fb_sid = std::sync::Arc::clone(&fallback_session);
         let fb_cwd = std::sync::Arc::clone(&fallback_cwd);
         let out_handle = std::sync::Arc::clone(&output);
+        let cancels = Arc::clone(&in_flight_cancels);
         in_flight.spawn(async move {
-            if let Some(response) = handle_mcp_request(&sock, &opts, &fb_sid, &fb_cwd, &msg).await {
+            let response = handle_mcp_request_with_cancel(
+                &sock,
+                &opts,
+                &fb_sid,
+                &fb_cwd,
+                &msg,
+                cancel.clone(),
+            )
+            .await;
+            if let Some(ref key) = req_key {
+                cancels.lock().unwrap().remove(key);
+            }
+            if let Some(response) = response {
                 let mut out = out_handle.lock().await;
                 write_json_line(&mut *out, &response).await?;
             }
             Ok(())
         });
+    }
+
+    // Cancel any still-running requests on stdin EOF so shutdown does not hang.
+    for (_, tok) in in_flight_cancels.lock().unwrap().drain() {
+        tok.cancel();
     }
 
     while let Some(res) = in_flight.join_next().await {
@@ -127,12 +187,32 @@ where
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn handle_mcp_request(
     socket_path: &Path,
     options: &McpOptions,
     fallback_session: &str,
     fallback_cwd: &str,
     msg: &Value,
+) -> Option<Value> {
+    handle_mcp_request_with_cancel(
+        socket_path,
+        options,
+        fallback_session,
+        fallback_cwd,
+        msg,
+        CancellationToken::new(),
+    )
+    .await
+}
+
+async fn handle_mcp_request_with_cancel(
+    socket_path: &Path,
+    options: &McpOptions,
+    fallback_session: &str,
+    fallback_cwd: &str,
+    msg: &Value,
+    cancel: CancellationToken,
 ) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
@@ -176,16 +256,22 @@ async fn handle_mcp_request(
                     name,
                     description,
                     input_schema,
-                }) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "tools": [
-                            build_tool_entry(name, description, input_schema, &options.worker_driver),
-                            jobs_tool_entry(&options.disabled_namespaces)
-                        ]
+                }) => {
+                    let mut tools = vec![
+                        build_tool_entry(name, description, input_schema, &options.worker_driver),
+                        jobs_tool_entry(&options.disabled_namespaces),
+                    ];
+                    if options.enable_background_tool
+                        && !is_path_disabled(&["background".into()], &options.disabled_namespaces)
+                    {
+                        tools.push(background_tool_entry(&options.worker_driver));
                     }
-                }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tools }
+                    })
+                }
                 Ok(DaemonResponse::Error { message }) => jsonrpc_error(id, -32603, &message),
                 Ok(_) => jsonrpc_error(id, -32603, "Unexpected daemon response for tools/list"),
                 Err(e) => jsonrpc_error(id, -32603, &e),
@@ -294,6 +380,25 @@ async fn handle_mcp_request(
                     strip_host_ui_fields(&mut args);
                     handle_jobs_tool_call(socket_path, id, session_id, args).await
                 }
+                "background" => {
+                    if !options.enable_background_tool
+                        || is_path_disabled(&["background".into()], &options.disabled_namespaces)
+                    {
+                        return Some(jsonrpc_error(id, -32602, "Unknown tool: background"));
+                    }
+                    let mut args = params
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let session_id = take_string_field(&mut args, "sessionId")
+                        .or_else(|| codex_session(&params))
+                        .unwrap_or_else(|| fallback_session.to_string());
+                    let cwd = take_string_field(&mut args, "cwd")
+                        .unwrap_or_else(|| fallback_cwd.to_string());
+                    strip_host_ui_fields(&mut args);
+                    handle_background_tool_call(socket_path, id, session_id, cwd, args, cancel)
+                        .await
+                }
                 _ => jsonrpc_error(id, -32602, &format!("Unknown tool: {tool_name}")),
             }
         }
@@ -312,6 +417,345 @@ fn mcp_tool_result(id: Value, text: String, is_error: bool) -> Value {
             "isError": is_error
         }
     })
+}
+
+async fn fetch_job_tail_response(
+    socket_path: &Path,
+    id: Value,
+    session_id: &str,
+    job_id: &str,
+    max_bytes: usize,
+) -> Value {
+    let req = DaemonRequest::JobTail {
+        id: job_id.to_string(),
+        max_bytes,
+        session_id: Some(session_id.to_string()),
+    };
+    match send_daemon_request(socket_path, &req).await {
+        Ok(DaemonResponse::JobTail {
+            id: jid,
+            kind,
+            status,
+            output,
+            summary,
+        }) => {
+            let is_err = !matches!(status.as_str(), "succeeded" | "completed");
+            mcp_tool_result(
+                id,
+                format_job_tail(summary.as_ref(), &jid, &kind, &status, &output),
+                is_err,
+            )
+        }
+        Ok(DaemonResponse::Error { message }) => mcp_tool_result(id, message, true),
+        Ok(_) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
+        Err(e) => mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+    }
+}
+
+async fn handle_background_tool_call(
+    socket_path: &Path,
+    id: Value,
+    session_id: String,
+    cwd: String,
+    args: Value,
+    cancel: CancellationToken,
+) -> Value {
+    let req = match BackgroundToolRequest::from_value(args) {
+        Ok(r) => r,
+        Err(e) => return mcp_tool_result(id, format!("Invalid background arguments: {e}"), true),
+    };
+
+    match req {
+        BackgroundToolRequest::Run {
+            script,
+            args,
+            env,
+            max_bytes,
+        } => {
+            let max_bytes = max_bytes
+                .map(|n| n.clamp(256, crate::jobs::MAX_OUTPUT_REPLY_BYTES))
+                .unwrap_or(DEFAULT_TAIL_BYTES);
+
+            // Subscribe before spawning so fast-exiting commands cannot race ahead of the waiter.
+            let mut sub = match open_subscription(
+                socket_path,
+                Some(session_id.clone()),
+                false,
+                false,
+            )
+            .await
+            {
+                Ok(sub) => sub,
+                Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+            };
+
+            let start_req = DaemonRequest::StartScriptJob {
+                session_id: session_id.clone(),
+                cwd,
+                script,
+                args,
+                env,
+                // The MCP call itself wakes the host with the result; avoid duplicate hook notices.
+                notify: "off".into(),
+            };
+            let job_id = match send_daemon_request(socket_path, &start_req).await {
+                Ok(DaemonResponse::ScriptJobStarted { job, .. }) => job.id,
+                Ok(DaemonResponse::Error { message }) => return mcp_tool_result(id, message, true),
+                Ok(_) => return jsonrpc_error(id, -32603, "Unexpected daemon response"),
+                Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let _ = send_daemon_request_if_running(
+                            socket_path,
+                            &DaemonRequest::CancelJob {
+                                id: job_id.clone(),
+                                session_id: Some(session_id.clone()),
+                            },
+                        )
+                        .await;
+                        return mcp_tool_result(
+                            id,
+                            format!("Cancelled background job `{job_id}`."),
+                            true,
+                        );
+                    }
+                    ev = sub.next_event() => match ev {
+                        Ok(Some(DaemonEvent::JobUpdated { job }))
+                            if job.id == job_id && !is_active_status(&job.status) =>
+                        {
+                            break;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            return mcp_tool_result(
+                                id,
+                                format!("Cant daemon closed connection while waiting for `{job_id}`."),
+                                true,
+                            );
+                        }
+                        Err(e) => {
+                            return mcp_tool_result(id, format!("Cant daemon error: {e}"), true);
+                        }
+                    }
+                }
+            }
+
+            drop(sub);
+            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes).await
+        }
+        BackgroundToolRequest::Watch {
+            id: Some(job_id),
+            channels: _,
+            max_bytes,
+        } => {
+            let max_bytes = max_bytes
+                .map(|n| n.clamp(256, crate::jobs::MAX_OUTPUT_REPLY_BYTES))
+                .unwrap_or(DEFAULT_TAIL_BYTES);
+
+            let mut sub = match open_subscription(
+                socket_path,
+                Some(session_id.clone()),
+                false,
+                false,
+            )
+            .await
+            {
+                Ok(sub) => sub,
+                Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+            };
+
+            let tail_req = DaemonRequest::JobTail {
+                id: job_id.clone(),
+                max_bytes,
+                session_id: Some(session_id.clone()),
+            };
+            match send_daemon_request(socket_path, &tail_req).await {
+                Ok(DaemonResponse::JobTail {
+                    id: jid,
+                    kind,
+                    status,
+                    output,
+                    summary,
+                }) if !is_active_status(&status) => {
+                    let _ = send_daemon_request_if_running(
+                        socket_path,
+                        &DaemonRequest::DismissNotice {
+                            session_id: session_id.clone(),
+                            job_id: jid.clone(),
+                        },
+                    )
+                    .await;
+                    let is_err = !matches!(status.as_str(), "succeeded" | "completed");
+                    return mcp_tool_result(
+                        id,
+                        format_job_tail(summary.as_ref(), &jid, &kind, &status, &output),
+                        is_err,
+                    );
+                }
+                Ok(DaemonResponse::JobTail { .. }) => {}
+                Ok(DaemonResponse::Error { message }) => return mcp_tool_result(id, message, true),
+                Ok(_) => return jsonrpc_error(id, -32603, "Unexpected daemon response"),
+                Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return mcp_tool_result(
+                            id,
+                            format!("Stopped watching job `{job_id}`."),
+                            false,
+                        );
+                    }
+                    ev = sub.next_event() => match ev {
+                        Ok(Some(DaemonEvent::JobUpdated { job }))
+                            if job.id == job_id && !is_active_status(&job.status) =>
+                        {
+                            break;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            return mcp_tool_result(
+                                id,
+                                format!("Cant daemon closed connection while watching `{job_id}`."),
+                                true,
+                            );
+                        }
+                        Err(e) => {
+                            return mcp_tool_result(id, format!("Cant daemon error: {e}"), true);
+                        }
+                    }
+                }
+            }
+
+            drop(sub);
+            let _ = send_daemon_request_if_running(
+                socket_path,
+                &DaemonRequest::DismissNotice {
+                    session_id: session_id.clone(),
+                    job_id: job_id.clone(),
+                },
+            )
+            .await;
+            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes).await
+        }
+        BackgroundToolRequest::Watch {
+            id: None,
+            channels,
+            max_bytes,
+        } => {
+            let max_bytes = max_bytes
+                .map(|n| n.clamp(256, crate::jobs::MAX_OUTPUT_REPLY_BYTES))
+                .unwrap_or(DEFAULT_TAIL_BYTES);
+
+            if channels {
+                let drain_req = DaemonRequest::DrainNotices {
+                    session_id: session_id.clone(),
+                    include_passive: false,
+                    cwd: Some(cwd.clone()),
+                    harness: Some(infer_harness(&session_id)),
+                };
+                if let Ok(DaemonResponse::Notices {
+                    notices,
+                    channel_messages,
+                }) = send_daemon_request(socket_path, &drain_req).await
+                {
+                    if !notices.is_empty() || !channel_messages.is_empty() {
+                        return mcp_tool_result(
+                            id,
+                            format_watched_notices(&notices, &channel_messages),
+                            false,
+                        );
+                    }
+                }
+            }
+
+            let mut sub =
+                match open_subscription(socket_path, Some(session_id.clone()), channels, false)
+                    .await
+                {
+                    Ok(sub) => sub,
+                    Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+                };
+
+            if !channels {
+                let list_req = DaemonRequest::ListJobs {
+                    session_id: Some(session_id.clone()),
+                };
+                if let Ok(DaemonResponse::Jobs { jobs }) =
+                    send_daemon_request(socket_path, &list_req).await
+                {
+                    if !jobs.iter().any(|j| is_active_status(&j.status)) {
+                        return mcp_tool_result(
+                            id,
+                            "No active background jobs to watch.".into(),
+                            false,
+                        );
+                    }
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return mcp_tool_result(
+                            id,
+                            "Stopped watching Cant background events.".into(),
+                            false,
+                        );
+                    }
+                    ev = sub.next_event() => match ev {
+                        Ok(Some(DaemonEvent::ChannelMessage { notice })) if channels => {
+                            return mcp_tool_result(
+                                id,
+                                format_watched_notices(&[], &[notice]),
+                                false,
+                            );
+                        }
+                        Ok(Some(DaemonEvent::JobCompleted { notice }))
+                            if notice.notify == "active" =>
+                        {
+                            drop(sub);
+                            let _ = send_daemon_request_if_running(
+                                socket_path,
+                                &DaemonRequest::DismissNotice {
+                                    session_id: session_id.clone(),
+                                    job_id: notice.job_id.clone(),
+                                },
+                            )
+                            .await;
+                            return fetch_job_tail_response(
+                                socket_path,
+                                id,
+                                &session_id,
+                                &notice.job_id,
+                                max_bytes,
+                            )
+                            .await;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            return mcp_tool_result(
+                                id,
+                                "Cant daemon closed connection while watching background events."
+                                    .into(),
+                                true,
+                            );
+                        }
+                        Err(e) => {
+                            return mcp_tool_result(id, format!("Cant daemon error: {e}"), true);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn enrich_cross_session_hint(message: String, all_sessions: bool) -> String {
@@ -1297,5 +1741,432 @@ mod tests {
         assert_eq!(ids, vec![1, 2]);
         let _ = mcp_task.await;
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn mcp_background_tool_run_watch_and_cancel() {
+        use crate::adapter::AdapterHub;
+        use crate::capability::CapabilityCatalog;
+        use crate::daemon::run_daemon;
+        use crate::jobs::driver::WorkerDriverRegistry;
+        use crate::jobs::JobManager;
+        use crate::language::{GuestLanguage, LanguageIdentity, LanguageRegistry};
+        use crate::repl::ReplManager;
+        use crate::runner_process::RunnerCommand;
+        use cant_protocol::daemon::HarnessKind;
+        use std::sync::Arc;
+
+        struct StubLang;
+        impl GuestLanguage for StubLang {
+            fn identity(&self) -> LanguageIdentity {
+                LanguageIdentity {
+                    id: "steel",
+                    language: "Scheme",
+                    engine: "steel",
+                    program_format: "scheme",
+                    result_kind: "value",
+                    console_prefix: "",
+                }
+            }
+            fn runner_command(&self) -> Result<RunnerCommand, String> {
+                Err("stub".into())
+            }
+            fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
+                json!([])
+            }
+            fn binding_name(
+                &self,
+                _: &[crate::capability::CapabilityMeta],
+                m: &crate::capability::CapabilityMeta,
+            ) -> String {
+                m.api_path.join("/")
+            }
+            fn signature(
+                &self,
+                _: &[crate::capability::CapabilityMeta],
+                m: &crate::capability::CapabilityMeta,
+            ) -> String {
+                format!("({})", m.api_path.join("/"))
+            }
+            fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
+                "stub repl".into()
+            }
+            fn source_description(&self) -> &'static str {
+                "code"
+            }
+            fn inputs_description(&self) -> &'static str {
+                "inputs"
+            }
+            fn format_metadata(&self, _: &Value) -> String {
+                String::new()
+            }
+            fn post_describe(
+                &self,
+                _: &str,
+                v: Value,
+                _: &[crate::capability::CapabilityMeta],
+            ) -> Value {
+                v
+            }
+        }
+
+        let mut langs = LanguageRegistry::new();
+        langs.register(Arc::new(StubLang));
+        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+        let catalog = Arc::new(CapabilityCatalog::new());
+        let adapters = Arc::new(AdapterHub::new());
+        let manager = Arc::new(ReplManager::new(
+            Arc::new(langs),
+            catalog,
+            adapters,
+            Arc::clone(&jobs),
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("cant-bg-test.sock");
+        let sock_for_daemon = sock.clone();
+        let daemon_handle = tokio::spawn(async move {
+            let _ = run_daemon(&sock_for_daemon, Arc::clone(&manager)).await;
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sock.exists());
+
+        let workdir = dir.path().to_string_lossy().into_owned();
+
+        // 1. Default McpOptions omits `background`; enabling it with `background.start` disabled advertises it.
+        let default_list = handle_mcp_request(
+            &sock,
+            &McpOptions::default(),
+            "fallback",
+            &workdir,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .await
+        .unwrap();
+        let default_names: Vec<&str> = default_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(!default_names.contains(&"background"));
+
+        let agy_opts = McpOptions {
+            disabled_namespaces: vec!["background.start".into()],
+            worker_driver: "agy".into(),
+            default_language: "steel".into(),
+            enable_background_tool: true,
+        };
+        let agy_list = handle_mcp_request(
+            &sock,
+            &agy_opts,
+            "fallback",
+            &workdir,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        )
+        .await
+        .unwrap();
+        let agy_tools = agy_list["result"]["tools"].as_array().unwrap();
+        let bg_tool = agy_tools
+            .iter()
+            .find(|t| t["name"] == "background")
+            .expect("expected background tool in tools/list");
+        assert_eq!(
+            bg_tool["inputSchema"]["properties"]["toolSummary"]["type"],
+            "string"
+        );
+
+        // Disabling the entire `background` namespace hides the tool even if flag is set.
+        let disabled_opts = McpOptions {
+            disabled_namespaces: vec!["background".into()],
+            enable_background_tool: true,
+            ..McpOptions::default()
+        };
+        let disabled_list = handle_mcp_request(
+            &sock,
+            &disabled_opts,
+            "fallback",
+            &workdir,
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+        )
+        .await
+        .unwrap();
+        assert!(disabled_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "background"));
+
+        // 2. op='run' executes a command in the daemon, returns output, and leaves no duplicate hook notice.
+        let run_ok = handle_mcp_request(
+            &sock,
+            &agy_opts,
+            "fallback",
+            &workdir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "background",
+                    "arguments": {
+                        "script": "sh",
+                        "args": ["-c", "echo bg-hello"],
+                        "sessionId": "agy-bg-1",
+                        "cwd": workdir,
+                        "toolSummary": "Echo hello"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_ok["result"]["isError"], false, "resp={run_ok}");
+        let ok_text = run_ok["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(ok_text.contains("bg-hello"), "unexpected text: {ok_text}");
+        assert!(ok_text.contains("succeeded"), "unexpected text: {ok_text}");
+
+        let drained = send_daemon_request(
+            &sock,
+            &DaemonRequest::DrainNotices {
+                session_id: "agy-bg-1".into(),
+                include_passive: true,
+                cwd: Some(workdir.clone()),
+                harness: Some(HarnessKind::Antigravity),
+            },
+        )
+        .await
+        .unwrap();
+        match drained {
+            DaemonResponse::Notices { notices, .. } => {
+                assert!(
+                    notices.is_empty(),
+                    "expected no duplicate notices: {notices:?}"
+                );
+            }
+            other => panic!("unexpected drain response: {other:?}"),
+        }
+
+        // 3. Failing script returns isError=true with tail output.
+        let run_fail = handle_mcp_request(
+            &sock,
+            &agy_opts,
+            "fallback",
+            &workdir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "background",
+                    "arguments": {
+                        "op": "run",
+                        "script": "sh",
+                        "args": ["-c", "echo bg-boom; exit 7"],
+                        "sessionId": "agy-bg-1",
+                        "cwd": workdir
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_fail["result"]["isError"], true, "resp={run_fail}");
+        let fail_text = run_fail["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            fail_text.contains("bg-boom"),
+            "unexpected text: {fail_text}"
+        );
+
+        // 4. notifications/cancelled cancels an in-flight op='run' job in the daemon.
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let sock_c = sock.clone();
+        let opts_c = agy_opts.clone();
+        let mcp_task =
+            tokio::spawn(async move { run_mcp_io(server_in, server_out, &sock_c, opts_c).await });
+
+        let start_sleep = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "background",
+                "arguments": {
+                    "op": "run",
+                    "script": "sleep",
+                    "args": ["30"],
+                    "sessionId": "agy-cancel-1",
+                    "cwd": workdir
+                }
+            }
+        });
+        client_in
+            .write_all(format!("{start_sleep}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut sleep_job_id = None;
+        for _ in 0..50 {
+            if let Ok(DaemonResponse::Jobs { jobs }) = send_daemon_request(
+                &sock,
+                &DaemonRequest::ListJobs {
+                    session_id: Some("agy-cancel-1".into()),
+                },
+            )
+            .await
+            {
+                if let Some(j) = jobs.first() {
+                    sleep_job_id = Some(j.id.clone());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sleep_job_id = sleep_job_id.expect("sleep job should have started");
+
+        let cancel_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 42, "reason": "user killed task" }
+        });
+        client_in
+            .write_all(format!("{cancel_notif}\n").as_bytes())
+            .await
+            .unwrap();
+        client_in.flush().await.unwrap();
+
+        let mut out_reader = BufReader::new(client_out);
+        let mut resp_line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), out_reader.read_line(&mut resp_line))
+            .await
+            .expect("cancelled background call should return promptly")
+            .unwrap();
+        let cancel_resp: Value = serde_json::from_str(resp_line.trim()).unwrap();
+        assert_eq!(cancel_resp["id"], 42);
+        assert_eq!(cancel_resp["result"]["isError"], true);
+        assert!(cancel_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&sleep_job_id));
+
+        drop(client_in);
+        let _ = mcp_task.await;
+
+        let mut cancelled_in_daemon = false;
+        for _ in 0..50 {
+            if let Ok(DaemonResponse::JobTail { status, .. }) = send_daemon_request(
+                &sock,
+                &DaemonRequest::JobTail {
+                    id: sleep_job_id.clone(),
+                    max_bytes: 1024,
+                    session_id: Some("agy-cancel-1".into()),
+                },
+            )
+            .await
+            {
+                if status == "cancelled" {
+                    cancelled_in_daemon = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cancelled_in_daemon,
+            "expected daemon script job to be cancelled"
+        );
+
+        // 5. op='watch' wakes when another peer sends a channel message.
+        let _ = send_daemon_request(
+            &sock,
+            &DaemonRequest::DrainNotices {
+                session_id: "agy-watch-1".into(),
+                include_passive: true,
+                cwd: Some(workdir.clone()),
+                harness: Some(HarnessKind::Antigravity),
+            },
+        )
+        .await
+        .unwrap();
+
+        let sock_watch = sock.clone();
+        let opts_watch = agy_opts.clone();
+        let workdir_watch = workdir.clone();
+        let watch_task = tokio::spawn(async move {
+            handle_mcp_request(
+                &sock_watch,
+                &opts_watch,
+                "fallback",
+                &workdir_watch,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "background",
+                        "arguments": {
+                            "op": "watch",
+                            "sessionId": "agy-watch-1",
+                            "cwd": workdir_watch
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap()
+        });
+
+        for _ in 0..50 {
+            if let Ok(DaemonResponse::Peers { peers }) = send_daemon_request(
+                &sock,
+                &DaemonRequest::ListPeers {
+                    include_stale: true,
+                },
+            )
+            .await
+            {
+                if peers.iter().any(|p| {
+                    p.id == "agy-watch-1"
+                        && p.reachability == cant_protocol::daemon::PeerReachability::Push
+                }) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = send_daemon_request(
+            &sock,
+            &DaemonRequest::ChannelSend {
+                target: "agy-watch-1".into(),
+                body: "wake up from peer".into(),
+                session_id: Some("peer-sender".into()),
+                handle: Some("pi-peer".into()),
+                cwd: Some(workdir.clone()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let watch_resp = tokio::time::timeout(Duration::from_secs(3), watch_task)
+            .await
+            .expect("watch should wake on channel message")
+            .unwrap();
+        assert_eq!(watch_resp["result"]["isError"], false, "resp={watch_resp}");
+        let watch_text = watch_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            watch_text.contains("wake up from peer"),
+            "unexpected watch text: {watch_text}"
+        );
+
+        let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
+        let _ = daemon_handle.await;
     }
 }

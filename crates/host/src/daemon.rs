@@ -1,8 +1,9 @@
 //! Local Unix-socket daemon (`cant daemon`) with request/response RPC,
 //! live event subscriptions (`Subscribe`), and bidirectional reverse-RPC (`AttachAdapter`).
 
+use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
-use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse};
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -157,8 +158,23 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
 
         // Long-lived streaming modes take over the connection.
         match req {
-            DaemonRequest::Subscribe { session_id } => {
-                run_subscription(session_id, reader, write_half, manager, shutdown).await;
+            DaemonRequest::Subscribe {
+                session_id,
+                include_channels,
+                include_output,
+            } => {
+                run_subscription(
+                    SubscriptionFilter {
+                        session_id,
+                        include_channels,
+                        include_output,
+                    },
+                    reader,
+                    write_half,
+                    manager,
+                    shutdown,
+                )
+                .await;
                 return;
             }
             DaemonRequest::AttachAdapter {
@@ -235,6 +251,38 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     message: err.to_string(),
                 },
             },
+            DaemonRequest::StartScriptJob {
+                session_id,
+                cwd,
+                script,
+                args,
+                env,
+                notify,
+            } => match NotifyMode::parse(Some(&notify)) {
+                Ok(mode) => {
+                    let cwd_path = PathBuf::from(&cwd);
+                    manager.comms().touch_peer(
+                        &session_id,
+                        &cwd_path,
+                        crate::comms::infer_harness(&session_id),
+                    );
+                    match crate::jobs::background::start_script_job(
+                        manager.jobs(),
+                        session_id,
+                        cwd_path,
+                        script,
+                        args,
+                        env,
+                        mode,
+                    ) {
+                        Ok((job, pid)) => DaemonResponse::ScriptJobStarted { job, pid },
+                        Err(err) => DaemonResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::CancelJob { id, session_id } => {
                 match manager.jobs().cancel_any_job(&id, session_id.as_deref()) {
                     Ok(()) => DaemonResponse::Ok,
@@ -242,6 +290,10 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         message: err.to_string(),
                     },
                 }
+            }
+            DaemonRequest::DismissNotice { session_id, job_id } => {
+                manager.jobs().dismiss_notice(&session_id, &job_id);
+                DaemonResponse::Ok
             }
             DaemonRequest::DrainNotices {
                 session_id,
@@ -328,33 +380,61 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
     }
 }
 
+struct SubscriptionFilter {
+    session_id: Option<String>,
+    include_channels: bool,
+    include_output: bool,
+}
+
+impl SubscriptionFilter {
+    #[cfg(test)]
+    fn all(session_id: Option<String>) -> Self {
+        Self {
+            session_id,
+            include_channels: true,
+            include_output: true,
+        }
+    }
+}
+
 async fn run_subscription(
-    session_filter: Option<String>,
+    filter: SubscriptionFilter,
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     manager: Arc<ReplManager>,
     shutdown: CancellationToken,
 ) {
+    let SubscriptionFilter {
+        session_id: session_filter,
+        include_channels,
+        include_output,
+    } = filter;
     // Subscribe before acknowledging so events emitted right after Ok cannot be missed.
     let mut rx = manager.jobs().subscribe_split();
-    let mut comms_rx = manager.comms().subscribe_events();
-    let _push_guard = session_filter
-        .as_deref()
-        .map(|sid| manager.comms().acquire_push(sid));
+    let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
+    let _push_guard = if include_channels {
+        session_filter
+            .as_deref()
+            .map(|sid| manager.comms().acquire_push(sid))
+    } else {
+        None
+    };
     if write_response(&mut write_half, &DaemonResponse::Ok)
         .await
         .is_err()
     {
         return;
     }
-    if let Some(ref sid) = session_filter {
-        for notice in manager.comms().drain_notices(sid) {
-            let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
-            if write_response(&mut write_half, &DaemonResponse::Event(ev))
-                .await
-                .is_err()
-            {
-                return;
+    if include_channels {
+        if let Some(ref sid) = session_filter {
+            for notice in manager.comms().drain_notices(sid) {
+                let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
+                if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     }
@@ -395,7 +475,7 @@ async fn run_subscription(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            ev = comms_rx.recv() => {
+            ev = async { comms_rx.as_mut().unwrap().recv().await }, if comms_rx.is_some() => {
                 match ev {
                     Ok((sid, event)) => {
                         if session_filter.as_deref() == Some(sid.as_str())
@@ -422,7 +502,7 @@ async fn run_subscription(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            ev = rx.output.recv() => {
+            ev = rx.output.recv(), if include_output => {
                 match ev {
                     Ok((sid, event)) => {
                         if session_filter.as_deref().is_none_or(|f| f == sid)
@@ -626,6 +706,78 @@ pub async fn restart_daemon(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Live event subscription stream from the local Cant daemon.
+pub struct DaemonSubscription {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    _write_half: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl DaemonSubscription {
+    pub async fn next_event(&mut self) -> Result<Option<DaemonEvent>, String> {
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("Failed reading daemon event: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        match serde_json::from_str::<DaemonResponse>(line.trim_end())
+            .map_err(|e| format!("Malformed daemon event: {e}"))?
+        {
+            DaemonResponse::Event(ev) => Ok(Some(ev)),
+            DaemonResponse::Error { message } => Err(message),
+            other => Err(format!("Unexpected daemon subscription frame: {other:?}")),
+        }
+    }
+}
+
+/// Open a live subscription to the local daemon, auto-starting it if needed.
+pub async fn open_subscription(
+    socket_path: &Path,
+    session_id: Option<String>,
+    include_channels: bool,
+    include_output: bool,
+) -> Result<DaemonSubscription, String> {
+    let stream = connect_or_spawn(socket_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let req = DaemonRequest::Subscribe {
+        session_id,
+        include_channels,
+        include_output,
+    };
+    let frame = encode_frame(&req, DEFAULT_MAX_PROTOCOL_BYTES).map_err(|e| e.to_string())?;
+    write_half
+        .write_all(frame.as_bytes())
+        .await
+        .map_err(|e| format!("Failed sending Subscribe to daemon: {e}"))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing Subscribe to daemon: {e}"))?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("Failed reading Subscribe ack from daemon: {e}"))?;
+    if n == 0 {
+        return Err("Cant daemon closed connection before acknowledging Subscribe.".into());
+    }
+    match serde_json::from_str::<DaemonResponse>(line.trim_end())
+        .map_err(|e| format!("Malformed Subscribe ack: {e}"))?
+    {
+        DaemonResponse::Ok => Ok(DaemonSubscription {
+            reader,
+            _write_half: write_half,
+        }),
+        DaemonResponse::Error { message } => Err(message),
+        other => Err(format!("Unexpected Subscribe ack: {other:?}")),
+    }
+}
+
 /// Sends a single request to the local daemon, auto-starting the daemon via `current_exe daemon`
 /// if it is not yet running.
 pub async fn send_daemon_request(
@@ -713,7 +865,7 @@ mod tests {
         let shutdown = CancellationToken::new();
 
         let sub_task = tokio::spawn(run_subscription(
-            Some("s1".into()),
+            SubscriptionFilter::all(Some("s1".into())),
             BufReader::new(srv_r),
             srv_w,
             Arc::clone(&manager),
@@ -801,7 +953,7 @@ mod tests {
         let shutdown = CancellationToken::new();
 
         let sub_task = tokio::spawn(run_subscription(
-            Some("s1".into()),
+            SubscriptionFilter::all(Some("s1".into())),
             BufReader::new(srv_r),
             srv_w,
             Arc::clone(&manager),
@@ -887,7 +1039,7 @@ mod tests {
         let shutdown = CancellationToken::new();
 
         let sub_task = tokio::spawn(run_subscription(
-            Some("pi-1".into()),
+            SubscriptionFilter::all(Some("pi-1".into())),
             BufReader::new(srv_r),
             srv_w,
             Arc::clone(&manager),
@@ -979,7 +1131,7 @@ mod tests {
         let (srv_r, srv_w) = server.into_split();
         let shutdown = CancellationToken::new();
         let sub_task = tokio::spawn(run_subscription(
-            Some("pi-2".into()),
+            SubscriptionFilter::all(Some("pi-2".into())),
             BufReader::new(srv_r),
             srv_w,
             Arc::clone(&manager),
@@ -1030,7 +1182,7 @@ mod tests {
 
         let (scoped_r, scoped_w) = srv_scoped.into_split();
         let scoped_task = tokio::spawn(run_subscription(
-            Some("pi-1".into()),
+            SubscriptionFilter::all(Some("pi-1".into())),
             BufReader::new(scoped_r),
             scoped_w,
             Arc::clone(&manager),
@@ -1038,7 +1190,7 @@ mod tests {
         ));
         let (global_r, global_w) = srv_global.into_split();
         let global_task = tokio::spawn(run_subscription(
-            None,
+            SubscriptionFilter::all(None),
             BufReader::new(global_r),
             global_w,
             Arc::clone(&manager),
