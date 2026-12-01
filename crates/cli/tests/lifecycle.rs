@@ -56,6 +56,29 @@ fn read_frame(reader: &mut BufReader<UnixStream>) -> Value {
     serde_json::from_str(&line).unwrap()
 }
 #[test]
+fn repl_ignores_non_unicode_environment_entries() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TestDir::new("env-bytes");
+    let socket = dir.0.join("cant.sock");
+    let output = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CARGO_DEMO", OsStr::from_bytes(b"\xff"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["repl", "(+ 2 3)"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("⇒ 5"));
+}
+
+#[test]
 fn shutdown_idle_creates_nothing() {
     let dir = TestDir::new("idle");
     let socket = dir.0.join("missing/cant.sock");
