@@ -73,6 +73,7 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         language_id: "steel".into(),
         worker_driver: "agy".into(),
         disabled_namespaces: Vec::new(),
+        env: std::collections::BTreeMap::new(),
         file_coverage: Arc::new(FileCoverageLedger::default()),
         catalog,
         extra_capabilities: Vec::new(),

@@ -16,7 +16,8 @@ use cant_host::mcp::{run_mcp_stdio, McpOptions};
 use cant_host::repl::ReplManager;
 use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
-    DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
+    collect_forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
+    WorkspaceSummary,
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Parser, Subcommand};
@@ -574,6 +575,7 @@ async fn main() {
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())
                     .unwrap_or_else(|| "agy".into()),
+                env: collect_forwarded_env(std::env::vars()),
             };
             if op.is_none() && code.is_none() {
                 run_interactive_repl(&socket, key).await

@@ -62,6 +62,59 @@ pub struct WorkspaceKey {
     pub disabled_namespaces: Vec<String>,
     #[serde(default = "default_worker_driver")]
     pub worker_driver: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+const FORWARDED_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_", "SCCACHE_"];
+const FORWARDED_ENV_KEYS: &[&str] = &[
+    "RUSTFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOPATH",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "VIRTUAL_ENV",
+    "NPM_CONFIG_CACHE",
+    "PNPM_HOME",
+    "TMPDIR",
+];
+
+/// Collect build/cache and automation environment variables from a caller's
+/// environment so daemon-hosted commands inherit session-scoped overrides
+/// (plus any comma-separated variable names listed in `CANT_FORWARD_ENV`).
+pub fn collect_forwarded_env<I, K, V>(vars: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<String>,
+    V: Into<String>,
+{
+    let all: BTreeMap<String, String> = vars
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+    let extra: Vec<String> = all
+        .get("CANT_FORWARD_ENV")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    all.into_iter()
+        .filter(|(key, value)| {
+            !value.is_empty()
+                && (FORWARDED_ENV_PREFIXES
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+                    || FORWARDED_ENV_KEYS.contains(&key.as_str())
+                    || extra.iter().any(|name| name == key))
+        })
+        .collect()
 }
 
 fn default_language() -> String {
@@ -470,4 +523,47 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_forwarded_env;
+
+    #[test]
+    fn collect_forwarded_env_selects_cache_beaver_and_explicit_vars() {
+        let env = collect_forwarded_env([
+            ("CARGO_TARGET_DIR", "/cache/target"),
+            ("BEAVER_WORKSPACE", "/repo/spindle"),
+            ("SCCACHE_DIR", "/cache/sccache"),
+            ("RUSTC_WRAPPER", "sccache"),
+            ("CANT_FORWARD_ENV", "CUSTOM_TOOL_CACHE, EMPTY_VAR"),
+            ("CUSTOM_TOOL_CACHE", "/cache/custom"),
+            ("EMPTY_VAR", ""),
+            ("TERM", "xterm-256color"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+        ]);
+        assert_eq!(
+            env.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("/cache/target")
+        );
+        assert_eq!(
+            env.get("BEAVER_WORKSPACE").map(String::as_str),
+            Some("/repo/spindle")
+        );
+        assert_eq!(
+            env.get("SCCACHE_DIR").map(String::as_str),
+            Some("/cache/sccache")
+        );
+        assert_eq!(
+            env.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("sccache")
+        );
+        assert_eq!(
+            env.get("CUSTOM_TOOL_CACHE").map(String::as_str),
+            Some("/cache/custom")
+        );
+        assert!(!env.contains_key("EMPTY_VAR"));
+        assert!(!env.contains_key("TERM"));
+        assert!(!env.contains_key("SSH_AUTH_SOCK"));
+    }
 }

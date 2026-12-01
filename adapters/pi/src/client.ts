@@ -23,6 +23,7 @@ export interface WorkspaceKey {
 	language?: string;
 	disabledNamespaces?: string[];
 	workerDriver?: string;
+	env?: Record<string, string>;
 }
 
 export interface ReplToolResponse {

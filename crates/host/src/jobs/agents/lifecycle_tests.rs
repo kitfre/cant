@@ -81,6 +81,7 @@ fn context() -> (CallContext, Arc<Calls>) {
             language_id: "none".into(),
             cwd: Default::default(),
             disabled_namespaces: vec![],
+            env: Default::default(),
             extra_capabilities: vec![],
             file_coverage: Default::default(),
             comms: Arc::new(crate::comms::CommsHub::new()),

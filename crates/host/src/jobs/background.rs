@@ -401,7 +401,7 @@ impl Capability for BackgroundStart {
             Some(c) => ctx.cwd.join(c),
             None => ctx.cwd.clone(),
         };
-        let mut env = BTreeMap::new();
+        let mut env = ctx.env.clone();
         if let Some(obj) = args.get("env").and_then(Value::as_object) {
             for (k, v) in obj {
                 let val = v.as_str().ok_or_else(|| {

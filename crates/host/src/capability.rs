@@ -4,7 +4,7 @@ use crate::comms::CommsHub;
 use crate::jobs::JobManager;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
@@ -176,6 +176,7 @@ pub struct CallContext {
     pub language_id: String,
     pub worker_driver: String,
     pub disabled_namespaces: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub file_coverage: Arc<FileCoverageLedger>,
     pub catalog: Arc<CapabilityCatalog>,
     pub extra_capabilities: Vec<Arc<dyn Capability>>,
@@ -185,6 +186,13 @@ pub struct CallContext {
 }
 
 impl CallContext {
+    /// Merge session-forwarded environment variables underneath explicit per-call overrides.
+    pub fn merged_env(&self, overrides: BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        env.extend(overrides);
+        env
+    }
+
     pub fn visible_metas(&self) -> Vec<CapabilityMeta> {
         let mut metas = self.catalog.metas_filtered(&self.disabled_namespaces);
         for cap in &self.extra_capabilities {

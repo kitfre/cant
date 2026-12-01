@@ -361,7 +361,7 @@ impl Capability for SystemExec {
             .ok_or_else(|| CapabilityError::invalid_args("system.exec", "Missing 'command'."))?;
         let argv = parse_string_array(args.get("args"), "system.exec")?;
         let cwd = resolve_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
-        let env = parse_env(args.get("env"))?;
+        let env = ctx.merged_env(parse_env(args.get("env"))?);
         let stdin = args.get("stdin").and_then(Value::as_str);
         let timeout = args
             .get("timeoutSeconds")
@@ -388,7 +388,7 @@ impl Capability for ScriptsRun {
             .ok_or_else(|| CapabilityError::invalid_args("scripts.run", "Missing 'script'."))?;
         let extra_args = parse_string_array(args.get("args"), "scripts.run")?;
         let cwd = resolve_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
-        let env = parse_env(args.get("env"))?;
+        let env = ctx.merged_env(parse_env(args.get("env"))?);
         let stdin = args.get("stdin").and_then(Value::as_str);
         let timeout = args
             .get("timeoutSeconds")
@@ -446,7 +446,7 @@ impl Capability for SystemPipeline {
         let mut step_specs = Vec::with_capacity(steps.len());
         for (idx, step) in steps.iter().enumerate() {
             let step_cwd = resolve_cwd(&default_cwd, step.get("cwd").and_then(Value::as_str));
-            let step_env = parse_env(step.get("env"))?;
+            let step_env = ctx.merged_env(parse_env(step.get("env"))?);
             let extra_args = parse_string_array(step.get("args"), "system.pipeline")?;
             let kind = step.get("kind").and_then(Value::as_str);
             let (command, argv) = if kind == Some("script") || step.get("script").is_some() {

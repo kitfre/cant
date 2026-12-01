@@ -19,6 +19,42 @@ import { registerReplOverlayCommand, ReplTranscript } from "./repl-overlay.ts";
 export type CantMode = "strict" | "hybrid" | "off";
 
 const REPLACED_DIRECT_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls", "bash"]);
+const FORWARDED_ENV_PREFIXES = ["BEAVER_", "CARGO_", "SCCACHE_"];
+const FORWARDED_ENV_KEYS = new Set([
+	"RUSTFLAGS",
+	"RUSTC_WRAPPER",
+	"RUSTC_WORKSPACE_WRAPPER",
+	"GOCACHE",
+	"GOMODCACHE",
+	"GOPATH",
+	"UV_CACHE_DIR",
+	"PIP_CACHE_DIR",
+	"VIRTUAL_ENV",
+	"NPM_CONFIG_CACHE",
+	"PNPM_HOME",
+	"TMPDIR",
+]);
+
+export function collectForwardedEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+	const extra = new Set(
+		(source.CANT_FORWARD_ENV ?? "")
+			.split(",")
+			.map((name) => name.trim())
+			.filter(Boolean),
+	);
+	const forwarded: Record<string, string> = {};
+	for (const [key, value] of Object.entries(source)) {
+		if (!value) continue;
+		if (
+			FORWARDED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+			FORWARDED_ENV_KEYS.has(key) ||
+			extra.has(key)
+		) {
+			forwarded[key] = value;
+		}
+	}
+	return forwarded;
+}
 
 const REPL_PARAMETERS = Type.Object(
 	{
@@ -64,12 +100,14 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		});
 		const jobsUi = registerJobsUi(pi, client, sessionId);
 
+		const forwardedEnv = collectForwardedEnv();
 		const workspaceKey = (cwd: string) => ({
 			sessionId,
 			cwd,
 			language,
 			disabledNamespaces,
 			workerDriver,
+			...(Object.keys(forwardedEnv).length > 0 ? { env: forwardedEnv } : {}),
 		});
 
 		const syncActiveTools = () => {

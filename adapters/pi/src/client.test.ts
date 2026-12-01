@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CantClient, type DaemonEvent } from "./client.ts";
+import { collectForwardedEnv } from "./index.ts";
 
 test("attachAdapter rejects immediately when daemon returns an error frame (e.g. stale daemon)", async () => {
 	const sock = join(tmpdir(), `cant-stale-test-${randomUUID().slice(0, 8)}.sock`);
@@ -160,6 +161,24 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			);
 			assert.equal(resReply.isError, false, resReply.text);
 			assert.match(resReply.text, /done:bg-task/);
+
+			// 4. Verify session-forwarded env flows to system/exec and can be overridden per call.
+			const envReply = await client.repl(
+				{
+					sessionId,
+					cwd,
+					language: "steel",
+					workerDriver: "pi",
+					env: { CARGO_TARGET_DIR: "/tmp/cant-session-target", BEAVER_WORKSPACE: "/repo/spindle" },
+				},
+				{
+					op: "eval",
+					code: `(list (get (system/exec "sh" '("-c" "printf '%s|%s' $CARGO_TARGET_DIR $BEAVER_WORKSPACE")) 'stdout) (get (system/exec "sh" '("-c" "printf '%s' $CARGO_TARGET_DIR") #:env (obj (CARGO_TARGET_DIR "/tmp/override"))) 'stdout))`,
+				},
+			);
+			assert.equal(envReply.isError, false, envReply.text);
+			assert.match(envReply.text, /\/tmp\/cant-session-target\|\/repo\/spindle/);
+			assert.match(envReply.text, /\/tmp\/override/);
 		} finally {
 			adapter.close();
 			unsub();
@@ -168,4 +187,25 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 		await client.request({ type: "shutdown" }).catch(() => undefined);
 		rmSync(sock, { force: true });
 	}
+});
+
+test("collectForwardedEnv forwards cache/beaver and explicit CANT_FORWARD_ENV vars only", () => {
+	const env = collectForwardedEnv({
+		CARGO_TARGET_DIR: "/cache/target",
+		BEAVER_WORKSPACE: "/repo/spindle",
+		SCCACHE_DIR: "/cache/sccache",
+		RUSTC_WRAPPER: "sccache",
+		CANT_FORWARD_ENV: "MY_CACHE, EMPTY",
+		MY_CACHE: "/cache/my",
+		EMPTY: "",
+		TERM: "xterm-256color",
+		SSH_AUTH_SOCK: "/tmp/agent.sock",
+	});
+	assert.deepEqual(env, {
+		CARGO_TARGET_DIR: "/cache/target",
+		BEAVER_WORKSPACE: "/repo/spindle",
+		SCCACHE_DIR: "/cache/sccache",
+		RUSTC_WRAPPER: "sccache",
+		MY_CACHE: "/cache/my",
+	});
 });

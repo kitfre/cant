@@ -389,6 +389,7 @@ mod unified_tests {
             language_id: "steel".into(),
             cwd: PathBuf::from("/repo"),
             disabled_namespaces: vec![],
+            env: Default::default(),
             extra_capabilities: vec![],
             file_coverage: Default::default(),
             comms: Arc::new(crate::comms::CommsHub::new()),

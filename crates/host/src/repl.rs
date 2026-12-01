@@ -87,6 +87,7 @@ pub struct ReplWorkspace {
     cwd: PathBuf,
     disabled_namespaces: Vec<String>,
     worker_driver: String,
+    env: BTreeMap<String, String>,
     language: Arc<dyn GuestLanguage>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
@@ -116,6 +117,7 @@ impl ReplWorkspace {
             cwd,
             disabled_namespaces,
             worker_driver,
+            env,
             ..
         } = key;
         let cwd = PathBuf::from(cwd);
@@ -132,6 +134,7 @@ impl ReplWorkspace {
             cwd,
             disabled_namespaces,
             worker_driver,
+            env,
             language,
             catalog,
             adapters,
@@ -467,6 +470,7 @@ impl ReplWorkspace {
             language_id: self.language.identity().id.to_string(),
             worker_driver: self.worker_driver.clone(),
             disabled_namespaces: self.disabled_namespaces.clone(),
+            env: self.env.clone(),
             file_coverage: Arc::clone(&self.file_coverage),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities,
@@ -804,6 +808,7 @@ impl ReplManager {
             key.cwd.clone(),
             key.language.clone(),
         );
+        let incoming_env = key.env.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
             guard
@@ -832,6 +837,9 @@ impl ReplManager {
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         let mut ws = workspace.lock().await;
+        if !incoming_env.is_empty() {
+            ws.env = incoming_env;
+        }
         let resp = ws.run(request).await;
         if is_close {
             self.comms.remove_peer(&sid);
@@ -1069,6 +1077,7 @@ mod tests {
             language: "steel".into(),
             disabled_namespaces: vec![],
             worker_driver: "agy".into(),
+            env: BTreeMap::new(),
         };
         let _ = mgr
             .run(
