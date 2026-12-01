@@ -164,7 +164,7 @@ export class PiBridge {
 
 	observeLoadout(loadout: ToolLoadout): void {
 		const specs = extractMcpCapabilities(loadout);
-		const sig = JSON.stringify(specs.map((s) => [s.toolName, s.apiPath]));
+		const sig = JSON.stringify(specs);
 		if (sig === this.lastMcpSignature) return;
 		this.lastMcpSignature = sig;
 		this.latestCapabilities = specs;
