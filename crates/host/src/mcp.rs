@@ -16,7 +16,7 @@ use crate::statusline::{
     STATUSLINE_RESOURCE_URI,
 };
 use cant_protocol::daemon::{
-    collect_forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
+    forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -350,7 +350,7 @@ async fn handle_mcp_request_with_cancel(
                                     language,
                                     disabled_namespaces: options.disabled_namespaces.clone(),
                                     worker_driver: options.worker_driver.clone(),
-                                    env: collect_forwarded_env(std::env::vars()),
+                                    env: forwarded_env(),
                                 },
                                 request,
                             };
@@ -490,7 +490,7 @@ async fn handle_background_tool_call(
                 Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
             };
 
-            let mut merged_env = collect_forwarded_env(std::env::vars());
+            let mut merged_env = forwarded_env();
             merged_env.extend(env);
             let start_req = DaemonRequest::StartScriptJob {
                 session_id: session_id.clone(),

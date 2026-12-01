@@ -85,7 +85,15 @@ const FORWARDED_ENV_KEYS: &[&str] = &[
 /// Collect build/cache and automation environment variables from a caller's
 /// environment so daemon-hosted commands inherit session-scoped overrides
 /// (plus any comma-separated variable names listed in `CANT_FORWARD_ENV`).
-pub fn collect_forwarded_env<I, K, V>(vars: I) -> BTreeMap<String, String>
+/// Skip entries that can't be represented as JSON strings on the wire.
+pub fn forwarded_env() -> BTreeMap<String, String> {
+    collect_forwarded_env(
+        std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
+    )
+}
+
+fn collect_forwarded_env<I, K, V>(vars: I) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (K, V)>,
     K: Into<String>,
