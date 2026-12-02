@@ -97,3 +97,22 @@ test("attached MCP capabilities refresh on schema changes but not on identical l
 	assert.deepEqual(updates.at(-1)?.[0]?.paramsSchema, parameters);
 	assert.equal(notifications, 2);
 });
+
+test("a tool that stops being callable during attach is absent from the attached catalog", async () => {
+	const tool = { name: "mcp__demo__lookup", label: "demo/lookup", namespace: "mcp__demo" };
+	let catalog: string[] = [];
+	const publish = (specs: ExternalCapabilitySpec[]) => { catalog = specs.map(s => s.toolName); };
+	const client: Pick<CantClient, "attachAdapter"> = {
+		attachAdapter: async ({ initialCapabilities = [] }) => {
+			publish(initialCapabilities);
+			assert.deepEqual(catalog, [tool.name]);
+			// Pi changes the loadout before the daemon acknowledges the initial catalog.
+			bridge.observeLoadout(fakeLoadout([{ ...tool, callable: false }]));
+			return { adapterId: "demo", updateCapabilities: publish, close() {} };
+		},
+	};
+	const bridge = new PiBridge(client as CantClient, "demo");
+	bridge.observeLoadout(fakeLoadout([tool]));
+	await bridge.attach();
+	assert.deepEqual(catalog, []);
+});
