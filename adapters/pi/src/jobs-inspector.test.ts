@@ -64,6 +64,7 @@ async function openJobs(
 	panel.handleInput!("\r");
 	return {
 		emit,
+		closed,
 		externalChanged: () => listeners.get(JOBS_CHANGED_EVENT)?.(),
 		key: (data: string) => panel.handleInput!(data),
 		render: (width = 88) => panel.render(width),
@@ -103,6 +104,26 @@ test("inspector follows bounded snapshots without overlapping reads or duplicati
 	await app.close();
 	await app.tick();
 	assert.equal(reads, 2);
+});
+
+test("jobs shortcuts accept encoded keypresses in the inspector and list", async (t) => {
+	const cancel = t.mock.fn(async (_id: string) => {});
+	const app = await openJobs(t, async () => snapshot(""), [], {
+		source: "example",
+		list: () => [{ ...running, source: "example", canCancel: true }],
+		tail: async () => "demo output",
+		cancel,
+	});
+	app.key("\x1b[107;5u"); // Ctrl+K must not cancel a job.
+	assert.equal(cancel.mock.callCount(), 0);
+	app.key("\x1b[107u"); // Kitty CSI-u: k
+	assert.equal(cancel.mock.callCount(), 1);
+	app.key("\x1b[113u"); // q returns to the jobs list.
+	assert.match(app.text(), /Jobs \(1\)/);
+	app.key("\x1b[27;1;107~"); // xterm modifyOtherKeys: k
+	assert.equal(cancel.mock.callCount(), 2);
+	app.key("\x1b[27;1;113~"); // q closes the list.
+	await app.closed;
 });
 
 test("paused inspector holds its reading position until End, even when output is replaced", async (t) => {

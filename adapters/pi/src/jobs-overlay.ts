@@ -107,13 +107,13 @@ class JobsPanelComponent implements Component {
 		const tail = this.tail;
 		if (tail) {
 			const page = Math.max(1, this.tailHeight - 1);
-			if (matchesKey(data, "escape") || data === "q") this.closeTail();
+			if (matchesKey(data, "escape") || matchesKey(data, "q")) this.closeTail();
 			else if (matchesKey(data, "up")) tail.scrollBy(1);
 			else if (matchesKey(data, "down")) tail.scrollBy(-1);
 			else if (matchesKey(data, "pageUp")) tail.scrollBy(page);
 			else if (matchesKey(data, "pageDown")) tail.scrollBy(-page);
 			else if (matchesKey(data, "end")) tail.follow();
-			else if (data === "k" && isActiveJob(tail.status) && tail.job.cancel) {
+			else if (matchesKey(data, "k") && isActiveJob(tail.status) && tail.job.cancel) {
 				void tail.job.cancel().catch(() => undefined);
 				return;
 			} else return;
@@ -122,7 +122,7 @@ class JobsPanelComponent implements Component {
 		}
 
 		const jobs = this.getJobs();
-		if (matchesKey(data, "escape") || data === "q") {
+		if (matchesKey(data, "escape") || matchesKey(data, "q")) {
 			this.done();
 			return;
 		}
@@ -132,7 +132,7 @@ class JobsPanelComponent implements Component {
 			this.selected = (this.selected + 1) % jobs.length;
 		} else if (matchesKey(data, "enter") && jobs[this.selected]) {
 			this.tail = new JobTail(jobs[this.selected]!, () => this.tui.requestRender());
-		} else if (data === "k" && jobs[this.selected]?.cancel) {
+		} else if (matchesKey(data, "k") && jobs[this.selected]?.cancel) {
 			void jobs[this.selected]!.cancel!().catch(() => undefined);
 		}
 		this.tui.requestRender();
