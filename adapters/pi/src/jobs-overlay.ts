@@ -32,7 +32,7 @@ const RECONNECT_INITIAL_MS = 250;
 const RECONNECT_MAX_MS = 5_000;
 
 class JobsPanelComponent implements Component {
-	private selected = 0;
+	private selected?: Pick<DisplayJob, "source" | "id">;
 	private tail?: JobTail;
 	private disposed = false;
 
@@ -102,6 +102,10 @@ class JobsPanelComponent implements Component {
 		return Math.max(1, Math.floor(this.tui.terminal.rows * 0.8) - 3);
 	}
 
+	private selectedIndex(jobs: DisplayJob[]): number {
+		return jobs.findIndex((job) => job.id === this.selected?.id && job.source === this.selected?.source);
+	}
+
 	handleInput(data: string): void {
 		if (this.disposed) return;
 		const tail = this.tail;
@@ -126,14 +130,16 @@ class JobsPanelComponent implements Component {
 			this.done();
 			return;
 		}
+		const index = this.selectedIndex(jobs);
+		const job = jobs[index];
 		if (matchesKey(data, "up") && jobs.length > 0) {
-			this.selected = (this.selected - 1 + jobs.length) % jobs.length;
+			this.selected = jobs[(Math.max(0, index) - 1 + jobs.length) % jobs.length];
 		} else if (matchesKey(data, "down") && jobs.length > 0) {
-			this.selected = (this.selected + 1) % jobs.length;
-		} else if (matchesKey(data, "enter") && jobs[this.selected]) {
-			this.tail = new JobTail(jobs[this.selected]!, () => this.tui.requestRender());
-		} else if (matchesKey(data, "k") && jobs[this.selected]?.cancel) {
-			void jobs[this.selected]!.cancel!().catch(() => undefined);
+			this.selected = jobs[(index + 1) % jobs.length];
+		} else if (matchesKey(data, "enter") && job) {
+			this.tail = new JobTail(job, () => this.tui.requestRender());
+		} else if (matchesKey(data, "k") && job?.cancel) {
+			void job.cancel().catch(() => undefined);
 		}
 		this.tui.requestRender();
 	}
@@ -180,7 +186,8 @@ class JobsPanelComponent implements Component {
 		}
 
 		const jobs = this.getJobs();
-		if (this.selected >= jobs.length) this.selected = Math.max(0, jobs.length - 1);
+		const selectedIndex = Math.max(0, this.selectedIndex(jobs));
+		this.selected = jobs[selectedIndex];
 
 		const bodyHeight = Math.max(1, height - 4);
 		let bodyLines: string[];
@@ -194,9 +201,9 @@ class JobsPanelComponent implements Component {
 				),
 			];
 		} else {
-			const firstVisible = Math.max(0, this.selected - bodyHeight + 1);
+			const firstVisible = Math.max(0, selectedIndex - bodyHeight + 1);
 			bodyLines = jobs.slice(firstVisible, firstVisible + bodyHeight).map((job, idx) => {
-				const marker = firstVisible + idx === this.selected ? this.theme.fg("accent", "▸ ") : "  ";
+				const marker = firstVisible + idx === selectedIndex ? this.theme.fg("accent", "▸ ") : "  ";
 				const statusColor =
 					isActiveJob(job.status)
 						? "warning"
