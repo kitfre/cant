@@ -61,6 +61,7 @@ async function openJobs(
 	await ui.startSubscription(ctx);
 	const closed = commands.get("jobs")!("", ctx);
 	await flush();
+	panel.render(88);
 	panel.handleInput!("\r");
 	return {
 		emit,
@@ -141,6 +142,33 @@ test("list navigation keeps the target of job shortcuts visible", async (t) => {
 	assert.deepEqual(cancel.mock.calls[0]?.arguments, ["job-11"]);
 	app.key("\x1b[B");
 	assert.match(app.text(), /▸ job-0 /);
+	app.key("q");
+	await app.closed;
+});
+
+test("a refresh between drawing the jobs list and pressing cancel cannot retarget the shortcut", async (t) => {
+	let ids = ["selected"];
+	const cancel = t.mock.fn(async (_id: string) => {});
+	const app = await openJobs(t, async () => snapshot(""), [], {
+		source: "example",
+		list: () => ids.map((id) => ({ ...running, source: "example", id, canCancel: true })),
+		tail: async () => "",
+		cancel,
+	});
+	app.key("\x1b");
+	assert.match(app.text(), /selected/);
+	ids = ["newcomer", "selected"];
+	app.externalChanged();
+	await flush();
+	app.key("k");
+	assert.deepEqual(cancel.mock.calls[0]?.arguments, ["selected"]);
+	assert.match(app.text(), /▸ selected /);
+
+	ids = ["newcomer"];
+	app.externalChanged();
+	await flush();
+	app.key("k");
+	assert.equal(cancel.mock.callCount(), 1);
 	app.key("q");
 	await app.closed;
 });
