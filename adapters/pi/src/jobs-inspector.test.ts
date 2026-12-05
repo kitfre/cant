@@ -126,6 +126,25 @@ test("jobs shortcuts accept encoded keypresses in the inspector and list", async
 	await app.closed;
 });
 
+test("list navigation keeps the target of job shortcuts visible", async (t) => {
+	const cancel = t.mock.fn(async (_id: string) => {});
+	const app = await openJobs(t, async () => snapshot(""), [], {
+		source: "example",
+		list: () => Array.from({ length: 12 }, (_, i) => ({ ...running, id: `job-${i}`, source: "example", canCancel: true })),
+		tail: async () => "demo output",
+		cancel,
+	});
+	app.key("\x1b"); // Back to the list, which is shorter than twelve rows.
+	app.key("\x1b[A"); // Wrap from the first job to the last.
+	assert.match(app.text(), /▸ job-11 /);
+	app.key("k");
+	assert.deepEqual(cancel.mock.calls[0]?.arguments, ["job-11"]);
+	app.key("\x1b[B");
+	assert.match(app.text(), /▸ job-0 /);
+	app.key("q");
+	await app.closed;
+});
+
 test("paused inspector holds its reading position until End, even when output is replaced", async (t) => {
 	let output = Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n");
 	const app = await openJobs(t, async () => snapshot(output));

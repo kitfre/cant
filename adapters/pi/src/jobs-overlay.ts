@@ -194,8 +194,9 @@ class JobsPanelComponent implements Component {
 				),
 			];
 		} else {
-			bodyLines = jobs.slice(0, bodyHeight).map((job, idx) => {
-				const marker = idx === this.selected ? this.theme.fg("accent", "▸ ") : "  ";
+			const firstVisible = Math.max(0, this.selected - bodyHeight + 1);
+			bodyLines = jobs.slice(firstVisible, firstVisible + bodyHeight).map((job, idx) => {
+				const marker = firstVisible + idx === this.selected ? this.theme.fg("accent", "▸ ") : "  ";
 				const statusColor =
 					isActiveJob(job.status)
 						? "warning"
