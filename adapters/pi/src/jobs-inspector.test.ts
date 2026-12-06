@@ -28,6 +28,7 @@ async function openJobs(
 	const listeners = new Map<string, () => void>();
 	const client = {
 		listJobs: async () => jobs,
+		cancelJob: t.mock.fn(async (_id: string) => {}),
 		tailJob,
 		subscribe: async (_: string, cb: typeof emit) => {
 			emit = cb;
@@ -65,6 +66,7 @@ async function openJobs(
 	panel.handleInput!("\r");
 	return {
 		emit,
+		cancelNative: client.cancelJob,
 		closed,
 		externalChanged: () => listeners.get(JOBS_CHANGED_EVENT)?.(),
 		key: (data: string) => panel.handleInput!(data),
@@ -164,11 +166,14 @@ test("a refresh between drawing the jobs list and pressing cancel cannot retarge
 	assert.deepEqual(cancel.mock.calls[0]?.arguments, ["selected"]);
 	assert.match(app.text(), /▸ selected /);
 
+	// The provider drops the selection, but a native job now has the same ID.
+	app.emit({ event: "job_updated", job: { ...running, id: "selected" } });
 	ids = ["newcomer"];
 	app.externalChanged();
 	await flush();
 	app.key("k");
 	assert.equal(cancel.mock.callCount(), 1);
+	assert.equal(app.cancelNative.mock.callCount(), 0);
 	app.key("q");
 	await app.closed;
 });
