@@ -126,7 +126,8 @@ impl JobManager {
             }
             DaemonEvent::JobUpdated { .. }
             | DaemonEvent::JobCompleted { .. }
-            | DaemonEvent::ChannelMessage { .. } => {
+            | DaemonEvent::ChannelMessage { .. }
+            | DaemonEvent::ChannelUpdated { .. } => {
                 let _ = self.lifecycle_tx.send((session_id.to_string(), event));
             }
         }

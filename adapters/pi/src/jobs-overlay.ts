@@ -1,6 +1,22 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { isFocusable, matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import type { CantClient, ChannelNotice, CompletionNotice, DaemonEvent, JobSummary } from "./client.ts";
+import {
+	ChannelRoom,
+	channelLabel,
+	formatChannelListText,
+	formatFooterStatus,
+	isOwnChannel,
+	sortChannelsForSession,
+} from "./channels-view.ts";
+import type {
+	CantClient,
+	ChannelMessage,
+	ChannelNotice,
+	ChannelSummary,
+	CompletionNotice,
+	DaemonEvent,
+	JobSummary,
+} from "./client.ts";
 import {
 	collectExternalJobs,
 	formatElapsed,
@@ -31,36 +47,82 @@ export {
 const RECONNECT_INITIAL_MS = 250;
 const RECONNECT_MAX_MS = 5_000;
 
+type ActivityTab = "jobs" | "channels";
+
+interface PanelOptions {
+	initialTab: ActivityTab;
+	initialChannelId?: string;
+	autoEnterSingleChannel?: boolean;
+	sessionId: string;
+	client: Pick<CantClient, "readChannel">;
+	getJobs: () => DisplayJob[];
+	getChannels: (includeClosed: boolean) => { own: ChannelSummary[]; other: ChannelSummary[] };
+	onRequestChannels: (includeClosed: boolean) => void;
+	isRefreshing: () => boolean;
+	done: () => void;
+}
+
 class JobsPanelComponent implements Component {
-	private selected?: Pick<DisplayJob, "source" | "id">;
+	private activeTab: ActivityTab;
+	private selectedJob?: Pick<DisplayJob, "source" | "id">;
+	private selectedChannelId?: string;
+	private pendingChannelId?: string;
+	private showClosedChannels = false;
 	private tail?: JobTail;
+	private room?: ChannelRoom;
 	private disposed = false;
 
 	private readonly tui: TUI;
 	private readonly theme: Theme;
-	private readonly getJobs: () => DisplayJob[];
-	private readonly isRefreshing: () => boolean;
-	private readonly done: () => void;
+	private readonly opts: PanelOptions;
 
-	constructor(
-		tui: TUI,
-		theme: Theme,
-		getJobs: () => DisplayJob[],
-		isRefreshing: () => boolean,
-		done: () => void,
-	) {
+	constructor(tui: TUI, theme: Theme, opts: PanelOptions) {
 		this.tui = tui;
 		this.theme = theme;
-		this.getJobs = getJobs;
-		this.isRefreshing = isRefreshing;
-		this.done = done;
+		this.opts = opts;
+		this.activeTab = opts.initialTab;
+
+		if (opts.initialTab === "channels") {
+			const all = this.flatChannels();
+			if (opts.initialChannelId) {
+				const target = opts.initialChannelId.replace(/^#/, "");
+				const found = all.find((ch) => ch.id === opts.initialChannelId || ch.name === target);
+				if (found) this.openRoom(found);
+				else this.pendingChannelId = opts.initialChannelId;
+			} else if (opts.autoEnterSingleChannel && all.length === 1) {
+				this.openRoom(all[0]!);
+			}
+		}
+	}
+
+	private flatChannels(): ChannelSummary[] {
+		const { own, other } = this.opts.getChannels(this.showClosedChannels);
+		return [...own, ...other];
+	}
+
+	private openRoom(channel: ChannelSummary): void {
+		this.closeRoom();
+		this.selectedChannelId = channel.id;
+		this.room = new ChannelRoom(channel, this.opts.client, this.opts.sessionId, () => {
+			if (!this.disposed) this.tui.requestRender();
+		});
+	}
+
+	private closeRoom(): void {
+		this.room?.dispose();
+		this.room = undefined;
+	}
+
+	private closeTail(): void {
+		this.tail?.dispose();
+		this.tail = undefined;
 	}
 
 	onJobUpdated(job: JobSummary): void {
 		if (this.disposed) return;
 		if (this.tail && this.tail.job.source === undefined && this.tail.job.id === job.id) {
 			this.tail.updateStatus(job.status);
-		} else if (!this.tail) {
+		} else if (!this.tail && !this.room) {
 			this.tui.requestRender();
 		}
 	}
@@ -69,7 +131,7 @@ class JobsPanelComponent implements Component {
 		if (this.disposed) return;
 		const tail = this.tail;
 		if (tail?.job.source !== undefined) {
-			const job = this.getJobs().find((j) => j.source === tail.job.source && j.id === tail.job.id);
+			const job = this.opts.getJobs().find((j) => j.source === tail.job.source && j.id === tail.job.id);
 			if (job) tail.updateExternalJob(job);
 		}
 		this.tui.requestRender();
@@ -79,7 +141,7 @@ class JobsPanelComponent implements Component {
 		if (this.disposed) return;
 		const tail = this.tail;
 		if (tail) {
-			const job = this.getJobs().find((j) => j.source === tail.job.source && j.id === tail.job.id);
+			const job = this.opts.getJobs().find((j) => j.source === tail.job.source && j.id === tail.job.id);
 			if (job) {
 				if (job.source !== undefined) tail.updateExternalJob(job);
 				else if (job.status !== tail.status) tail.updateStatus(job.status);
@@ -88,26 +150,66 @@ class JobsPanelComponent implements Component {
 		this.tui.requestRender();
 	}
 
-	private closeTail(): void {
-		this.tail?.dispose();
-		this.tail = undefined;
+	onChannelUpdated(channel: ChannelSummary, lastMessage?: ChannelMessage): void {
+		if (this.disposed) return;
+		if (this.room && this.room.channel.id === channel.id) {
+			this.room.onChannelUpdated(channel, lastMessage);
+		} else if (!this.tail && !this.room) {
+			this.tui.requestRender();
+		}
+	}
+
+	onChannelsRefreshed(): void {
+		if (this.disposed) return;
+		if (this.room) {
+			const updated = this.flatChannels().find((ch) => ch.id === this.room!.channel.id);
+			if (updated) this.room.onChannelUpdated(updated);
+		} else if (this.pendingChannelId && !this.tail && this.activeTab === "channels") {
+			const raw = this.pendingChannelId;
+			const target = raw.replace(/^#/, "");
+			const found = this.flatChannels().find((ch) => ch.id === raw || ch.name === target);
+			if (found) {
+				this.pendingChannelId = undefined;
+				this.openRoom(found);
+			}
+		}
+		this.tui.requestRender();
 	}
 
 	dispose(): void {
 		this.disposed = true;
 		this.closeTail();
+		this.closeRoom();
 	}
 
 	private get tailHeight(): number {
 		return Math.max(1, Math.floor(this.tui.terminal.rows * 0.8) - 3);
 	}
 
-	private selectedIndex(jobs: DisplayJob[]): number {
-		return jobs.findIndex((job) => job.id === this.selected?.id && job.source === this.selected?.source);
+	private get roomBodyHeight(): number {
+		return Math.max(1, Math.floor(this.tui.terminal.rows * 0.8) - 5);
+	}
+
+	private selectedJobIndex(jobs: DisplayJob[]): number {
+		return jobs.findIndex((job) => job.id === this.selectedJob?.id && job.source === this.selectedJob?.source);
+	}
+
+	private selectedChannelIndex(channels: ChannelSummary[]): number {
+		return channels.findIndex((ch) => ch.id === this.selectedChannelId);
+	}
+
+	private switchRoomBy(delta: number): void {
+		if (!this.room) return;
+		const channels = this.flatChannels();
+		if (channels.length <= 1) return;
+		const idx = channels.findIndex((ch) => ch.id === this.room!.channel.id);
+		const nextIdx = idx < 0 ? 0 : (idx + delta + channels.length) % channels.length;
+		this.openRoom(channels[nextIdx]!);
 	}
 
 	handleInput(data: string): void {
 		if (this.disposed) return;
+
 		const tail = this.tail;
 		if (tail) {
 			const page = Math.max(1, this.tailHeight - 1);
@@ -125,17 +227,61 @@ class JobsPanelComponent implements Component {
 			return;
 		}
 
-		const jobs = this.getJobs();
-		if (matchesKey(data, "escape") || matchesKey(data, "q")) {
-			this.done();
+		const room = this.room;
+		if (room) {
+			const page = Math.max(1, this.roomBodyHeight - 1);
+			if (matchesKey(data, "escape") || matchesKey(data, "q")) this.closeRoom();
+			else if (matchesKey(data, "up")) room.scrollBy(1);
+			else if (matchesKey(data, "down")) room.scrollBy(-1);
+			else if (matchesKey(data, "pageUp")) room.scrollBy(page);
+			else if (matchesKey(data, "pageDown")) room.scrollBy(-page);
+			else if (matchesKey(data, "end")) room.follow();
+			else if (data === "[") this.switchRoomBy(-1);
+			else if (data === "]") this.switchRoomBy(1);
+			else return;
+			this.tui.requestRender();
 			return;
 		}
-		const index = this.selectedIndex(jobs);
+
+		if (matchesKey(data, "escape") || matchesKey(data, "q")) {
+			this.opts.done();
+			return;
+		}
+		this.pendingChannelId = undefined;
+		if (matchesKey(data, "tab")) {
+			this.activeTab = this.activeTab === "jobs" ? "channels" : "jobs";
+			if (this.activeTab === "channels") {
+				this.opts.onRequestChannels(this.showClosedChannels);
+			}
+			this.tui.requestRender();
+			return;
+		}
+
+		if (this.activeTab === "channels") {
+			const channels = this.flatChannels();
+			const index = this.selectedChannelIndex(channels);
+			const selected = channels[index];
+			if (matchesKey(data, "up") && channels.length > 0) {
+				this.selectedChannelId = channels[(Math.max(0, index) - 1 + channels.length) % channels.length]!.id;
+			} else if (matchesKey(data, "down") && channels.length > 0) {
+				this.selectedChannelId = channels[(index + 1) % channels.length]!.id;
+			} else if (matchesKey(data, "enter") && selected) {
+				this.openRoom(selected);
+			} else if (matchesKey(data, "a")) {
+				this.showClosedChannels = !this.showClosedChannels;
+				this.opts.onRequestChannels(this.showClosedChannels);
+			}
+			this.tui.requestRender();
+			return;
+		}
+
+		const jobs = this.opts.getJobs();
+		const index = this.selectedJobIndex(jobs);
 		const job = jobs[index];
 		if (matchesKey(data, "up") && jobs.length > 0) {
-			this.selected = jobs[(Math.max(0, index) - 1 + jobs.length) % jobs.length];
+			this.selectedJob = jobs[(Math.max(0, index) - 1 + jobs.length) % jobs.length];
 		} else if (matchesKey(data, "down") && jobs.length > 0) {
-			this.selected = jobs[(index + 1) % jobs.length];
+			this.selectedJob = jobs[(index + 1) % jobs.length];
 		} else if (matchesKey(data, "enter") && job) {
 			this.tail = new JobTail(job, () => this.tui.requestRender());
 		} else if (matchesKey(data, "k") && job?.cancel) {
@@ -163,9 +309,15 @@ class JobsPanelComponent implements Component {
 
 		const top = (title: string) => {
 			const clipped = truncateToWidth(title, inner, "…");
-			return border(`╭${clipped}${"─".repeat(Math.max(0, inner - visibleWidth(clipped)))}╮`);
+			const fill = "─".repeat(Math.max(0, inner - visibleWidth(clipped)));
+			return truncateToWidth(
+				`${this.theme.fg("border", "╭")}${clipped}${this.theme.fg("border", `${fill}╮`)}`,
+				width,
+				"",
+			);
 		};
 		const bottom = border(`╰${"─".repeat(inner)}╯`);
+
 		if (this.tail) {
 			const { job, status } = this.tail;
 			const inline = (text: string) => terminalText(text).replace(/[\n\t]/g, " ");
@@ -185,17 +337,97 @@ class JobsPanelComponent implements Component {
 			];
 		}
 
-		const jobs = this.getJobs();
-		const selectedIndex = Math.max(0, this.selectedIndex(jobs));
-		this.selected = jobs[selectedIndex];
+		if (this.room) {
+			const roomBodyHeight = this.roomBodyHeight;
+			const body = this.room.render(inner, roomBodyHeight, this.theme);
+			const siblings = this.flatChannels().length > 1;
+			return [
+				top(this.room.renderTitle(inner)),
+				frame(this.room.renderHeader(inner, this.theme)),
+				border(`├${"─".repeat(inner)}┤`),
+				...body.map(frame),
+				...Array<string>(Math.max(0, roomBodyHeight - body.length)).fill(frame("")),
+				frame(this.theme.fg("dim", this.room.footer(siblings))),
+				bottom,
+			];
+		}
+
+		const jobs = this.opts.getJobs();
+		const { own, other } = this.opts.getChannels(this.showClosedChannels);
+		const channelTotal = own.length + other.length;
+		const jobsLabel = `Jobs (${jobs.length})`;
+		const channelsLabel = `Channels (${channelTotal})`;
+		const headerTitle =
+			this.activeTab === "jobs"
+				? ` ${this.theme.fg("accent", `[${jobsLabel}]`)} · ${this.theme.fg("dim", channelsLabel)} `
+				: ` ${this.theme.fg("dim", jobsLabel)} · ${this.theme.fg("accent", `[${channelsLabel}]`)} `;
 
 		const bodyHeight = Math.max(1, height - 4);
+
+		if (this.activeTab === "channels") {
+			const all = [...own, ...other];
+			const selectedIndex = Math.max(0, this.selectedChannelIndex(all));
+			this.selectedChannelId = all[selectedIndex]?.id;
+
+			let bodyLines: string[];
+			if (all.length === 0) {
+				bodyLines = [
+					this.theme.fg(
+						"muted",
+						this.opts.isRefreshing()
+							? "Loading channels…"
+							: this.showClosedChannels
+								? "No channels on this daemon yet."
+								: "No open channels. Press 'a' to include closed channels.",
+					),
+				];
+			} else {
+				type Row = { kind: "divider"; text: string } | { kind: "channel"; channel: ChannelSummary; idx: number };
+				const rows: Row[] = [];
+				let idx = 0;
+				for (const ch of own) rows.push({ kind: "channel", channel: ch, idx: idx++ });
+				if (other.length > 0) {
+					const label = own.length > 0 ? "── other local rooms " : "── local rooms (other sessions) ";
+					rows.push({ kind: "divider", text: `${label}${"─".repeat(Math.max(0, inner - visibleWidth(label)))}` });
+					for (const ch of other) rows.push({ kind: "channel", channel: ch, idx: idx++ });
+				}
+
+				const selectedRow = Math.max(0, rows.findIndex((r) => r.kind === "channel" && r.idx === selectedIndex));
+				const firstVisible = Math.max(0, selectedRow - bodyHeight + 1);
+				bodyLines = rows.slice(firstVisible, firstVisible + bodyHeight).map((row) => {
+					if (row.kind === "divider") return truncateToWidth(this.theme.fg("dim", row.text), inner, "");
+					const ch = row.channel;
+					const marker = row.idx === selectedIndex ? this.theme.fg("accent", "▸ ") : "  ";
+					const statusColor = ch.closed ? "muted" : "success";
+					const statusText = (ch.closed ? "closed" : "open").padEnd(6);
+					const label = terminalText(channelLabel(ch)).replace(/[\n\t]/g, " ");
+					const kindTag = ch.kind === "direct" ? "dm  " : "room";
+					const members = terminalText(ch.members.join(", ")).replace(/[\n\t]/g, " ");
+					const msgs = `${ch.messageCount} msg${ch.messageCount === 1 ? "" : "s"}`.padStart(8);
+					const topic = ch.topic ? `  ${this.theme.fg("dim", terminalText(ch.topic).replace(/[\n\t]/g, " "))}` : "";
+					const line = `${marker}${label}  ${this.theme.fg(statusColor, statusText)}  ${this.theme.fg("dim", kindTag)}  ${msgs}  ${this.theme.fg("muted", `(${members})`)}${topic}`;
+					return truncateToWidth(line, inner, "…");
+				});
+			}
+
+			const closedHint = this.showClosedChannels ? "a hide closed" : "a show closed";
+			return [
+				top(headerTitle),
+				...bodyLines.map(frame),
+				frame(this.theme.fg("dim", `Tab jobs · ↑↓ navigate · Enter open chat · ${closedHint} · Esc/q close`)),
+				bottom,
+			];
+		}
+
+		const selectedIndex = Math.max(0, this.selectedJobIndex(jobs));
+		this.selectedJob = jobs[selectedIndex];
+
 		let bodyLines: string[];
 		if (jobs.length === 0) {
 			bodyLines = [
 				this.theme.fg(
 					"muted",
-					this.isRefreshing()
+					this.opts.isRefreshing()
 						? "Loading jobs…"
 						: "No background scripts, delegates, agent flows, or automation runs yet.",
 				),
@@ -217,9 +449,9 @@ class JobsPanelComponent implements Component {
 		}
 
 		return [
-			top(` Jobs (${jobs.length}) `),
+			top(headerTitle),
 			...bodyLines.map(frame),
-			frame(this.theme.fg("dim", "↑↓ navigate · Enter tail output · k cancel · Esc/q close")),
+			frame(this.theme.fg("dim", "Tab channels · ↑↓ navigate · Enter tail output · k cancel · Esc/q close")),
 			bottom,
 		];
 	}
@@ -227,7 +459,9 @@ class JobsPanelComponent implements Component {
 
 export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: string) {
 	const jobsById = new Map<string, JobSummary>();
+	const channelsById = new Map<string, ChannelSummary>();
 	const activeRefreshTouched = new Set<Set<string>>();
+	const activeChannelRefreshTouched = new Set<Set<string>>();
 	let externalJobs: CollectedExternalJob[] = [];
 	let uiCtx: ExtensionContext | undefined;
 	let activePanel: JobsPanelComponent | undefined;
@@ -245,16 +479,24 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 	const events = (pi as unknown as { events?: EventBusLike }).events;
 
 	const currentJobs = (): DisplayJob[] => mergeDisplayJobs(jobsById.values(), externalJobs, client);
+	const currentChannels = (includeClosed: boolean) =>
+		sortChannelsForSession(channelsById.values(), sessionId, includeClosed);
+	const ownOpenChannels = (): ChannelSummary[] =>
+		[...channelsById.values()]
+			.filter((ch) => !ch.closed && isOwnChannel(ch, sessionId))
+			.sort((a, b) => a.id.localeCompare(b.id));
+
+	const runningJobCount = (): number =>
+		[...jobsById.values()].filter((j) => isActiveJob(j.status)).length +
+		externalJobs.filter((j) => isActiveJob(j.entry.status)).length;
 
 	const updateFooter = () => {
 		if (disposed || !uiCtx?.hasUI) return;
-		const running =
-			[...jobsById.values()].filter((j) => isActiveJob(j.status)).length +
-			externalJobs.filter((j) => isActiveJob(j.entry.status)).length;
-		footerVisible = running > 0;
+		const statusText = formatFooterStatus(runningJobCount(), ownOpenChannels());
+		footerVisible = statusText !== undefined;
 		uiCtx.ui.setStatus(
 			"cant-jobs",
-			footerVisible ? uiCtx.ui.theme.fg("accent", `▶ ${running} job${running === 1 ? "" : "s"} ↓`) : undefined,
+			statusText ? uiCtx.ui.theme.fg("accent", statusText) : undefined,
 		);
 	};
 
@@ -285,6 +527,41 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		}
 	};
 
+	const refreshChannels = async (includeClosed = false) => {
+		if (typeof client.listChannels !== "function") return;
+		const touched = new Set<string>();
+		activeChannelRefreshTouched.add(touched);
+		try {
+			const list = await client.listChannels(sessionId, includeClosed);
+			if (disposed) return;
+			const liveOverrides = new Map<string, ChannelSummary>();
+			for (const id of touched) {
+				const live = channelsById.get(id);
+				if (live) liveOverrides.set(id, live);
+			}
+			if (includeClosed) {
+				channelsById.clear();
+			} else {
+				// Preserve closed entries only if already cached; replace open set cleanly.
+				for (const [id, existing] of channelsById) {
+					if (!existing.closed) channelsById.delete(id);
+				}
+			}
+			for (const ch of list) {
+				channelsById.set(ch.id, liveOverrides.get(ch.id) ?? ch);
+			}
+			for (const [id, live] of liveOverrides) {
+				channelsById.set(id, live);
+			}
+			updateFooter();
+			activePanel?.onChannelsRefreshed();
+		} catch {
+			// ignore if daemon unavailable
+		} finally {
+			activeChannelRefreshTouched.delete(touched);
+		}
+	};
+
 	const refreshExternal = async () => {
 		const collected = await collectExternalJobs(events);
 		if (disposed) return;
@@ -300,11 +577,12 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		} finally {
 			inFlightRefreshes--;
 			activePanel?.onJobsRefreshed();
+			activePanel?.onChannelsRefreshed();
 		}
 	};
 
-	const refreshAll = () => trackRefresh(async () => {
-		await Promise.allSettled([refreshCant(), refreshExternal()]);
+	const refreshAll = (includeClosedChannels = false) => trackRefresh(async () => {
+		await Promise.allSettled([refreshCant(), refreshExternal(), refreshChannels(includeClosedChannels)]);
 	});
 
 	const unsubscribeExternal = events?.on(JOBS_CHANGED_EVENT, () => {
@@ -354,6 +632,16 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 			deliverCompletion(ev.notice);
 		} else if (ev.event === "channel_message") {
 			deliverChannelMessage(ev.notice);
+			// Fallback sync if connected to an older daemon that doesn't emit channel_updated.
+			const cached = channelsById.get(ev.notice.channelId);
+			if (!cached || cached.messageCount < ev.notice.seq) {
+				void refreshChannels(false);
+			}
+		} else if (ev.event === "channel_updated") {
+			for (const touched of activeChannelRefreshTouched) touched.add(ev.channel.id);
+			channelsById.set(ev.channel.id, ev.channel);
+			updateFooter();
+			activePanel?.onChannelUpdated(ev.channel, ev.last_message);
 		}
 	};
 
@@ -395,6 +683,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 			subscribed = true;
 			reconnectDelayMs = RECONNECT_INITIAL_MS;
 			void refreshExternal();
+			void refreshChannels(false);
 			await refreshCant();
 		} catch (err) {
 			console.error("[cant-pi] Failed subscribing to job events:", err);
@@ -404,14 +693,28 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		}
 	};
 
-	const openPanel = (ctx: ExtensionContext): Promise<void> => {
+	const openPanel = (
+		ctx: ExtensionContext,
+		options: { tab?: ActivityTab; channelId?: string; autoEnterSingleChannel?: boolean } = {},
+	): Promise<void> => {
 		if (panelPending) return Promise.resolve();
 		uiCtx = ctx;
 		panelPending = true;
+
+		const tab: ActivityTab =
+			options.tab ??
+			(runningJobCount() === 0 && ownOpenChannels().length > 0 ? "channels" : "jobs");
+
 		if (!ctx.hasUI) {
-			return refreshAll()
+			return refreshAll(false)
 				.then(() => {
-					if (!disposed) ctx.ui.notify(formatJobListText(currentJobs()), "info");
+					if (disposed) return;
+					if (tab === "channels") {
+						const { own, other } = currentChannels(false);
+						ctx.ui.notify(formatChannelListText([...own, ...other]), "info");
+					} else {
+						ctx.ui.notify(formatJobListText(currentJobs()), "info");
+					}
 				})
 				.finally(() => {
 					panelPending = false;
@@ -423,13 +726,26 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 			reconnectDelayMs = RECONNECT_INITIAL_MS;
 			void trackRefresh(() => connectSubscription(ctx));
 		} else {
-			void refreshAll();
+			void refreshAll(false);
 		}
 
 		return ctx.ui
 			.custom<void>(
 				(tui, theme, _keys, done) => {
-					const panel = new JobsPanelComponent(tui, theme, currentJobs, () => inFlightRefreshes > 0, done);
+					const panel = new JobsPanelComponent(tui, theme, {
+						initialTab: tab,
+						initialChannelId: options.channelId,
+						autoEnterSingleChannel: options.autoEnterSingleChannel,
+						sessionId,
+						client,
+						getJobs: currentJobs,
+						getChannels: currentChannels,
+						onRequestChannels: (includeClosed) => {
+							void trackRefresh(() => refreshChannels(includeClosed));
+						},
+						isRefreshing: () => inFlightRefreshes > 0,
+						done,
+					});
 					activePanel = panel;
 					return panel;
 				},
@@ -455,7 +771,8 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 				&& typeof editor.isShowingAutocomplete === "function" && editor.isShowingAutocomplete() === false;
 			editor.handleInput = (data) => {
 				if (!matchesKey(data, "down") || panelPending || !eligible()) return handleInput(data);
-				void openPanel(ctx).catch((err) => ctx.ui.notify(`Cannot open jobs: ${err}`, "error"));
+				const autoEnterSingleChannel = runningJobCount() === 0 && ownOpenChannels().length === 1;
+				void openPanel(ctx, { autoEnterSingleChannel }).catch((err) => ctx.ui.notify(`Cannot open panel: ${err}`, "error"));
 			};
 			return editor;
 		};
@@ -505,7 +822,17 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 			}
 			return;
 		}
-		await openPanel(ctx);
+		await openPanel(ctx, { tab: "jobs" });
+	};
+
+	const channelsCommandHandler = async (args: string, ctx: ExtensionContext) => {
+		uiCtx = ctx;
+		const [target] = args.trim().split(/\s+/).filter(Boolean);
+		await openPanel(ctx, {
+			tab: "channels",
+			channelId: target,
+			autoEnterSingleChannel: !target,
+		});
 	};
 
 	pi.registerCommand("jobs", {
@@ -515,6 +842,14 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 	pi.registerCommand("delegates", {
 		description: "Alias for /jobs.",
 		handler: jobsCommandHandler,
+	});
+	pi.registerCommand("channels", {
+		description: "Open the Cant agent channels & chatroom view. Usage: /channels [id|#room]",
+		handler: channelsCommandHandler,
+	});
+	pi.registerCommand("chat", {
+		description: "Alias for /channels.",
+		handler: channelsCommandHandler,
 	});
 
 	return {

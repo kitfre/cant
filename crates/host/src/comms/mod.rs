@@ -325,6 +325,7 @@ pub struct CommsHub {
     inner: Mutex<CommsInner>,
     stale_after_ms: u64,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
+    channel_updates_tx: broadcast::Sender<(String, Option<ChannelMessage>)>,
     wait_tx: broadcast::Sender<(String, String)>,
 }
 
@@ -341,17 +342,42 @@ impl CommsHub {
 
     pub fn with_stale_after(stale_after: Duration) -> Self {
         let (event_tx, _) = broadcast::channel(256);
+        let (channel_updates_tx, _) = broadcast::channel(256);
         let (wait_tx, _) = broadcast::channel(256);
         Self {
             inner: Mutex::new(CommsInner::default()),
             stale_after_ms: stale_after.as_millis().min(u64::MAX as u128) as u64,
             event_tx,
+            channel_updates_tx,
             wait_tx,
         }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
         self.event_tx.subscribe()
+    }
+
+    pub fn subscribe_channel_updates(
+        &self,
+    ) -> broadcast::Receiver<(String, Option<ChannelMessage>)> {
+        self.channel_updates_tx.subscribe()
+    }
+
+    pub fn channel_summary(
+        &self,
+        viewer_id: Option<&str>,
+        channel_id: &str,
+    ) -> Option<ChannelSummary> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(channel_id)?;
+        if !ch.can_access(viewer_id) {
+            return None;
+        }
+        Some(ch.summary(viewer_id, &inner.peers))
+    }
+
+    fn emit_channel_update(&self, channel_id: String, last_message: Option<ChannelMessage>) {
+        let _ = self.channel_updates_tx.send((channel_id, last_message));
     }
 
     pub fn touch_peer(&self, session_id: &str, cwd: &Path, harness: HarnessKind) -> PeerSummary {
@@ -622,6 +648,7 @@ impl CommsHub {
         };
 
         self.dispatch_outbound(events, wakeups);
+        self.emit_channel_update(result.channel.id.clone(), result.message.clone());
         Ok(result)
     }
 
@@ -659,7 +686,10 @@ impl CommsHub {
             return Err(format!("Channel '{}' is closed.", ch.display_label()));
         }
         ch.members.insert(caller_id.to_string());
-        Ok(inner.channels[&ch_id].summary(Some(caller_id), &inner.peers))
+        let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
+        drop(inner);
+        self.emit_channel_update(ch_id, None);
+        Ok(summary)
     }
 
     pub fn leave_channel(&self, caller_id: &str, channel: &str) -> Result<ChannelSummary, String> {
@@ -668,7 +698,10 @@ impl CommsHub {
         let ch = inner.channels.get_mut(&ch_id).unwrap();
         ch.ensure_access(Some(caller_id))?;
         ch.members.remove(caller_id);
-        Ok(inner.channels[&ch_id].summary(Some(caller_id), &inner.peers))
+        let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
+        drop(inner);
+        self.emit_channel_update(ch_id, None);
+        Ok(summary)
     }
 
     pub fn send_to_target(
@@ -721,6 +754,7 @@ impl CommsHub {
             )
         };
         self.dispatch_outbound(events, wakeups);
+        self.emit_channel_update(result.channel_id.clone(), Some(result.message.clone()));
         Ok(result)
     }
 
@@ -755,6 +789,7 @@ impl CommsHub {
             )
         };
         self.dispatch_outbound(events, wakeups);
+        self.emit_channel_update(result.channel_id.clone(), Some(result.message.clone()));
         Ok(result)
     }
 
@@ -920,7 +955,10 @@ impl CommsHub {
                 ch.summary = Some(trimmed.to_string());
             }
         }
-        Ok(inner.channels[&ch_id].summary(Some(caller_id), &inner.peers))
+        let out = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
+        drop(inner);
+        self.emit_channel_update(ch_id, None);
+        Ok(out)
     }
 
     pub fn prepare_shared_channels(
@@ -950,6 +988,10 @@ impl CommsHub {
             if !ids.contains(&ch_id) {
                 ids.push(ch_id);
             }
+        }
+        drop(inner);
+        for ch_id in &ids {
+            self.emit_channel_update(ch_id.clone(), None);
         }
         Ok(ids)
     }
@@ -1077,6 +1119,10 @@ impl CommsHub {
             "Use `(channels/send \"{primary_channel_id}\" \"...\")` to coordinate, `(channels/read \"{primary_channel_id}\")` for unread messages, and `(channels/wait \"{primary_channel_id}\" #:timeout 30)` to wait for a reply."
         ));
 
+        drop(inner);
+        for ch_id in &channel_ids {
+            self.emit_channel_update(ch_id.clone(), None);
+        }
         let guard = WorkerPeerGuard {
             hub: Arc::clone(self),
             session_id: worker_id.to_string(),

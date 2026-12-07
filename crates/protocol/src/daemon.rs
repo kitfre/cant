@@ -350,6 +350,8 @@ pub enum DaemonRequest {
         session_id: Option<String>,
         #[serde(default = "default_true")]
         include_channels: bool,
+        #[serde(default)] 
+        include_channel_updates: bool,
         #[serde(default = "default_true")]
         include_output: bool,
     },
@@ -442,6 +444,11 @@ pub enum DaemonEvent {
     JobOutput { id: String, chunk: String },
     JobCompleted { notice: CompletionNotice },
     ChannelMessage { notice: ChannelNotice },
+    ChannelUpdated {
+        channel: ChannelSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_message: Option<ChannelMessage>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

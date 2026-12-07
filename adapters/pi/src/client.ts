@@ -56,6 +56,30 @@ export interface CompletionNotice {
 	completionToken?: string;
 }
 
+export type ChannelKind = "direct" | "room";
+
+export interface ChannelMessage {
+	seq: number;
+	channelId: string;
+	from: string;
+	fromHandle: string;
+	body: string;
+	timestampMs: number;
+}
+
+export interface ChannelSummary {
+	id: string;
+	kind: ChannelKind;
+	name?: string;
+	topic?: string;
+	closed: boolean;
+	summary?: string;
+	members: string[];
+	memberIds: string[];
+	messageCount: number;
+	unread: number;
+}
+
 export interface ChannelNotice {
 	channelId: string;
 	channelName?: string;
@@ -73,7 +97,8 @@ export type DaemonEvent =
 	| { event: "job_updated"; job: JobSummary }
 	| { event: "job_output"; id: string; chunk: string }
 	| { event: "job_completed"; notice: CompletionNotice }
-	| { event: "channel_message"; notice: ChannelNotice };
+	| { event: "channel_message"; notice: ChannelNotice }
+	| { event: "channel_updated"; channel: ChannelSummary; last_message?: ChannelMessage };
 
 export interface ExternalCapabilitySpec {
 	toolName: string;
@@ -295,6 +320,33 @@ export class CantClient {
 		await this.request({ type: "cancel_job", id });
 	}
 
+	async listChannels(sessionId?: string, includeClosed = false): Promise<ChannelSummary[]> {
+		const res = await this.request<{ type: "channels"; channels: ChannelSummary[] }>({
+			type: "list_channels",
+			...(sessionId ? { session_id: sessionId } : {}),
+			include_closed: includeClosed,
+		});
+		return res.channels ?? [];
+	}
+
+	async readChannel(
+		channel: string,
+		sessionId?: string,
+		limit = 200,
+	): Promise<{ channel: ChannelSummary; messages: ChannelMessage[] }> {
+		const res = await this.request<{
+			type: "channel_messages";
+			channel: ChannelSummary;
+			messages: ChannelMessage[];
+		}>({
+			type: "channel_read",
+			channel,
+			...(sessionId ? { session_id: sessionId } : {}),
+			limit,
+		});
+		return { channel: res.channel, messages: res.messages ?? [] };
+	}
+
 	/** Opens a live event push stream (`Subscribe`) for job updates, output deltas, and completions. */
 	async subscribe(
 		sessionId: string,
@@ -361,7 +413,7 @@ export class CantClient {
 					// ignore malformed frame
 				}
 			});
-			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId })}\n`);
+			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId, include_channel_updates: true })}\n`);
 		});
 		return () => {
 			if (!closed) {

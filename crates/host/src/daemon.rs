@@ -161,12 +161,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::Subscribe {
                 session_id,
                 include_channels,
+                include_channel_updates,
                 include_output,
             } => {
                 run_subscription(
                     SubscriptionFilter {
                         session_id,
                         include_channels,
+                        include_channel_updates,
                         include_output,
                     },
                     reader,
@@ -383,6 +385,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
 struct SubscriptionFilter {
     session_id: Option<String>,
     include_channels: bool,
+    include_channel_updates: bool,
     include_output: bool,
 }
 
@@ -392,6 +395,7 @@ impl SubscriptionFilter {
         Self {
             session_id,
             include_channels: true,
+            include_channel_updates: false,
             include_output: true,
         }
     }
@@ -407,11 +411,14 @@ async fn run_subscription(
     let SubscriptionFilter {
         session_id: session_filter,
         include_channels,
+        include_channel_updates,
         include_output,
     } = filter;
     // Subscribe before acknowledging so events emitted right after Ok cannot be missed.
     let mut rx = manager.jobs().subscribe_split();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
+    let mut channel_updates_rx =
+        include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
     let _push_guard = if include_channels {
         session_filter
             .as_deref()
@@ -496,6 +503,45 @@ async fn run_subscription(
                                 {
                                     return;
                                 }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = async { channel_updates_rx.as_mut().unwrap().recv().await }, if channel_updates_rx.is_some() => {
+                match ev {
+                    Ok((channel_id, last_message)) => {
+                        if let Some(channel) = manager
+                            .comms()
+                            .channel_summary(session_filter.as_deref(), &channel_id)
+                        {
+                            let ev = cant_protocol::daemon::DaemonEvent::ChannelUpdated {
+                                channel,
+                                last_message,
+                            };
+                            if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        for channel in manager
+                            .comms()
+                            .list_channels(session_filter.as_deref(), false)
+                        {
+                            let ev = cant_protocol::daemon::DaemonEvent::ChannelUpdated {
+                                channel,
+                                last_message: None,
+                            };
+                            if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                     }
@@ -745,6 +791,7 @@ pub async fn open_subscription(
     let req = DaemonRequest::Subscribe {
         session_id,
         include_channels,
+        include_channel_updates: false,
         include_output,
     };
     let frame = encode_frame(&req, DEFAULT_MAX_PROTOCOL_BYTES).map_err(|e| e.to_string())?;
@@ -1047,7 +1094,9 @@ mod tests {
                 match ev {
                     DaemonEvent::JobUpdated { job } => statuses.push(job.status),
                     DaemonEvent::JobCompleted { .. } => saw_completed = true,
-                    DaemonEvent::JobOutput { .. } | DaemonEvent::ChannelMessage { .. } => {}
+                    DaemonEvent::JobOutput { .. }
+                    | DaemonEvent::ChannelMessage { .. }
+                    | DaemonEvent::ChannelUpdated { .. } => {}
                 }
             }
         }
@@ -1256,6 +1305,7 @@ mod tests {
             &DaemonRequest::Subscribe {
                 session_id: Some("pi-2".into()),
                 include_channels: false,
+                include_channel_updates: false,
                 include_output: false,
             },
         )
@@ -1548,5 +1598,120 @@ mod tests {
                 "expected {kept} to be preserved"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn channel_updates_subscription_emits_accessible_lifecycle_and_isolates_dms() {
+        let manager = test_manager();
+        let cwd = std::path::Path::new("/workspace/demo");
+        manager
+            .comms()
+            .announce("alice", cwd, Some("alice"), None, None)
+            .unwrap();
+        manager
+            .comms()
+            .announce("bob", cwd, Some("bob"), None, None)
+            .unwrap();
+        manager
+            .comms()
+            .announce("carol", cwd, Some("carol"), None, None)
+            .unwrap();
+
+        let (server, client) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = server.into_split();
+        let shutdown = CancellationToken::new();
+        let sub_task = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: Some("carol".into()),
+                include_channels: false,
+                include_channel_updates: true,
+                include_output: false,
+            },
+            BufReader::new(srv_r),
+            srv_w,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(&line).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        // Private DM between alice and bob must NOT leak to carol.
+        let dm = manager
+            .comms()
+            .open_channel(
+                "alice",
+                cwd,
+                crate::comms::OpenChannelOpts {
+                    to: Some("bob".into()),
+                    message: Some("secret".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let _ = dm;
+
+        // Public room opened by alice and messaged by bob IS visible to carol.
+        let room_id = manager
+            .comms()
+            .open_channel(
+                "alice",
+                cwd,
+                crate::comms::OpenChannelOpts {
+                    name: Some("ops".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        manager
+            .comms()
+            .send_message("bob", cwd, &room_id, "deploy ready".into())
+            .unwrap();
+        manager
+            .comms()
+            .close_channel("alice", &room_id, Some("done".into()))
+            .unwrap();
+
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            line.clear();
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("expected ChannelUpdated event")
+                .unwrap();
+            match serde_json::from_str::<DaemonResponse>(&line).unwrap() {
+                DaemonResponse::Event(DaemonEvent::ChannelUpdated {
+                    channel,
+                    last_message,
+                }) => events.push((channel, last_message)),
+                other => panic!("expected ChannelUpdated, got {other:?}"),
+            }
+        }
+
+        assert_eq!(events[0].0.id, room_id);
+        assert_eq!(events[0].0.name.as_deref(), Some("ops"));
+        assert!(events[0].1.is_none());
+
+        assert_eq!(events[1].0.id, room_id);
+        assert_eq!(events[1].0.message_count, 1);
+        assert_eq!(
+            events[1].1.as_ref().map(|m| m.body.as_str()),
+            Some("deploy ready")
+        );
+
+        assert_eq!(events[2].0.id, room_id);
+        assert!(events[2].0.closed);
+
+        shutdown.cancel();
+        let _ = sub_task.await;
     }
 }
