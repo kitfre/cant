@@ -788,23 +788,140 @@ pub async fn send_daemon_request(
     exchange_on_stream(stream, request).await
 }
 
+/// Ephemeral per-run / per-repository environment variables that a detached,
+/// user-wide daemon must not inherit from whichever process auto-started it.
+/// Session-scoped overrides flow per request via `WorkspaceKey::env`.
+const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_CRATE_NAME",
+    "CARGO_PRIMARY_PACKAGE",
+    "CARGO_MAKEFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "VIRTUAL_ENV",
+    "CANT_WORKER",
+    "CANT_WORKER_SESSION_ID",
+];
+
+const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
+
+fn should_strip_daemon_env(name: &str) -> bool {
+    STRIPPED_DAEMON_ENV_KEYS.contains(&name)
+        || STRIPPED_DAEMON_ENV_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn strip_ephemeral_daemon_env(cmd: &mut std::process::Command) {
+    for key in STRIPPED_DAEMON_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str() {
+            if should_strip_daemon_env(name) {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Failed resolving current directory: {e}"))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in raw.components() {
+        if component != std::path::Component::CurDir {
+            normalized.push(component);
+        }
+    }
+    Ok(normalized)
+}
+
+fn absolutize_env_path(cmd: &mut std::process::Command, key: &str) {
+    if let Some(raw) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(&raw);
+        if !path.is_absolute() {
+            if let Ok(abs) = absolutize_path(&path) {
+                cmd.env(key, abs);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn max_open_fd_hint() -> libc::c_int {
+    // Query before `fork()` so `pre_exec` stays strictly async-signal-safe.
+    // Cap the fallback scan bound so containers with huge `RLIMIT_NOFILE`
+    // don't burn seconds if `close_range` is unavailable.
+    const DEFAULT_MAX_FD: libc::c_long = 4096;
+    const CAP_MAX_FD: libc::c_long = 65_536;
+    let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let bounded = if limit > 3 {
+        limit.min(CAP_MAX_FD)
+    } else {
+        DEFAULT_MAX_FD
+    };
+    bounded as libc::c_int
+}
+
+#[cfg(unix)]
+unsafe fn close_inherited_fds_on_exec(max_fd: libc::c_int) {
+    // Mark all non-stdio descriptors (`>= 3`) close-on-exec instead of closing
+    // them eagerly in `pre_exec`: `std::process::Command` relies on its internal
+    // CLOEXEC error pipe remaining open until `execve` to report spawn failures,
+    // and the kernel atomically closes every CLOEXEC descriptor on `execve`.
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 5.11+ `CLOSE_RANGE_CLOEXEC` (uapi/linux/close_range.h).
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        if libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_ulong,
+            libc::c_uint::MAX as libc::c_ulong,
+            CLOSE_RANGE_CLOEXEC as libc::c_ulong,
+        ) == 0
+        {
+            return;
+        }
+    }
+
+    for fd in 3..max_fd {
+        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+}
+
 pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> {
     if let Ok(stream) = UnixStream::connect(socket_path).await {
         return Ok(stream);
     }
+    let abs_socket = absolutize_path(socket_path)?;
     let exe = std::env::current_exe().map_err(|e| format!("Failed resolving current exe: {e}"))?;
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(["daemon", "--socket"])
-        .arg(socket_path)
+        .arg(&abs_socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    strip_ephemeral_daemon_env(&mut cmd);
+    absolutize_env_path(&mut cmd, "CANT_CONFIG");
+    absolutize_env_path(&mut cmd, "CANT_SOCKET");
+    absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        cmd.current_dir("/");
+        let max_fd = max_open_fd_hint();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 libc::setsid();
+                close_inherited_fds_on_exec(max_fd);
                 Ok(())
             });
         }
@@ -1371,5 +1488,65 @@ mod tests {
             .read_channel(Some("bob"), &dm, true, 50)
             .unwrap();
         assert_eq!(unread.len(), 1);
+    }
+
+    #[test]
+    fn absolutize_path_resolves_relative_and_strips_curdir_segments() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            absolutize_path(Path::new("./cant.sock")).unwrap(),
+            cwd.join("cant.sock")
+        );
+        assert_eq!(
+            absolutize_path(Path::new("nested/./cant.sock")).unwrap(),
+            cwd.join("nested/cant.sock")
+        );
+        assert_eq!(
+            absolutize_path(Path::new("/tmp/cant.sock")).unwrap(),
+            PathBuf::from("/tmp/cant.sock")
+        );
+    }
+
+    #[test]
+    fn daemon_env_filter_strips_ephemeral_vars_and_keeps_user_toolchain_vars() {
+        for stripped in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_MANIFEST_DIR",
+            "CARGO_MANIFEST_PATH",
+            "CARGO_CRATE_NAME",
+            "CARGO_PRIMARY_PACKAGE",
+            "CARGO_MAKEFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_PKG_NAME",
+            "CARGO_BIN_EXE_cant",
+            "BEAVER_RUN_ID",
+            "BEAVER_RESULT_FILE",
+            "VIRTUAL_ENV",
+            "CANT_WORKER",
+            "CANT_WORKER_SESSION_ID",
+        ] {
+            assert!(
+                should_strip_daemon_env(stripped),
+                "expected {stripped} to be stripped"
+            );
+        }
+
+        for kept in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "XDG_RUNTIME_DIR",
+            "TMPDIR",
+            "TOKIO_WORKER_THREADS",
+            "CANT_CONFIG",
+            "CANT_SOCKET",
+        ] {
+            assert!(
+                !should_strip_daemon_env(kept),
+                "expected {kept} to be preserved"
+            );
+        }
     }
 }
