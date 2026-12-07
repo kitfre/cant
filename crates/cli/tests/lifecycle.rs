@@ -268,3 +268,149 @@ fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes()
     assert_eval(eval(&socket, "42"), 2, "42");
     detach(changed);
 }
+
+#[test]
+fn spawned_daemon_does_not_inherit_flock_fd() {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let dir = TestDir::new("flock-fd");
+    let socket = dir.0.join("cant.sock");
+    let lock_path = dir.0.join("cache.lock");
+
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let lock_fd = lock_file.as_raw_fd();
+    assert_eq!(
+        unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) },
+        0,
+        "failed to acquire initial flock"
+    );
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cant"));
+    cmd.env("TOKIO_WORKER_THREADS", "2")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping");
+    unsafe {
+        // Mirror an automation runner passing a non-CLOEXEC lease FD to its child.
+        cmd.pre_exec(move || {
+            if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "ping: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Drop the parent handle; if the detached daemon inherited lock_fd, flock stays held.
+    drop(lock_file);
+
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(
+        rc,
+        0,
+        "detached daemon is still holding inherited flock: {}",
+        std::io::Error::last_os_error()
+    );
+    // Confirm the daemon is still alive while we hold the exclusive lock.
+    assert_eq!(request(&socket, "ping").0["type"], "pong");
+    cli(&socket, "shutdown");
+}
+
+#[test]
+fn spawned_daemon_strips_ephemeral_env_and_detaches_cwd() {
+    let dir = TestDir::new("env-cwd");
+    let socket = dir.0.join("cant.sock");
+    let ephemeral_cwd = dir.0.join("ephemeral-work");
+    std::fs::create_dir(&ephemeral_cwd).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .current_dir(&ephemeral_cwd)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CARGO_TARGET_DIR", "/workspace/demo-target")
+        .env("BEAVER_RUN_ID", "demo-run-1")
+        .env("VIRTUAL_ENV", "/workspace/demo-venv")
+        .env("CANT_WORKER", "1")
+        .env("CARGO_HOME", "/workspace/demo-cargo-home")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ping: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pong = request(&socket, "ping").0;
+    assert_eq!(pong["type"], "pong");
+    #[cfg(target_os = "linux")]
+    {
+        let pid = pong["pid"].as_u64().unwrap();
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap(),
+            PathBuf::from("/")
+        );
+    }
+    std::fs::remove_dir(&ephemeral_cwd).unwrap();
+
+    // Evaluate with an empty WorkspaceKey::env so system/exec observes the daemon's own env.
+    let probe = r#"(get (system/exec "sh" '("-c" "printf '%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-UNSET}\" \"${BEAVER_RUN_ID-UNSET}\" \"${VIRTUAL_ENV-UNSET}\" \"${CANT_WORKER-UNSET}\" \"${CARGO_HOME-UNSET}\"")) 'stdout)"#;
+    assert_eval(
+        eval(&socket, probe),
+        1,
+        "UNSET|UNSET|UNSET|UNSET|/workspace/demo-cargo-home",
+    );
+    cli(&socket, "shutdown");
+}
+
+#[test]
+fn spawned_daemon_handles_relative_socket_path() {
+    let dir = TestDir::new("rel-sock");
+    let abs_socket = dir.0.join("cant.sock");
+
+    let ping = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .current_dir(&dir.0)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .args(["--socket", "./cant.sock", "ping"])
+        .output()
+        .unwrap();
+    assert!(
+        ping.status.success(),
+        "ping: {}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    assert!(abs_socket.exists());
+    assert_eq!(request(&abs_socket, "ping").0["type"], "pong");
+
+    let shutdown = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .current_dir(&dir.0)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .args(["--socket", "./cant.sock", "shutdown"])
+        .output()
+        .unwrap();
+    assert!(
+        shutdown.status.success(),
+        "shutdown: {}",
+        String::from_utf8_lossy(&shutdown.stderr)
+    );
+    assert!(!abs_socket.exists());
+}
