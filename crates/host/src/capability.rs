@@ -2,6 +2,7 @@
 
 use crate::comms::CommsHub;
 use crate::jobs::JobManager;
+use crate::sessions::SessionManager;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -183,6 +184,7 @@ pub struct CallContext {
     pub language: Arc<dyn crate::language::GuestLanguage>,
     pub jobs: Arc<JobManager>,
     pub comms: Arc<CommsHub>,
+    pub sessions: Arc<SessionManager>,
 }
 
 impl CallContext {

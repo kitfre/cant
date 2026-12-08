@@ -242,6 +242,16 @@ pub struct ChannelNotice {
     pub timestamp_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelWorkspace {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
@@ -258,6 +268,76 @@ pub struct ChannelSummary {
     pub member_ids: Vec<String>,
     pub message_count: usize,
     pub unread: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<ChannelWorkspace>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterScope {
+    #[default]
+    Session,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Starting,
+    Idle,
+    Running,
+    WaitingPermission,
+    Stopped,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub driver: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub options: Vec<PermissionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTurn {
+    pub seq: u64,
+    pub role: String,
+    pub text: String,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,13 +424,80 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
+    ChannelOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        workspaces: Vec<ChannelWorkspace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    ChannelAddWorkspace {
+        channel: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    ChannelRemoveWorkspace {
+        channel: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    ChannelClose {
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    SessionStart {
+        driver: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+    },
+    SessionPrompt {
+        session_id: String,
+        prompt: String,
+    },
+    SessionPermissionRespond {
+        session_id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+    },
+    SessionCancel {
+        session_id: String,
+    },
+    SessionStop {
+        session_id: String,
+    },
+    ListSessions,
+    SessionHistory {
+        session_id: String,
+    },
     /// Subscribe to real-time job lifecycle & output events for a session (or all if omitted).
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(default = "default_true")]
         include_channels: bool,
-        #[serde(default)] 
+        #[serde(default)]
         include_channel_updates: bool,
         #[serde(default = "default_true")]
         include_output: bool,
@@ -359,6 +506,8 @@ pub enum DaemonRequest {
     AttachAdapter {
         adapter_id: String,
         session_id: String,
+        #[serde(default)]
+        scope: AdapterScope,
         #[serde(default)]
         capabilities: Vec<ExternalCapabilitySpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -440,14 +589,42 @@ pub struct CompletionNotice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonEvent {
-    JobUpdated { job: JobSummary },
-    JobOutput { id: String, chunk: String },
-    JobCompleted { notice: CompletionNotice },
-    ChannelMessage { notice: ChannelNotice },
+    JobUpdated {
+        job: JobSummary,
+    },
+    JobOutput {
+        id: String,
+        chunk: String,
+    },
+    JobCompleted {
+        notice: CompletionNotice,
+    },
+    ChannelMessage {
+        notice: ChannelNotice,
+    },
     ChannelUpdated {
         channel: ChannelSummary,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_message: Option<ChannelMessage>,
+    },
+    SessionUpdated {
+        session: SessionSummary,
+    },
+    SessionDelta {
+        session_id: String,
+        text: String,
+    },
+    SessionActivity {
+        session_id: String,
+        summary: String,
+        active: bool,
+    },
+    SessionPermissionRequested {
+        request: PermissionRequest,
+    },
+    SessionPermissionResolved {
+        session_id: String,
+        request_id: String,
     },
 }
 
@@ -512,6 +689,26 @@ pub enum DaemonResponse {
     ChannelSent {
         channel_id: String,
         message: ChannelMessage,
+    },
+    ChannelOpened {
+        channel: ChannelSummary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<ChannelMessage>,
+    },
+    ChannelUpdatedResp {
+        channel: ChannelSummary,
+    },
+    SessionStarted {
+        session: SessionSummary,
+    },
+    Sessions {
+        sessions: Vec<SessionSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_permissions: Vec<PermissionRequest>,
+    },
+    SessionHistoryResp {
+        session: SessionSummary,
+        turns: Vec<SessionTurn>,
     },
     ToolInfo {
         name: String,

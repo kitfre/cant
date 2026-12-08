@@ -182,12 +182,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::AttachAdapter {
                 adapter_id,
                 session_id,
+                scope,
                 capabilities,
                 worker_driver,
             } => {
                 run_adapter_connection(
                     adapter_id,
                     session_id,
+                    scope,
                     capabilities,
                     worker_driver,
                     reader,
@@ -359,6 +361,137 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::ChannelOpen {
+                name,
+                topic,
+                workspaces,
+                message,
+                session_id,
+                handle,
+                cwd,
+            } => {
+                let sid = session_id.unwrap_or_else(|| "cli".into());
+                let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
+                if let Some(h) = handle.as_deref() {
+                    let _ = manager
+                        .comms()
+                        .announce(&sid, cwd_path, Some(h), None, None);
+                }
+                match manager.comms().open_channel(
+                    &sid,
+                    cwd_path,
+                    crate::comms::OpenChannelOpts {
+                        to: None,
+                        name,
+                        members: Vec::new(),
+                        topic,
+                        workspaces,
+                        message,
+                    },
+                ) {
+                    Ok(res) => DaemonResponse::ChannelOpened {
+                        channel: res.channel,
+                        message: res.message,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ChannelAddWorkspace {
+                channel,
+                path,
+                label,
+                session_id,
+            } => match manager
+                .comms()
+                .add_workspace(session_id.as_deref(), &channel, &path, label)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::ChannelRemoveWorkspace {
+                channel,
+                path,
+                session_id,
+            } => match manager
+                .comms()
+                .remove_workspace(session_id.as_deref(), &channel, &path)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::ChannelClose {
+                channel,
+                summary,
+                session_id,
+            } => match manager
+                .comms()
+                .close_channel_opt(session_id.as_deref(), &channel, summary)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::SessionStart {
+                driver,
+                cwd,
+                model,
+                channel,
+                handle,
+            } => match manager
+                .sessions()
+                .start_session(crate::sessions::StartSessionOpts {
+                    driver,
+                    cwd,
+                    model,
+                    channel,
+                    handle,
+                })
+                .await
+            {
+                Ok(session) => DaemonResponse::SessionStarted { session },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::SessionPrompt { session_id, prompt } => {
+                match manager.sessions().prompt(&session_id, prompt).await {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SessionPermissionRespond {
+                session_id,
+                request_id,
+                option_id,
+            } => match manager
+                .sessions()
+                .respond_permission(&session_id, &request_id, option_id)
+            {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::SessionCancel { session_id } => {
+                match manager.sessions().cancel_turn(&session_id) {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SessionStop { session_id } => {
+                match manager.sessions().stop_session(&session_id) {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ListSessions => {
+                let (sessions, pending_permissions) = manager.sessions().list_sessions();
+                DaemonResponse::Sessions {
+                    sessions,
+                    pending_permissions,
+                }
+            }
+            DaemonRequest::SessionHistory { session_id } => {
+                match manager.sessions().session_history(&session_id) {
+                    Ok((session, turns)) => DaemonResponse::SessionHistoryResp { session, turns },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::Shutdown => {
                 stop_after = true;
                 DaemonResponse::Ok
@@ -416,6 +549,7 @@ async fn run_subscription(
     } = filter;
     // Subscribe before acknowledging so events emitted right after Ok cannot be missed.
     let mut rx = manager.jobs().subscribe_split();
+    let mut sessions_rx = manager.sessions().subscribe_events();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
     let mut channel_updates_rx =
         include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
@@ -548,6 +682,55 @@ async fn run_subscription(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+            ev = sessions_rx.recv() => {
+                match ev {
+                    Ok((sid, event)) => {
+                        if session_filter.as_deref().is_none_or(|f| f == sid)
+                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let (sessions, pending) = manager.sessions().list_sessions();
+                        for session in sessions {
+                            if session_filter.as_deref().is_none_or(|f| f == session.id)
+                                && write_response(
+                                    &mut write_half,
+                                    &DaemonResponse::Event(
+                                        cant_protocol::daemon::DaemonEvent::SessionUpdated { session },
+                                    ),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        for request in pending {
+                            if session_filter
+                                .as_deref()
+                                .is_none_or(|f| f == request.session_id)
+                                && write_response(
+                                    &mut write_half,
+                                    &DaemonResponse::Event(
+                                        cant_protocol::daemon::DaemonEvent::SessionPermissionRequested {
+                                            request,
+                                        },
+                                    ),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
             ev = rx.output.recv(), if include_output => {
                 match ev {
                     Ok((sid, event)) => {
@@ -571,6 +754,7 @@ async fn run_subscription(
 async fn run_adapter_connection(
     adapter_id: String,
     session_id: String,
+    scope: cant_protocol::daemon::AdapterScope,
     capabilities: Vec<cant_protocol::daemon::ExternalCapabilitySpec>,
     worker_driver: Option<String>,
     mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
@@ -582,6 +766,7 @@ async fn run_adapter_connection(
     let session = manager.adapters().attach(
         adapter_id.clone(),
         session_id,
+        scope,
         worker_driver,
         capabilities,
         out_tx,
@@ -1096,7 +1281,12 @@ mod tests {
                     DaemonEvent::JobCompleted { .. } => saw_completed = true,
                     DaemonEvent::JobOutput { .. }
                     | DaemonEvent::ChannelMessage { .. }
-                    | DaemonEvent::ChannelUpdated { .. } => {}
+                    | DaemonEvent::ChannelUpdated { .. }
+                    | DaemonEvent::SessionUpdated { .. }
+                    | DaemonEvent::SessionDelta { .. }
+                    | DaemonEvent::SessionActivity { .. }
+                    | DaemonEvent::SessionPermissionRequested { .. }
+                    | DaemonEvent::SessionPermissionResolved { .. } => {}
                 }
             }
         }
@@ -1557,6 +1747,215 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn daemon_channel_workspace_rpcs_emit_channel_updated_events() {
+        use cant_protocol::daemon::ChannelWorkspace;
+
+        let manager = test_manager();
+        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = sub_srv.into_split();
+        let shutdown = CancellationToken::new();
+
+        let sub_task = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: None,
+                include_channels: false,
+                include_channel_updates: true,
+                include_output: false,
+            },
+            BufReader::new(srv_r),
+            srv_w,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+
+        let mut sub_reader = BufReader::new(sub_cli);
+        let mut line = String::new();
+        sub_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+            let (server, client) = UnixStream::pair().unwrap();
+            let sd = CancellationToken::new();
+            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
+            let (r, mut w) = client.into_split();
+            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
+            w.write_all(payload.as_bytes()).await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let _ = task.await;
+            serde_json::from_str(line.trim_end()).unwrap()
+        }
+
+        let open_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                name: Some("#ws-room".into()),
+                topic: Some("multi workspace".into()),
+                workspaces: vec![ChannelWorkspace {
+                    path: "/workspace/demo/".into(),
+                    label: Some("demo".into()),
+                    added_by: None,
+                }],
+                message: None,
+                session_id: Some("cli-1".into()),
+                handle: Some("coord".into()),
+                cwd: Some("/workspace/demo".into()),
+            },
+        )
+        .await;
+        match open_resp {
+            DaemonResponse::ChannelOpened { channel, .. } => {
+                assert_eq!(channel.workspaces.len(), 1);
+                assert_eq!(channel.workspaces[0].path, "/workspace/demo");
+            }
+            other => panic!("expected ChannelOpened, got {other:?}"),
+        }
+
+        // Expect ChannelUpdated event from open.
+        line.clear();
+        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
+            DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel, .. }) => {
+                assert_eq!(channel.workspaces.len(), 1);
+            }
+            other => panic!("expected ChannelUpdated, got {other:?}"),
+        }
+
+        let add_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelAddWorkspace {
+                channel: "#ws-room".into(),
+                path: "/workspace/service".into(),
+                label: Some("svc".into()),
+                session_id: Some("cli-1".into()),
+            },
+        )
+        .await;
+        match add_resp {
+            DaemonResponse::ChannelUpdatedResp { channel } => {
+                assert_eq!(channel.workspaces.len(), 2);
+            }
+            other => panic!("expected ChannelUpdatedResp, got {other:?}"),
+        }
+        line.clear();
+        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
+            DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel, .. }) => {
+                assert_eq!(channel.workspaces.len(), 2);
+            }
+            other => panic!("expected ChannelUpdated after add, got {other:?}"),
+        }
+
+        let rm_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelRemoveWorkspace {
+                channel: "#ws-room".into(),
+                path: "/workspace/service/".into(),
+                session_id: Some("cli-1".into()),
+            },
+        )
+        .await;
+        match rm_resp {
+            DaemonResponse::ChannelUpdatedResp { channel } => {
+                assert_eq!(channel.workspaces.len(), 1);
+            }
+            other => panic!("expected ChannelUpdatedResp, got {other:?}"),
+        }
+
+        let close_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelClose {
+                channel: "#ws-room".into(),
+                summary: Some("wrapped up".into()),
+                session_id: Some("cli-1".into()),
+            },
+        )
+        .await;
+        match close_resp {
+            DaemonResponse::ChannelUpdatedResp { channel } => {
+                assert!(channel.closed);
+                assert_eq!(channel.summary.as_deref(), Some("wrapped up"));
+            }
+            other => panic!("expected ChannelUpdatedResp on close, got {other:?}"),
+        }
+
+        shutdown.cancel();
+        let _ = sub_task.await;
+    }
+
+    #[tokio::test]
+    async fn global_adapter_connection_attaches_and_cleans_up_on_disconnect() {
+        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+
+        let manager = test_manager();
+        let (server, client) = UnixStream::pair().unwrap();
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(handle_client(
+            server,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+
+        let (r, mut w) = client.into_split();
+        let req = DaemonRequest::AttachAdapter {
+            adapter_id: "global-bridge".into(),
+            session_id: "bridge-host".into(),
+            scope: AdapterScope::Global,
+            capabilities: vec![ExternalCapabilitySpec {
+                tool_name: "ext_ping".into(),
+                api_path: vec!["ext".into(), "ping".into()],
+                description: "global ping".into(),
+                params_schema: serde_json::json!({ "type": "object" }),
+                result_schema: serde_json::json!({ "type": "object" }),
+                steel_positional: None,
+            }],
+            worker_driver: None,
+        };
+        let payload = format!("{}\n", serde_json::to_string(&req).unwrap());
+        w.write_all(payload.as_bytes()).await.unwrap();
+
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::AdapterAttached { .. }
+        ));
+
+        // Visible from any unrelated session while connected.
+        assert_eq!(
+            manager
+                .adapters()
+                .capabilities_for_session("other-session")
+                .len(),
+            1
+        );
+
+        // Dropping the adapter socket disconnects and cleans up the global adapter.
+        drop(w);
+        drop(reader);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager
+            .adapters()
+            .capabilities_for_session("other-session")
+            .is_empty());
+    }
+
     #[test]
     fn daemon_env_filter_strips_ephemeral_vars_and_keeps_user_toolchain_vars() {
         for stripped in [
@@ -1684,10 +2083,13 @@ mod tests {
         let mut events = Vec::new();
         for _ in 0..3 {
             line.clear();
-            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line))
-                .await
-                .expect("expected ChannelUpdated event")
-                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("expected ChannelUpdated event")
+            .unwrap();
             match serde_json::from_str::<DaemonResponse>(&line).unwrap() {
                 DaemonResponse::Event(DaemonEvent::ChannelUpdated {
                     channel,

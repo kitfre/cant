@@ -11,5 +11,6 @@ pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     net::register(catalog);
     crate::jobs::register_job_capabilities(catalog);
     crate::comms::register_comms_capabilities(catalog);
+    crate::sessions::register_session_capabilities(catalog);
     discovery::register(catalog);
 }

@@ -5,6 +5,7 @@ use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
+use cant_protocol::daemon::ChannelWorkspace;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,6 +107,51 @@ impl Capability for PeersAnnounce {
     }
 }
 
+fn opt_workspaces(args: &Value, tool: &str) -> Result<Vec<ChannelWorkspace>, CapabilityError> {
+    let Some(val) = args.get("workspaces") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        CapabilityError::invalid_args(
+            tool,
+            "'workspaces' must be an array of path strings or {path, label?} objects.",
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            Value::String(s) => out.push(ChannelWorkspace {
+                path: s.clone(),
+                label: None,
+                added_by: None,
+            }),
+            Value::Object(_) => {
+                let path = opt_str(item, "path").ok_or_else(|| {
+                    CapabilityError::invalid_args(
+                        tool,
+                        "'workspaces' object entries require a non-empty 'path' string.",
+                    )
+                })?;
+                out.push(ChannelWorkspace {
+                    path: path.to_string(),
+                    label: opt_str(item, "label").map(ToString::to_string),
+                    added_by: opt_str(item, "addedBy").map(ToString::to_string),
+                });
+            }
+            _ => {
+                return Err(CapabilityError::invalid_args(
+                    tool,
+                    "'workspaces' entries must be strings or {path, label?} objects.",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 struct ChannelsOpen {
     meta: CapabilityMeta,
 }
@@ -120,6 +166,7 @@ impl Capability for ChannelsOpen {
             name: opt_str(&args, "name").map(ToString::to_string),
             members: opt_str_list(&args, "members", "channels/open")?.unwrap_or_default(),
             topic: opt_str(&args, "topic").map(ToString::to_string),
+            workspaces: opt_workspaces(&args, "channels/open")?,
             message: args
                 .get("message")
                 .and_then(Value::as_str)
@@ -130,6 +177,47 @@ impl Capability for ChannelsOpen {
             .open_channel(&ctx.session_id, &ctx.cwd, opts)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
+    }
+}
+
+struct ChannelsAddWorkspace {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for ChannelsAddWorkspace {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let channel = req_str(&args, "channel", "channels/add-workspace")?;
+        let path = req_str(&args, "path", "channels/add-workspace")?;
+        let label = opt_str(&args, "label").map(ToString::to_string);
+        let updated = ctx
+            .comms
+            .add_workspace(Some(&ctx.session_id), channel, path, label)
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        serde_json::to_value(updated)
+            .map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
+    }
+}
+
+struct ChannelsRemoveWorkspace {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for ChannelsRemoveWorkspace {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let channel = req_str(&args, "channel", "channels/remove-workspace")?;
+        let path = req_str(&args, "path", "channels/remove-workspace")?;
+        let updated = ctx
+            .comms
+            .remove_workspace(Some(&ctx.session_id), channel, path)
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        serde_json::to_value(updated)
+            .map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }
 }
 
@@ -340,6 +428,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "name": { "type": "string", "description": "Named room slug (e.g. 'api-contract' or '#api-contract'). Idempotent if already open." },
                     "members": { "type": "array", "items": { "type": "string" }, "description": "Additional peer handles or session IDs to invite." },
                     "topic": { "type": "string", "description": "Channel topic/purpose." },
+                    "workspaces": { "type": "array", "description": "Optional list of workspace paths (strings or {path, label?} objects) associated with this channel." },
                     "message": { "type": "string", "description": "Optional initial message to send immediately." }
                 }
             }),
@@ -462,6 +551,47 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: positional_hints(&["channel"]),
+        },
+    }));
+
+    catalog.register(Arc::new(ChannelsAddWorkspace {
+        meta: CapabilityMeta {
+            tool_name: "__cant_channels_add_workspace".into(),
+            api_path: vec!["channels".into(), "addWorkspace".into()],
+            description: "Associate a workspace directory path with an open channel (deduplicated by normalized path).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel", "path"],
+                "properties": {
+                    "channel": { "type": "string" },
+                    "path": { "type": "string" },
+                    "label": { "type": "string" }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: positional_hints(&["channel", "path"]),
+        },
+    }));
+
+    catalog.register(Arc::new(ChannelsRemoveWorkspace {
+        meta: CapabilityMeta {
+            tool_name: "__cant_channels_remove_workspace".into(),
+            api_path: vec!["channels".into(), "removeWorkspace".into()],
+            description: "Remove a workspace directory path from an open channel.".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel", "path"],
+                "properties": {
+                    "channel": { "type": "string" },
+                    "path": { "type": "string" }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: positional_hints(&["channel", "path"]),
         },
     }));
 

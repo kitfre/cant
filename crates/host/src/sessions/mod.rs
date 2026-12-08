@@ -1,0 +1,822 @@
+//! Durable interactive agent protocol sessions (`sessions/*` and daemon `Session*` RPC).
+
+pub mod agy_acp;
+pub mod capabilities;
+#[cfg(all(test, unix))]
+mod tests;
+
+use self::agy_acp::{enrich_error, AcpEvent, AgyInteractiveProcess, AgyLaunchConfig};
+use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
+use cant_protocol::daemon::{
+    ChannelNotice, DaemonEvent, HarnessKind, PermissionRequest, SessionStatus, SessionSummary,
+    SessionTurn,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const MAX_SESSION_TURNS: usize = 500;
+
+#[derive(Debug, Clone)]
+pub struct StartSessionOpts {
+    pub driver: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub channel: Option<String>,
+    pub handle: Option<String>,
+}
+
+enum SessionCommand {
+    Prompt {
+        prompt: String,
+        reply_to_channel: bool,
+    },
+}
+
+struct PendingPermission {
+    request: PermissionRequest,
+    rpc_id: Value,
+}
+
+struct SessionEntry {
+    summary: SessionSummary,
+    turns: Vec<SessionTurn>,
+    next_turn_seq: u64,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    perm_reply_tx: mpsc::UnboundedSender<(Value, Option<String>)>,
+    cancel_tx: mpsc::UnboundedSender<()>,
+    stop: CancellationToken,
+    pending_permissions: HashMap<String, PendingPermission>,
+}
+
+#[derive(Default)]
+struct SessionsInner {
+    sessions: HashMap<String, SessionEntry>,
+    order: Vec<String>,
+}
+
+pub struct SessionManager {
+    comms: Arc<CommsHub>,
+    agy_launch: AgyLaunchConfig,
+    event_tx: broadcast::Sender<(String, DaemonEvent)>,
+    router_started: AtomicBool,
+    inner: Mutex<SessionsInner>,
+}
+
+impl SessionManager {
+    pub fn new(comms: Arc<CommsHub>) -> Self {
+        Self::with_agy_launch(comms, AgyLaunchConfig::default())
+    }
+
+    pub fn with_agy_launch(comms: Arc<CommsHub>, agy_launch: AgyLaunchConfig) -> Self {
+        let (event_tx, _) = broadcast::channel(512);
+        Self {
+            comms,
+            agy_launch,
+            event_tx,
+            router_started: AtomicBool::new(false),
+            inner: Mutex::new(SessionsInner::default()),
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
+        self.event_tx.subscribe()
+    }
+
+    fn emit(&self, session_id: &str, event: DaemonEvent) {
+        let _ = self.event_tx.send((session_id.to_string(), event));
+    }
+
+    fn ensure_channel_router(self: &Arc<Self>) {
+        if self
+            .router_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let mut rx = self.comms.subscribe_events();
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok((recipient_sid, DaemonEvent::ChannelMessage { notice })) => {
+                        let Some(mgr) = weak.upgrade() else {
+                            break;
+                        };
+                        mgr.route_channel_notice(&recipient_sid, notice);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn route_channel_notice(&self, recipient_sid: &str, notice: ChannelNotice) {
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(recipient_sid) else {
+                return;
+            };
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) {
+                return;
+            }
+            if entry.summary.channel_id.as_deref() != Some(notice.channel_id.as_str()) {
+                return;
+            }
+            if notice.from == recipient_sid {
+                return;
+            }
+            let bound_active_count = inner
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.summary.channel_id.as_deref() == Some(notice.channel_id.as_str())
+                        && !matches!(
+                            s.summary.status,
+                            SessionStatus::Stopped | SessionStatus::Error
+                        )
+                })
+                .count();
+
+            let addressed = if bound_active_count <= 1 {
+                true
+            } else {
+                entry
+                    .summary
+                    .handle
+                    .as_deref()
+                    .is_some_and(|h| mentions_handle(&notice.body, h))
+            };
+            if !addressed {
+                return;
+            }
+            entry.cmd_tx.clone()
+        };
+
+        let prompt = format!("[{}]: {}", notice.from_handle, notice.body);
+        let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            prompt,
+            reply_to_channel: true,
+        });
+    }
+
+    pub async fn start_session(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+    ) -> Result<SessionSummary, String> {
+        let driver = opts.driver.trim().to_ascii_lowercase();
+        if driver != "agy" {
+            return Err(format!(
+                "Unsupported interactive session driver '{driver}'. Supported drivers: agy."
+            ));
+        }
+        let cwd_trimmed = opts.cwd.trim();
+        if cwd_trimmed.is_empty() {
+            return Err("Session working directory (cwd) cannot be empty.".into());
+        }
+        let cwd_path = PathBuf::from(cwd_trimmed);
+        let model = opts
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let requested_handle = opts
+            .handle
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        let requested_channel = opts
+            .channel
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+
+        let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
+
+        let proc = AgyInteractiveProcess::spawn(&self.agy_launch, &cwd_path)?;
+
+        let mut channel_id = None;
+        let mut resolved_handle = requested_handle.clone();
+        let mut push_guard: Option<PushGuard> = None;
+
+        if let Some(ch_ref) = requested_channel {
+            self.ensure_channel_router();
+            self.comms
+                .touch_peer(&session_id, &cwd_path, HarnessKind::Antigravity);
+            if let Some(ref h) = requested_handle {
+                match self
+                    .comms
+                    .announce(&session_id, &cwd_path, Some(h), None, None)
+                {
+                    Ok(peer) => {
+                        resolved_handle = Some(peer.handle);
+                    }
+                    Err(e) => {
+                        self.comms.remove_peer(&session_id);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let peer = self.comms.peer_me(&session_id, &cwd_path);
+                resolved_handle = Some(peer.handle);
+            }
+
+            let joined = match self.comms.join_channel(&session_id, &cwd_path, &ch_ref) {
+                Ok(ch) => Ok(ch),
+                Err(_) if ch_ref.starts_with('#') => self
+                    .comms
+                    .open_channel(
+                        &session_id,
+                        &cwd_path,
+                        OpenChannelOpts {
+                            name: Some(ch_ref.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .map(|res| res.channel),
+                Err(e) => Err(e),
+            };
+            match joined {
+                Ok(ch) => {
+                    channel_id = Some(ch.id);
+                    push_guard = Some(self.comms.acquire_push(&session_id));
+                }
+                Err(e) => {
+                    self.comms.remove_peer(&session_id);
+                    return Err(e);
+                }
+            }
+        }
+
+        let summary = SessionSummary {
+            id: session_id.clone(),
+            driver,
+            cwd: cwd_trimmed.to_string(),
+            model: model.clone(),
+            channel_id: channel_id.clone(),
+            handle: resolved_handle.clone(),
+            status: SessionStatus::Starting,
+            last_error: None,
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (perm_reply_tx, perm_reply_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.order.push(session_id.clone());
+            inner.sessions.insert(
+                session_id.clone(),
+                SessionEntry {
+                    summary: summary.clone(),
+                    turns: Vec::new(),
+                    next_turn_seq: 0,
+                    cmd_tx,
+                    perm_reply_tx,
+                    cancel_tx,
+                    stop: stop.clone(),
+                    pending_permissions: HashMap::new(),
+                },
+            );
+        }
+
+        self.emit(
+            &session_id,
+            DaemonEvent::SessionUpdated {
+                session: summary.clone(),
+            },
+        );
+
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            mgr.run_agy_session(
+                session_id,
+                cwd_path,
+                model,
+                channel_id,
+                resolved_handle,
+                proc,
+                cmd_rx,
+                perm_reply_rx,
+                cancel_rx,
+                stop,
+                push_guard,
+            )
+            .await;
+        });
+
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_agy_session(
+        self: Arc<Self>,
+        session_id: String,
+        cwd_path: PathBuf,
+        model: Option<String>,
+        channel_id: Option<String>,
+        handle: Option<String>,
+        mut proc: AgyInteractiveProcess,
+        mut cmd_rx: mpsc::Receiver<SessionCommand>,
+        mut perm_reply_rx: mpsc::UnboundedReceiver<(Value, Option<String>)>,
+        mut cancel_rx: mpsc::UnboundedReceiver<()>,
+        stop: CancellationToken,
+        push_guard: Option<PushGuard>,
+    ) {
+        if let Err(err) = proc.initialize(&cwd_path, model.as_deref(), &stop).await {
+            let stderr = proc.shutdown().await;
+            drop(push_guard);
+            if channel_id.is_some() {
+                self.comms.remove_peer(&session_id);
+            }
+            if stop.is_cancelled() {
+                self.finish_stopped(&session_id);
+            } else {
+                self.finish_error(&session_id, enrich_error(err, &stderr));
+            }
+            return;
+        }
+
+        self.set_status(&session_id, SessionStatus::Idle, None);
+
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
+
+            match cmd {
+                SessionCommand::Prompt {
+                    prompt,
+                    reply_to_channel,
+                } => {
+                    while cancel_rx.try_recv().is_ok() {}
+                    self.record_turn(&session_id, "user", prompt.clone());
+                    self.set_status(&session_id, SessionStatus::Running, None);
+
+                    let mut turn_outcome: Option<(String, String, Option<String>)> = None;
+                    let turn_res = proc
+                        .run_turn(
+                            &session_id,
+                            handle.as_deref(),
+                            &prompt,
+                            &mut perm_reply_rx,
+                            &mut cancel_rx,
+                            &stop,
+                            |ev| match ev {
+                                AcpEvent::Delta(text) => {
+                                    self.emit(
+                                        &session_id,
+                                        DaemonEvent::SessionDelta {
+                                            session_id: session_id.clone(),
+                                            text,
+                                        },
+                                    );
+                                }
+                                AcpEvent::Activity { summary, active } => {
+                                    self.emit(
+                                        &session_id,
+                                        DaemonEvent::SessionActivity {
+                                            session_id: session_id.clone(),
+                                            summary,
+                                            active,
+                                        },
+                                    );
+                                }
+                                AcpEvent::PermissionRequested { rpc_id, request } => {
+                                    self.register_permission(&session_id, rpc_id, request);
+                                }
+                                AcpEvent::TurnComplete {
+                                    assistant_text,
+                                    stop_reason,
+                                    error,
+                                } => {
+                                    turn_outcome = Some((assistant_text, stop_reason, error));
+                                }
+                            },
+                        )
+                        .await;
+
+                    self.clear_pending_permissions(&session_id);
+
+                    match turn_res {
+                        Ok(()) => {
+                            if let Some((assistant_text, _stop_reason, error)) = turn_outcome {
+                                if !assistant_text.is_empty() {
+                                    self.record_turn(
+                                        &session_id,
+                                        "assistant",
+                                        assistant_text.clone(),
+                                    );
+                                    if reply_to_channel {
+                                        if let Some(ref ch_id) = channel_id {
+                                            let _ = self.comms.send_message(
+                                                &session_id,
+                                                &cwd_path,
+                                                ch_id,
+                                                assistant_text,
+                                            );
+                                        }
+                                    }
+                                }
+                                self.set_status(&session_id, SessionStatus::Idle, error);
+                            } else {
+                                self.set_status(&session_id, SessionStatus::Idle, None);
+                            }
+                        }
+                        Err(err) => {
+                            let stderr = proc.shutdown().await;
+                            drop(push_guard);
+                            if channel_id.is_some() {
+                                self.comms.remove_peer(&session_id);
+                            }
+                            if stop.is_cancelled() {
+                                self.finish_stopped(&session_id);
+                            } else {
+                                self.finish_error(&session_id, enrich_error(err, &stderr));
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = proc.shutdown().await;
+        drop(push_guard);
+        if channel_id.is_some() {
+            self.comms.remove_peer(&session_id);
+        }
+        self.finish_stopped(&session_id);
+    }
+
+    pub async fn prompt(&self, session_id: &str, prompt: String) -> Result<(), String> {
+        if prompt.trim().is_empty() {
+            return Err("Prompt cannot be empty.".into());
+        }
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) {
+                return Err(format!(
+                    "Session '{session_id}' is not active (status: {:?}).",
+                    entry.summary.status
+                ));
+            }
+            entry.cmd_tx.clone()
+        };
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt,
+                reply_to_channel: false,
+            })
+            .await
+            .map_err(|_| format!("Session '{session_id}' is no longer running."))
+    }
+
+    pub fn respond_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        option_id: Option<String>,
+    ) -> Result<(), String> {
+        let (reply_tx, rpc_id, updated_summary) = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            let pending = entry
+                .pending_permissions
+                .remove(request_id)
+                .ok_or_else(|| {
+                    format!(
+                        "No pending permission request '{request_id}' for session '{session_id}'."
+                    )
+                })?;
+            let updated = if entry.pending_permissions.is_empty()
+                && entry.summary.status == SessionStatus::WaitingPermission
+            {
+                entry.summary.status = SessionStatus::Running;
+                Some(entry.summary.clone())
+            } else {
+                None
+            };
+            (entry.perm_reply_tx.clone(), pending.rpc_id, updated)
+        };
+
+        self.emit(
+            session_id,
+            DaemonEvent::SessionPermissionResolved {
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+            },
+        );
+        if let Some(summary) = updated_summary {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
+        reply_tx
+            .send((rpc_id, option_id))
+            .map_err(|_| format!("Session '{session_id}' is no longer running."))
+    }
+
+    pub fn cancel_turn(&self, session_id: &str) -> Result<(), String> {
+        let (cancel_tx, perm_reply_tx, cancelled_perms, updated_summary) = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            let cancelled: Vec<(String, Value)> = entry
+                .pending_permissions
+                .drain()
+                .map(|(req_id, p)| (req_id, p.rpc_id))
+                .collect();
+            let updated = if !cancelled.is_empty()
+                && entry.summary.status == SessionStatus::WaitingPermission
+            {
+                entry.summary.status = SessionStatus::Running;
+                Some(entry.summary.clone())
+            } else {
+                None
+            };
+            (
+                entry.cancel_tx.clone(),
+                entry.perm_reply_tx.clone(),
+                cancelled,
+                updated,
+            )
+        };
+
+        for (request_id, rpc_id) in cancelled_perms {
+            let _ = perm_reply_tx.send((rpc_id, None));
+            self.emit(
+                session_id,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: session_id.to_string(),
+                    request_id,
+                },
+            );
+        }
+        if let Some(summary) = updated_summary {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
+        let _ = cancel_tx.send(());
+        Ok(())
+    }
+
+    pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+        let (stop, had_channel, resolved_perms, updated_summary) = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
+            let updated = if entry.summary.status != SessionStatus::Stopped {
+                entry.summary.status = SessionStatus::Stopped;
+                Some(entry.summary.clone())
+            } else {
+                None
+            };
+            (
+                entry.stop.clone(),
+                entry.summary.channel_id.is_some(),
+                resolved,
+                updated,
+            )
+        };
+
+        stop.cancel();
+        if had_channel {
+            self.comms.remove_peer(session_id);
+        }
+        for request_id in resolved_perms {
+            self.emit(
+                session_id,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: session_id.to_string(),
+                    request_id,
+                },
+            );
+        }
+        if let Some(summary) = updated_summary {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
+        Ok(())
+    }
+
+    pub fn list_sessions(&self) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {
+        let inner = self.inner.lock().unwrap();
+        let mut sessions = Vec::with_capacity(inner.order.len());
+        let mut pending = Vec::new();
+        for id in &inner.order {
+            if let Some(entry) = inner.sessions.get(id) {
+                sessions.push(entry.summary.clone());
+                let mut perms: Vec<PermissionRequest> = entry
+                    .pending_permissions
+                    .values()
+                    .map(|p| p.request.clone())
+                    .collect();
+                perms.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+                pending.extend(perms);
+            }
+        }
+        (sessions, pending)
+    }
+
+    pub fn session_history(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionSummary, Vec<SessionTurn>), String> {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        Ok((entry.summary.clone(), entry.turns.clone()))
+    }
+
+    pub fn shutdown_all(&self) {
+        let ids: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            inner.order.clone()
+        };
+        for id in ids {
+            let _ = self.stop_session(&id);
+        }
+    }
+
+    fn set_status(&self, session_id: &str, status: SessionStatus, last_error: Option<String>) {
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.summary.status == SessionStatus::Stopped && status != SessionStatus::Stopped {
+                return;
+            }
+            entry.summary.status = status;
+            entry.summary.last_error = last_error;
+            entry.summary.clone()
+        };
+        self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+    }
+
+    fn finish_stopped(&self, session_id: &str) {
+        self.clear_pending_permissions(session_id);
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.summary.status == SessionStatus::Stopped {
+                return;
+            }
+            entry.summary.status = SessionStatus::Stopped;
+            entry.summary.clone()
+        };
+        self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+    }
+
+    fn finish_error(&self, session_id: &str, error: String) {
+        self.clear_pending_permissions(session_id);
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.summary.status == SessionStatus::Stopped {
+                return;
+            }
+            entry.summary.status = SessionStatus::Error;
+            entry.summary.last_error = Some(error);
+            entry.summary.clone()
+        };
+        self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+    }
+
+    fn register_permission(&self, session_id: &str, rpc_id: Value, request: PermissionRequest) {
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            entry.pending_permissions.insert(
+                request.request_id.clone(),
+                PendingPermission {
+                    request: request.clone(),
+                    rpc_id,
+                },
+            );
+            entry.summary.status = SessionStatus::WaitingPermission;
+            entry.summary.clone()
+        };
+        self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        self.emit(
+            session_id,
+            DaemonEvent::SessionPermissionRequested { request },
+        );
+    }
+
+    fn clear_pending_permissions(&self, session_id: &str) {
+        let resolved: Vec<String> = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            entry.pending_permissions.drain().map(|(k, _)| k).collect()
+        };
+        for request_id in resolved {
+            self.emit(
+                session_id,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: session_id.to_string(),
+                    request_id,
+                },
+            );
+        }
+    }
+
+    fn record_turn(&self, session_id: &str, role: &str, text: String) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get_mut(session_id) else {
+            return;
+        };
+        entry.next_turn_seq += 1;
+        entry.turns.push(SessionTurn {
+            seq: entry.next_turn_seq,
+            role: role.to_string(),
+            text,
+            timestamp_ms: now_ms(),
+        });
+        if entry.turns.len() > MAX_SESSION_TURNS {
+            let excess = entry.turns.len() - MAX_SESSION_TURNS;
+            entry.turns.drain(0..excess);
+        }
+    }
+}
+
+pub fn register_session_capabilities(catalog: &crate::capability::CapabilityCatalog) {
+    capabilities::register(catalog);
+}
+
+pub(crate) fn mentions_handle(body: &str, handle: &str) -> bool {
+    let needle = handle.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let body_lower = body.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    let bytes = body_lower.as_bytes();
+    let needle_bytes = needle_lower.as_bytes();
+
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let prev_ok = i == 0 || !is_handle_char(bytes[i - 1]);
+            let start = i + 1;
+            let end = start + needle_bytes.len();
+            if prev_ok && end <= bytes.len() && &bytes[start..end] == needle_bytes {
+                let next_ok = end == bytes.len() || !is_handle_char(bytes[end]);
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_handle_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

@@ -85,6 +85,9 @@ fn context() -> (CallContext, Arc<Calls>) {
             extra_capabilities: vec![],
             file_coverage: Default::default(),
             comms: Arc::new(crate::comms::CommsHub::new()),
+            sessions: Arc::new(crate::sessions::SessionManager::new(Arc::new(
+                crate::comms::CommsHub::new(),
+            ))),
         },
         calls,
     )

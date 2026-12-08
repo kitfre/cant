@@ -79,6 +79,7 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         extra_capabilities: Vec::new(),
         language: Arc::new(TestLang),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+        sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
         comms,
     }
 }
@@ -811,4 +812,127 @@ async fn direct_threads_enforce_membership_across_all_operations() {
     assert!(hub
         .prepare_shared_channels("alice", Path::new("/code/alice"), &refs, "auto")
         .is_err());
+}
+
+#[tokio::test]
+async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
+    use cant_protocol::daemon::ChannelWorkspace;
+
+    let hub = Arc::new(CommsHub::new());
+    hub.touch_peer(
+        "alice",
+        Path::new("/workspace/demo"),
+        HarnessKind::Antigravity,
+    );
+    let mut updates = hub.subscribe_channel_updates();
+
+    let opened = hub
+        .open_channel(
+            "alice",
+            Path::new("/workspace/demo"),
+            OpenChannelOpts {
+                name: Some("#multi".into()),
+                workspaces: vec![
+                    ChannelWorkspace {
+                        path: "/workspace/demo/".into(),
+                        label: Some("demo".into()),
+                        added_by: None,
+                    },
+                    ChannelWorkspace {
+                        path: "/workspace/sub/../demo".into(),
+                        label: None,
+                        added_by: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(opened.channel.workspaces.len(), 1);
+    assert_eq!(opened.channel.workspaces[0].path, "/workspace/demo");
+    assert_eq!(opened.channel.workspaces[0].label.as_deref(), Some("demo"));
+    assert_eq!(
+        opened.channel.workspaces[0].added_by.as_deref(),
+        Some("demo")
+    );
+    assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
+
+    // Add second workspace via capability and deduplicate first with updated label.
+    let ctx = test_ctx(Arc::clone(&hub), "alice", "/workspace/demo");
+    let add_cap = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "addWorkspace".into()])
+        .expect("channels/add-workspace registered");
+    let rm_cap = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "removeWorkspace".into()])
+        .expect("channels/remove-workspace registered");
+
+    let after_add = add_cap
+        .call(
+            &ctx,
+            json!({
+                "channel": "#multi",
+                "path": "/workspace/api/",
+                "label": "backend"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_add["workspaces"].as_array().unwrap().len(), 2);
+    assert_eq!(after_add["workspaces"][1]["path"], "/workspace/api");
+    assert_eq!(after_add["workspaces"][1]["label"], "backend");
+    assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
+
+    // Duplicate path with different trailing slash updates in place without duplicating.
+    let after_dedup = add_cap
+        .call(
+            &ctx,
+            json!({
+                "channel": "#multi",
+                "path": "/workspace/api/./",
+                "label": "api-v2"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_dedup["workspaces"].as_array().unwrap().len(), 2);
+    assert_eq!(after_dedup["workspaces"][1]["label"], "api-v2");
+    assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
+
+    // Remove normalized path.
+    let after_rm = rm_cap
+        .call(
+            &ctx,
+            json!({
+                "channel": "#multi",
+                "path": "/workspace/api/"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_rm["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(after_rm["workspaces"][0]["path"], "/workspace/demo");
+    assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
+
+    // channels/open with string and object workspaces.
+    let open_cap = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "open".into()])
+        .expect("channels/open registered");
+    let opened2 = open_cap
+        .call(
+            &ctx,
+            json!({
+                "name": "#second",
+                "workspaces": ["/workspace/one", { "path": "/workspace/two/", "label": "two" }]
+            }),
+        )
+        .await
+        .unwrap();
+    let ws2 = opened2["channel"]["workspaces"].as_array().unwrap();
+    assert_eq!(ws2.len(), 2);
+    assert_eq!(ws2[0]["path"], "/workspace/one");
+    assert_eq!(ws2[1]["path"], "/workspace/two");
+    assert_eq!(ws2[1]["label"], "two");
 }

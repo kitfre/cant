@@ -127,7 +127,12 @@ impl JobManager {
             DaemonEvent::JobUpdated { .. }
             | DaemonEvent::JobCompleted { .. }
             | DaemonEvent::ChannelMessage { .. }
-            | DaemonEvent::ChannelUpdated { .. } => {
+            | DaemonEvent::ChannelUpdated { .. }
+            | DaemonEvent::SessionUpdated { .. }
+            | DaemonEvent::SessionDelta { .. }
+            | DaemonEvent::SessionActivity { .. }
+            | DaemonEvent::SessionPermissionRequested { .. }
+            | DaemonEvent::SessionPermissionResolved { .. } => {
                 let _ = self.lifecycle_tx.send((session_id.to_string(), event));
             }
         }
@@ -394,6 +399,9 @@ mod unified_tests {
             extra_capabilities: vec![],
             file_coverage: Default::default(),
             comms: Arc::new(crate::comms::CommsHub::new()),
+            sessions: Arc::new(crate::sessions::SessionManager::new(Arc::new(
+                crate::comms::CommsHub::new(),
+            ))),
         }
     }
 

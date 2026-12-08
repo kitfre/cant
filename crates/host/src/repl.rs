@@ -9,6 +9,7 @@ use crate::comms::CommsHub;
 use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
 use crate::jobs::JobManager;
 use crate::language::{GuestLanguage, LanguageRegistry};
+use crate::sessions::SessionManager;
 use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary};
 use cant_protocol::runner::{
     is_valid_api_path, Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp,
@@ -93,6 +94,7 @@ pub struct ReplWorkspace {
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
     comms: Arc<CommsHub>,
+    sessions: Arc<SessionManager>,
     meta: Arc<WorkspaceMeta>,
     file_coverage: Arc<FileCoverageLedger>,
     executor: Option<RunnerExecutor>,
@@ -111,6 +113,7 @@ impl ReplWorkspace {
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
         comms: Arc<CommsHub>,
+        sessions: Arc<SessionManager>,
     ) -> Self {
         let WorkspaceKey {
             session_id,
@@ -140,6 +143,7 @@ impl ReplWorkspace {
             adapters,
             jobs,
             comms,
+            sessions,
             meta,
             file_coverage: Arc::new(FileCoverageLedger::default()),
             executor: None,
@@ -477,6 +481,7 @@ impl ReplWorkspace {
             language: Arc::clone(&self.language),
             jobs: Arc::clone(&self.jobs),
             comms: Arc::clone(&self.comms),
+            sessions: Arc::clone(&self.sessions),
         };
 
         let started = Instant::now();
@@ -751,6 +756,7 @@ pub struct ReplManager {
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
     comms: Arc<CommsHub>,
+    sessions: Arc<SessionManager>,
     workspaces: Mutex<HashMap<(String, String, String), WorkspaceSlot>>,
 }
 
@@ -761,14 +767,21 @@ impl ReplManager {
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
     ) -> Self {
+        let comms = Arc::new(CommsHub::new());
+        let sessions = Arc::new(SessionManager::new(Arc::clone(&comms)));
         Self {
             languages,
             catalog,
             adapters,
             jobs,
-            comms: Arc::new(CommsHub::new()),
+            comms,
+            sessions,
             workspaces: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn sessions(&self) -> &Arc<SessionManager> {
+        &self.sessions
     }
 
     pub fn adapters(&self) -> &Arc<AdapterHub> {
@@ -821,6 +834,7 @@ impl ReplManager {
                         Arc::clone(&self.adapters),
                         Arc::clone(&self.jobs),
                         Arc::clone(&self.comms),
+                        Arc::clone(&self.sessions),
                     );
                     let meta = ws.meta();
                     WorkspaceSlot {
@@ -879,9 +893,7 @@ impl ReplManager {
             .languages
             .get(language_id)
             .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
-        let extras = session_id
-            .map(|sid| self.adapters.capabilities_for_session(sid))
-            .unwrap_or_default();
+        let extras = self.adapters.capabilities_for_optional_session(session_id);
         let metas = merge_session_metas(
             self.catalog.metas_filtered(disabled_namespaces),
             &extras,
@@ -955,6 +967,7 @@ impl ReplManager {
     }
 
     pub async fn shutdown(&self) {
+        self.sessions.shutdown_all();
         self.jobs.shutdown_all();
         let list: Vec<Arc<Mutex<ReplWorkspace>>> = {
             let mut guard = self.workspaces.lock().await;
