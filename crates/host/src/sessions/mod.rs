@@ -202,7 +202,7 @@ impl SessionManager {
 
         let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
 
-        let proc = AgyInteractiveProcess::spawn(&self.agy_launch, &cwd_path)?;
+        let proc = AgyInteractiveProcess::spawn(&self.agy_launch, &cwd_path, &session_id)?;
 
         let mut channel_id = None;
         let mut resolved_handle = requested_handle.clone();
@@ -388,13 +388,26 @@ impl SessionManager {
                                         },
                                     );
                                 }
-                                AcpEvent::Activity { summary, active } => {
+                                AcpEvent::Activity {
+                                    summary,
+                                    active,
+                                    call_id,
+                                    tool_name,
+                                    code,
+                                    language,
+                                    output,
+                                } => {
                                     self.emit(
                                         &session_id,
                                         DaemonEvent::SessionActivity {
                                             session_id: session_id.clone(),
                                             summary,
                                             active,
+                                            call_id,
+                                            tool_name,
+                                            code,
+                                            language,
+                                            output,
                                         },
                                     );
                                 }
@@ -586,6 +599,55 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        new_handle: &str,
+    ) -> Result<SessionSummary, String> {
+        let clean = new_handle.trim().trim_start_matches('@').trim();
+        if clean.is_empty() {
+            return Err("Handle cannot be empty.".into());
+        }
+        let (cwd, channel_id) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            (
+                PathBuf::from(&entry.summary.cwd),
+                entry.summary.channel_id.clone(),
+            )
+        };
+
+        let resolved = if channel_id.is_some() {
+            let peer = self
+                .comms
+                .announce(session_id, &cwd, Some(clean), None, None)?;
+            peer.handle
+        } else {
+            clean.to_string()
+        };
+
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            entry.summary.handle = Some(resolved);
+            entry.summary.clone()
+        };
+
+        self.emit(
+            session_id,
+            DaemonEvent::SessionUpdated {
+                session: summary.clone(),
+            },
+        );
+        Ok(summary)
+    }
+
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
         let (stop, had_channel, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
@@ -625,6 +687,37 @@ impl SessionManager {
             self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
         }
         Ok(())
+    }
+
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.inner.lock().unwrap().sessions.contains_key(session_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_repl_activity(
+        &self,
+        session_id: &str,
+        call_id: String,
+        tool_name: String,
+        summary: String,
+        active: bool,
+        code: Option<String>,
+        language: Option<String>,
+        output: Option<String>,
+    ) {
+        self.emit(
+            session_id,
+            DaemonEvent::SessionActivity {
+                session_id: session_id.to_string(),
+                summary,
+                active,
+                call_id: Some(call_id),
+                tool_name: Some(tool_name),
+                code,
+                language,
+                output,
+            },
+        );
     }
 
     pub fn list_sessions(&self) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {

@@ -16,6 +16,68 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+fn describe_repl_request(
+    request: &cant_protocol::daemon::ReplRequest,
+    language: &str,
+) -> (String, String, Option<String>, Option<String>) {
+    use cant_protocol::daemon::ReplRequest;
+    match request {
+        ReplRequest::Eval { code, .. } => {
+            let lang = if language.eq_ignore_ascii_case("steel") || language.is_empty() {
+                "scheme".to_string()
+            } else {
+                language.to_string()
+            };
+            (
+                "repl eval".into(),
+                "repl eval".into(),
+                Some(code.clone()),
+                Some(lang),
+            )
+        }
+        ReplRequest::Inspect { name, .. } => {
+            let detail = match name {
+                Some(n) => format!("repl inspect {n}"),
+                None => "repl inspect".into(),
+            };
+            ("repl inspect".into(), detail, None, None)
+        }
+        ReplRequest::Search { query, .. } => {
+            let detail = match query {
+                Some(q) => format!("repl search {q:?}"),
+                None => "repl search".into(),
+            };
+            ("repl search".into(), detail, None, None)
+        }
+        ReplRequest::Describe { name } => (
+            "repl describe".into(),
+            format!("repl describe {name}"),
+            None,
+            None,
+        ),
+        ReplRequest::History { id, .. } => {
+            let detail = match id {
+                Some(i) => format!("repl history #{i}"),
+                None => "repl history".into(),
+            };
+            ("repl history".into(), detail, None, None)
+        }
+        ReplRequest::Reset => ("repl reset".into(), "repl reset".into(), None, None),
+        ReplRequest::Close => ("repl close".into(), "repl close".into(), None, None),
+    }
+}
+
+fn truncate_repl_event_output(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (truncated)", &text[..end])
+}
+
 pub fn default_socket_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("CANT_SOCKET") {
         if !explicit.trim().is_empty() {
@@ -211,10 +273,63 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 languages: manager.languages().ids(),
                 drivers: manager.jobs().drivers.ids(),
             },
-            DaemonRequest::Repl { key, request } => match manager.run(key, request).await {
-                Ok(reply) => DaemonResponse::Repl(reply),
-                Err(message) => DaemonResponse::Error { message },
-            },
+            DaemonRequest::Repl { key, request } => {
+                let track_sid = manager
+                    .sessions()
+                    .has_session(&key.session_id)
+                    .then(|| key.session_id.clone());
+                let call_meta = track_sid.as_ref().map(|sid| {
+                    let call_id =
+                        format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+                    let (tool_name, summary, code, lang) =
+                        describe_repl_request(&request, &key.language);
+                    manager.sessions().emit_repl_activity(
+                        sid,
+                        call_id.clone(),
+                        tool_name.clone(),
+                        format!("{summary} (running)"),
+                        true,
+                        code.clone(),
+                        lang.clone(),
+                        None,
+                    );
+                    (sid.clone(), call_id, tool_name, summary, code, lang)
+                });
+                match manager.run(key, request).await {
+                    Ok(reply) => {
+                        if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
+                            let status_label = if reply.is_error { "error" } else { "ok" };
+                            let out = truncate_repl_event_output(&reply.text, 16 * 1024);
+                            manager.sessions().emit_repl_activity(
+                                &sid,
+                                call_id,
+                                tool_name,
+                                format!("{summary} ({status_label})"),
+                                false,
+                                code,
+                                lang,
+                                Some(out),
+                            );
+                        }
+                        DaemonResponse::Repl(reply)
+                    }
+                    Err(message) => {
+                        if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
+                            manager.sessions().emit_repl_activity(
+                                &sid,
+                                call_id,
+                                tool_name,
+                                format!("{summary} (error)"),
+                                false,
+                                code,
+                                lang,
+                                Some(message.clone()),
+                            );
+                        }
+                        DaemonResponse::Error { message }
+                    }
+                }
+            }
             DaemonRequest::ListWorkspaces => DaemonResponse::Workspaces {
                 workspaces: manager.list_workspaces().await,
             },
@@ -470,6 +585,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::SessionCancel { session_id } => {
                 match manager.sessions().cancel_turn(&session_id) {
                     Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SessionRename { session_id, handle } => {
+                match manager.sessions().rename_session(&session_id, &handle) {
+                    Ok(session) => DaemonResponse::SessionRenamed { session },
                     Err(message) => DaemonResponse::Error { message },
                 }
             }

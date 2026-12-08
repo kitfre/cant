@@ -539,6 +539,9 @@ async fn session_steel_capabilities_start_list_and_stop() {
     let list_cap = catalog
         .get_by_api_path(&["sessions".into(), "list".into()])
         .expect("sessions/list registered");
+    let rename_cap = catalog
+        .get_by_api_path(&["sessions".into(), "rename".into()])
+        .expect("sessions/rename registered");
     let stop_cap = catalog
         .get_by_api_path(&["sessions".into(), "stop".into()])
         .expect("sessions/stop registered");
@@ -556,9 +559,16 @@ async fn session_steel_capabilities_start_list_and_stop() {
         .unwrap();
     let sid = started["id"].as_str().unwrap().to_string();
 
+    let renamed = rename_cap
+        .call(&ctx, json!({ "sessionId": sid, "handle": "@architect" }))
+        .await
+        .unwrap();
+    assert_eq!(renamed["handle"], "architect");
+
     let listed = list_cap.call(&ctx, json!({})).await.unwrap();
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(listed["sessions"][0]["id"], sid);
+    assert_eq!(listed["sessions"][0]["handle"], "architect");
 
     let stopped = stop_cap
         .call(&ctx, json!({ "sessionId": sid }))

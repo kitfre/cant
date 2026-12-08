@@ -484,6 +484,10 @@ pub enum DaemonRequest {
     SessionCancel {
         session_id: String,
     },
+    SessionRename {
+        session_id: String,
+        handle: String,
+    },
     SessionStop {
         session_id: String,
     },
@@ -618,6 +622,16 @@ pub enum DaemonEvent {
         session_id: String,
         summary: String,
         active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     SessionPermissionRequested {
         request: PermissionRequest,
@@ -699,6 +713,9 @@ pub enum DaemonResponse {
         channel: ChannelSummary,
     },
     SessionStarted {
+        session: SessionSummary,
+    },
+    SessionRenamed {
         session: SessionSummary,
     },
     Sessions {

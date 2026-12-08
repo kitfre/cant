@@ -85,6 +85,35 @@ impl Capability for SessionsList {
     }
 }
 
+struct SessionsRename {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsRename {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let handle = req_str(&args, "handle", "sessions/rename")?;
+        let explicit_id = opt_str(&args, "sessionId");
+        let target_id = explicit_id.unwrap_or(&ctx.session_id);
+        match ctx.sessions.rename_session(target_id, handle) {
+            Ok(summary) => serde_json::to_value(summary)
+                .map_err(|e| CapabilityError::exec("SessionError", e.to_string())),
+            Err(_) if explicit_id.is_none() => {
+                // Fall back to peer announce when called by a non-interactive session.
+                let peer = ctx
+                    .comms
+                    .announce(&ctx.session_id, &ctx.cwd, Some(handle), None, None)
+                    .map_err(|e| CapabilityError::exec("SessionError", e))?;
+                serde_json::to_value(peer)
+                    .map_err(|e| CapabilityError::exec("SessionError", e.to_string()))
+            }
+            Err(e) => Err(CapabilityError::exec("SessionError", e)),
+        }
+    }
+}
+
 struct SessionsStop {
     meta: CapabilityMeta,
 }
@@ -140,6 +169,26 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&[], &[]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsRename {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_rename".into(),
+            api_path: vec!["sessions".into(), "rename".into()],
+            description: "Rename an interactive session's peer handle (defaults to the caller's own session so agents can name themselves).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["handle"],
+                "properties": {
+                    "handle": { "type": "string", "description": "New peer handle (with or without leading '@')." },
+                    "sessionId": { "type": "string", "description": "Optional session ID to rename; defaults to caller's own session." }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["handle"], &[("sessionId", "session-id")]),
         },
     }));
 

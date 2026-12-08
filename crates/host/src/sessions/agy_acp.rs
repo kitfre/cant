@@ -36,6 +36,11 @@ pub enum AcpEvent {
     Activity {
         summary: String,
         active: bool,
+        call_id: Option<String>,
+        tool_name: Option<String>,
+        code: Option<String>,
+        language: Option<String>,
+        output: Option<String>,
     },
     PermissionRequested {
         rpc_id: Value,
@@ -70,7 +75,7 @@ impl Drop for AgyInteractiveProcess {
 }
 
 impl AgyInteractiveProcess {
-    pub fn spawn(launch: &AgyLaunchConfig, cwd: &Path) -> Result<Self, String> {
+    pub fn spawn(launch: &AgyLaunchConfig, cwd: &Path, session_id: &str) -> Result<Self, String> {
         let abs_cwd = std::path::absolute(cwd)
             .map_err(|e| format!("resolving agy ACP working directory: {e}"))?;
         let cwd_str = abs_cwd
@@ -81,6 +86,8 @@ impl AgyInteractiveProcess {
         cmd.args(&launch.prefix_args)
             .args(["acp", "--stdio"])
             .current_dir(cwd_str)
+            .env("CANT_WORKER", "1")
+            .env("CANT_WORKER_SESSION_ID", session_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -409,19 +416,17 @@ impl AgyInteractiveProcess {
                                     on_event(AcpEvent::Activity {
                                         summary: "Thinking...".into(),
                                         active: true,
+                                        call_id: Some("thought".into()),
+                                        tool_name: None,
+                                        code: None,
+                                        language: None,
+                                        output: None,
                                     });
                                 }
                                 Some("tool_call") | Some("tool_call_update") => {
-                                    let title = update["title"]
-                                        .as_str()
-                                        .or_else(|| update["kind"].as_str())
-                                        .unwrap_or("Running tool");
-                                    let status = update["status"].as_str().unwrap_or("in_progress");
-                                    let active = !matches!(status, "completed" | "failed" | "cancelled");
-                                    on_event(AcpEvent::Activity {
-                                        summary: format!("{title} ({status})"),
-                                        active,
-                                    });
+                                    if let Some(ev) = parse_tool_call_activity(update) {
+                                        on_event(ev);
+                                    }
                                 }
                                 Some("plan") => {
                                     let summary = update["entries"]
@@ -436,6 +441,11 @@ impl AgyInteractiveProcess {
                                     on_event(AcpEvent::Activity {
                                         summary: summary.to_string(),
                                         active: true,
+                                        call_id: Some("plan".into()),
+                                        tool_name: Some("plan".into()),
+                                        code: None,
+                                        language: None,
+                                        output: None,
                                     });
                                 }
                                 _ => {}
@@ -449,6 +459,11 @@ impl AgyInteractiveProcess {
                             on_event(AcpEvent::Activity {
                                 summary: String::new(),
                                 active: false,
+                                call_id: None,
+                                tool_name: None,
+                                code: None,
+                                language: None,
+                                output: None,
                             });
                             if let Some(error) = msg.get("error") {
                                 let code = error["code"].as_i64().unwrap_or_default();
@@ -515,6 +530,170 @@ fn has_config(config: &Value, key: &str, value: &str) -> bool {
         options
             .iter()
             .any(|o| o["id"] == key && o["currentValue"] == value)
+    })
+}
+
+const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n… (truncated)", &raw[..end])
+}
+
+fn extract_tool_output(update: &Value) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(s) = raw.as_str() {
+            if !s.trim().is_empty() {
+                return Some(truncate_utf8(s.trim(), MAX_TOOL_OUTPUT_BYTES));
+            }
+        } else if !raw.is_null() {
+            if let Ok(pretty) = serde_json::to_string_pretty(raw) {
+                if !pretty.trim().is_empty() {
+                    return Some(truncate_utf8(&pretty, MAX_TOOL_OUTPUT_BYTES));
+                }
+            }
+        }
+    }
+    if let Some(arr) = update.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(text) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                if !text.trim().is_empty() {
+                    parts.push(text.trim());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(truncate_utf8(&parts.join("\n"), MAX_TOOL_OUTPUT_BYTES));
+        }
+    }
+    None
+}
+
+fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
+    let call_id = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let raw_title = update["title"]
+        .as_str()
+        .or_else(|| update["kind"].as_str())
+        .unwrap_or("tool");
+    let status = update["status"].as_str().unwrap_or("in_progress");
+    let active = !matches!(status, "completed" | "failed" | "cancelled");
+
+    let raw_input_val = update
+        .get("rawInput")
+        .or_else(|| update.get("input"))
+        .or_else(|| update.get("arguments"))
+        .or_else(|| update.get("params"));
+    let parsed_str_input: Option<Value> = raw_input_val
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let input_obj = parsed_str_input.as_ref().or(raw_input_val);
+
+    // Unwrap lazy call_mcp_tool wrappers if present.
+    let effective_input = input_obj.and_then(|v| v.get("Arguments")).or(input_obj);
+    let looks_like_cant_repl = raw_title.contains("cant_repl")
+        || raw_title.eq_ignore_ascii_case("repl")
+        || input_obj
+            .and_then(|v| v.get("ToolName").and_then(Value::as_str))
+            .is_some_and(|t| t == "repl");
+
+    let output = extract_tool_output(update);
+
+    // If this is a Cant REPL call, suppress bare ACP stubs when DaemonRequest::Repl
+    // already emits the full live Scheme code & result.
+    if looks_like_cant_repl {
+        let has_code = effective_input
+            .and_then(|v| v.get("code").and_then(Value::as_str))
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_code && output.is_none() {
+            return None;
+        }
+        let op = effective_input
+            .and_then(|v| v.get("op").and_then(Value::as_str))
+            .unwrap_or("eval");
+        let tool_summary = effective_input
+            .and_then(|v| v.get("toolSummary").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code = effective_input
+            .and_then(|v| v.get("code").and_then(Value::as_str))
+            .map(|c| truncate_utf8(c, MAX_TOOL_OUTPUT_BYTES));
+        let language = if code.is_some() {
+            Some(
+                effective_input
+                    .and_then(|v| v.get("language").and_then(Value::as_str))
+                    .unwrap_or("scheme")
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let tool_name = format!("repl {op}");
+        let summary = match tool_summary {
+            Some(s) => format!("{s} ({status})"),
+            None => format!("{tool_name} ({status})"),
+        };
+        return Some(AcpEvent::Activity {
+            summary,
+            active,
+            call_id,
+            tool_name: Some(tool_name),
+            code,
+            language,
+            output,
+        });
+    }
+
+    // Non-REPL tool / MCP call: surface clean command or pretty JSON arguments.
+    let (code, language) = if let Some(inp) = effective_input {
+        if let Some(cmd) = inp
+            .get("CommandLine")
+            .or_else(|| inp.get("command"))
+            .or_else(|| inp.get("script"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            (
+                Some(truncate_utf8(cmd, MAX_TOOL_OUTPUT_BYTES)),
+                Some("sh".into()),
+            )
+        } else if inp.as_object().is_some_and(|m| !m.is_empty()) {
+            (
+                serde_json::to_string_pretty(inp)
+                    .ok()
+                    .map(|s| truncate_utf8(&s, MAX_TOOL_OUTPUT_BYTES)),
+                Some("json".into()),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Some(AcpEvent::Activity {
+        summary: format!("{raw_title} ({status})"),
+        active,
+        call_id,
+        tool_name: Some(raw_title.to_string()),
+        code,
+        language,
+        output,
     })
 }
 
