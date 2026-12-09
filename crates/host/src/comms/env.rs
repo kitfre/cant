@@ -965,66 +965,49 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_based_on_guard_rejects_stale_writes() {
+    fn based_on_compares_the_binding_revision_not_the_room_revision() {
         let mut env = RoomEnv::default();
-        let (b1, _) = env
-            .set(
-                "s-1",
-                "dev",
-                RoomSetOpts {
-                    name: "room/verify".into(),
-                    kind: RoomBindingKind::Value {
-                        value: json!({"remaining": 3, "cargoOk": false}),
-                    },
-                    doc: None,
-                    shared: true,
-                    based_on: Some(0),
-                },
-                100,
-            )
+        let write = |name: &str, remaining: u32, based_on| RoomSetOpts {
+            name: name.into(),
+            kind: RoomBindingKind::Value {
+                value: json!(remaining),
+            },
+            doc: None,
+            shared: true,
+            based_on,
+        };
+        let (first, _) = env
+            .set("s-1", "dev", write("scope", 3, Some(0)), 100)
             .unwrap();
-        assert_eq!(b1.rev, 1);
+        let (other, _) = env.set("s-2", "cli", write("notes", 1, None), 200).unwrap();
 
-        // Stale based_on fails
-        let err = env
-            .set(
-                "s-2",
-                "cli",
-                RoomSetOpts {
-                    name: "room/verify".into(),
-                    kind: RoomBindingKind::Value {
-                        value: json!({"remaining": 0, "cargoOk": true}),
-                    },
-                    doc: None,
-                    shared: true,
-                    based_on: Some(0),
-                },
-                200,
-            )
-            .unwrap_err();
-        assert!(err.contains("Conflict"));
-
-        // Fresh based_on succeeds with structural diff
-        let (b2, change) = env
-            .set(
-                "s-2",
-                "cli",
-                RoomSetOpts {
-                    name: "room/verify".into(),
-                    kind: RoomBindingKind::Value {
-                        value: json!({"remaining": 0, "cargoOk": true}),
-                    },
-                    doc: None,
-                    shared: true,
-                    based_on: Some(1),
-                },
-                200,
-            )
+        // An intervening write to another binding does not invalidate the guard.
+        let (updated, _) = env
+            .set("s-2", "cli", write("scope", 0, Some(first.rev)), 300)
             .unwrap();
-        assert_eq!(b2.rev, 2);
-        let diff = change.diff.unwrap();
+        assert_eq!(updated.rev, other.rev + 1);
+
+        let before = env.snapshot("ch-1", None);
+        for stale in [0, first.rev] {
+            assert!(env
+                .set("s-1", "dev", write("scope", 2, Some(stale)), 400)
+                .is_err());
+            assert_eq!(
+                env.snapshot("ch-1", None),
+                before,
+                "a conflict must not publish a change"
+            );
+        }
+    }
+
+    #[test]
+    fn object_diff_reports_each_changed_field() {
+        let value = |remaining, ready| RoomBindingKind::Value {
+            value: json!({"remaining": remaining, "ready": ready}),
+        };
+        let diff = compute_diff(&value(3, false), &value(0, true));
         assert!(diff.contains("remaining: 3→0"), "diff was: {diff}");
-        assert!(diff.contains("cargoOk: #f→#t"), "diff was: {diff}");
+        assert!(diff.contains("ready: #f→#t"), "diff was: {diff}");
     }
 
     #[test]
