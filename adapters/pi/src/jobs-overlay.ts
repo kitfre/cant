@@ -236,8 +236,8 @@ class JobsPanelComponent implements Component {
 			else if (matchesKey(data, "pageUp")) room.scrollBy(page);
 			else if (matchesKey(data, "pageDown")) room.scrollBy(-page);
 			else if (matchesKey(data, "end")) room.follow();
-			else if (data === "[") this.switchRoomBy(-1);
-			else if (data === "]") this.switchRoomBy(1);
+			else if (matchesKey(data, "[")) this.switchRoomBy(-1);
+			else if (matchesKey(data, "]")) this.switchRoomBy(1);
 			else return;
 			this.tui.requestRender();
 			return;

@@ -285,6 +285,14 @@ test("chatroom appends live updates, freezes when paused, switches rooms, and sa
 	assert.match(rendered, /Following/);
 	assert.match(rendered, /live-msg-13/);
 
+	// Room navigation also works when the terminal reports punctuation as encoded keys.
+	panel.handleInput!("\x1b[93u"); // Kitty CSI-u: ]
+	await flush();
+	assert.match(panel.render(88).join("\n"), /#deploy \(ch-2\)/);
+	panel.handleInput!("\x1b[27;1;91~"); // xterm modifyOtherKeys: [
+	await flush();
+	assert.match(panel.render(88).join("\n"), /#review \(ch-1\)/);
+
 	// ']' switches directly to ch-2; narrow render escapes control sequences cleanly.
 	panel.handleInput!("]");
 	await flush();
