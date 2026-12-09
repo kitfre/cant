@@ -1,0 +1,629 @@
+//! Persistent interactive Codex app-server session runner (`codex app-server`).
+
+use super::driver::{enrich_error, kill_pg, InteractiveSpawnEnv, SessionEvent, MAX_FRAME};
+use cant_protocol::daemon::{PermissionOption, PermissionRequest};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const CLOSED_STDOUT: &str = "codex app-server closed stdout before replying";
+
+#[derive(Debug, Clone)]
+pub struct CodexLaunchConfig {
+    pub program: OsString,
+    pub prefix_args: Vec<OsString>,
+}
+
+impl Default for CodexLaunchConfig {
+    fn default() -> Self {
+        Self {
+            program: std::env::var_os("CANT_CODEX_BIN").unwrap_or_else(|| "codex".into()),
+            prefix_args: Vec::new(),
+        }
+    }
+}
+
+pub struct CodexAppProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    frame: Vec<u8>,
+    thread_id: Option<String>,
+    next_rpc_id: u64,
+}
+
+impl Drop for CodexAppProcess {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            kill_pg(pid);
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl CodexAppProcess {
+    pub fn spawn(
+        launch: &CodexLaunchConfig,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+    ) -> Result<Self, String> {
+        let abs_cwd = std::path::absolute(cwd)
+            .map_err(|e| format!("resolving codex working directory: {e}"))?;
+        let cwd_str = abs_cwd
+            .to_str()
+            .ok_or_else(|| "codex working directory must be UTF-8".to_string())?;
+
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.prefix_args)
+            .arg("app-server")
+            .current_dir(cwd_str)
+            .env("CANT_WORKER", "1")
+            .env("CANT_WORKER_SESSION_ID", &env.session_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(ref ch) = env.room_channel {
+            cmd.env("CANT_ROOM_CHANNEL", ch);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "starting interactive codex app-server ({:?}): {e}",
+                cmd.as_std().get_program()
+            )
+        })?;
+
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut captured = Vec::new();
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let room = 4096usize.saturating_sub(captured.len());
+                if room > 0 {
+                    captured.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_owned()
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr_task: Some(stderr_task),
+            frame: Vec::new(),
+            thread_id: None,
+            next_rpc_id: 1,
+        })
+    }
+
+    async fn send(&mut self, msg: Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        self.stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("writing codex app-server message: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("flushing codex app-server message: {e}"))
+    }
+
+    async fn read_raw_message(&mut self) -> Result<Value, String> {
+        (&mut self.stdout)
+            .take((MAX_FRAME - self.frame.len()) as u64)
+            .read_until(b'\n', &mut self.frame)
+            .await
+            .map_err(|e| format!("reading codex app-server message: {e}"))?;
+        if self.frame.last() != Some(&b'\n') {
+            return Err(if self.frame.len() == MAX_FRAME {
+                "codex app-server exceeded frame limit".into()
+            } else {
+                CLOSED_STDOUT.into()
+            });
+        }
+        let msg: Value = serde_json::from_slice(&self.frame)
+            .map_err(|e| format!("invalid codex app-server message: {e}"))?;
+        self.frame.clear();
+        Ok(msg)
+    }
+
+    async fn request_with_early(
+        &mut self,
+        method: &str,
+        params: Value,
+        stop: &CancellationToken,
+        early: &mut VecDeque<Value>,
+    ) -> Result<Value, String> {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        self.send(json!({"id": id, "method": method, "params": params}))
+            .await?;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err("session stopped".into()),
+                res = self.read_raw_message() => res?,
+            };
+            match (msg.get("id"), msg["method"].as_str()) {
+                (Some(req_id), Some(_)) => {
+                    // Reject unexpected server requests during handshake/turn-start.
+                    self.send(json!({
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "Unsupported during request setup"}
+                    }))
+                    .await?;
+                }
+                (None, Some(_)) => {
+                    if early.len() < 64 {
+                        early.push_back(msg);
+                    }
+                }
+                _ => {
+                    if msg["id"].as_u64() != Some(id) {
+                        continue;
+                    }
+                    if let Some(err) = msg.get("error") {
+                        return Err(format!("codex {method}: {err}"));
+                    }
+                    return msg
+                        .get("result")
+                        .cloned()
+                        .ok_or_else(|| format!("codex {method}: missing result"));
+                }
+            }
+        }
+    }
+
+    pub async fn initialize(
+        &mut self,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        let abs_cwd = std::path::absolute(cwd)
+            .map_err(|e| format!("resolving codex working directory: {e}"))?;
+        let cwd_str = abs_cwd
+            .to_str()
+            .ok_or_else(|| "codex working directory must be UTF-8".to_string())?;
+
+        let mut early = VecDeque::new();
+        let client = json!({
+            "name": "cant",
+            "title": "Cant",
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        self.request_with_early(
+            "initialize",
+            json!({"clientInfo": client, "capabilities": {"experimentalApi": true}}),
+            stop,
+            &mut early,
+        )
+        .await?;
+        self.send(json!({"method": "initialized"})).await?;
+
+        let mut thread_params = json!({
+            "cwd": cwd_str,
+            "approvalPolicy": "on-request",
+            "sandbox": "workspace-write",
+        });
+        if let Some(m) = env
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            thread_params["model"] = json!(m);
+        }
+        if let Some(sp) = env
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            thread_params["developerInstructions"] = json!(sp);
+        }
+        let res = self
+            .request_with_early("thread/start", thread_params, stop, &mut early)
+            .await?;
+        let tid = res["thread"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "codex thread/start: missing thread id".to_string())?
+            .to_string();
+        self.thread_id = Some(tid);
+        Ok(())
+    }
+
+    async fn send_approval_reply(
+        &mut self,
+        rpc_id: Value,
+        option_id: Option<&str>,
+    ) -> Result<(), String> {
+        let decision = match option_id {
+            Some("accept_session") => "acceptForSession",
+            Some(opt) if !opt.is_empty() && opt != "decline" && opt != "deny" => "accept",
+            _ => "decline",
+        };
+        self.send(json!({
+            "id": rpc_id,
+            "result": { "decision": decision }
+        }))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn<F>(
+        &mut self,
+        session_id: &str,
+        handle: Option<&str>,
+        prompt: &str,
+        perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
+        cancel_rx: &mut mpsc::UnboundedReceiver<()>,
+        stop: &CancellationToken,
+        mut on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(SessionEvent),
+    {
+        let thread_id = self
+            .thread_id
+            .clone()
+            .ok_or_else(|| "codex app-server thread not initialized".to_string())?;
+        let mut early = VecDeque::new();
+        let res = self
+            .request_with_early(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": prompt}],
+                }),
+                stop,
+                &mut early,
+            )
+            .await?;
+        let turn_id = res["turn"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "codex turn/start: missing turn id".to_string())?
+            .to_string();
+
+        let mut assistant_text = String::new();
+        let mut final_fallback: Option<String> = None;
+        let mut cancelled_sent = false;
+
+        loop {
+            let msg = if let Some(queued) = early.pop_front() {
+                queued
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {
+                        let _ = self.send(json!({
+                            "id": self.next_rpc_id,
+                            "method": "turn/interrupt",
+                            "params": {"threadId": thread_id, "turnId": turn_id}
+                        })).await;
+                        return Err("session stopped".into());
+                    }
+                    Some((perm_rpc_id, option_id)) = perm_reply_rx.recv() => {
+                        self.send_approval_reply(perm_rpc_id, option_id.as_deref()).await?;
+                        continue;
+                    }
+                    Some(()) = cancel_rx.recv() => {
+                        if !cancelled_sent {
+                            cancelled_sent = true;
+                            let id = self.next_rpc_id;
+                            self.next_rpc_id += 1;
+                            let _ = self.send(json!({
+                                "id": id,
+                                "method": "turn/interrupt",
+                                "params": {"threadId": thread_id, "turnId": turn_id}
+                            })).await;
+                        }
+                        continue;
+                    }
+                    res = self.read_raw_message() => res?,
+                }
+            };
+
+            match (msg.get("id"), msg["method"].as_str()) {
+                (Some(req_id), Some(method))
+                    if method.ends_with("/requestApproval") || method == "requestApproval" =>
+                {
+                    if cancelled_sent {
+                        self.send_approval_reply(req_id.clone(), None).await?;
+                    } else {
+                        let params = &msg["params"];
+                        let req = parse_codex_approval(session_id, handle, method, params);
+                        on_event(SessionEvent::PermissionRequested {
+                            rpc_id: req_id.clone(),
+                            request: req,
+                        });
+                    }
+                }
+                (Some(req_id), Some(_)) => {
+                    self.send(json!({
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "Unsupported codex client request"}
+                    }))
+                    .await?;
+                }
+                (None, Some(method)) => {
+                    let params = &msg["params"];
+                    match method {
+                        "item/agentMessage/delta" => {
+                            if params["threadId"].as_str() == Some(&thread_id)
+                                && params["turnId"].as_str() == Some(&turn_id)
+                            {
+                                if let Some(delta) = params["delta"].as_str() {
+                                    if !delta.is_empty() {
+                                        assistant_text.push_str(delta);
+                                        on_event(SessionEvent::Delta(delta.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        "item/started" => {
+                            if params["threadId"].as_str() == Some(&thread_id) {
+                                if let Some(act) = parse_codex_item_activity(&params["item"], true)
+                                {
+                                    on_event(act);
+                                }
+                            }
+                        }
+                        "item/completed" => {
+                            if params["threadId"].as_str() == Some(&thread_id) {
+                                let item = &params["item"];
+                                if item["type"] == "agentMessage" {
+                                    if let Some(text) = item["text"].as_str() {
+                                        if !text.is_empty() {
+                                            final_fallback = Some(text.to_string());
+                                        }
+                                    }
+                                } else if let Some(act) = parse_codex_item_activity(item, false) {
+                                    on_event(act);
+                                }
+                            }
+                        }
+                        "error" if params["willRetry"] != true => {
+                            let err = params["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Codex turn error")
+                                .to_string();
+                            on_event(SessionEvent::TurnComplete {
+                                assistant_text,
+                                stop_reason: "error".into(),
+                                error: Some(err),
+                            });
+                            return Ok(());
+                        }
+                        "turn/completed" => {
+                            let turn = &params["turn"];
+                            if params["threadId"].as_str() != Some(&thread_id)
+                                || turn["id"].as_str() != Some(&turn_id)
+                            {
+                                continue;
+                            }
+                            if let Some(items) = turn["items"].as_array() {
+                                for item in items {
+                                    if item["type"] == "agentMessage" {
+                                        if let Some(t) = item["text"].as_str() {
+                                            if !t.is_empty() {
+                                                final_fallback = Some(t.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let status = turn["status"].as_str().unwrap_or("completed").to_string();
+                            let err = if status != "completed" && status != "interrupted" {
+                                Some(
+                                    turn["error"]["message"]
+                                        .as_str()
+                                        .map(|m| format!("Codex turn {status}: {m}"))
+                                        .unwrap_or_else(|| format!("Codex turn {status}")),
+                                )
+                            } else {
+                                None
+                            };
+                            let final_text = if assistant_text.is_empty() {
+                                final_fallback.unwrap_or_default()
+                            } else {
+                                assistant_text
+                            };
+                            on_event(SessionEvent::TurnComplete {
+                                assistant_text: final_text,
+                                stop_reason: status,
+                                error: err,
+                            });
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    // Responses to turn/interrupt or unrelated RPC ids are ignored.
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(mut self) -> String {
+        let _ = self.stdin.shutdown().await;
+        if timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .is_err()
+        {
+            if let Some(pid) = self.child.id() {
+                kill_pg(pid);
+            }
+            let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
+        }
+        if let Some(task) = self.stderr_task.take() {
+            timeout(Duration::from_millis(250), task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn enrich(err: String, stderr: &str) -> String {
+        enrich_error(err, stderr)
+    }
+}
+
+fn parse_codex_approval(
+    session_id: &str,
+    handle: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> PermissionRequest {
+    let title = if method.contains("commandExecution") {
+        params["command"]
+            .as_str()
+            .map(|c| format!("Run command: {c}"))
+            .or_else(|| {
+                params["parsedCmd"]
+                    .as_str()
+                    .map(|c| format!("Run command: {c}"))
+            })
+            .unwrap_or_else(|| "Approve command execution".into())
+    } else if method.contains("fileChange") {
+        "Approve file changes".into()
+    } else {
+        format!("Codex approval: {method}")
+    };
+    let detail = params["reason"]
+        .as_str()
+        .map(ToString::to_string)
+        .or_else(|| {
+            serde_json::to_string_pretty(params)
+                .ok()
+                .filter(|s| s.len() <= 600)
+        });
+    PermissionRequest {
+        request_id: format!("perm_{}", &Uuid::new_v4().simple().to_string()[..12]),
+        session_id: session_id.to_string(),
+        handle: handle.map(ToString::to_string),
+        title,
+        detail,
+        options: vec![
+            PermissionOption {
+                option_id: "accept".into(),
+                label: "Allow once".into(),
+                kind: Some("allow_once".into()),
+            },
+            PermissionOption {
+                option_id: "accept_session".into(),
+                label: "Allow for session".into(),
+                kind: Some("allow_always".into()),
+            },
+            PermissionOption {
+                option_id: "decline".into(),
+                label: "Deny".into(),
+                kind: Some("reject_once".into()),
+            },
+        ],
+    }
+}
+
+fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent> {
+    let kind = item["type"].as_str()?;
+    let call_id = item["id"].as_str().map(ToString::to_string);
+    match kind {
+        "commandExecution" => {
+            let cmd = item["command"].as_str().unwrap_or("command");
+            let summary = if active {
+                format!("$ {cmd}")
+            } else {
+                let code = item["exitCode"].as_i64().unwrap_or(0);
+                format!("$ {cmd} (exit {code})")
+            };
+            let output = item["aggregatedOutput"]
+                .as_str()
+                .or_else(|| item["output"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            Some(SessionEvent::Activity {
+                summary,
+                active,
+                call_id,
+                tool_name: Some("shell".into()),
+                code: Some(cmd.to_string()),
+                language: Some("bash".into()),
+                output,
+            })
+        }
+        "fileChange" => {
+            let summary = if active {
+                "Editing files…".into()
+            } else {
+                "Updated files".into()
+            };
+            Some(SessionEvent::Activity {
+                summary,
+                active,
+                call_id,
+                tool_name: Some("file_change".into()),
+                code: None,
+                language: None,
+                output: None,
+            })
+        }
+        "mcpToolCall" => {
+            let tool = item["tool"].as_str().unwrap_or("mcp_tool");
+            let server = item["server"].as_str().unwrap_or("mcp");
+            let code = item["arguments"]["code"].as_str().map(ToString::to_string);
+            let language = code.as_ref().map(|_| "scheme".to_string());
+            let summary = if active {
+                format!("{server}/{tool}")
+            } else {
+                format!("{server}/{tool} ✓")
+            };
+            let output = item["result"]
+                .as_str()
+                .map(ToString::to_string)
+                .or_else(|| {
+                    item.get("result")
+                        .filter(|v| !v.is_null())
+                        .and_then(|v| serde_json::to_string_pretty(v).ok())
+                });
+            Some(SessionEvent::Activity {
+                summary,
+                active,
+                call_id,
+                tool_name: Some(format!("{server}/{tool}")),
+                code,
+                language,
+                output,
+            })
+        }
+        _ => None,
+    }
+}

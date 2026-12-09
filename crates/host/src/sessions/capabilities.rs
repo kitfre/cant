@@ -5,6 +5,7 @@ use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
+use cant_protocol::daemon::AgentRole;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -51,6 +52,10 @@ impl Capability for SessionsStart {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let driver = req_str(&args, "driver", "sessions/start")?.to_string();
         let cwd = req_str(&args, "cwd", "sessions/start")?.to_string();
+        let role = match opt_str(&args, "role") {
+            Some(r) if r.eq_ignore_ascii_case("steward") => AgentRole::Steward,
+            _ => AgentRole::Peer,
+        };
         let opts = StartSessionOpts {
             driver,
             cwd,
@@ -58,6 +63,8 @@ impl Capability for SessionsStart {
             channel: opt_str(&args, "channel").map(ToString::to_string),
             handle: opt_str(&args, "handle").map(ToString::to_string),
             parent_session_id: (!ctx.session_id.trim().is_empty()).then(|| ctx.session_id.clone()),
+            system_prompt: opt_str(&args, "systemPrompt").map(ToString::to_string),
+            role,
         };
         let summary = ctx
             .sessions
@@ -115,6 +122,25 @@ impl Capability for SessionsRename {
     }
 }
 
+struct SessionsPrompt {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsPrompt {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let session_id = req_str(&args, "sessionId", "sessions/prompt")?;
+        let prompt = req_str(&args, "prompt", "sessions/prompt")?.to_string();
+        ctx.sessions
+            .prompt(session_id, prompt)
+            .await
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({ "queued": true, "sessionId": session_id }))
+    }
+}
+
 struct SessionsStop {
     meta: CapabilityMeta,
 }
@@ -137,22 +163,24 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_sessions_start".into(),
             api_path: vec!["sessions".into(), "start".into()],
-            description: "Start a durable interactive agent protocol session (e.g. driver 'agy'), optionally bound to a channel.".into(),
+            description: "Start a durable interactive agent protocol session (driver 'agy', 'pi', or 'codex'), optionally bound to a channel.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["driver", "cwd"],
                 "properties": {
-                    "driver": { "type": "string", "description": "Interactive protocol driver (e.g. 'agy')." },
+                    "driver": { "type": "string", "description": "Interactive protocol driver ('agy', 'pi', or 'codex')." },
                     "cwd": { "type": "string", "description": "Working directory for the session." },
                     "model": { "type": "string", "description": "Optional model override." },
-                    "channel": { "type": "string", "description": "Optional channel ID or #room name to bind this session to." },
-                    "handle": { "type": "string", "description": "Optional peer handle when bound to a channel." }
+                    "channel": { "type": "string", "description": "Optional channel ID or #room name to bind this session to (omit for headless worker)." },
+                    "handle": { "type": "string", "description": "Optional peer handle." },
+                    "systemPrompt": { "type": "string", "description": "Optional persona or task instructions prepended to the session." },
+                    "role": { "type": "string", "description": "Optional role ('peer' or 'steward')." }
                 }
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["driver", "cwd"], &[]),
+            language_hints: steel_hints(&["driver", "cwd"], &[("systemPrompt", "system-prompt")]),
         },
     }));
 
@@ -190,6 +218,26 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["handle"], &[("sessionId", "session-id")]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsPrompt {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_prompt".into(),
+            api_path: vec!["sessions".into(), "prompt".into()],
+            description: "Send a prompt to an interactive session (e.g. steering a headless child worker).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sessionId", "prompt"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Target session ID." },
+                    "prompt": { "type": "string", "description": "Prompt text to queue on the target session." }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["sessionId", "prompt"], &[("sessionId", "session-id")]),
         },
     }));
 

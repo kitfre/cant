@@ -2,13 +2,19 @@
 
 pub mod agy_acp;
 pub mod capabilities;
+pub mod codex_app;
+pub mod driver;
+pub mod pi_rpc;
 #[cfg(all(test, unix))]
 mod tests;
 
-use self::agy_acp::{enrich_error, AcpEvent, AgyInteractiveProcess, AgyLaunchConfig};
+use self::agy_acp::AgyLaunchConfig;
+use self::driver::{
+    enrich_error, InteractiveBackend, InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent,
+};
 use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
 use cant_protocol::daemon::{
-    ChannelNotice, DaemonEvent, HarnessKind, PermissionRequest, SessionStatus, SessionSummary,
+    AgentRole, ChannelNotice, DaemonEvent, PermissionRequest, SessionStatus, SessionSummary,
     SessionTurn,
 };
 use serde_json::Value;
@@ -23,7 +29,7 @@ use uuid::Uuid;
 
 const MAX_SESSION_TURNS: usize = 500;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StartSessionOpts {
     pub driver: String,
     pub cwd: String,
@@ -31,6 +37,8 @@ pub struct StartSessionOpts {
     pub channel: Option<String>,
     pub handle: Option<String>,
     pub parent_session_id: Option<String>,
+    pub system_prompt: Option<String>,
+    pub role: AgentRole,
 }
 
 enum SessionCommand {
@@ -64,7 +72,7 @@ struct SessionsInner {
 
 pub struct SessionManager {
     comms: Arc<CommsHub>,
-    agy_launch: AgyLaunchConfig,
+    launch: InteractiveLaunchConfig,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
     inner: Mutex<SessionsInner>,
@@ -72,18 +80,48 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(comms: Arc<CommsHub>) -> Self {
-        Self::with_agy_launch(comms, AgyLaunchConfig::default())
+        Self::with_launch_config(comms, InteractiveLaunchConfig::default())
     }
 
     pub fn with_agy_launch(comms: Arc<CommsHub>, agy_launch: AgyLaunchConfig) -> Self {
+        Self::with_launch_config(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_launch,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_launch_config(comms: Arc<CommsHub>, launch: InteractiveLaunchConfig) -> Self {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             comms,
-            agy_launch,
+            launch,
             event_tx,
             router_started: AtomicBool::new(false),
             inner: Mutex::new(SessionsInner::default()),
         }
+    }
+
+    /// Return the channel bound to `session_id`, or inherited from its ancestor session
+    /// so headless child workers can access the parent room's `room/*` environment.
+    pub fn room_channel_for_session(&self, session_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get(session_id)?;
+        if let Some(ref ch) = entry.summary.channel_id {
+            return Some(ch.clone());
+        }
+        let mut cur = entry.summary.parent_session_id.as_deref();
+        for _ in 0..8 {
+            let pid = cur?;
+            let parent = inner.sessions.get(pid)?;
+            if let Some(ref ch) = parent.summary.channel_id {
+                return Some(ch.clone());
+            }
+            cur = parent.summary.parent_session_id.as_deref();
+        }
+        None
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
@@ -176,11 +214,31 @@ impl SessionManager {
             let addressed = if bound_active_count <= 1 {
                 true
             } else {
-                entry
-                    .summary
-                    .handle
-                    .as_deref()
-                    .is_some_and(|h| mentions_handle(&notice.body, h))
+                let any_peer_mentioned = inner.sessions.values().any(|s| {
+                    s.summary.channel_id.as_deref() == Some(notice.channel_id.as_str())
+                        && !matches!(
+                            s.summary.status,
+                            SessionStatus::Stopped | SessionStatus::Error
+                        )
+                        && s.summary
+                            .handle
+                            .as_deref()
+                            .is_some_and(|h| mentions_handle(&notice.body, h))
+                });
+                if any_peer_mentioned {
+                    // Hard @specialist bypass: only wake explicitly mentioned peer(s).
+                    entry
+                        .summary
+                        .handle
+                        .as_deref()
+                        .is_some_and(|h| mentions_handle(&notice.body, h))
+                } else if !inner.sessions.contains_key(&notice.from) {
+                    // Unaddressed human/external message in a multi-agent room routes to the Steward.
+                    entry.summary.role == AgentRole::Steward
+                } else {
+                    // Never auto-bounce another room agent's unmentioned reply into the Steward.
+                    false
+                }
             };
             if !addressed {
                 return;
@@ -206,6 +264,8 @@ impl SessionManager {
         session_id: &str,
         channel_id: &str,
         handle: Option<&str>,
+        role: AgentRole,
+        system_prompt: Option<&str>,
     ) -> Option<String> {
         let ch = self.comms.channel_summary(Some(session_id), channel_id)?;
         let room_label = ch
@@ -244,6 +304,47 @@ impl SessionManager {
              - Full Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
                 .into(),
         );
+        if role == AgentRole::Steward {
+            header.push(
+                "Steward role (Player-Coach):\n\
+                 - Execute quick single-thread questions/edits directly (no unnecessary middleman hop).\n\
+                 - When parallelism, isolation, or deep exploration helps, spawn headless workers (`sessions/start` without `#:channel`, or `agents/*`) and coordinate via `room/*` + `(room/watch ...)` rather than prose chatter.\n\
+                 - Keep `room/digest` concise and up to date on meaningful milestones using `(steward/digest! ...)` (goal, phase, workstreams, decisions, verify).\n\
+                 - Escalate a specialist to a visible `RoomPeer` (`sessions/start #:channel ...`) only when the human benefits from conversing with them directly."
+                    .into(),
+            );
+        }
+        if let Ok(snap) = self.comms.room_env_snapshot(Some(session_id), channel_id) {
+            if !snap.bindings.is_empty() {
+                let mut lines = vec![format!(
+                    "Active Room Env manifest (rev r{}, {} bindings):",
+                    snap.rev,
+                    snap.bindings.len()
+                )];
+                for b in snap.bindings.iter().take(20) {
+                    let doc_suffix = b
+                        .doc
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(|d| format!(" — {d}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  - {} (r{} · {}){doc_suffix}",
+                        b.key, b.rev, b.shape
+                    ));
+                }
+                if snap.bindings.len() > 20 {
+                    lines.push(format!(
+                        "  … and {} more via `(room/list)`",
+                        snap.bindings.len() - 20
+                    ));
+                }
+                header.push(lines.join("\n"));
+            }
+        }
+        if let Some(sp) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            header.push(format!("Additional instructions:\n{sp}"));
+        }
         Some(header.join("\n"))
     }
 
@@ -289,9 +390,9 @@ impl SessionManager {
         opts: StartSessionOpts,
     ) -> Result<SessionSummary, String> {
         let driver = opts.driver.trim().to_ascii_lowercase();
-        if driver != "agy" {
+        if !matches!(driver.as_str(), "agy" | "pi" | "codex") {
             return Err(format!(
-                "Unsupported interactive session driver '{driver}'. Supported drivers: agy."
+                "Unsupported interactive session driver '{driver}'. Supported drivers: agy, pi, codex."
             ));
         }
         let cwd_trimmed = opts.cwd.trim();
@@ -303,6 +404,11 @@ impl SessionManager {
             .model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
+        let system_prompt = opts
+            .system_prompt
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let role = opts.role;
         let requested_handle = opts
             .handle
             .map(|h| h.trim().to_string())
@@ -311,10 +417,12 @@ impl SessionManager {
             .channel
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
+        let parent_session_id = opts
+            .parent_session_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
 
         let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
-
-        let proc = AgyInteractiveProcess::spawn(&self.agy_launch, &cwd_path, &session_id)?;
 
         let mut channel_id = None;
         let mut resolved_handle = requested_handle.clone();
@@ -322,8 +430,11 @@ impl SessionManager {
 
         if let Some(ch_ref) = requested_channel {
             self.ensure_channel_router();
-            self.comms
-                .touch_peer(&session_id, &cwd_path, HarnessKind::Antigravity);
+            self.comms.touch_peer(
+                &session_id,
+                &cwd_path,
+                InteractiveBackend::harness_kind(&driver),
+            );
             if let Some(ref h) = requested_handle {
                 match self
                     .comms
@@ -369,10 +480,27 @@ impl SessionManager {
             }
         }
 
-        let parent_session_id = opts
-            .parent_session_id
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
+        let inherited_room_channel = channel_id.clone().or_else(|| {
+            parent_session_id
+                .as_deref()
+                .and_then(|pid| self.room_channel_for_session(pid))
+        });
+        let spawn_env = InteractiveSpawnEnv {
+            session_id: session_id.clone(),
+            room_channel: inherited_room_channel,
+            model: model.clone(),
+            system_prompt: system_prompt.clone(),
+        };
+        let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(push_guard);
+                if channel_id.is_some() {
+                    self.comms.remove_peer(&session_id);
+                }
+                return Err(e);
+            }
+        };
 
         let summary = SessionSummary {
             id: session_id.clone(),
@@ -382,6 +510,7 @@ impl SessionManager {
             channel_id: channel_id.clone(),
             handle: resolved_handle.clone(),
             parent_session_id,
+            role,
             status: SessionStatus::Starting,
             last_error: None,
         };
@@ -418,12 +547,13 @@ impl SessionManager {
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            mgr.run_agy_session(
+            mgr.run_session(
                 session_id,
                 cwd_path,
-                model,
+                spawn_env,
                 channel_id,
                 resolved_handle,
+                role,
                 proc,
                 cmd_rx,
                 perm_reply_rx,
@@ -438,21 +568,22 @@ impl SessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_agy_session(
+    async fn run_session(
         self: Arc<Self>,
         session_id: String,
         cwd_path: PathBuf,
-        model: Option<String>,
+        spawn_env: InteractiveSpawnEnv,
         channel_id: Option<String>,
         handle: Option<String>,
-        mut proc: AgyInteractiveProcess,
+        role: AgentRole,
+        mut proc: InteractiveBackend,
         mut cmd_rx: mpsc::Receiver<SessionCommand>,
         mut perm_reply_rx: mpsc::UnboundedReceiver<(Value, Option<String>)>,
         mut cancel_rx: mpsc::UnboundedReceiver<()>,
         stop: CancellationToken,
         push_guard: Option<PushGuard>,
     ) {
-        if let Err(err) = proc.initialize(&cwd_path, model.as_deref(), &stop).await {
+        if let Err(err) = proc.initialize(&cwd_path, &spawn_env, &stop).await {
             let stderr = proc.shutdown().await;
             drop(push_guard);
             if channel_id.is_some() {
@@ -491,10 +622,18 @@ impl SessionManager {
                     let effective_prompt = if !primer_sent {
                         primer_sent = true;
                         if let Some(ref ch_id) = channel_id {
-                            match self.build_room_primer(&session_id, ch_id, handle.as_deref()) {
+                            match self.build_room_primer(
+                                &session_id,
+                                ch_id,
+                                handle.as_deref(),
+                                role,
+                                spawn_env.system_prompt.as_deref(),
+                            ) {
                                 Some(primer) => format!("{primer}\n\n{prompt}"),
                                 None => prompt.clone(),
                             }
+                        } else if let Some(ref sp) = spawn_env.system_prompt {
+                            format!("[instructions]\n{sp}\n\n{prompt}")
                         } else {
                             prompt.clone()
                         }
@@ -512,7 +651,7 @@ impl SessionManager {
                             &mut cancel_rx,
                             &stop,
                             |ev| match ev {
-                                AcpEvent::Delta(text) => {
+                                SessionEvent::Delta(text) => {
                                     self.emit(
                                         &session_id,
                                         DaemonEvent::SessionDelta {
@@ -521,7 +660,7 @@ impl SessionManager {
                                         },
                                     );
                                 }
-                                AcpEvent::Activity {
+                                SessionEvent::Activity {
                                     summary,
                                     active,
                                     call_id,
@@ -544,10 +683,10 @@ impl SessionManager {
                                         },
                                     );
                                 }
-                                AcpEvent::PermissionRequested { rpc_id, request } => {
+                                SessionEvent::PermissionRequested { rpc_id, request } => {
                                     self.register_permission(&session_id, rpc_id, request);
                                 }
-                                AcpEvent::TurnComplete {
+                                SessionEvent::TurnComplete {
                                     assistant_text,
                                     stop_reason,
                                     error,

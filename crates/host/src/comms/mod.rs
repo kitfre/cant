@@ -1285,8 +1285,30 @@ impl CommsHub {
         }
         let primary_channel_id = channel_ids.first().cloned().unwrap_or_default();
         lines.push(format!(
-            "Use `(channels/send \"{primary_channel_id}\" \"...\")` to coordinate, `(channels/read \"{primary_channel_id}\")` for unread messages, and `(channels/wait \"{primary_channel_id}\" #:timeout 30)` to wait for a reply."
+            "Use `(room/list)`, `(room/get key #:channel \"{primary_channel_id}\")`, and `(room/def name val)` to share structured state via Room Env; use `(channels/send \"{primary_channel_id}\" \"...\")` only for intentional room updates."
         ));
+        if let Some(ch) = inner.channels.get(&primary_channel_id) {
+            let items = ch.env.list(None);
+            if !items.is_empty() {
+                lines.push(format!(
+                    "Active Room Env manifest (r{}, {} bindings):",
+                    ch.env.rev(),
+                    items.len()
+                ));
+                for b in items.iter().take(15) {
+                    let doc_suffix = b
+                        .doc
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(|d| format!(" — {d}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- `{}` (r{} · {}){doc_suffix}",
+                        b.key, b.rev, b.shape
+                    ));
+                }
+            }
+        }
 
         drop(inner);
         for ch_id in &channel_ids {

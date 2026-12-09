@@ -30,14 +30,18 @@ fn req_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str, Capabi
     })
 }
 
-fn resolve_channel<'a>(ctx: &'a CallContext, args: &'a Value) -> Option<&'a str> {
-    opt_str(args, "channel").or_else(|| {
-        ctx.env
-            .get("CANT_ROOM_CHANNEL")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
+fn resolve_channel(ctx: &CallContext, args: &Value) -> Option<String> {
+    opt_str(args, "channel")
+        .map(ToString::to_string)
+        .or_else(|| {
+            ctx.env
+                .get("CANT_ROOM_CHANNEL")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| ctx.sessions.room_channel_for_session(&ctx.session_id))
 }
 
 fn opt_u64(args: &Value, key: &str, tool: &str) -> Result<Option<u64>, CapabilityError> {
@@ -102,7 +106,7 @@ impl Capability for RoomSet {
             .comms
             .room_env_set(
                 &ctx.session_id,
-                channel,
+                channel.as_deref(),
                 RoomSetOpts {
                     name: name.to_string(),
                     kind: RoomBindingKind::Value { value },
@@ -145,7 +149,7 @@ impl Capability for RoomSetFn {
             .comms
             .room_env_set(
                 &ctx.session_id,
-                channel,
+                channel.as_deref(),
                 RoomSetOpts {
                     name: name.to_string(),
                     kind: RoomBindingKind::Fn { source, params },
@@ -182,7 +186,7 @@ impl Capability for RoomGet {
 
         let (_channel_id, binding) = ctx
             .comms
-            .room_env_get(&ctx.session_id, channel, key)
+            .room_env_get(&ctx.session_id, channel.as_deref(), key)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         if meta_only {
@@ -218,7 +222,7 @@ impl Capability for RoomList {
 
         let (channel_id, rev, items) = ctx
             .comms
-            .room_env_list(&ctx.session_id, channel, owner)
+            .room_env_list(&ctx.session_id, channel.as_deref(), owner)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         let bindings: Vec<Value> = items
@@ -258,7 +262,7 @@ impl Capability for RoomDel {
 
         let (channel_id, change) = ctx
             .comms
-            .room_env_del(&ctx.session_id, channel, key)
+            .room_env_del(&ctx.session_id, channel.as_deref(), key)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         Ok(json!({
@@ -288,7 +292,7 @@ impl Capability for RoomHistory {
 
         let (channel_id, rev, changes) = ctx
             .comms
-            .room_env_history(&ctx.session_id, channel, limit)
+            .room_env_history(&ctx.session_id, channel.as_deref(), limit)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         Ok(json!({
@@ -328,7 +332,14 @@ impl Capability for RoomWatch {
 
         let (channel_id, watch) = ctx
             .comms
-            .room_env_watch(&ctx.session_id, channel, pattern, filter, once, note)
+            .room_env_watch(
+                &ctx.session_id,
+                channel.as_deref(),
+                pattern,
+                filter,
+                once,
+                note,
+            )
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         Ok(json!({
@@ -356,7 +367,7 @@ impl Capability for RoomUnwatch {
 
         let (channel_id, removed) = ctx
             .comms
-            .room_env_unwatch(&ctx.session_id, channel, watch_id)
+            .room_env_unwatch(&ctx.session_id, channel.as_deref(), watch_id)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         Ok(json!({
@@ -379,7 +390,7 @@ impl Capability for RoomWatches {
 
         let (channel_id, watches) = ctx
             .comms
-            .room_env_watches(&ctx.session_id, channel)
+            .room_env_watches(&ctx.session_id, channel.as_deref())
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         let items: Vec<Value> = watches

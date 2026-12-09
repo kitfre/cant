@@ -563,6 +563,8 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 channel,
                 handle,
                 parent_session_id,
+                system_prompt,
+                role,
             } => match manager
                 .sessions()
                 .start_session(crate::sessions::StartSessionOpts {
@@ -572,12 +574,32 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     channel,
                     handle,
                     parent_session_id,
+                    system_prompt,
+                    role,
                 })
                 .await
             {
                 Ok(session) => DaemonResponse::SessionStarted { session },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::GetAgentProfiles => {
+                let cfg = crate::config::CantConfig::load();
+                DaemonResponse::AgentProfiles {
+                    default_steward: cfg.default_steward,
+                    profiles: cfg.agent_profiles,
+                }
+            }
+            DaemonRequest::SetDefaultSteward { profile } => {
+                let mut cfg = crate::config::CantConfig::load();
+                cfg.default_steward = Some(profile);
+                match cfg.save() {
+                    Ok(_) => DaemonResponse::AgentProfiles {
+                        default_steward: cfg.default_steward,
+                        profiles: cfg.agent_profiles,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::SessionPrompt { session_id, prompt } => {
                 match manager.sessions().prompt(&session_id, prompt).await {
                     Ok(()) => DaemonResponse::Ok,
@@ -1198,6 +1220,7 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "VIRTUAL_ENV",
     "CANT_WORKER",
     "CANT_WORKER_SESSION_ID",
+    "CANT_ROOM_CHANNEL",
 ];
 
 const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
