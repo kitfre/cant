@@ -1,0 +1,1158 @@
+//! Revisioned shared room environment (`room/*`) with structural diffs and read-set tracking.
+
+use cant_protocol::daemon::{
+    RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomEnvSnapshot,
+};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+const MAX_CHANGELOG_LEN: usize = 128;
+const MAX_KEY_SEGMENT_LEN: usize = 64;
+const MAX_DELTA_LINES: usize = 12;
+
+/// Validated `namespace/name` key for a room environment binding.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RoomBindingKey {
+    namespace: String,
+    name: String,
+    full: String,
+}
+
+impl RoomBindingKey {
+    pub fn as_str(&self) -> &str {
+        &self.full
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn parse_qualified(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let Some((ns, name)) = trimmed.split_once('/') else {
+            return Err(format!(
+                "Expected qualified room binding key 'namespace/name', got '{trimmed}'."
+            ));
+        };
+        if name.contains('/') {
+            return Err(format!(
+                "Room binding key '{trimmed}' must contain at most one '/'."
+            ));
+        }
+        validate_segment(ns, "namespace")?;
+        validate_segment(name, "binding name")?;
+        Ok(Self {
+            namespace: ns.to_string(),
+            name: name.to_string(),
+            full: format!("{ns}/{name}"),
+        })
+    }
+
+    /// Resolve a write target key according to ownership rules:
+    /// - `room/<name>` or bare `<name>` with `shared == true` -> `room/<name>`
+    /// - bare `<name>` with `shared == false` -> `<owner_handle>/<name>`
+    /// - `<ns>/<name>` -> allowed only when `ns == owner_handle` or `ns == "room"`
+    pub fn for_write(raw: &str, owner_handle: &str, shared: bool) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Room binding name cannot be empty.".into());
+        }
+        let owner_ns = sanitize_namespace(owner_handle);
+        if trimmed.contains('/') {
+            let parsed = Self::parse_qualified(trimmed)?;
+            if parsed.namespace != owner_ns && parsed.namespace != "room" {
+                return Err(format!(
+                    "Cannot write to '{}' as '{}'; write to '{}/{}' or shared 'room/{}'.",
+                    parsed.full, owner_ns, owner_ns, parsed.name, parsed.name
+                ));
+            }
+            return Ok(parsed);
+        }
+        validate_segment(trimmed, "binding name")?;
+        let ns = if shared { "room" } else { owner_ns.as_str() };
+        Ok(Self {
+            namespace: ns.to_string(),
+            name: trimmed.to_string(),
+            full: format!("{ns}/{trimmed}"),
+        })
+    }
+}
+
+fn validate_segment(seg: &str, label: &str) -> Result<(), String> {
+    if seg.is_empty() {
+        return Err(format!("Room {label} cannot be empty."));
+    }
+    if seg.len() > MAX_KEY_SEGMENT_LEN {
+        return Err(format!(
+            "Room {label} '{seg}' exceeds {MAX_KEY_SEGMENT_LEN} characters."
+        ));
+    }
+    if !seg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '?' | '!' | '*' | '.'))
+    {
+        return Err(format!(
+            "Room {label} '{seg}' contains invalid characters; use ASCII letters, digits, or - _ ? ! * ."
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_namespace(handle: &str) -> String {
+    let cleaned: String = handle
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "peer".into()
+    } else if trimmed.len() > MAX_KEY_SEGMENT_LEN {
+        trimmed[..MAX_KEY_SEGMENT_LEN].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadCursor {
+    read_rev: u64,
+    warned_rev: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomBindingManifest {
+    pub key: String,
+    pub kind: &'static str,
+    pub owner_handle: String,
+    pub shape: String,
+    pub doc: Option<String>,
+    pub rev: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchPattern {
+    Any,
+    Namespace(String),
+    Exact(String),
+}
+
+impl WatchPattern {
+    pub fn parse(raw: &str, caller_handle: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Watch key pattern cannot be empty.".into());
+        }
+        if trimmed == "*" {
+            return Ok(Self::Any);
+        }
+        if let Some(ns) = trimmed.strip_suffix("/*") {
+            validate_segment(ns, "namespace")?;
+            return Ok(Self::Namespace(ns.to_string()));
+        }
+        if trimmed.contains('/') {
+            let parsed = RoomBindingKey::parse_qualified(trimmed)?;
+            return Ok(Self::Exact(parsed.as_str().to_string()));
+        }
+        validate_segment(trimmed, "binding name")?;
+        // Bare name in watch defaults to shared `room/<name>` unless explicitly qualified;
+        // if caller wants their own namespace they can write `<handle>/<name>`.
+        let _ = caller_handle;
+        Ok(Self::Exact(format!("room/{trimmed}")))
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Any => "*".into(),
+            Self::Namespace(ns) => format!("{ns}/*"),
+            Self::Exact(k) => k.clone(),
+        }
+    }
+
+    pub fn matches(&self, key: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Namespace(ns) => key
+                .split_once('/')
+                .is_some_and(|(kns, _)| kns == ns.as_str()),
+            Self::Exact(exact) => key == exact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomWatchFilter {
+    AnyChange,
+    Equals { value: Value },
+    FieldEquals { field: String, value: Value },
+}
+
+impl RoomWatchFilter {
+    pub fn matches(&self, binding: Option<&RoomBinding>) -> bool {
+        match self {
+            Self::AnyChange => true,
+            Self::Equals { value } => matches!(
+                binding.map(|b| &b.kind),
+                Some(RoomBindingKind::Value { value: cur }) if cur == value
+            ),
+            Self::FieldEquals { field, value } => matches!(
+                binding.map(|b| &b.kind),
+                Some(RoomBindingKind::Value { value: Value::Object(map) }) if map.get(field) == Some(value)
+            ),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::AnyChange => "any".into(),
+            Self::Equals { value } => format!("== {}", preview_scalar(value)),
+            Self::FieldEquals { field, value } => {
+                format!(".{field} == {}", preview_scalar(value))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomWatch {
+    pub id: String,
+    pub watcher_session_id: String,
+    pub watcher_handle: String,
+    pub pattern: WatchPattern,
+    pub filter: RoomWatchFilter,
+    pub once: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomWatchHit {
+    pub watch_id: String,
+    pub watcher_session_id: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomSetOpts {
+    pub name: String,
+    pub kind: RoomBindingKind,
+    pub doc: Option<String>,
+    pub shared: bool,
+    pub based_on: Option<u64>,
+}
+
+/// Revisioned shared room environment owned by a single `ChannelRecord`.
+#[derive(Debug, Default)]
+pub struct RoomEnv {
+    rev: u64,
+    bindings: BTreeMap<String, RoomBinding>,
+    changelog: VecDeque<RoomEnvChange>,
+    seen_rev: HashMap<String, u64>,
+    read_sets: HashMap<String, HashMap<String, ReadCursor>>,
+    watches: Vec<RoomWatch>,
+    next_watch_seq: u64,
+}
+
+impl RoomEnv {
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn set(
+        &mut self,
+        writer_sid: &str,
+        writer_handle: &str,
+        opts: RoomSetOpts,
+        now_ms: u64,
+    ) -> Result<(RoomBinding, RoomEnvChange), String> {
+        let RoomSetOpts {
+            name: raw_name,
+            kind,
+            doc,
+            shared,
+            based_on,
+        } = opts;
+        let key = RoomBindingKey::for_write(&raw_name, writer_handle, shared)?;
+        let existing = self.bindings.get(key.as_str());
+
+        if let Some(expected_rev) = based_on {
+            let actual_rev = existing.map(|b| b.rev).unwrap_or(0);
+            if actual_rev != expected_rev {
+                return Err(format!(
+                    "Conflict writing '{}': expected rev r{expected_rev}, current is r{actual_rev}. Re-read before overwriting.",
+                    key.as_str()
+                ));
+            }
+        }
+
+        let shape = describe_shape(&kind);
+        let (op, diff) = match existing {
+            None => (RoomChangeOp::Added, None),
+            Some(prev) => (RoomChangeOp::Updated, Some(compute_diff(&prev.kind, &kind))),
+        };
+
+        self.rev += 1;
+        let rev = self.rev;
+        let clean_doc = doc.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+
+        let binding = RoomBinding {
+            key: key.as_str().to_string(),
+            kind,
+            owner_handle: writer_handle.to_string(),
+            owner_session_id: writer_sid.to_string(),
+            doc: clean_doc.clone(),
+            shape: shape.clone(),
+            rev,
+            updated_ms: now_ms,
+        };
+        let change = RoomEnvChange {
+            rev,
+            key: key.as_str().to_string(),
+            op,
+            by_handle: writer_handle.to_string(),
+            by_session_id: writer_sid.to_string(),
+            shape,
+            diff,
+            doc: clean_doc,
+            timestamp_ms: now_ms,
+        };
+
+        self.bindings
+            .insert(key.as_str().to_string(), binding.clone());
+        self.push_change(change.clone());
+
+        // Writer knows its own latest write; refresh its read cursor if it had read this key.
+        if let Some(reads) = self.read_sets.get_mut(writer_sid) {
+            if let Some(cursor) = reads.get_mut(key.as_str()) {
+                cursor.read_rev = rev;
+                cursor.warned_rev = rev;
+            }
+        }
+
+        Ok((binding, change))
+    }
+
+    pub fn evaluate_watches(
+        &mut self,
+        change: &RoomEnvChange,
+        new_binding: Option<&RoomBinding>,
+    ) -> Vec<RoomWatchHit> {
+        let mut hits = Vec::new();
+        let mut remove_ids = Vec::new();
+        for w in &self.watches {
+            if w.watcher_session_id == change.by_session_id {
+                continue;
+            }
+            if !w.pattern.matches(&change.key) {
+                continue;
+            }
+            if !w.filter.matches(new_binding) {
+                continue;
+            }
+            hits.push(RoomWatchHit {
+                watch_id: w.id.clone(),
+                watcher_session_id: w.watcher_session_id.clone(),
+                note: w.note.clone(),
+            });
+            if w.once {
+                remove_ids.push(w.id.clone());
+            }
+        }
+        if !remove_ids.is_empty() {
+            self.watches.retain(|w| !remove_ids.contains(&w.id));
+        }
+        hits
+    }
+
+    pub fn add_watch(
+        &mut self,
+        watcher_sid: &str,
+        watcher_handle: &str,
+        raw_pattern: &str,
+        filter: RoomWatchFilter,
+        once: bool,
+        note: Option<String>,
+    ) -> Result<RoomWatch, String> {
+        let pattern = WatchPattern::parse(raw_pattern, watcher_handle)?;
+        self.next_watch_seq += 1;
+        let watch = RoomWatch {
+            id: format!("w-{}", self.next_watch_seq),
+            watcher_session_id: watcher_sid.to_string(),
+            watcher_handle: watcher_handle.to_string(),
+            pattern,
+            filter,
+            once,
+            note: note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
+        };
+        self.watches.push(watch.clone());
+        Ok(watch)
+    }
+
+    pub fn remove_watch(&mut self, caller_sid: &str, watch_id: &str) -> Result<usize, String> {
+        let trimmed = watch_id.trim();
+        let before = self.watches.len();
+        if trimmed == "*" {
+            self.watches.retain(|w| w.watcher_session_id != caller_sid);
+            return Ok(before - self.watches.len());
+        }
+        let existed = self.watches.iter().any(|w| w.id == trimmed);
+        if !existed {
+            return Err(format!("Unknown room watch '{trimmed}'."));
+        }
+        let owned = self
+            .watches
+            .iter()
+            .any(|w| w.id == trimmed && w.watcher_session_id == caller_sid);
+        if !owned {
+            return Err(format!(
+                "Room watch '{trimmed}' belongs to another session."
+            ));
+        }
+        self.watches.retain(|w| w.id != trimmed);
+        Ok(before - self.watches.len())
+    }
+
+    pub fn list_watches(&self) -> Vec<RoomWatch> {
+        self.watches.clone()
+    }
+
+    pub fn get(
+        &mut self,
+        viewer_sid: &str,
+        viewer_handle: &str,
+        raw_key: &str,
+    ) -> Result<RoomBinding, String> {
+        let resolved_key = self.resolve_existing_key(viewer_handle, raw_key)?;
+        let binding = self
+            .bindings
+            .get(&resolved_key)
+            .cloned()
+            .ok_or_else(|| format!("Unknown room binding '{resolved_key}'."))?;
+
+        self.read_sets
+            .entry(viewer_sid.to_string())
+            .or_default()
+            .insert(
+                binding.key.clone(),
+                ReadCursor {
+                    read_rev: binding.rev,
+                    warned_rev: binding.rev,
+                },
+            );
+        Ok(binding)
+    }
+
+    pub fn delete(
+        &mut self,
+        caller_sid: &str,
+        caller_handle: &str,
+        raw_key: &str,
+        allow_any_owner: bool,
+        now_ms: u64,
+    ) -> Result<RoomEnvChange, String> {
+        let resolved_key = self.resolve_existing_key(caller_handle, raw_key)?;
+        let parsed = RoomBindingKey::parse_qualified(&resolved_key)?;
+        let caller_ns = sanitize_namespace(caller_handle);
+        if !allow_any_owner && parsed.namespace() != caller_ns && parsed.namespace() != "room" {
+            return Err(format!(
+                "Cannot delete '{}' as '{}'; only its owner or a shared room binding can be removed.",
+                resolved_key, caller_ns
+            ));
+        }
+
+        let removed = self
+            .bindings
+            .remove(&resolved_key)
+            .ok_or_else(|| format!("Unknown room binding '{resolved_key}'."))?;
+
+        self.rev += 1;
+        let rev = self.rev;
+        let change = RoomEnvChange {
+            rev,
+            key: resolved_key.clone(),
+            op: RoomChangeOp::Removed,
+            by_handle: caller_handle.to_string(),
+            by_session_id: caller_sid.to_string(),
+            shape: removed.shape,
+            diff: None,
+            doc: None,
+            timestamp_ms: now_ms,
+        };
+        self.push_change(change.clone());
+
+        if let Some(reads) = self.read_sets.get_mut(caller_sid) {
+            reads.remove(&resolved_key);
+        }
+
+        Ok(change)
+    }
+
+    pub fn list(&self, owner_filter: Option<&str>) -> Vec<RoomBindingManifest> {
+        let owner_norm = owner_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        self.bindings
+            .values()
+            .filter(|b| {
+                owner_norm.as_ref().is_none_or(|f| {
+                    b.owner_handle.eq_ignore_ascii_case(f)
+                        || b.key
+                            .split_once('/')
+                            .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case(f))
+                })
+            })
+            .map(|b| RoomBindingManifest {
+                key: b.key.clone(),
+                kind: match b.kind {
+                    RoomBindingKind::Value { .. } => "value",
+                    RoomBindingKind::Fn { .. } => "fn",
+                },
+                owner_handle: b.owner_handle.clone(),
+                shape: b.shape.clone(),
+                doc: b.doc.clone(),
+                rev: b.rev,
+                updated_ms: b.updated_ms,
+            })
+            .collect()
+    }
+
+    pub fn history(&self, limit: usize) -> Vec<RoomEnvChange> {
+        let cap = limit.clamp(1, MAX_CHANGELOG_LEN);
+        let skip = self.changelog.len().saturating_sub(cap);
+        self.changelog.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn snapshot(&self, channel_id: &str, channel_name: Option<String>) -> RoomEnvSnapshot {
+        RoomEnvSnapshot {
+            channel_id: channel_id.to_string(),
+            channel_name,
+            rev: self.rev,
+            bindings: self.bindings.values().cloned().collect(),
+            recent_changes: self.history(16),
+        }
+    }
+
+    /// Consume any unseen room-env changes and stale-read warnings for `viewer_sid`.
+    /// Returns `None` when nothing relevant changed since the viewer's last delta.
+    pub fn take_delta(&mut self, viewer_sid: &str, channel_label: &str) -> Option<String> {
+        if self.rev == 0 {
+            return None;
+        }
+        let prev_seen = self.seen_rev.get(viewer_sid).copied().unwrap_or(0);
+        let current_rev = self.rev;
+
+        // 1) Stale-read detection for keys this session previously read.
+        let mut stale_lines = Vec::new();
+        if let Some(reads) = self.read_sets.get_mut(viewer_sid) {
+            let mut removed_keys = Vec::new();
+            let mut keys: Vec<String> = reads.keys().cloned().collect();
+            keys.sort();
+            for key in keys {
+                let cursor = reads.get_mut(&key).unwrap();
+                match self.bindings.get(&key) {
+                    Some(binding) => {
+                        if binding.rev > cursor.warned_rev && binding.owner_session_id != viewer_sid
+                        {
+                            stale_lines.push(format!(
+                                "  ! stale-read: {} (r{} → r{} by {})",
+                                key, cursor.read_rev, binding.rev, binding.owner_handle
+                            ));
+                            cursor.warned_rev = binding.rev;
+                        }
+                    }
+                    None => {
+                        // Find who removed it if still in changelog.
+                        let remover = self
+                            .changelog
+                            .iter()
+                            .rev()
+                            .find(|c| c.key == key && c.op == RoomChangeOp::Removed);
+                        if remover.is_none_or(|c| c.by_session_id != viewer_sid) {
+                            let by = remover
+                                .map(|c| format!(" by {}", c.by_handle))
+                                .unwrap_or_default();
+                            stale_lines.push(format!(
+                                "  ! stale-read: {} was removed (was r{}{})",
+                                key, cursor.read_rev, by
+                            ));
+                        }
+                        removed_keys.push(key);
+                    }
+                }
+            }
+            for k in removed_keys {
+                reads.remove(&k);
+            }
+        }
+
+        if prev_seen >= current_rev && stale_lines.is_empty() {
+            return None;
+        }
+
+        // 2) Unseen changes authored by other peers.
+        let oldest_logged_rev = self
+            .changelog
+            .front()
+            .map(|c| c.rev)
+            .unwrap_or(current_rev + 1);
+        let truncated = prev_seen > 0 && prev_seen + 1 < oldest_logged_rev;
+
+        // Deduplicate by key keeping the latest unseen change per key to stay concise.
+        let mut latest_by_key: BTreeMap<&str, &RoomEnvChange> = BTreeMap::new();
+        for change in &self.changelog {
+            if change.rev > prev_seen && change.by_session_id != viewer_sid {
+                latest_by_key.insert(change.key.as_str(), change);
+            }
+        }
+
+        self.seen_rev.insert(viewer_sid.to_string(), current_rev);
+
+        if latest_by_key.is_empty() && stale_lines.is_empty() && !truncated {
+            return None;
+        }
+
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "[room-env {channel_label} r{prev_seen} → r{current_rev}]"
+        ));
+
+        if truncated {
+            lines.push(format!(
+                "  (changelog wrapped; {} live bindings — call (room/list) for full manifest)",
+                self.bindings.len()
+            ));
+        }
+
+        let mut changes: Vec<&RoomEnvChange> = latest_by_key.into_values().collect();
+        changes.sort_by_key(|c| c.rev);
+        let overflow = changes.len().saturating_sub(MAX_DELTA_LINES);
+        for change in changes.into_iter().take(MAX_DELTA_LINES) {
+            let sym = match change.op {
+                RoomChangeOp::Added => "+",
+                RoomChangeOp::Updated => "~",
+                RoomChangeOp::Removed => "-",
+            };
+            let detail = match (&change.diff, change.op) {
+                (Some(d), RoomChangeOp::Updated) => d.clone(),
+                (_, RoomChangeOp::Removed) => format!("removed ({})", change.shape),
+                _ => change.shape.clone(),
+            };
+            let doc_part = change
+                .doc
+                .as_deref()
+                .map(|d| format!(" \"{}\"", truncate_str(d, 48)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {sym} {:<24} {}{}  (by {})",
+                change.key, detail, doc_part, change.by_handle
+            ));
+        }
+        if overflow > 0 {
+            lines.push(format!("  … +{overflow} more changes (call (room/list))"));
+        }
+        lines.extend(stale_lines);
+
+        Some(lines.join("\n"))
+    }
+
+    fn resolve_existing_key(&self, caller_handle: &str, raw_key: &str) -> Result<String, String> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err("Room binding key cannot be empty.".into());
+        }
+        if trimmed.contains('/') {
+            let parsed = RoomBindingKey::parse_qualified(trimmed)?;
+            if self.bindings.contains_key(parsed.as_str()) {
+                return Ok(parsed.as_str().to_string());
+            }
+            return Err(format!("Unknown room binding '{}'.", parsed.as_str()));
+        }
+        validate_segment(trimmed, "binding name")?;
+        let own = format!("{}/{trimmed}", sanitize_namespace(caller_handle));
+        if self.bindings.contains_key(&own) {
+            return Ok(own);
+        }
+        let shared = format!("room/{trimmed}");
+        if self.bindings.contains_key(&shared) {
+            return Ok(shared);
+        }
+        let suffix = format!("/{trimmed}");
+        let matches: Vec<&str> = self
+            .bindings
+            .keys()
+            .filter(|k| k.ends_with(&suffix))
+            .map(String::as_str)
+            .collect();
+        if !matches.is_empty() {
+            return Err(format!(
+                "Unknown binding '{trimmed}' in your namespace or 'room/'. Did you mean: {}?",
+                matches.join(", ")
+            ));
+        }
+        Err(format!("Unknown room binding '{trimmed}'."))
+    }
+
+    fn push_change(&mut self, change: RoomEnvChange) {
+        self.changelog.push_back(change);
+        while self.changelog.len() > MAX_CHANGELOG_LEN {
+            self.changelog.pop_front();
+        }
+    }
+}
+
+pub fn describe_shape(kind: &RoomBindingKind) -> String {
+    match kind {
+        RoomBindingKind::Value { value } => describe_json_shape(value),
+        RoomBindingKind::Fn { params, .. } => {
+            if params.is_empty() {
+                "fn/0".to_string()
+            } else {
+                format!("fn({})", truncate_str(&params.join(" "), 32))
+            }
+        }
+    }
+}
+
+fn describe_json_shape(val: &Value) -> String {
+    match val {
+        Value::Null => "null".into(),
+        Value::Bool(true) => "bool(#t)".into(),
+        Value::Bool(false) => "bool(#f)".into(),
+        Value::Number(n) => format!("num({n})"),
+        Value::String(s) => {
+            if s.len() <= 24 && !s.contains('\n') {
+                format!("\"{s}\"")
+            } else {
+                format!("str({})", s.len())
+            }
+        }
+        Value::Array(items) => format!("list[{}]", items.len()),
+        Value::Object(map) => {
+            if map.is_empty() {
+                "hash{}".into()
+            } else {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                let preview = if keys.len() <= 4 {
+                    keys.join(", ")
+                } else {
+                    format!("{}, +{}", keys[..4].join(", "), keys.len() - 4)
+                };
+                format!("hash{{{preview}}}")
+            }
+        }
+    }
+}
+
+pub fn compute_diff(old: &RoomBindingKind, new: &RoomBindingKind) -> String {
+    match (old, new) {
+        (RoomBindingKind::Value { value: a }, RoomBindingKind::Value { value: b }) => {
+            diff_json(a, b)
+        }
+        (
+            RoomBindingKind::Fn {
+                source: s1,
+                params: p1,
+            },
+            RoomBindingKind::Fn {
+                source: s2,
+                params: p2,
+            },
+        ) => {
+            if s1 == s2 && p1 == p2 {
+                "fn [unchanged]".into()
+            } else if p1 != p2 {
+                format!("fn({}) → fn({})", p1.join(" "), p2.join(" "))
+            } else {
+                "fn [updated]".into()
+            }
+        }
+        _ => format!("{} → {}", describe_shape(old), describe_shape(new)),
+    }
+}
+
+fn diff_json(old: &Value, new: &Value) -> String {
+    if old == new {
+        return format!("{} [unchanged]", describe_json_shape(new));
+    }
+    match (old, new) {
+        (Value::Array(a), Value::Array(b)) => diff_array(a, b),
+        (Value::Object(a), Value::Object(b)) => diff_object(a, b),
+        _ => format!("{} → {}", preview_scalar(old), preview_scalar(new)),
+    }
+}
+
+fn diff_array(old: &[Value], new: &[Value]) -> String {
+    let base = format!("list[{}→{}]", old.len(), new.len());
+    let added: Vec<String> = new
+        .iter()
+        .filter(|item| !old.contains(item))
+        .take(2)
+        .map(preview_item)
+        .collect();
+    let removed: Vec<String> = old
+        .iter()
+        .filter(|item| !new.contains(item))
+        .take(2)
+        .map(preview_item)
+        .collect();
+    let added_count = new.iter().filter(|item| !old.contains(item)).count();
+    let removed_count = old.iter().filter(|item| !new.contains(item)).count();
+
+    let mut parts = Vec::new();
+    if added_count > 0 {
+        if added_count <= 2 {
+            parts.push(format!("+{}", added.join(", +")));
+        } else {
+            parts.push(format!("+{added_count}: {}, …", added.join(", ")));
+        }
+    }
+    if removed_count > 0 {
+        if removed_count <= 2 {
+            parts.push(format!("-{}", removed.join(", -")));
+        } else {
+            parts.push(format!("-{removed_count}: {}, …", removed.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        format!("{base} (reordered)")
+    } else {
+        format!("{base} ({})", parts.join("; "))
+    }
+}
+
+fn diff_object(old: &Map<String, Value>, new: &Map<String, Value>) -> String {
+    let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
+    keys.sort();
+    keys.dedup();
+
+    let mut changes = Vec::new();
+    for k in keys {
+        match (old.get(k), new.get(k)) {
+            (Some(a), Some(b)) if a != b => {
+                changes.push(format!("{k}: {}→{}", preview_scalar(a), preview_scalar(b)));
+            }
+            (None, Some(b)) => {
+                changes.push(format!("+{k}: {}", preview_scalar(b)));
+            }
+            (Some(_), None) => {
+                changes.push(format!("-{k}"));
+            }
+            _ => {}
+        }
+    }
+    if changes.is_empty() {
+        return "hash [unchanged]".into();
+    }
+    let shown = if changes.len() <= 4 {
+        changes.join(", ")
+    } else {
+        format!("{}, +{} more", changes[..4].join(", "), changes.len() - 4)
+    };
+    format!("{{ {shown} }}")
+}
+
+fn preview_item(v: &Value) -> String {
+    if let Value::Object(map) = v {
+        for field in ["name", "id", "key", "path"] {
+            if let Some(Value::String(s)) = map.get(field) {
+                return format!("\"{}\"", truncate_str(s, 20));
+            }
+        }
+    }
+    preview_scalar(v)
+}
+
+fn preview_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(true) => "#t".into(),
+        Value::Bool(false) => "#f".into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("\"{}\"", truncate_str(s, 20)),
+        Value::Array(a) => format!("list[{}]", a.len()),
+        Value::Object(m) => format!("hash[{}]", m.len()),
+    }
+}
+
+fn truncate_str(s: &str, max: usize) -> String {
+    let single_line = s.replace('\n', " ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn namespace_ownership_and_read_fallback() {
+        let mut env = RoomEnv::default();
+        let (b1, _) = env
+            .set(
+                "s-dev",
+                "dev",
+                RoomSetOpts {
+                    name: "sites".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!(["a.rs", "b.rs"]),
+                    },
+                    doc: Some("candidate files".into()),
+                    shared: false,
+                    based_on: None,
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(b1.key, "dev/sites");
+
+        // Shared write via #:shared #t
+        let (b2, _) = env
+            .set(
+                "s-human",
+                "alice",
+                RoomSetOpts {
+                    name: "scope".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!(["a.rs"]),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+                200,
+            )
+            .unwrap();
+        assert_eq!(b2.key, "room/scope");
+
+        // Another peer cannot write into dev's personal namespace
+        let err = env
+            .set(
+                "s-cli",
+                "cli",
+                RoomSetOpts {
+                    name: "dev/sites".into(),
+                    kind: RoomBindingKind::Value { value: json!([]) },
+                    doc: None,
+                    shared: false,
+                    based_on: None,
+                },
+                300,
+            )
+            .unwrap_err();
+        assert!(err.contains("Cannot write to 'dev/sites'"));
+
+        // Bare read falls back to room/scope
+        let got = env.get("s-cli", "cli", "scope").unwrap();
+        assert_eq!(got.key, "room/scope");
+
+        // Bare read for someone else's personal binding gives helpful hint
+        let hint = env.get("s-cli", "cli", "sites").unwrap_err();
+        assert!(hint.contains("dev/sites"));
+    }
+
+    #[test]
+    fn optimistic_based_on_guard_rejects_stale_writes() {
+        let mut env = RoomEnv::default();
+        let (b1, _) = env
+            .set(
+                "s-1",
+                "dev",
+                RoomSetOpts {
+                    name: "room/verify".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"remaining": 3, "cargoOk": false}),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: Some(0),
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(b1.rev, 1);
+
+        // Stale based_on fails
+        let err = env
+            .set(
+                "s-2",
+                "cli",
+                RoomSetOpts {
+                    name: "room/verify".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"remaining": 0, "cargoOk": true}),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: Some(0),
+                },
+                200,
+            )
+            .unwrap_err();
+        assert!(err.contains("Conflict"));
+
+        // Fresh based_on succeeds with structural diff
+        let (b2, change) = env
+            .set(
+                "s-2",
+                "cli",
+                RoomSetOpts {
+                    name: "room/verify".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"remaining": 0, "cargoOk": true}),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: Some(1),
+                },
+                200,
+            )
+            .unwrap();
+        assert_eq!(b2.rev, 2);
+        let diff = change.diff.unwrap();
+        assert!(diff.contains("remaining: 3→0"), "diff was: {diff}");
+        assert!(diff.contains("cargoOk: #f→#t"), "diff was: {diff}");
+    }
+
+    #[test]
+    fn delta_envelopes_and_stale_read_warnings() {
+        let mut env = RoomEnv::default();
+        env.set(
+            "s-alice",
+            "alice",
+            RoomSetOpts {
+                name: "room/scope".into(),
+                kind: RoomBindingKind::Value {
+                    value: json!(["a.rs", "b.rs"]),
+                },
+                doc: Some("initial scope".into()),
+                shared: true,
+                based_on: None,
+            },
+            100,
+        )
+        .unwrap();
+
+        // Writer doesn't see its own write as a surprise delta
+        assert!(env.take_delta("s-alice", "#workbench").is_none());
+
+        // Peer sees the initial addition
+        let d1 = env.take_delta("s-cli", "#workbench").unwrap();
+        assert!(d1.contains("[room-env #workbench r0 → r1]"));
+        assert!(d1.contains("+ room/scope"));
+        assert!(d1.contains("list[2]"));
+
+        // Second call with no changes is silent
+        assert!(env.take_delta("s-cli", "#workbench").is_none());
+
+        // Peer reads room/scope@r1
+        env.get("s-cli", "cli", "room/scope").unwrap();
+
+        // Human updates room/scope to r2
+        env.set(
+            "s-alice",
+            "alice",
+            RoomSetOpts {
+                name: "room/scope".into(),
+                kind: RoomBindingKind::Value {
+                    value: json!(["a.rs", "b.rs", "c.rs"]),
+                },
+                doc: None,
+                shared: true,
+                based_on: None,
+            },
+            200,
+        )
+        .unwrap();
+
+        // Peer receives both the structural diff and a targeted stale-read notice
+        let d2 = env.take_delta("s-cli", "#workbench").unwrap();
+        assert!(d2.contains("[room-env #workbench r1 → r2]"));
+        assert!(d2.contains("list[2→3]"));
+        assert!(d2.contains("+\"c.rs\""));
+        assert!(d2.contains("! stale-read: room/scope (r1 → r2 by alice)"));
+
+        // Does not repeat the same stale warning if nothing changed again
+        assert!(env.take_delta("s-cli", "#workbench").is_none());
+
+        // Re-reading clears staleness; subsequent update warns with new base rev
+        env.get("s-cli", "cli", "room/scope").unwrap();
+        env.delete("s-alice", "alice", "room/scope", true, 300)
+            .unwrap();
+        let d3 = env.take_delta("s-cli", "#workbench").unwrap();
+        assert!(d3.contains("! stale-read: room/scope was removed (was r2 by alice)"));
+    }
+
+    #[test]
+    fn reactive_watches_filter_by_field_and_respect_once() {
+        let mut env = RoomEnv::default();
+        let w = env
+            .add_watch(
+                "s-reviewer",
+                "reviewer",
+                "room/verify",
+                RoomWatchFilter::FieldEquals {
+                    field: "remaining".into(),
+                    value: json!(0),
+                },
+                true,
+                Some("wake reviewer when zero errors remain".into()),
+            )
+            .unwrap();
+        assert_eq!(w.id, "w-1");
+
+        // Remaining = 2 -> should NOT fire
+        let (b1, c1) = env
+            .set(
+                "s-daemon",
+                "daemon",
+                RoomSetOpts {
+                    name: "room/verify".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"remaining": 2}),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+                100,
+            )
+            .unwrap();
+        assert!(env.evaluate_watches(&c1, Some(&b1)).is_empty());
+
+        // Remaining = 0 -> fires and auto-removes because once = true
+        let (b2, c2) = env
+            .set(
+                "s-daemon",
+                "daemon",
+                RoomSetOpts {
+                    name: "room/verify".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"remaining": 0}),
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+                200,
+            )
+            .unwrap();
+        let hits = env.evaluate_watches(&c2, Some(&b2));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].watcher_session_id, "s-reviewer");
+        assert!(env.list_watches().is_empty());
+    }
+}

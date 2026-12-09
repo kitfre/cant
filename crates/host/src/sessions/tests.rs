@@ -107,6 +107,7 @@ exec sleep 30
             model: None,
             channel: None,
             handle: None,
+            parent_session_id: None,
         })
         .await
         .unwrap();
@@ -223,6 +224,7 @@ exec sleep 30
             model: None,
             channel: None,
             handle: Some("builder".into()),
+            parent_session_id: None,
         })
         .await
         .unwrap();
@@ -348,6 +350,7 @@ done
             model: None,
             channel: Some("#demo".into()),
             handle: Some("alpha".into()),
+            parent_session_id: None,
         })
         .await
         .unwrap();
@@ -388,6 +391,7 @@ done
             model: None,
             channel: Some("#demo".into()),
             handle: Some("beta".into()),
+            parent_session_id: None,
         })
         .await
         .unwrap();
@@ -450,6 +454,20 @@ fn mentions_handle_enforces_token_boundaries() {
     assert!(!mentions_handle("email user@beta.example.com", "beta"));
     assert!(!mentions_handle("hi @beta-2", "beta"));
     assert!(!mentions_handle("hi @beta_2", "beta"));
+    // Mentions inside inline code or fenced blocks must not wake sibling agents.
+    assert!(!mentions_handle(
+        "example: `@beta` and ``@beta`` in code",
+        "beta"
+    ));
+    assert!(!mentions_handle(
+        "look:\n```\n@beta inside fence\n```\ndone",
+        "beta"
+    ));
+    assert!(mentions_handle(
+        "look:\n```\n@beta inside fence\n```\nnow ping @beta for real",
+        "beta"
+    ));
+    assert!(mentions_handle("code `@other` then real @beta", "beta"));
 }
 
 struct DummyLang;

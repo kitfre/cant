@@ -936,3 +936,224 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
     assert_eq!(ws2[1]["path"], "/workspace/two");
     assert_eq!(ws2[1]["label"], "two");
 }
+
+#[tokio::test]
+async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
+    let hub = Arc::new(CommsHub::new());
+    hub.touch_peer(
+        "s-scout",
+        Path::new("/repo/scout"),
+        HarnessKind::Antigravity,
+    );
+    hub.touch_peer("s-rev", Path::new("/repo/rev"), HarnessKind::Antigravity);
+    let _ = hub.announce(
+        "s-scout",
+        Path::new("/repo/scout"),
+        Some("scout"),
+        None,
+        None,
+    );
+    let _ = hub.announce(
+        "s-rev",
+        Path::new("/repo/rev"),
+        Some("reviewer"),
+        None,
+        None,
+    );
+
+    let room = hub
+        .open_channel(
+            "s-scout",
+            Path::new("/repo/scout"),
+            OpenChannelOpts {
+                name: Some("#env-demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    hub.join_channel("s-rev", Path::new("/repo/rev"), &room)
+        .unwrap();
+
+    let mut env_rx = hub.subscribe_env_updates();
+    let mut ev_rx = hub.subscribe_events();
+
+    let scout_ctx = test_ctx(Arc::clone(&hub), "s-scout", "/repo/scout");
+    let rev_ctx = test_ctx(Arc::clone(&hub), "s-rev", "/repo/rev");
+
+    let set_cap = scout_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "set".into()])
+        .expect("room/set registered");
+    let set_fn_cap = scout_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "setFn".into()])
+        .expect("room/set-fn registered");
+    let get_cap = rev_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "get".into()])
+        .expect("room/get registered");
+    let list_cap = rev_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "list".into()])
+        .expect("room/list registered");
+    let watch_cap = rev_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "watch".into()])
+        .expect("room/watch registered");
+    let del_cap = scout_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "del".into()])
+        .expect("room/del registered");
+
+    // Reviewer registers a one-shot field watch on room/verify remaining == 0.
+    let w = watch_cap
+        .call(
+            &rev_ctx,
+            json!({
+                "key": "room/verify",
+                "whenField": "remaining",
+                "equals": 0,
+                "once": true,
+                "note": "all sites migrated"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(w["watchId"], "w-1");
+
+    // Scout publishes a value and a source-backed function.
+    let res1 = set_cap
+        .call(
+            &scout_ctx,
+            json!({
+                "name": "verify",
+                "value": { "remaining": 2, "ok": false },
+                "shared": true,
+                "doc": "migration progress"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1["key"], "room/verify");
+    assert_eq!(res1["rev"], 1);
+    assert!(matches!(
+        env_rx.try_recv().unwrap().1,
+        DaemonEvent::RoomEnvUpdated { rev: 1, .. }
+    ));
+    // remaining == 2 did not trigger the watch.
+    assert!(ev_rx.try_recv().is_err());
+
+    let fn_res = set_fn_cap
+        .call(
+            &scout_ctx,
+            json!({
+                "name": "double",
+                "source": "(lambda (x) (* x 2))",
+                "params": ["x"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fn_res["key"], "scout/double");
+    assert_eq!(fn_res["rev"], 2);
+    let _ = env_rx.try_recv().unwrap();
+
+    // Reviewer sees delta, reads room/verify@r1, and lists bindings.
+    let delta1 = hub.take_env_delta_for_session("s-rev").unwrap();
+    assert!(delta1.contains("room/verify"));
+    assert!(delta1.contains("scout/double"));
+    let val = get_cap
+        .call(&rev_ctx, json!({ "key": "verify" }))
+        .await
+        .unwrap();
+    assert_eq!(val["remaining"], 2);
+    let manifest = list_cap.call(&rev_ctx, json!({})).await.unwrap();
+    assert_eq!(manifest["bindings"].as_array().unwrap().len(), 2);
+
+    // Scout updates room/verify to remaining == 0 with basedOn=1 -> triggers watch & stale-read!
+    let res3 = set_cap
+        .call(
+            &scout_ctx,
+            json!({
+                "name": "room/verify",
+                "value": { "remaining": 0, "ok": true },
+                "basedOn": 1
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3["rev"], 3);
+    let _ = env_rx.try_recv().unwrap();
+
+    let (target_sid, triggered) = ev_rx.try_recv().unwrap();
+    assert_eq!(target_sid, "s-rev");
+    match triggered {
+        DaemonEvent::RoomWatchTriggered {
+            watch_id,
+            change,
+            note,
+            ..
+        } => {
+            assert_eq!(watch_id, "w-1");
+            assert_eq!(change.key, "room/verify");
+            assert_eq!(note.as_deref(), Some("all sites migrated"));
+        }
+        other => panic!("expected RoomWatchTriggered, got {other:?}"),
+    }
+
+    let delta2 = hub.take_env_delta_for_session("s-rev").unwrap();
+    assert!(delta2.contains("! stale-read: room/verify (r1 → r3 by scout)"));
+
+    // Scout deletes scout/double cleanly.
+    let del_res = del_cap
+        .call(&scout_ctx, json!({ "key": "double" }))
+        .await
+        .unwrap();
+    assert_eq!(del_res["op"], "removed");
+    let snap = hub.room_env_snapshot(Some("s-rev"), "#env-demo").unwrap();
+    assert_eq!(snap.bindings.len(), 1);
+}
+
+#[test]
+fn rename_channel_updates_lookup_and_rejects_collisions() {
+    let hub = CommsHub::new();
+    hub.touch_peer("alice", Path::new("/repo"), HarnessKind::Cli);
+    let room_a = hub
+        .open_channel(
+            "alice",
+            Path::new("/repo"),
+            OpenChannelOpts {
+                name: Some("alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let _room_b = hub
+        .open_channel(
+            "alice",
+            Path::new("/repo"),
+            OpenChannelOpts {
+                name: Some("beta".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let renamed = hub
+        .rename_channel_opt(Some("alice"), &room_a.channel.id, "#gamma")
+        .unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("gamma"));
+
+    // New name resolves; old name no longer resolves.
+    let (resolved, _) = hub.peek_channel(Some("alice"), "#gamma", 10).unwrap();
+    assert_eq!(resolved.id, room_a.channel.id);
+    assert!(hub.peek_channel(Some("alice"), "#alpha", 10).is_err());
+
+    // Collision with an existing open room is rejected.
+    let err = hub
+        .rename_channel_opt(Some("alice"), &room_a.channel.id, "beta")
+        .unwrap_err();
+    assert!(err.contains("already exists"), "unexpected error: {err}");
+}

@@ -79,6 +79,16 @@ When using Cant worker APIs (`delegate/start`, `agents/run`, `agents/start`, `ag
   #:channel "auth-audit")
 ```
 
+## Managed Sessions & Shared Rooms
+
+When you are running as a managed session attached to a collaborative room:
+
+- **Replies auto-post:** Your final assistant message is mirrored back into the room automatically. Do not call `(channels/send ...)` just to reply—use it only for mid-turn status updates or messaging other channels.
+- **Mentions route wakeups:** In multi-agent rooms, only `@mention` another agent when you intentionally want to wake them (mentions inside inline code spans `` `@handle` `` or fenced code blocks are ignored by the router).
+- **Mounted workspaces:** Rooms can mount multiple repo directories (`channels/add-workspace` / `channels/remove-workspace`). Inspect `(channels/list)` to see all mounted paths.
+- **Shared Room Env (`room/*`):** Keep chat concise and human-readable; publish reusable lists, parsed data, and verification helpers into the Room Env instead of pasting big tables into chat. See [Shared room environment](room-env.md).
+- **Workbench UI (`ui/*`, when attached):** When a workbench adapter is connected, you can arrange panes with `(ui/split #:kind "diff" #:axis "horizontal")`, `(ui/float #:kind "inspector")`, or `(ui/focus #:direction "right")`.
+
 ## CLI Inspection
 
 From any terminal, humans can inspect peers, read channels, or chime in directly. Pass `--session <id>` to inspect a session's direct threads (CLI reads peek without consuming the session's unread or notification cursors):

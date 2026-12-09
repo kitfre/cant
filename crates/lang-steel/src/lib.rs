@@ -132,6 +132,9 @@ impl GuestLanguage for SteelLanguage {
         if has_ns("peers") || has_ns("channels") {
             purposes.push("peer discovery and agent channels");
         }
+        if has_ns("room") {
+            purposes.push("shared room environments");
+        }
 
         let mut examples = Vec::new();
         if has_path(&["files", "read"]) {
@@ -154,6 +157,10 @@ impl GuestLanguage for SteelLanguage {
         }
         if has_path(&["channels", "open"]) {
             examples.push("`(channels/open #:to \"frontend\" #:message \"...\")`");
+        }
+        if has_ns("room") {
+            examples.push("`(room/share (verify) ...)`");
+            examples.push("`(room/use 'room/verify)`");
         }
         if has_path(&["capabilities", "describe"]) {
             examples.push("`(capabilities/describe 'files/edit)`");
@@ -181,6 +188,11 @@ impl GuestLanguage for SteelLanguage {
             constructors.push("`(agents/node id task ...)`");
             constructors.push("`(agents/from node pointer)`");
             constructors.push("`(agents/artifact-from node name)`");
+        }
+        if has_ns("room") {
+            constructors.push("`(room/def name expr)`");
+            constructors.push("`(room/share name expr)`");
+            constructors.push("`(room/use 'ns/name)`");
         }
 
         let mcp_section = if mcp_namespaces.is_empty() {

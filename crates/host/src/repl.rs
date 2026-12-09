@@ -846,6 +846,7 @@ impl ReplManager {
                 .clone()
         };
         let is_close = matches!(request, ReplRequest::Close);
+        let is_eval = matches!(request, ReplRequest::Eval { .. });
         if !is_close {
             self.comms.touch_peer(&sid, &cwd_path, harness);
         }
@@ -854,9 +855,16 @@ impl ReplManager {
         if !incoming_env.is_empty() {
             ws.env = incoming_env;
         }
-        let resp = ws.run(request).await;
+        let mut resp = ws.run(request).await;
         if is_close {
             self.comms.remove_peer(&sid);
+        } else if is_eval {
+            if let Some(delta) = self.comms.take_env_delta_for_session(&sid) {
+                if !resp.text.is_empty() {
+                    resp.text.push_str("\n\n");
+                }
+                resp.text.push_str(&delta);
+            }
         }
         Ok(resp)
     }

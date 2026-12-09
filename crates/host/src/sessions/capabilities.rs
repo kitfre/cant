@@ -57,6 +57,7 @@ impl Capability for SessionsStart {
             model: opt_str(&args, "model").map(ToString::to_string),
             channel: opt_str(&args, "channel").map(ToString::to_string),
             handle: opt_str(&args, "handle").map(ToString::to_string),
+            parent_session_id: (!ctx.session_id.trim().is_empty()).then(|| ctx.session_id.clone()),
         };
         let summary = ctx
             .sessions

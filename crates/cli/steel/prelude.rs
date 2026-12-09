@@ -106,6 +106,53 @@ const SOURCE: &str = r#"
      (let ([record expression])
        (let ([field (get record 'field)] ...)
          body ...)))))
+
+(define-syntax room/def
+  (syntax-rules ()
+    ((_ (name arg ...) body ...)
+     (begin
+       (define (name arg ...) body ...)
+       (room/set-fn
+         (symbol->string 'name)
+         (value->string '(lambda (arg ...) body ...))
+         #:params (map value->string '(arg ...)))))
+    ((_ name expr doc)
+     (begin
+       (define name expr)
+       (room/set (symbol->string 'name) name #:doc doc)))
+    ((_ name expr)
+     (begin
+       (define name expr)
+       (room/set (symbol->string 'name) name)))))
+
+(define-syntax room/share
+  (syntax-rules ()
+    ((_ (name arg ...) body ...)
+     (begin
+       (define (name arg ...) body ...)
+       (room/set-fn
+         (symbol->string 'name)
+         (value->string '(lambda (arg ...) body ...))
+         #:params (map value->string '(arg ...))
+         #:shared #t)))
+    ((_ name expr doc)
+     (begin
+       (define name expr)
+       (room/set (symbol->string 'name) name #:doc doc #:shared #t)))
+    ((_ name expr)
+     (begin
+       (define name expr)
+       (room/set (symbol->string 'name) name #:shared #t)))))
+
+(define-syntax room/use
+  (syntax-rules ()
+    ((_ key)
+     (let ([k key])
+       (let ([key-str (if (symbol? k) (symbol->string k) k)])
+         (let ([meta (room/get key-str #:meta #t)])
+           (if (equal? (get meta 'kind) "fn")
+               (eval (read (open-input-string (get meta 'source))))
+               (get meta 'value))))))))
 "#;
 
 pub fn install(engine: &mut Engine) -> SteelResult<()> {
@@ -221,5 +268,38 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn room_def_share_and_use_macros_roundtrip_values_and_functions() {
+        let mut eng = engine();
+        let out = eng
+            .compile_and_run_raw_program(
+                r#"
+                (define _store (hash))
+                (define (room/set name val #:shared [shared #f] #:doc [doc #f])
+                  (let ([k (if shared (string-append "room/" name) (string-append "me/" name))])
+                    (set! _store (hash-insert _store k (obj (kind "value") (value val) (doc doc))))
+                    k))
+                (define (room/set-fn name src #:params [params '()] #:shared [shared #f] #:doc [doc #f])
+                  (let ([k (if shared (string-append "room/" name) (string-append "me/" name))])
+                    (set! _store (hash-insert _store k (obj (kind "fn") (source src) (params params) (doc doc))))
+                    k))
+                (define (room/get key #:meta [meta #f])
+                  (hash-ref _store key))
+
+                (room/def sites '(1 2 3) "candidate sites")
+                (room/share (add x y) (+ x y))
+                (let ([fn-add (room/use 'room/add)]
+                      [got-sites (room/use 'me/sites)])
+                  (list (fn-add 20 22) got-sites (add 1 2) sites))
+                "#
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            json::to_json(out.last().unwrap()).unwrap(),
+            serde_json::json!([42, [1, 2, 3], 3, [1, 2, 3]])
+        );
     }
 }

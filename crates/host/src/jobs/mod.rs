@@ -128,6 +128,8 @@ impl JobManager {
             | DaemonEvent::JobCompleted { .. }
             | DaemonEvent::ChannelMessage { .. }
             | DaemonEvent::ChannelUpdated { .. }
+            | DaemonEvent::RoomEnvUpdated { .. }
+            | DaemonEvent::RoomWatchTriggered { .. }
             | DaemonEvent::SessionUpdated { .. }
             | DaemonEvent::SessionDelta { .. }
             | DaemonEvent::SessionActivity { .. }

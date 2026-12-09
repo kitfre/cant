@@ -30,6 +30,7 @@ pub struct StartSessionOpts {
     pub model: Option<String>,
     pub channel: Option<String>,
     pub handle: Option<String>,
+    pub parent_session_id: Option<String>,
 }
 
 enum SessionCommand {
@@ -112,6 +113,28 @@ impl SessionManager {
                         };
                         mgr.route_channel_notice(&recipient_sid, notice);
                     }
+                    Ok((
+                        recipient_sid,
+                        DaemonEvent::RoomWatchTriggered {
+                            channel_id,
+                            channel_name,
+                            watch_id,
+                            change,
+                            note,
+                        },
+                    )) => {
+                        let Some(mgr) = weak.upgrade() else {
+                            break;
+                        };
+                        mgr.route_room_watch(
+                            &recipient_sid,
+                            &channel_id,
+                            channel_name.as_deref(),
+                            &watch_id,
+                            &change,
+                            note.as_deref(),
+                        );
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -165,7 +188,96 @@ impl SessionManager {
             entry.cmd_tx.clone()
         };
 
-        let prompt = format!("[{}]: {}", notice.from_handle, notice.body);
+        let prompt = match self
+            .comms
+            .take_env_delta_for_channel(recipient_sid, &notice.channel_id)
+        {
+            Some(delta) => format!("{delta}\n\n[{}]: {}", notice.from_handle, notice.body),
+            None => format!("[{}]: {}", notice.from_handle, notice.body),
+        };
+        let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            prompt,
+            reply_to_channel: true,
+        });
+    }
+
+    fn build_room_primer(
+        &self,
+        session_id: &str,
+        channel_id: &str,
+        handle: Option<&str>,
+    ) -> Option<String> {
+        let ch = self.comms.channel_summary(Some(session_id), channel_id)?;
+        let room_label = ch
+            .name
+            .as_deref()
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| ch.id.clone());
+        let my_handle = handle.unwrap_or(session_id);
+        let mut header = vec![format!(
+            "[workbench-context]\nYou are `@{my_handle}` in room `{room_label}` (`{}`).",
+            ch.id
+        )];
+        if let Some(topic) = ch.topic.as_deref().filter(|t| !t.trim().is_empty()) {
+            header.push(format!("Topic: {topic}"));
+        }
+        if !ch.workspaces.is_empty() {
+            let ws_list: Vec<String> = ch
+                .workspaces
+                .iter()
+                .map(|w| match w.label.as_deref() {
+                    Some(lbl) => format!("{lbl} ({})", w.path),
+                    None => w.path.clone(),
+                })
+                .collect();
+            header.push(format!("Mounted workspaces: {}", ws_list.join(", ")));
+        }
+        if !ch.members.is_empty() {
+            header.push(format!("Room peers: {}", ch.members.join(", ")));
+        }
+        header.push(
+            "Room conventions:\n\
+             - Replies auto-post to this room — do not call `channels/send` to reply (use it only for mid-turn updates or other rooms).\n\
+             - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
+             - Shared Room Env (`room/*`): keep chat focused on conversation; publish reusable datasets/checks via `(room/def ...)` / `(room/share ...)` and consume via `(room/use 'ns/name)` or `(room/get ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings. Use `(room/watch ...)` for opt-in reactive wakeups.\n\
+             - Workbench UI (`ui/*`, when attached): you can open/focus splits or floats (`ui/split`, `ui/float`, `ui/focus`) for diffs, inspectors, or shells.\n\
+             - Full Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
+                .into(),
+        );
+        Some(header.join("\n"))
+    }
+
+    fn route_room_watch(
+        &self,
+        recipient_sid: &str,
+        channel_id: &str,
+        channel_name: Option<&str>,
+        watch_id: &str,
+        change: &cant_protocol::daemon::RoomEnvChange,
+        note: Option<&str>,
+    ) {
+        let cmd_tx = {
+            let inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get(recipient_sid) else {
+                return;
+            };
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) {
+                return;
+            }
+            entry.cmd_tx.clone()
+        };
+        let label = channel_name
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| channel_id.to_string());
+        let detail = change.diff.as_deref().unwrap_or(change.shape.as_str());
+        let note_line = note.map(|n| format!("\n  note: {n}")).unwrap_or_default();
+        let prompt = format!(
+            "[room-watch {label} r{} · {watch_id}]\n  {} {}  (by {}){note_line}",
+            change.rev, change.key, detail, change.by_handle
+        );
         let _ = cmd_tx.try_send(SessionCommand::Prompt {
             prompt,
             reply_to_channel: true,
@@ -257,6 +369,11 @@ impl SessionManager {
             }
         }
 
+        let parent_session_id = opts
+            .parent_session_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+
         let summary = SessionSummary {
             id: session_id.clone(),
             driver,
@@ -264,6 +381,7 @@ impl SessionManager {
             model: model.clone(),
             channel_id: channel_id.clone(),
             handle: resolved_handle.clone(),
+            parent_session_id,
             status: SessionStatus::Starting,
             last_error: None,
         };
@@ -349,6 +467,7 @@ impl SessionManager {
         }
 
         self.set_status(&session_id, SessionStatus::Idle, None);
+        let mut primer_sent = false;
 
         loop {
             let cmd = tokio::select! {
@@ -369,12 +488,26 @@ impl SessionManager {
                     self.record_turn(&session_id, "user", prompt.clone());
                     self.set_status(&session_id, SessionStatus::Running, None);
 
+                    let effective_prompt = if !primer_sent {
+                        primer_sent = true;
+                        if let Some(ref ch_id) = channel_id {
+                            match self.build_room_primer(&session_id, ch_id, handle.as_deref()) {
+                                Some(primer) => format!("{primer}\n\n{prompt}"),
+                                None => prompt.clone(),
+                            }
+                        } else {
+                            prompt.clone()
+                        }
+                    } else {
+                        prompt.clone()
+                    };
+
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
                     let turn_res = proc
                         .run_turn(
                             &session_id,
                             handle.as_deref(),
-                            &prompt,
+                            &effective_prompt,
                             &mut perm_reply_rx,
                             &mut cancel_rx,
                             &stop,
@@ -886,8 +1019,64 @@ pub(crate) fn mentions_handle(body: &str, handle: &str) -> bool {
     let needle_bytes = needle_lower.as_bytes();
 
     let mut i = 0;
+    let mut in_fence = false;
+    let mut inline_ticks: usize = 0;
+    let mut at_line_start = true;
+
     while i < bytes.len() {
-        if bytes[i] == b'@' {
+        if bytes[i] == b'\n' {
+            at_line_start = true;
+            // Unclosed inline code spans do not cross blank lines.
+            if inline_ticks > 0 && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                inline_ticks = 0;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Handle fenced code blocks (``` at line start, ignoring leading spaces).
+        if inline_ticks == 0 && at_line_start {
+            let mut ws = i;
+            while ws < bytes.len() && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+                ws += 1;
+            }
+            if ws + 3 <= bytes.len() && &bytes[ws..ws + 3] == b"```" {
+                in_fence = !in_fence;
+                // Skip to end of fence marker line.
+                i = ws + 3;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                at_line_start = false;
+                continue;
+            }
+        }
+
+        if bytes[i] != b' ' && bytes[i] != b'\t' {
+            at_line_start = false;
+        }
+
+        if in_fence {
+            i += 1;
+            continue;
+        }
+
+        // Handle inline code spans (`...` or ``...``).
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            if inline_ticks == 0 {
+                inline_ticks = ticks;
+            } else if ticks == inline_ticks {
+                inline_ticks = 0;
+            }
+            i += ticks;
+            continue;
+        }
+
+        if inline_ticks == 0 && bytes[i] == b'@' {
             let prev_ok = i == 0 || !is_handle_char(bytes[i - 1]);
             let start = i + 1;
             let end = start + needle_bytes.len();

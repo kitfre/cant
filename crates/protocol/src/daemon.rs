@@ -272,6 +272,71 @@ pub struct ChannelSummary {
     pub workspaces: Vec<ChannelWorkspace>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomBindingKind {
+    Value {
+        value: Value,
+    },
+    Fn {
+        source: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomBinding {
+    pub key: String,
+    #[serde(flatten)]
+    pub kind: RoomBindingKind,
+    pub owner_handle: String,
+    pub owner_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    pub shape: String,
+    pub rev: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomChangeOp {
+    Added,
+    Updated,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomEnvChange {
+    pub rev: u64,
+    pub key: String,
+    pub op: RoomChangeOp,
+    pub by_handle: String,
+    pub by_session_id: String,
+    pub shape: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomEnvSnapshot {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    pub rev: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<RoomBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_changes: Vec<RoomEnvChange>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AdapterScope {
@@ -303,6 +368,8 @@ pub struct SessionSummary {
     pub channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -454,6 +521,12 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    ChannelRename {
+        channel: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     ChannelClose {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,6 +543,8 @@ pub enum DaemonRequest {
         channel: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
     },
     SessionPrompt {
         session_id: String,
@@ -494,6 +569,11 @@ pub enum DaemonRequest {
     ListSessions,
     SessionHistory {
         session_id: String,
+    },
+    RoomEnvSnapshot {
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// Subscribe to real-time job lifecycle & output events for a session (or all if omitted).
     Subscribe {
@@ -611,6 +691,24 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_message: Option<ChannelMessage>,
     },
+    RoomEnvUpdated {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_name: Option<String>,
+        rev: u64,
+        change: Box<RoomEnvChange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<Box<RoomBinding>>,
+    },
+    RoomWatchTriggered {
+        channel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_name: Option<String>,
+        watch_id: String,
+        change: Box<RoomEnvChange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     SessionUpdated {
         session: SessionSummary,
     },
@@ -711,6 +809,9 @@ pub enum DaemonResponse {
     },
     ChannelUpdatedResp {
         channel: ChannelSummary,
+    },
+    RoomEnv {
+        snapshot: RoomEnvSnapshot,
     },
     SessionStarted {
         session: SessionSummary,

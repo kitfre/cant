@@ -1,12 +1,14 @@
 //! Local inter-agent peer discovery and channels (`peers/*` and `channels/*`).
 
 pub mod capabilities;
+pub mod env;
+pub mod env_capabilities;
 #[cfg(test)]
 mod tests;
 
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelWorkspace, DaemonEvent,
-    HarnessKind, PeerReachability, PeerSummary,
+    HarnessKind, PeerReachability, PeerSummary, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -197,6 +199,7 @@ struct ChannelRecord {
     notified_cursors: HashMap<String, u64>,
     messages: Vec<ChannelMessage>,
     next_seq: u64,
+    env: env::RoomEnv,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +332,7 @@ pub struct CommsHub {
     stale_after_ms: u64,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     channel_updates_tx: broadcast::Sender<(String, Option<ChannelMessage>)>,
+    env_updates_tx: broadcast::Sender<(String, DaemonEvent)>,
     wait_tx: broadcast::Sender<(String, String)>,
 }
 
@@ -346,12 +350,14 @@ impl CommsHub {
     pub fn with_stale_after(stale_after: Duration) -> Self {
         let (event_tx, _) = broadcast::channel(256);
         let (channel_updates_tx, _) = broadcast::channel(256);
+        let (env_updates_tx, _) = broadcast::channel(256);
         let (wait_tx, _) = broadcast::channel(256);
         Self {
             inner: Mutex::new(CommsInner::default()),
             stale_after_ms: stale_after.as_millis().min(u64::MAX as u128) as u64,
             event_tx,
             channel_updates_tx,
+            env_updates_tx,
             wait_tx,
         }
     }
@@ -364,6 +370,18 @@ impl CommsHub {
         &self,
     ) -> broadcast::Receiver<(String, Option<ChannelMessage>)> {
         self.channel_updates_tx.subscribe()
+    }
+
+    pub fn subscribe_env_updates(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
+        self.env_updates_tx.subscribe()
+    }
+
+    pub fn can_access_channel(&self, viewer_id: Option<&str>, channel_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .channels
+            .get(channel_id)
+            .is_some_and(|ch| ch.can_access(viewer_id))
     }
 
     pub fn channel_summary(
@@ -1038,6 +1056,48 @@ impl CommsHub {
         Ok(out)
     }
 
+    pub fn rename_channel_opt(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        new_name: &str,
+    ) -> Result<ChannelSummary, String> {
+        let room_name = normalize_room_name(new_name)?;
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, channel)?;
+        {
+            let ch = inner.channels.get(&ch_id).unwrap();
+            ch.ensure_access(caller_id)?;
+            if ch.closed {
+                return Err(format!("Channel '{}' is closed.", ch.display_label()));
+            }
+            if ch.kind != ChannelKind::Room {
+                return Err("Direct message channels cannot be renamed.".into());
+            }
+        }
+        if let Some(existing_id) = inner.room_by_name.get(&room_name) {
+            if existing_id != &ch_id && inner.channels.get(existing_id).is_some_and(|c| !c.closed) {
+                return Err(format!("Room '#{room_name}' already exists."));
+            }
+        }
+        let old_name = inner.channels.get(&ch_id).and_then(|c| c.name.clone());
+        if let Some(old) = old_name {
+            if old != room_name
+                && inner.room_by_name.get(&old).map(String::as_str) == Some(ch_id.as_str())
+            {
+                inner.room_by_name.remove(&old);
+            }
+        }
+        inner.room_by_name.insert(room_name.clone(), ch_id.clone());
+        if let Some(ch) = inner.channels.get_mut(&ch_id) {
+            ch.name = Some(room_name);
+        }
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        drop(inner);
+        self.emit_channel_update(ch_id, None);
+        Ok(out)
+    }
+
     pub fn close_channel(
         &self,
         caller_id: &str,
@@ -1366,6 +1426,7 @@ fn create_channel_locked(
             notified_cursors: HashMap::new(),
             messages: Vec::new(),
             next_seq: 0,
+            env: env::RoomEnv::default(),
         },
     );
     id
@@ -1769,6 +1830,326 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+impl CommsHub {
+    fn resolve_env_channel_locked(
+        inner: &CommsInner,
+        caller_id: &str,
+        explicit: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(ch) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return resolve_channel_locked(inner, ch);
+        }
+        let mut rooms: Vec<&ChannelRecord> = inner
+            .channels
+            .values()
+            .filter(|ch| {
+                !ch.closed && ch.kind == ChannelKind::Room && ch.members.contains(caller_id)
+            })
+            .collect();
+        rooms.sort_by(|a, b| a.id.cmp(&b.id));
+        if rooms.len() == 1 {
+            return Ok(rooms[0].id.clone());
+        }
+        if rooms.len() > 1 {
+            let labels: Vec<String> = rooms.iter().map(|c| c.display_label()).collect();
+            return Err(format!(
+                "You belong to multiple open rooms ({}); pass #:channel to choose one.",
+                labels.join(", ")
+            ));
+        }
+        let mut directs: Vec<&ChannelRecord> = inner
+            .channels
+            .values()
+            .filter(|ch| {
+                !ch.closed && ch.kind == ChannelKind::Direct && ch.members.contains(caller_id)
+            })
+            .collect();
+        directs.sort_by(|a, b| a.id.cmp(&b.id));
+        if directs.len() == 1 {
+            return Ok(directs[0].id.clone());
+        }
+        Err("Not a member of any open room; join a room or pass #:channel.".into())
+    }
+
+    pub fn room_env_set(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        opts: env::RoomSetOpts,
+    ) -> Result<(String, RoomBinding, RoomEnvChange), String> {
+        let now = now_ms();
+        let (channel_id, channel_name, binding, change, watch_hits) = {
+            let mut inner = self.inner.lock().unwrap();
+            let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+            let handle = inner
+                .peers
+                .get(caller_id)
+                .map(|p| p.handle.clone())
+                .unwrap_or_else(|| caller_id.to_string());
+            let ch = inner
+                .channels
+                .get_mut(&ch_id)
+                .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+            ch.ensure_access(Some(caller_id))?;
+            if ch.closed {
+                return Err(format!("Channel '{}' is closed.", ch.display_label()));
+            }
+            let (binding, change) = ch.env.set(caller_id, &handle, opts, now)?;
+            let hits = ch.env.evaluate_watches(&change, Some(&binding));
+            (ch_id, ch.name.clone(), binding, change, hits)
+        };
+        let ev = DaemonEvent::RoomEnvUpdated {
+            channel_id: channel_id.clone(),
+            channel_name: channel_name.clone(),
+            rev: binding.rev,
+            change: Box::new(change.clone()),
+            binding: Some(Box::new(binding.clone())),
+        };
+        let _ = self.env_updates_tx.send((channel_id.clone(), ev));
+        for hit in watch_hits {
+            let wev = DaemonEvent::RoomWatchTriggered {
+                channel_id: channel_id.clone(),
+                channel_name: channel_name.clone(),
+                watch_id: hit.watch_id,
+                change: Box::new(change.clone()),
+                note: hit.note,
+            };
+            let _ = self.event_tx.send((hit.watcher_session_id, wev));
+        }
+        Ok((channel_id, binding, change))
+    }
+
+    pub fn room_env_get(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        key: &str,
+    ) -> Result<(String, RoomBinding), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let handle = inner
+            .peers
+            .get(caller_id)
+            .map(|p| p.handle.clone())
+            .unwrap_or_else(|| caller_id.to_string());
+        let ch = inner
+            .channels
+            .get_mut(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        let binding = ch.env.get(caller_id, &handle, key)?;
+        Ok((ch_id, binding))
+    }
+
+    pub fn room_env_del(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        key: &str,
+    ) -> Result<(String, RoomEnvChange), String> {
+        let now = now_ms();
+        let (channel_id, channel_name, rev, change, watch_hits) = {
+            let mut inner = self.inner.lock().unwrap();
+            let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+            let (handle, allow_any_owner) = inner
+                .peers
+                .get(caller_id)
+                .map(|p| {
+                    (
+                        p.handle.clone(),
+                        matches!(p.harness, HarnessKind::Cli | HarnessKind::Unknown),
+                    )
+                })
+                .unwrap_or_else(|| (caller_id.to_string(), false));
+            let ch = inner
+                .channels
+                .get_mut(&ch_id)
+                .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+            ch.ensure_access(Some(caller_id))?;
+            if ch.closed {
+                return Err(format!("Channel '{}' is closed.", ch.display_label()));
+            }
+            let change = ch
+                .env
+                .delete(caller_id, &handle, key, allow_any_owner, now)?;
+            let hits = ch.env.evaluate_watches(&change, None);
+            (ch_id, ch.name.clone(), ch.env.rev(), change, hits)
+        };
+        let ev = DaemonEvent::RoomEnvUpdated {
+            channel_id: channel_id.clone(),
+            channel_name: channel_name.clone(),
+            rev,
+            change: Box::new(change.clone()),
+            binding: None,
+        };
+        let _ = self.env_updates_tx.send((channel_id.clone(), ev));
+        for hit in watch_hits {
+            let wev = DaemonEvent::RoomWatchTriggered {
+                channel_id: channel_id.clone(),
+                channel_name: channel_name.clone(),
+                watch_id: hit.watch_id,
+                change: Box::new(change.clone()),
+                note: hit.note,
+            };
+            let _ = self.event_tx.send((hit.watcher_session_id, wev));
+        }
+        Ok((channel_id, change))
+    }
+
+    pub fn room_env_list(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<(String, u64, Vec<env::RoomBindingManifest>), String> {
+        let inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let ch = inner
+            .channels
+            .get(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        Ok((ch_id, ch.env.rev(), ch.env.list(owner)))
+    }
+
+    pub fn room_env_history(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Result<(String, u64, Vec<RoomEnvChange>), String> {
+        let inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let ch = inner
+            .channels
+            .get(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        Ok((ch_id, ch.env.rev(), ch.env.history(limit)))
+    }
+
+    pub fn room_env_watch(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        pattern: &str,
+        filter: env::RoomWatchFilter,
+        once: bool,
+        note: Option<String>,
+    ) -> Result<(String, env::RoomWatch), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let handle = inner
+            .peers
+            .get(caller_id)
+            .map(|p| p.handle.clone())
+            .unwrap_or_else(|| caller_id.to_string());
+        let ch = inner
+            .channels
+            .get_mut(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        }
+        let watch = ch
+            .env
+            .add_watch(caller_id, &handle, pattern, filter, once, note)?;
+        Ok((ch_id, watch))
+    }
+
+    pub fn room_env_unwatch(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        watch_id: &str,
+    ) -> Result<(String, usize), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let ch = inner
+            .channels
+            .get_mut(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        let removed = ch.env.remove_watch(caller_id, watch_id)?;
+        Ok((ch_id, removed))
+    }
+
+    pub fn room_env_watches(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+    ) -> Result<(String, Vec<env::RoomWatch>), String> {
+        let inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let ch = inner
+            .channels
+            .get(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        Ok((ch_id, ch.env.list_watches()))
+    }
+
+    pub fn room_env_snapshot(
+        &self,
+        viewer_id: Option<&str>,
+        channel: &str,
+    ) -> Result<RoomEnvSnapshot, String> {
+        let inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, channel)?;
+        let ch = inner
+            .channels
+            .get(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(viewer_id)?;
+        Ok(ch.env.snapshot(&ch.id, ch.name.clone()))
+    }
+
+    pub fn take_env_delta_for_channel(&self, session_id: &str, channel_id: &str) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get_mut(channel_id)?;
+        if ch.closed || !ch.can_access(Some(session_id)) {
+            return None;
+        }
+        let label = ch
+            .name
+            .as_deref()
+            .map(|n| format!("#{n}"))
+            .unwrap_or_else(|| ch.id.clone());
+        ch.env.take_delta(session_id, &label)
+    }
+
+    pub fn take_env_delta_for_session(&self, session_id: &str) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut ids: Vec<String> = inner
+            .channels
+            .values()
+            .filter(|ch| !ch.closed && ch.members.contains(session_id))
+            .map(|ch| ch.id.clone())
+            .collect();
+        ids.sort();
+        let mut blocks = Vec::new();
+        for ch_id in ids {
+            if let Some(ch) = inner.channels.get_mut(&ch_id) {
+                let label = ch
+                    .name
+                    .as_deref()
+                    .map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| ch.id.clone());
+                if let Some(block) = ch.env.take_delta(session_id, &label) {
+                    blocks.push(block);
+                }
+            }
+        }
+        if blocks.is_empty() {
+            None
+        } else {
+            Some(blocks.join("\n"))
+        }
+    }
+}
+
 pub fn register_comms_capabilities(catalog: &crate::capability::CapabilityCatalog) {
     capabilities::register(catalog);
+    env_capabilities::register(catalog);
 }

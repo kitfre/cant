@@ -534,6 +534,17 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelRename {
+                channel,
+                name,
+                session_id,
+            } => match manager
+                .comms()
+                .rename_channel_opt(session_id.as_deref(), &channel, &name)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelClose {
                 channel,
                 summary,
@@ -551,6 +562,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 model,
                 channel,
                 handle,
+                parent_session_id,
             } => match manager
                 .sessions()
                 .start_session(crate::sessions::StartSessionOpts {
@@ -559,6 +571,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     model,
                     channel,
                     handle,
+                    parent_session_id,
                 })
                 .await
             {
@@ -613,6 +626,16 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::RoomEnvSnapshot {
+                channel,
+                session_id,
+            } => match manager
+                .comms()
+                .room_env_snapshot(session_id.as_deref(), &channel)
+            {
+                Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::Shutdown => {
                 stop_after = true;
                 DaemonResponse::Ok
@@ -674,6 +697,8 @@ async fn run_subscription(
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
     let mut channel_updates_rx =
         include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
+    let mut env_updates_rx =
+        include_channel_updates.then(|| manager.comms().subscribe_env_updates());
     let _push_guard = if include_channels {
         session_filter
             .as_deref()
@@ -800,6 +825,23 @@ async fn run_subscription(
                             }
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = async { env_updates_rx.as_mut().unwrap().recv().await }, if env_updates_rx.is_some() => {
+                match ev {
+                    Ok((channel_id, event)) => {
+                        if manager
+                            .comms()
+                            .can_access_channel(session_filter.as_deref(), &channel_id)
+                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -1403,6 +1445,8 @@ mod tests {
                     DaemonEvent::JobOutput { .. }
                     | DaemonEvent::ChannelMessage { .. }
                     | DaemonEvent::ChannelUpdated { .. }
+                    | DaemonEvent::RoomEnvUpdated { .. }
+                    | DaemonEvent::RoomWatchTriggered { .. }
                     | DaemonEvent::SessionUpdated { .. }
                     | DaemonEvent::SessionDelta { .. }
                     | DaemonEvent::SessionActivity { .. }
