@@ -298,11 +298,14 @@ mod tests {
     }
 
     #[test]
-    fn projected_names_fall_back_without_shadowing_runtime_or_constructor_bindings() {
+    fn projected_names_fall_back_without_shadowing_runtime_or_prelude_names() {
         let lang = SteelLanguage::new();
         for (path, expected) in [
             (["channel", "send"], "tools.channel.send"),
             (["scripts", "inline"], "tools.scripts.inline"),
+            (["room", "def"], "tools.room.def"),
+            (["room", "share"], "tools.room.share"),
+            (["room", "use"], "tools.room.use"),
             (["demo", "read"], "demo/read"),
         ] {
             let projected = lang.project_bindings(&[meta(&path)]);
