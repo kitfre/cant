@@ -10,18 +10,22 @@ mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
 use self::driver::{
-    enrich_error, InteractiveBackend, InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent,
+    enrich_error, DriverSessionHandle, InteractiveBackend, InteractiveLaunchConfig,
+    InteractiveSpawnEnv, SessionEvent,
 };
 use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
+use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, ChannelNotice, DaemonEvent, PermissionRequest, SessionStatus, SessionSummary,
-    SessionTurn,
+    AgentRole, ChannelNotice, DaemonEvent, PermissionRequest, ResumeMode, SessionActivityRecord,
+    SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -53,15 +57,45 @@ struct PendingPermission {
     rpc_id: Value,
 }
 
+enum SessionRuntime {
+    Detached,
+    Live {
+        cmd_tx: mpsc::Sender<SessionCommand>,
+        perm_reply_tx: mpsc::UnboundedSender<(Value, Option<String>)>,
+        cancel_tx: mpsc::UnboundedSender<()>,
+        stop: CancellationToken,
+    },
+}
+
 struct SessionEntry {
     summary: SessionSummary,
     turns: Vec<SessionTurn>,
     next_turn_seq: u64,
-    cmd_tx: mpsc::Sender<SessionCommand>,
-    perm_reply_tx: mpsc::UnboundedSender<(Value, Option<String>)>,
-    cancel_tx: mpsc::UnboundedSender<()>,
-    stop: CancellationToken,
+    system_prompt: Option<String>,
+    driver_handle_json: Option<String>,
+    in_flight_turn_seq: Option<u64>,
+    interrupted_turn_seq: Option<u64>,
+    resume_mode: Option<String>,
+    created_at: u64,
+    runtime: SessionRuntime,
     pending_permissions: HashMap<String, PendingPermission>,
+}
+
+impl SessionEntry {
+    fn to_store_row(&self, daemon_epoch_id: Option<String>) -> SessionRow {
+        SessionRow {
+            summary: self.summary.clone(),
+            daemon_epoch_id,
+            driver_handle_json: self.driver_handle_json.clone(),
+            in_flight_turn_seq: self.in_flight_turn_seq,
+            interrupted_turn_seq: self.interrupted_turn_seq,
+            resume_mode: self.resume_mode.clone(),
+            system_prompt: self.system_prompt.clone(),
+            next_turn_seq: self.next_turn_seq,
+            created_at: self.created_at,
+            updated_at: now_ms(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,11 +104,16 @@ struct SessionsInner {
     order: Vec<String>,
 }
 
+type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
+
 pub struct SessionManager {
     comms: Arc<CommsHub>,
+    store: Option<Arc<StateStore>>,
     launch: InteractiveLaunchConfig,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
+    shutting_down: AtomicBool,
+    on_session_boot: OnceLock<SessionBootHook>,
     inner: Mutex<SessionsInner>,
 }
 
@@ -94,13 +133,78 @@ impl SessionManager {
     }
 
     pub fn with_launch_config(comms: Arc<CommsHub>, launch: InteractiveLaunchConfig) -> Self {
+        Self::build(comms, launch, None)
+    }
+
+    pub fn with_store(
+        comms: Arc<CommsHub>,
+        launch: InteractiveLaunchConfig,
+        store: Arc<StateStore>,
+    ) -> Self {
+        Self::build(comms, launch, Some(store))
+    }
+
+    fn build(
+        comms: Arc<CommsHub>,
+        launch: InteractiveLaunchConfig,
+        store: Option<Arc<StateStore>>,
+    ) -> Self {
+        let mut sessions_inner = SessionsInner::default();
+        if let Some(ref st) = store {
+            if let Err(e) = st.reconcile_previous_epoch() {
+                eprintln!("cant session epoch reconcile error: {e}");
+            }
+            match st.load_sessions_snapshot() {
+                Ok(snap) => {
+                    for ps in snap.sessions {
+                        let sid = ps.row.summary.id.clone();
+                        if !matches!(
+                            ps.row.summary.status,
+                            SessionStatus::Stopped | SessionStatus::Error
+                        ) && ps.row.summary.channel_id.is_some()
+                        {
+                            if let Some(ref handle) = ps.row.summary.handle {
+                                let cwd_p = PathBuf::from(&ps.row.summary.cwd);
+                                let _ = comms.announce(&sid, &cwd_p, Some(handle), None, None);
+                            }
+                        }
+                        let mut turns = ps.turns;
+                        if turns.len() > MAX_SESSION_TURNS {
+                            let excess = turns.len() - MAX_SESSION_TURNS;
+                            turns.drain(0..excess);
+                        }
+                        sessions_inner.order.push(sid.clone());
+                        sessions_inner.sessions.insert(
+                            sid,
+                            SessionEntry {
+                                summary: ps.row.summary,
+                                turns,
+                                next_turn_seq: ps.row.next_turn_seq,
+                                system_prompt: ps.row.system_prompt,
+                                driver_handle_json: ps.row.driver_handle_json,
+                                in_flight_turn_seq: ps.row.in_flight_turn_seq,
+                                interrupted_turn_seq: ps.row.interrupted_turn_seq,
+                                resume_mode: ps.row.resume_mode,
+                                created_at: ps.row.created_at,
+                                runtime: SessionRuntime::Detached,
+                                pending_permissions: HashMap::new(),
+                            },
+                        );
+                    }
+                }
+                Err(e) => eprintln!("cant sessions hydrate error: {e}"),
+            }
+        }
         let (event_tx, _) = broadcast::channel(512);
         Self {
             comms,
+            store,
             launch,
             event_tx,
             router_started: AtomicBool::new(false),
-            inner: Mutex::new(SessionsInner::default()),
+            shutting_down: AtomicBool::new(false),
+            on_session_boot: OnceLock::new(),
+            inner: Mutex::new(sessions_inner),
         }
     }
 
@@ -124,12 +228,26 @@ impl SessionManager {
         None
     }
 
+    pub fn set_on_session_boot(&self, hook: SessionBootHook) {
+        let _ = self.on_session_boot.set(hook);
+    }
+
+    fn fire_session_boot(&self, summary: &SessionSummary) {
+        if let Some(hook) = self.on_session_boot.get() {
+            hook(summary);
+        }
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
         self.event_tx.subscribe()
     }
 
     fn emit(&self, session_id: &str, event: DaemonEvent) {
         let _ = self.event_tx.send((session_id.to_string(), event));
+    }
+
+    pub fn start_channel_router(self: &Arc<Self>) {
+        self.ensure_channel_router();
     }
 
     fn ensure_channel_router(self: &Arc<Self>) {
@@ -141,44 +259,150 @@ impl SessionManager {
             return;
         }
         let mut rx = self.comms.subscribe_events();
+        let mut ch_rx = self.comms.subscribe_channel_updates();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok((recipient_sid, DaemonEvent::ChannelMessage { notice })) => {
-                        let Some(mgr) = weak.upgrade() else {
-                            break;
-                        };
-                        mgr.route_channel_notice(&recipient_sid, notice);
+                tokio::select! {
+                    ev = rx.recv() => match ev {
+                        Ok((recipient_sid, DaemonEvent::ChannelMessage { notice })) => {
+                            let Some(mgr) = weak.upgrade() else {
+                                break;
+                            };
+                            mgr.route_channel_notice(&recipient_sid, notice);
+                        }
+                        Ok((
+                            recipient_sid,
+                            DaemonEvent::RoomWatchTriggered {
+                                channel_id,
+                                channel_name,
+                                watch_id,
+                                change,
+                                note,
+                            },
+                        )) => {
+                            let Some(mgr) = weak.upgrade() else {
+                                break;
+                            };
+                            mgr.route_room_watch(
+                                &recipient_sid,
+                                &channel_id,
+                                channel_name.as_deref(),
+                                &watch_id,
+                                &change,
+                                note.as_deref(),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    upd = ch_rx.recv() => match upd {
+                        Ok((channel_id, Some(message))) => {
+                            let Some(mgr) = weak.upgrade() else {
+                                break;
+                            };
+                            mgr.wake_addressed_hibernated(&channel_id, &message);
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Ok((
-                        recipient_sid,
-                        DaemonEvent::RoomWatchTriggered {
-                            channel_id,
-                            channel_name,
-                            watch_id,
-                            change,
-                            note,
-                        },
-                    )) => {
-                        let Some(mgr) = weak.upgrade() else {
-                            break;
-                        };
-                        mgr.route_room_watch(
-                            &recipient_sid,
-                            &channel_id,
-                            channel_name.as_deref(),
-                            &watch_id,
-                            &change,
-                            note.as_deref(),
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
+    }
+
+    /// Lazily wake any `Hibernated` (or explicitly `@mentioned` `Interrupted`) room agent when a
+    /// message is posted to its bound channel, and enqueue the message for delivery.
+    fn wake_addressed_hibernated(
+        self: &Arc<Self>,
+        channel_id: &str,
+        msg: &cant_protocol::daemon::ChannelMessage,
+    ) {
+        let targets: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            let bound_active_count = inner
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.summary.channel_id.as_deref() == Some(channel_id)
+                        && !matches!(
+                            s.summary.status,
+                            SessionStatus::Stopped | SessionStatus::Error
+                        )
+                })
+                .count();
+            let any_peer_mentioned = inner.sessions.values().any(|s| {
+                s.summary.channel_id.as_deref() == Some(channel_id)
+                    && !matches!(
+                        s.summary.status,
+                        SessionStatus::Stopped | SessionStatus::Error
+                    )
+                    && s.summary
+                        .handle
+                        .as_deref()
+                        .is_some_and(|h| mentions_handle(&msg.body, h))
+            });
+            let from_is_session = inner.sessions.contains_key(&msg.from);
+
+            inner
+                .sessions
+                .values()
+                .filter(|entry| {
+                    matches!(entry.runtime, SessionRuntime::Detached)
+                        && entry.summary.channel_id.as_deref() == Some(channel_id)
+                        && entry.summary.id != msg.from
+                        && matches!(
+                            entry.summary.status,
+                            SessionStatus::Hibernated | SessionStatus::Interrupted
+                        )
+                })
+                .filter(|entry| {
+                    let explicitly_mentioned = entry
+                        .summary
+                        .handle
+                        .as_deref()
+                        .is_some_and(|h| mentions_handle(&msg.body, h));
+                    if entry.summary.status == SessionStatus::Interrupted {
+                        // Never blindly auto-wake an interrupted agent unless explicitly addressed
+                        // or it is the sole room agent receiving a fresh human prompt.
+                        explicitly_mentioned || (!from_is_session && bound_active_count <= 1)
+                    } else if bound_active_count <= 1 {
+                        true
+                    } else if any_peer_mentioned {
+                        explicitly_mentioned
+                    } else if !from_is_session {
+                        entry.summary.role == AgentRole::Steward
+                    } else {
+                        false
+                    }
+                })
+                .map(|entry| entry.summary.id.clone())
+                .collect()
+        };
+
+        for sid in targets {
+            if self.wake_session(&sid, false).is_ok() {
+                let prompt = match self.comms.take_env_delta_for_channel(&sid, channel_id) {
+                    Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
+                    None => format!("[{}]: {}", msg.from_handle, msg.body),
+                };
+                let cmd_tx = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.sessions.get(&sid).and_then(|e| match &e.runtime {
+                        SessionRuntime::Live { cmd_tx, .. } => Some(cmd_tx.clone()),
+                        SessionRuntime::Detached => None,
+                    })
+                };
+                if let Some(tx) = cmd_tx {
+                    let _ = tx.try_send(SessionCommand::Prompt {
+                        prompt,
+                        reply_to_channel: true,
+                    });
+                }
+            }
+        }
     }
 
     fn route_channel_notice(&self, recipient_sid: &str, notice: ChannelNotice) {
@@ -243,7 +467,10 @@ impl SessionManager {
             if !addressed {
                 return;
             }
-            entry.cmd_tx.clone()
+            match &entry.runtime {
+                SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+                SessionRuntime::Detached => return,
+            }
         };
 
         let prompt = match self
@@ -306,12 +533,20 @@ impl SessionManager {
         );
         if role == AgentRole::Steward {
             header.push(
-                "Steward role (Player-Coach):\n\
-                 - Execute quick single-thread questions/edits directly (no unnecessary middleman hop).\n\
-                 - For fast silent read-only exploration, use lightweight research subagents; for parallel edits, cross-driver work (`codex`/`pi`/`agy`), or work the human should inspect in `Lanes`/`Inspector`/`room/*`, spawn headless Cant workers (`sessions/start` without `#:channel`) and coordinate via `room/*` + `(room/watch ...)`.\n\
-                 - Do not post filler 'still waiting' replies while workers run — update `room/digest` silently and reply once results are ready.\n\
-                 - Keep `room/digest` crisp via `(steward/digest! ...)`: short workstream `id` (1–2 words), single-line `summary`; prune completed workstreams when starting a new task or clear with `(room/del \"room/digest\")` when finished.\n\
-                 - Escalate a specialist to a visible `RoomPeer` (`sessions/start #:channel ...`) only when the human benefits from conversing with them directly."
+                "Steward role (Room Coordinator):\n\
+                 - Stay responsive to the human: offload multi-file edits, test/fix loops, deep investigations, and parallel workstreams to visible `RoomPeer`s (`sessions/start #:channel <room> #:role \"peer\" #:handle \"<domain>\"`) so they appear in `Lanes`/`Deck` and the human can inspect or talk to them directly.\n\
+                 - Context-affinity routing: handle quick generic one-offs (`jj status`, reading `room/*`, design Q&A) directly ONLY when no retained peer already holds context on that subsystem; if a warm peer owns that domain, route the question/task to them (or read their `<peer>/*` bindings) instead of duplicating investigation.\n\
+                 - Retain & retire peers intentionally: keep domain peers warm while work in their area continues (track peer ownership in `room/digest`), and retire (`sessions/stop`) one-off specialists once finished.\n\
+                 - Staged notes (`room/notes`): when the human drops a mid-flight note (or writes via `/note`), record/triage it via `(steward/notes! ...)` (`id`, `text`, `status`: `queued`|`assigned`|`done`, optional `owner`) without derailing an in-flight peer. Feed queued notes at clean task boundaries (or spin up an orthogonal peer when appropriate).\n\
+                 - Shared REPL & reactive watches: publish reusable checks/datasets via `(room/share ...)`, keep `room/digest` crisp via `(steward/digest! ...)`, and watch peer handoffs via `(steward/watch-done! \"<peer>/status\" \"...\")` instead of polling or posting filler 'still waiting' messages."
+                    .into(),
+            );
+        } else {
+            header.push(
+                "Peer role (Focused Specialist):\n\
+                 - Stay scoped to your assigned task and context; do not chase unrelated room notes unless assigned to you.\n\
+                 - Consume shared helpers/specs from `room/*` via `(room/use 'room/<name>)` / `(room/get ...)` and publish reusable findings under your own namespace (`(room/def ...)`).\n\
+                 - When finishing or blocking on a delegated task, publish a compact status via `(peer/status! (obj (status \"done\"|\"blocked\") (summary \"...\")))` so `@steward`'s watch wakes cleanly."
                     .into(),
             );
         }
@@ -369,7 +604,10 @@ impl SessionManager {
             ) {
                 return;
             }
-            entry.cmd_tx.clone()
+            match &entry.runtime {
+                SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+                SessionRuntime::Detached => return,
+            }
         };
         let label = channel_name
             .map(|n| format!("#{n}"))
@@ -486,11 +724,20 @@ impl SessionManager {
                 .as_deref()
                 .and_then(|pid| self.room_channel_for_session(pid))
         });
+        let pi_session_file = (driver == "pi")
+            .then(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|s| s.pi_session_path(&session_id))
+            })
+            .flatten();
         let spawn_env = InteractiveSpawnEnv {
             session_id: session_id.clone(),
             room_channel: inherited_room_channel,
             model: model.clone(),
             system_prompt: system_prompt.clone(),
+            pi_session_file,
+            resume_handle: None,
         };
         let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
             Ok(p) => p,
@@ -514,6 +761,9 @@ impl SessionManager {
             role,
             status: SessionStatus::Starting,
             last_error: None,
+            resume_mode: None,
+            interrupted_turn_seq: None,
+            last_turn_metrics: None,
         };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -522,21 +772,32 @@ impl SessionManager {
         let stop = CancellationToken::new();
 
         {
-            let mut inner = self.inner.lock().unwrap();
-            inner.order.push(session_id.clone());
-            inner.sessions.insert(
-                session_id.clone(),
-                SessionEntry {
-                    summary: summary.clone(),
-                    turns: Vec::new(),
-                    next_turn_seq: 0,
+            let created_at = now_ms();
+            let entry = SessionEntry {
+                summary: summary.clone(),
+                turns: Vec::new(),
+                next_turn_seq: 0,
+                system_prompt: spawn_env.system_prompt.clone(),
+                driver_handle_json: None,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                created_at,
+                runtime: SessionRuntime::Live {
                     cmd_tx,
                     perm_reply_tx,
                     cancel_tx,
                     stop: stop.clone(),
-                    pending_permissions: HashMap::new(),
                 },
-            );
+                pending_permissions: HashMap::new(),
+            };
+            if let Some(ref store) = self.store {
+                let epoch = Some(store.daemon_epoch_id().to_string());
+                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+            }
+            let mut inner = self.inner.lock().unwrap();
+            inner.order.push(session_id.clone());
+            inner.sessions.insert(session_id.clone(), entry);
         }
 
         self.emit(
@@ -545,6 +806,7 @@ impl SessionManager {
                 session: summary.clone(),
             },
         );
+        self.fire_session_boot(&summary);
 
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
@@ -561,11 +823,217 @@ impl SessionManager {
                 cancel_rx,
                 stop,
                 push_guard,
+                false,
             )
             .await;
         });
 
         Ok(summary)
+    }
+
+    /// Wake a `Hibernated` or `Interrupted` session lazily (native driver resume when available,
+    /// falling back to compact room + turn context replay). Optionally re-enqueues an interrupted turn.
+    pub fn wake_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        retry_interrupted: bool,
+    ) -> Result<SessionSummary, String> {
+        self.ensure_channel_router();
+        let (
+            driver,
+            cwd,
+            model,
+            channel_id,
+            handle,
+            parent_session_id,
+            role,
+            system_prompt,
+            resume_handle,
+            retry_prompt,
+        ) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if matches!(entry.runtime, SessionRuntime::Live { .. }) {
+                return Ok(entry.summary.clone());
+            }
+            if matches!(entry.summary.status, SessionStatus::Stopped) {
+                return Err(format!("Session '{session_id}' is permanently stopped."));
+            }
+            let parsed_handle = entry
+                .driver_handle_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<DriverSessionHandle>(s).ok());
+            let retry_prompt = if retry_interrupted {
+                entry.interrupted_turn_seq.and_then(|seq| {
+                    entry
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|t| t.seq == seq && t.role == "user")
+                        .or_else(|| entry.turns.iter().rev().find(|t| t.role == "user"))
+                        .map(|t| t.text.clone())
+                })
+            } else {
+                None
+            };
+            (
+                entry.summary.driver.clone(),
+                entry.summary.cwd.clone(),
+                entry.summary.model.clone(),
+                entry.summary.channel_id.clone(),
+                entry.summary.handle.clone(),
+                entry.summary.parent_session_id.clone(),
+                entry.summary.role,
+                entry.system_prompt.clone(),
+                parsed_handle,
+                retry_prompt,
+            )
+        };
+
+        let cwd_path = PathBuf::from(&cwd);
+        let mut push_guard: Option<PushGuard> = None;
+        if let Some(ref ch_id) = channel_id {
+            if let Some(ref h) = handle {
+                let _ = self
+                    .comms
+                    .announce(session_id, &cwd_path, Some(h), None, None);
+            } else {
+                let _ = self.comms.peer_me(session_id, &cwd_path);
+            }
+            let _ = self.comms.join_channel(session_id, &cwd_path, ch_id);
+            push_guard = Some(self.comms.acquire_push(session_id));
+        }
+
+        let inherited_room_channel = channel_id.clone().or_else(|| {
+            parent_session_id
+                .as_deref()
+                .and_then(|pid| self.room_channel_for_session(pid))
+        });
+        let pi_session_file = (driver == "pi")
+            .then(|| {
+                self.store
+                    .as_ref()
+                    .and_then(|s| s.pi_session_path(session_id))
+            })
+            .flatten();
+        let spawn_env = InteractiveSpawnEnv {
+            session_id: session_id.to_string(),
+            room_channel: inherited_room_channel,
+            model,
+            system_prompt,
+            pi_session_file,
+            resume_handle,
+        };
+        let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(push_guard);
+                return Err(e);
+            }
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (perm_reply_tx, perm_reply_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+
+        let summary = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            entry.summary.status = SessionStatus::Starting;
+            entry.summary.last_error = None;
+            entry.summary.interrupted_turn_seq = None;
+            entry.interrupted_turn_seq = None;
+            entry.runtime = SessionRuntime::Live {
+                cmd_tx: cmd_tx.clone(),
+                perm_reply_tx,
+                cancel_tx,
+                stop: stop.clone(),
+            };
+            if let Some(ref store) = self.store {
+                let epoch = Some(store.daemon_epoch_id().to_string());
+                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+            }
+            entry.summary.clone()
+        };
+
+        self.emit(
+            session_id,
+            DaemonEvent::SessionUpdated {
+                session: summary.clone(),
+            },
+        );
+        self.fire_session_boot(&summary);
+
+        if let Some(prompt) = retry_prompt {
+            let reply_to_channel = channel_id.is_some();
+            let _ = cmd_tx.try_send(SessionCommand::Prompt {
+                prompt,
+                reply_to_channel,
+            });
+        }
+
+        let mgr = Arc::clone(self);
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            mgr.run_session(
+                sid,
+                cwd_path,
+                spawn_env,
+                channel_id,
+                handle,
+                role,
+                proc,
+                cmd_rx,
+                perm_reply_rx,
+                cancel_rx,
+                stop,
+                push_guard,
+                true,
+            )
+            .await;
+        });
+
+        Ok(summary)
+    }
+
+    fn build_resume_replay_preamble(&self, session_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get(session_id)?;
+        if entry.turns.is_empty() {
+            return None;
+        }
+        let recent: Vec<String> = entry
+            .turns
+            .iter()
+            .rev()
+            .take(10)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|t| {
+                let mut body = t.text.clone();
+                if body.len() > 800 {
+                    let mut end = 800;
+                    while end > 0 && !body.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    body.truncate(end);
+                    body.push('…');
+                }
+                format!("- [{}]: {}", t.role, body.replace('\n', " "))
+            })
+            .collect();
+        Some(format!(
+            "[resumed-session-context]\nYour previous process restarted; here are the latest turns from this session for continuity:\n{}",
+            recent.join("\n")
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -583,23 +1051,68 @@ impl SessionManager {
         mut cancel_rx: mpsc::UnboundedReceiver<()>,
         stop: CancellationToken,
         push_guard: Option<PushGuard>,
+        is_resume: bool,
     ) {
-        if let Err(err) = proc.initialize(&cwd_path, &spawn_env, &stop).await {
-            let stderr = proc.shutdown().await;
-            drop(push_guard);
-            if channel_id.is_some() {
-                self.comms.remove_peer(&session_id);
+        let init_started = Instant::now();
+        let init_outcome = match proc.initialize(&cwd_path, &spawn_env, &stop).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let stderr = proc.shutdown().await;
+                drop(push_guard);
+                if channel_id.is_some() {
+                    self.comms.remove_peer(&session_id);
+                }
+                if stop.is_cancelled() {
+                    self.finish_stopped(&session_id);
+                } else {
+                    self.finish_error(&session_id, enrich_error(err, &stderr));
+                }
+                return;
             }
-            if stop.is_cancelled() {
-                self.finish_stopped(&session_id);
+        };
+
+        // Record driver resume handle & resume mode.
+        {
+            let handle_json = init_outcome
+                .driver_handle
+                .as_ref()
+                .and_then(|h| serde_json::to_string(h).ok());
+            let resume_mode = if is_resume {
+                Some(if init_outcome.resumed_natively {
+                    ResumeMode::Native
+                } else {
+                    ResumeMode::ContextReplay
+                })
             } else {
-                self.finish_error(&session_id, enrich_error(err, &stderr));
+                None
+            };
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                if handle_json.is_some() {
+                    entry.driver_handle_json = handle_json.clone();
+                }
+                if let Some(rm) = resume_mode {
+                    entry.summary.resume_mode = Some(rm);
+                    entry.resume_mode = Some(match rm {
+                        ResumeMode::Native => "native".into(),
+                        ResumeMode::ContextReplay => "context_replay".into(),
+                    });
+                }
             }
-            return;
+            if let Some(ref store) = self.store {
+                if handle_json.is_some() {
+                    store.send(StoreOp::UpdateDriverHandle {
+                        session_id: session_id.clone(),
+                        driver_handle_json: handle_json,
+                    });
+                }
+            }
         }
 
+        let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
         self.set_status(&session_id, SessionStatus::Idle, None);
-        let mut primer_sent = false;
+        let mut primer_sent = is_resume && init_outcome.resumed_natively;
+        let mut replay_pending = is_resume && !init_outcome.resumed_natively;
 
         loop {
             let cmd = tokio::select! {
@@ -617,12 +1130,19 @@ impl SessionManager {
                     reply_to_channel,
                 } => {
                     while cancel_rx.try_recv().is_ok() {}
-                    self.record_turn(&session_id, "user", prompt.clone());
+                    let turn_seq = self.record_turn(&session_id, "user", prompt.clone());
+                    self.claim_in_flight_turn(&session_id, turn_seq);
                     self.set_status(&session_id, SessionStatus::Running, None);
 
                     let effective_prompt = if !primer_sent {
                         primer_sent = true;
-                        if let Some(ref ch_id) = channel_id {
+                        let replay = if replay_pending {
+                            replay_pending = false;
+                            self.build_resume_replay_preamble(&session_id)
+                        } else {
+                            None
+                        };
+                        let base = if let Some(ref ch_id) = channel_id {
                             match self.build_room_primer(
                                 &session_id,
                                 ch_id,
@@ -637,11 +1157,16 @@ impl SessionManager {
                             format!("[instructions]\n{sp}\n\n{prompt}")
                         } else {
                             prompt.clone()
+                        };
+                        match replay {
+                            Some(r) => format!("{r}\n\n{base}"),
+                            None => base,
                         }
                     } else {
                         prompt.clone()
                     };
 
+                    let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
                     let turn_res = proc
                         .run_turn(
@@ -653,6 +1178,7 @@ impl SessionManager {
                             &stop,
                             |ev| match ev {
                                 SessionEvent::Delta(text) => {
+                                    timing.on_delta(Instant::now());
                                     self.emit(
                                         &session_id,
                                         DaemonEvent::SessionDelta {
@@ -670,6 +1196,24 @@ impl SessionManager {
                                     language,
                                     output,
                                 } => {
+                                    timing.on_activity(
+                                        Instant::now(),
+                                        call_id.as_deref(),
+                                        tool_name.as_deref(),
+                                        active,
+                                    );
+                                    if !active || output.is_some() {
+                                        self.persist_activity(
+                                            &session_id,
+                                            turn_seq,
+                                            call_id.clone(),
+                                            tool_name.clone().unwrap_or_else(|| "tool".into()),
+                                            summary.clone(),
+                                            code.clone(),
+                                            output.clone(),
+                                            false,
+                                        );
+                                    }
                                     self.emit(
                                         &session_id,
                                         DaemonEvent::SessionActivity {
@@ -702,6 +1246,22 @@ impl SessionManager {
 
                     match turn_res {
                         Ok(()) => {
+                            self.release_in_flight_turn(&session_id);
+                            let metrics =
+                                timing.finish(Instant::now(), turn_seq, pending_init_ms.take());
+                            {
+                                let mut inner = self.inner.lock().unwrap();
+                                if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                                    entry.summary.last_turn_metrics = Some(metrics.clone());
+                                }
+                            }
+                            self.emit(
+                                &session_id,
+                                DaemonEvent::SessionTurnCompleted {
+                                    session_id: session_id.clone(),
+                                    metrics,
+                                },
+                            );
                             if let Some((assistant_text, _stop_reason, error)) = turn_outcome {
                                 if !assistant_text.is_empty() {
                                     self.record_turn(
@@ -751,9 +1311,26 @@ impl SessionManager {
         self.finish_stopped(&session_id);
     }
 
-    pub async fn prompt(&self, session_id: &str, prompt: String) -> Result<(), String> {
+    pub async fn prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<(), String> {
         if prompt.trim().is_empty() {
             return Err("Prompt cannot be empty.".into());
+        }
+        let needs_wake = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if matches!(entry.summary.status, SessionStatus::Stopped) {
+                return Err(format!(
+                    "Session '{session_id}' is not active (status: {:?}).",
+                    entry.summary.status
+                ));
+            }
+            matches!(entry.runtime, SessionRuntime::Detached)
+        };
+        if needs_wake {
+            self.wake_session(session_id, false)?;
         }
         let cmd_tx = {
             let inner = self.inner.lock().unwrap();
@@ -761,16 +1338,12 @@ impl SessionManager {
                 .sessions
                 .get(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-            if matches!(
-                entry.summary.status,
-                SessionStatus::Stopped | SessionStatus::Error
-            ) {
-                return Err(format!(
-                    "Session '{session_id}' is not active (status: {:?}).",
-                    entry.summary.status
-                ));
+            match &entry.runtime {
+                SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+                SessionRuntime::Detached => {
+                    return Err(format!("Session '{session_id}' failed to wake."));
+                }
             }
-            entry.cmd_tx.clone()
         };
         cmd_tx
             .send(SessionCommand::Prompt {
@@ -809,7 +1382,13 @@ impl SessionManager {
             } else {
                 None
             };
-            (entry.perm_reply_tx.clone(), pending.rpc_id, updated)
+            let perm_reply_tx = match &entry.runtime {
+                SessionRuntime::Live { perm_reply_tx, .. } => perm_reply_tx.clone(),
+                SessionRuntime::Detached => {
+                    return Err(format!("Session '{session_id}' is not running."));
+                }
+            };
+            (perm_reply_tx, pending.rpc_id, updated)
         };
 
         self.emit(
@@ -847,12 +1426,17 @@ impl SessionManager {
             } else {
                 None
             };
-            (
-                entry.cancel_tx.clone(),
-                entry.perm_reply_tx.clone(),
-                cancelled,
-                updated,
-            )
+            let (cancel_tx, perm_reply_tx) = match &entry.runtime {
+                SessionRuntime::Live {
+                    cancel_tx,
+                    perm_reply_tx,
+                    ..
+                } => (cancel_tx.clone(), perm_reply_tx.clone()),
+                SessionRuntime::Detached => {
+                    return Err(format!("Session '{session_id}' is not running."));
+                }
+            };
+            (cancel_tx, perm_reply_tx, cancelled, updated)
         };
 
         for (request_id, rpc_id) in cancelled_perms {
@@ -909,6 +1493,10 @@ impl SessionManager {
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.summary.handle = Some(resolved);
+            if let Some(ref store) = self.store {
+                let epoch = Some(store.daemon_epoch_id().to_string());
+                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+            }
             entry.summary.clone()
         };
 
@@ -935,15 +1523,22 @@ impl SessionManager {
             } else {
                 None
             };
-            (
-                entry.stop.clone(),
-                entry.summary.channel_id.is_some(),
-                resolved,
-                updated,
-            )
+            if let Some(ref store) = self.store {
+                entry.in_flight_turn_seq = None;
+                let epoch = Some(store.daemon_epoch_id().to_string());
+                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+            }
+            let stop = match &entry.runtime {
+                SessionRuntime::Live { stop, .. } => Some(stop.clone()),
+                SessionRuntime::Detached => None,
+            };
+            entry.runtime = SessionRuntime::Detached;
+            (stop, entry.summary.channel_id.is_some(), resolved, updated)
         };
 
-        stop.cancel();
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
         if had_channel {
             self.comms.remove_peer(session_id);
         }
@@ -978,6 +1573,26 @@ impl SessionManager {
         language: Option<String>,
         output: Option<String>,
     ) {
+        if !active || output.is_some() {
+            let turn_seq = self
+                .inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id)
+                .map(|e| e.next_turn_seq)
+                .unwrap_or(0);
+            self.persist_activity(
+                session_id,
+                turn_seq,
+                Some(call_id.clone()),
+                tool_name.clone(),
+                summary.clone(),
+                code.clone(),
+                output.clone(),
+                false,
+            );
+        }
         self.emit(
             session_id,
             DaemonEvent::SessionActivity {
@@ -1012,6 +1627,20 @@ impl SessionManager {
         (sessions, pending)
     }
 
+    pub fn session_activities(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionActivityRecord>, String> {
+        if !self.has_session(session_id) {
+            return Err(format!("Unknown session '{session_id}'."));
+        }
+        let Some(ref store) = self.store else {
+            return Ok(Vec::new());
+        };
+        store.load_session_activities(session_id, limit.clamp(1, 500))
+    }
+
     pub fn session_history(
         &self,
         session_id: &str,
@@ -1025,12 +1654,22 @@ impl SessionManager {
     }
 
     pub fn shutdown_all(&self) {
-        let ids: Vec<String> = {
+        // Mark shutting down so live backends cancel cleanly without flipping persisted sessions
+        // to `Stopped` (next boot reconciles idle -> Hibernated and in-flight -> Interrupted).
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let stops: Vec<CancellationToken> = {
             let inner = self.inner.lock().unwrap();
-            inner.order.clone()
+            inner
+                .sessions
+                .values()
+                .filter_map(|entry| match &entry.runtime {
+                    SessionRuntime::Live { stop, .. } => Some(stop.clone()),
+                    SessionRuntime::Detached => None,
+                })
+                .collect()
         };
-        for id in ids {
-            let _ = self.stop_session(&id);
+        for stop in stops {
+            stop.cancel();
         }
     }
 
@@ -1045,6 +1684,12 @@ impl SessionManager {
             }
             entry.summary.status = status;
             entry.summary.last_error = last_error;
+            if !self.shutting_down.load(Ordering::SeqCst) {
+                if let Some(ref store) = self.store {
+                    let epoch = Some(store.daemon_epoch_id().to_string());
+                    store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+                }
+            }
             entry.summary.clone()
         };
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
@@ -1057,10 +1702,19 @@ impl SessionManager {
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
+            entry.runtime = SessionRuntime::Detached;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
             if entry.summary.status == SessionStatus::Stopped {
                 return;
             }
             entry.summary.status = SessionStatus::Stopped;
+            entry.in_flight_turn_seq = None;
+            if let Some(ref store) = self.store {
+                let epoch = Some(store.daemon_epoch_id().to_string());
+                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+            }
             entry.summary.clone()
         };
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
@@ -1076,8 +1730,16 @@ impl SessionManager {
             if entry.summary.status == SessionStatus::Stopped {
                 return;
             }
+            entry.runtime = SessionRuntime::Detached;
             entry.summary.status = SessionStatus::Error;
             entry.summary.last_error = Some(error);
+            entry.in_flight_turn_seq = None;
+            if !self.shutting_down.load(Ordering::SeqCst) {
+                if let Some(ref store) = self.store {
+                    let epoch = Some(store.daemon_epoch_id().to_string());
+                    store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+                }
+            }
             entry.summary.clone()
         };
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
@@ -1125,22 +1787,87 @@ impl SessionManager {
         }
     }
 
-    fn record_turn(&self, session_id: &str, role: &str, text: String) {
+    fn claim_in_flight_turn(&self, session_id: &str, turn_seq: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.sessions.get_mut(session_id) {
+            entry.in_flight_turn_seq = Some(turn_seq);
+            entry.interrupted_turn_seq = None;
+        }
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::ClaimTurn {
+                session_id: session_id.to_string(),
+                turn_seq,
+                daemon_epoch_id: store.daemon_epoch_id().to_string(),
+            });
+        }
+    }
+
+    fn release_in_flight_turn(&self, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.sessions.get_mut(session_id) {
+            entry.in_flight_turn_seq = None;
+            entry.interrupted_turn_seq = None;
+        }
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::ReleaseTurnClaim {
+                session_id: session_id.to_string(),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_activity(
+        &self,
+        session_id: &str,
+        turn_seq: u64,
+        call_id: Option<String>,
+        kind: String,
+        summary: String,
+        code: Option<String>,
+        output: Option<String>,
+        is_error: bool,
+    ) {
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::InsertActivity {
+                session_id: session_id.to_string(),
+                turn_seq,
+                call_id,
+                kind,
+                summary,
+                code,
+                output,
+                is_error,
+                timestamp_ms: now_ms(),
+            });
+        }
+    }
+
+    fn record_turn(&self, session_id: &str, role: &str, text: String) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         let Some(entry) = inner.sessions.get_mut(session_id) else {
-            return;
+            return 0;
         };
         entry.next_turn_seq += 1;
-        entry.turns.push(SessionTurn {
+        let turn = SessionTurn {
             seq: entry.next_turn_seq,
             role: role.to_string(),
             text,
             timestamp_ms: now_ms(),
-        });
+        };
+        let seq = turn.seq;
+        entry.turns.push(turn.clone());
         if entry.turns.len() > MAX_SESSION_TURNS {
             let excess = entry.turns.len() - MAX_SESSION_TURNS;
             entry.turns.drain(0..excess);
         }
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::InsertTurn {
+                session_id: session_id.to_string(),
+                next_turn_seq: entry.next_turn_seq,
+                turn,
+            });
+        }
+        seq
     }
 }
 
@@ -1234,6 +1961,112 @@ pub(crate) fn mentions_handle(body: &str, handle: &str) -> bool {
 
 fn is_handle_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Tracks wall-clock phase timings for a single interactive agent turn.
+/// Uses active-interval union for `tool_exec_ms` so overlapping tool calls are never double-counted.
+struct TurnTimingTracker {
+    started_at: Instant,
+    ttft_ms: Option<u64>,
+    first_text_ms: Option<u64>,
+    tool_calls: u32,
+    active_tools: HashSet<String>,
+    tool_span_started: Option<Instant>,
+    tool_exec_ms: u64,
+    next_anon_tool: u64,
+}
+
+impl TurnTimingTracker {
+    fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            ttft_ms: None,
+            first_text_ms: None,
+            tool_calls: 0,
+            active_tools: HashSet::new(),
+            tool_span_started: None,
+            tool_exec_ms: 0,
+            next_anon_tool: 0,
+        }
+    }
+
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started_at).as_millis() as u64
+    }
+
+    fn on_delta(&mut self, now: Instant) {
+        let ms = self.elapsed_ms(now);
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = Some(ms);
+        }
+        if self.first_text_ms.is_none() {
+            self.first_text_ms = Some(ms);
+        }
+    }
+
+    fn on_activity(
+        &mut self,
+        now: Instant,
+        call_id: Option<&str>,
+        tool_name: Option<&str>,
+        active: bool,
+    ) {
+        if matches!(call_id, Some("thought") | Some("plan")) {
+            return;
+        }
+        if active {
+            if tool_name.is_none() && call_id.is_none() {
+                return;
+            }
+            if self.ttft_ms.is_none() {
+                self.ttft_ms = Some(self.elapsed_ms(now));
+            }
+            let key = match call_id {
+                Some(id) if !id.is_empty() => id.to_string(),
+                _ => {
+                    self.next_anon_tool += 1;
+                    format!("anon-{}", self.next_anon_tool)
+                }
+            };
+            if self.active_tools.insert(key) {
+                self.tool_calls += 1;
+                if self.active_tools.len() == 1 {
+                    self.tool_span_started = Some(now);
+                }
+            }
+        } else {
+            if let Some(id) = call_id {
+                self.active_tools.remove(id);
+            } else {
+                self.active_tools.clear();
+            }
+            if self.active_tools.is_empty() {
+                if let Some(span_start) = self.tool_span_started.take() {
+                    self.tool_exec_ms = self.tool_exec_ms.saturating_add(
+                        now.saturating_duration_since(span_start).as_millis() as u64,
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, now: Instant, turn_seq: u64, init_ms: Option<u64>) -> TurnMetrics {
+        if let Some(span_start) = self.tool_span_started.take() {
+            self.tool_exec_ms = self
+                .tool_exec_ms
+                .saturating_add(now.saturating_duration_since(span_start).as_millis() as u64);
+        }
+        let turn_total_ms = self.elapsed_ms(now);
+        TurnMetrics {
+            turn_seq,
+            init_ms,
+            ttft_ms: self.ttft_ms,
+            first_text_ms: self.first_text_ms,
+            tool_calls: self.tool_calls,
+            tool_exec_ms: self.tool_exec_ms.min(turn_total_ms),
+            turn_total_ms,
+        }
+    }
 }
 
 fn now_ms() -> u64 {

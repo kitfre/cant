@@ -25,6 +25,101 @@ pub struct CantConfig {
     /// Optional named specialist profiles selectable in rooms or by stewards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_profiles: Vec<AgentProfile>,
+    /// Durable daemon persistence & bounded retention configuration.
+    #[serde(default)]
+    pub persistence: PersistenceConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_total_mb() -> u64 {
+    1024
+}
+
+fn default_blob_ttl_days() -> u32 {
+    14
+}
+
+fn default_closed_room_ttl_days() -> u32 {
+    90
+}
+
+fn default_max_blob_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+fn default_inline_threshold_bytes() -> usize {
+    16 * 1024
+}
+
+/// Configuration for `cantd`'s local SQLite + compressed blob state store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistenceConfig {
+    /// Master switch for on-disk persistence (default: `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional override for the state directory (`$CANT_DATA_DIR` still takes precedence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<PathBuf>,
+    /// Hard disk budget in MiB across `cant.db`, `blobs/`, and `driver-sessions/` (default: 1024 MiB).
+    #[serde(default = "default_max_total_mb")]
+    pub max_total_mb: u64,
+    /// Age in days before unpinned cold tool/REPL output blobs are pruned while keeping previews (default: 14).
+    #[serde(default = "default_blob_ttl_days")]
+    pub blob_ttl_days: u32,
+    /// Age in days before unpinned closed rooms are pruned (`0` = keep closed chat forever; default: 90).
+    #[serde(default = "default_closed_room_ttl_days")]
+    pub closed_room_ttl_days: u32,
+    /// Max pre-compression payload size per stored output before middle-truncation (default: 2 MiB).
+    #[serde(default = "default_max_blob_bytes")]
+    pub max_blob_bytes: usize,
+    /// Payloads larger than this spill out of SQLite into `blobs/<2-hex>/<blake3>.zst` (default: 16 KiB).
+    #[serde(default = "default_inline_threshold_bytes")]
+    pub inline_threshold_bytes: usize,
+}
+
+impl Default for PersistenceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            data_dir: None,
+            max_total_mb: default_max_total_mb(),
+            blob_ttl_days: default_blob_ttl_days(),
+            closed_room_ttl_days: default_closed_room_ttl_days(),
+            max_blob_bytes: default_max_blob_bytes(),
+            inline_threshold_bytes: default_inline_threshold_bytes(),
+        }
+    }
+}
+
+impl PersistenceConfig {
+    /// Resolve the active state directory: `$CANT_DATA_DIR` -> `self.data_dir` ->
+    /// `$XDG_DATA_HOME/cant` -> `$HOME/.local/share/cant`.
+    pub fn resolved_data_dir(&self) -> Option<PathBuf> {
+        std::env::var("CANT_DATA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.data_dir.clone())
+            .or_else(|| {
+                std::env::var("XDG_DATA_HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|p| PathBuf::from(p).join("cant"))
+            })
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".local").join("share").join("cant"))
+            })
+    }
+
+    pub fn max_total_bytes(&self) -> u64 {
+        self.max_total_mb.saturating_mul(1024 * 1024)
+    }
 }
 
 impl CantConfig {

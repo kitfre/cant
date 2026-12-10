@@ -1,6 +1,6 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
-use super::driver::{kill_pg, InteractiveSpawnEnv, MAX_FRAME};
+use super::driver::{kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, MAX_FRAME};
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -208,9 +208,10 @@ impl AgyInteractiveProcess {
     pub async fn initialize(
         &mut self,
         cwd: &Path,
-        model: Option<&str>,
+        env: &InteractiveSpawnEnv,
         stop: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<InitOutcome, String> {
+        let model = env.model.as_deref();
         let abs_cwd = std::path::absolute(cwd)
             .map_err(|e| format!("resolving agy ACP working directory: {e}"))?;
         let cwd_str = abs_cwd
@@ -236,19 +237,76 @@ impl AgyInteractiveProcess {
             return Err("agy ACP did not negotiate protocol v1".into());
         }
 
-        let config = self
-            .init_request(
-                2,
-                "session/new",
-                json!({"cwd": cwd_str, "mcpServers": []}),
-                stop,
-            )
-            .await?;
-        let acp_sid = config["sessionId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| "agy ACP session/new: missing session id".to_string())?
-            .to_string();
+        let supports_load = init["agentCapabilities"]["loadSession"]
+            .as_bool()
+            .unwrap_or(false);
+        let mut resumed_natively = false;
+        let (config, acp_sid) = if supports_load {
+            if let Some(DriverSessionHandle::Agy { acp_session_id, .. }) = &env.resume_handle {
+                if let Ok(loaded) = self
+                    .init_request(
+                        2,
+                        "session/load",
+                        json!({"sessionId": acp_session_id, "cwd": cwd_str, "mcpServers": []}),
+                        stop,
+                    )
+                    .await
+                {
+                    resumed_natively = true;
+                    let sid = loaded["sessionId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(acp_session_id.as_str())
+                        .to_string();
+                    (loaded, sid)
+                } else {
+                    let cfg = self
+                        .init_request(
+                            2,
+                            "session/new",
+                            json!({"cwd": cwd_str, "mcpServers": []}),
+                            stop,
+                        )
+                        .await?;
+                    let sid = cfg["sessionId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| "agy ACP session/new: missing session id".to_string())?
+                        .to_string();
+                    (cfg, sid)
+                }
+            } else {
+                let cfg = self
+                    .init_request(
+                        2,
+                        "session/new",
+                        json!({"cwd": cwd_str, "mcpServers": []}),
+                        stop,
+                    )
+                    .await?;
+                let sid = cfg["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "agy ACP session/new: missing session id".to_string())?
+                    .to_string();
+                (cfg, sid)
+            }
+        } else {
+            let cfg = self
+                .init_request(
+                    2,
+                    "session/new",
+                    json!({"cwd": cwd_str, "mcpServers": []}),
+                    stop,
+                )
+                .await?;
+            let sid = cfg["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "agy ACP session/new: missing session id".to_string())?
+                .to_string();
+            (cfg, sid)
+        };
 
         if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
             if !has_config(&config, "model", model) {
@@ -280,8 +338,14 @@ impl AgyInteractiveProcess {
             }
         }
 
-        self.acp_session_id = Some(acp_sid);
-        Ok(())
+        self.acp_session_id = Some(acp_sid.clone());
+        Ok(InitOutcome {
+            driver_handle: Some(DriverSessionHandle::Agy {
+                acp_session_id: acp_sid,
+                supports_load,
+            }),
+            resumed_natively,
+        })
     }
 
     pub async fn send_permission_outcome(
@@ -338,6 +402,7 @@ impl AgyInteractiveProcess {
 
         let mut assistant_text = String::new();
         let mut cancelled_sent = false;
+        let mut thinking_emitted = false;
 
         loop {
             tokio::select! {
@@ -393,6 +458,7 @@ impl AgyInteractiveProcess {
                                     if update["content"]["type"] == "text" {
                                         if let Some(delta) = update["content"]["text"].as_str() {
                                             if !delta.is_empty() {
+                                                thinking_emitted = false;
                                                 assistant_text.push_str(delta);
                                                 on_event(AcpEvent::Delta(delta.to_string()));
                                             }
@@ -400,22 +466,27 @@ impl AgyInteractiveProcess {
                                     }
                                 }
                                 Some("agent_thought_chunk") => {
-                                    on_event(AcpEvent::Activity {
-                                        summary: "Thinking...".into(),
-                                        active: true,
-                                        call_id: Some("thought".into()),
-                                        tool_name: None,
-                                        code: None,
-                                        language: None,
-                                        output: None,
-                                    });
+                                    if !thinking_emitted {
+                                        thinking_emitted = true;
+                                        on_event(AcpEvent::Activity {
+                                            summary: "Thinking...".into(),
+                                            active: true,
+                                            call_id: Some("thought".into()),
+                                            tool_name: None,
+                                            code: None,
+                                            language: None,
+                                            output: None,
+                                        });
+                                    }
                                 }
                                 Some("tool_call") | Some("tool_call_update") => {
+                                    thinking_emitted = false;
                                     if let Some(ev) = parse_tool_call_activity(update) {
                                         on_event(ev);
                                     }
                                 }
                                 Some("plan") => {
+                                    thinking_emitted = false;
                                     let summary = update["entries"]
                                         .as_array()
                                         .and_then(|arr| {

@@ -457,7 +457,13 @@ class JobsPanelComponent implements Component {
 	}
 }
 
-export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: string) {
+export interface JobsUiOptions {
+	/** Headless Cant worker (`CANT_WORKER=1`): skip TUI footer/channel polling and avoid double-delivering channel messages already routed by cantd's SessionManager. */
+	workerMode?: boolean;
+}
+
+export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: string, options: JobsUiOptions = {}) {
+	const workerMode = options.workerMode ?? false;
 	const jobsById = new Map<string, JobSummary>();
 	const channelsById = new Map<string, ChannelSummary>();
 	const activeRefreshTouched = new Set<Set<string>>();
@@ -631,6 +637,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		} else if (ev.event === "job_completed") {
 			deliverCompletion(ev.notice);
 		} else if (ev.event === "channel_message") {
+			if (workerMode) return;
 			deliverChannelMessage(ev.notice);
 			// Fallback sync if connected to an older daemon that doesn't emit channel_updated.
 			const cached = channelsById.get(ev.notice.channelId);
@@ -638,6 +645,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 				void refreshChannels(false);
 			}
 		} else if (ev.event === "channel_updated") {
+			if (workerMode) return;
 			for (const touched of activeChannelRefreshTouched) touched.add(ev.channel.id);
 			channelsById.set(ev.channel.id, ev.channel);
 			updateFooter();
@@ -669,6 +677,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		subscribed = false;
 		try {
 			const unsub = await client.subscribe(sessionId, handleEvent, {
+				includeChannelUpdates: !workerMode,
 				onClose: () => {
 					subscribed = false;
 					unsubscribe = undefined;
@@ -682,9 +691,11 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 			unsubscribe = unsub;
 			subscribed = true;
 			reconnectDelayMs = RECONNECT_INITIAL_MS;
-			void refreshExternal();
-			void refreshChannels(false);
-			await refreshCant();
+			if (!workerMode) {
+				void refreshExternal();
+				void refreshChannels(false);
+				await refreshCant();
+			}
 		} catch (err) {
 			console.error("[cant-pi] Failed subscribing to job events:", err);
 		} finally {

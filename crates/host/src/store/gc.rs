@@ -1,0 +1,391 @@
+//! Bounded retention, TTL expiration, budget eviction, and SQLite maintenance.
+
+use super::blobs::{dir_size_bytes, BlobStore};
+use crate::config::PersistenceConfig;
+pub use cant_protocol::daemon::{
+    StorageGcReport as GcReport, StorageStatusSummary as StorageStats,
+};
+use rusqlite::{params, Connection};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn db_files_size(db_path: Option<&Path>) -> u64 {
+    let Some(path) = db_path else {
+        return 0;
+    };
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cant.db");
+    let mut total = 0u64;
+    for suffix in ["", "-wal", "-shm"] {
+        let p = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            path.with_file_name(format!("{base_name}{suffix}"))
+        };
+        if let Ok(meta) = fs::metadata(&p) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+pub fn compute_stats(
+    conn: &Connection,
+    db_path: Option<&Path>,
+    blobs_dir: Option<&Path>,
+    driver_sessions_dir: Option<&Path>,
+    cfg: &PersistenceConfig,
+) -> Result<StorageStats, String> {
+    let db_bytes = db_files_size(db_path);
+    let blobs_bytes = blobs_dir.map(dir_size_bytes).unwrap_or(0);
+    let driver_sessions_bytes = driver_sessions_dir.map(dir_size_bytes).unwrap_or(0);
+    let total_bytes = db_bytes
+        .saturating_add(blobs_bytes)
+        .saturating_add(driver_sessions_bytes);
+
+    let q = |sql: &str| -> Result<u64, String> {
+        conn.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as u64)
+            .map_err(|e| format!("stats query `{sql}`: {e}"))
+    };
+
+    Ok(StorageStats {
+        enabled: db_path.is_some(),
+        data_dir: db_path
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().into_owned()),
+        db_bytes,
+        blobs_bytes,
+        driver_sessions_bytes,
+        total_bytes,
+        max_total_bytes: cfg.max_total_bytes(),
+        channel_count: q("SELECT COUNT(*) FROM channels")?,
+        open_channel_count: q("SELECT COUNT(*) FROM channels WHERE closed = 0")?,
+        closed_channel_count: q("SELECT COUNT(*) FROM channels WHERE closed = 1")?,
+        pinned_channel_count: q("SELECT COUNT(*) FROM channels WHERE pinned = 1")?,
+        message_count: q("SELECT COUNT(*) FROM channel_messages")?,
+        session_count: q("SELECT COUNT(*) FROM sessions")?,
+        blob_count: q("SELECT COUNT(*) FROM blobs")?,
+    })
+}
+
+fn collect_referenced_hashes(conn: &Connection) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    let queries = [
+        "SELECT body_blob_hash FROM channel_messages WHERE body_blob_hash IS NOT NULL",
+        "SELECT value_blob_hash FROM room_env_bindings WHERE value_blob_hash IS NOT NULL",
+        "SELECT text_blob_hash FROM session_turns WHERE text_blob_hash IS NOT NULL",
+        "SELECT output_blob_hash FROM session_activities WHERE output_blob_hash IS NOT NULL",
+    ];
+    for sql in queries {
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| format!("prepare {sql}: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query {sql}: {e}"))?;
+        for row in rows.flatten() {
+            out.insert(row);
+        }
+    }
+    Ok(out)
+}
+
+fn remove_pi_session_files_for_channel(
+    conn: &Connection,
+    driver_sessions_dir: Option<&Path>,
+    channel_id: &str,
+    dry_run: bool,
+) -> u64 {
+    let Some(dir) = driver_sessions_dir else {
+        return 0;
+    };
+    let pi_dir = dir.join("pi");
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE channel_id = ?1") else {
+        return 0;
+    };
+    let Ok(rows) = stmt.query_map(params![channel_id], |r| r.get::<_, String>(0)) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for sid in rows.flatten() {
+        let path = pi_dir.join(format!("{sid}.jsonl"));
+        if let Ok(meta) = fs::metadata(&path) {
+            let sz = meta.len();
+            if dry_run || fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(sz);
+            }
+        }
+    }
+    freed
+}
+
+fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), String> {
+    let _ = conn.execute(
+        "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
+        params![channel_id],
+    );
+    conn.execute(
+        "DELETE FROM sessions WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete channel sessions: {e}"))?;
+    conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
+        .map_err(|e| format!("delete channel: {e}"))?;
+    Ok(())
+}
+
+fn sweep_unreferenced_blobs(
+    conn: &Connection,
+    blobs: &BlobStore,
+    dry_run: bool,
+) -> Result<(usize, u64), String> {
+    let live = collect_referenced_hashes(conn)?;
+    let mut stmt = conn
+        .prepare("SELECT hash, compressed_bytes FROM blobs")
+        .map_err(|e| format!("prepare blobs sweep: {e}"))?;
+    let rows: Vec<(String, u64)> = stmt
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+        })
+        .map_err(|e| format!("query blobs sweep: {e}"))?
+        .flatten()
+        .collect();
+    drop(stmt);
+
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    for (hash, comp_bytes) in rows {
+        if !live.contains(&hash) {
+            removed += 1;
+            if dry_run {
+                freed = freed.saturating_add(comp_bytes);
+            } else {
+                let actual = blobs.delete_blob(&hash);
+                freed = freed.saturating_add(actual.max(comp_bytes));
+                let _ = conn.execute("DELETE FROM blobs WHERE hash = ?1", params![hash]);
+            }
+        }
+    }
+    let (orphan_files, orphan_bytes) = blobs.sweep_orphans(&live, dry_run);
+    Ok((removed + orphan_files, freed.saturating_add(orphan_bytes)))
+}
+
+pub fn run_gc(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+    blobs: &BlobStore,
+    driver_sessions_dir: Option<&Path>,
+    cfg: &PersistenceConfig,
+    now_ms: u64,
+    dry_run: bool,
+) -> Result<GcReport, String> {
+    let mut report = GcReport {
+        dry_run,
+        ..Default::default()
+    };
+
+    // 1) Expire cold tool/REPL & turn output blobs older than `blob_ttl_days` (skip pinned rooms).
+    if cfg.blob_ttl_days > 0 {
+        let cutoff =
+            now_ms.saturating_sub((cfg.blob_ttl_days as u64).saturating_mul(MS_PER_DAY)) as i64;
+        let expired_act: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_activities a
+                 JOIN sessions s ON s.id = a.session_id
+                 LEFT JOIN channels c ON c.id = s.channel_id
+                 WHERE a.output_blob_hash IS NOT NULL
+                   AND a.timestamp_ms < ?1
+                   AND COALESCE(c.pinned, 0) = 0",
+                params![cutoff],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        let expired_turns: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 LEFT JOIN channels c ON c.id = s.channel_id
+                 WHERE t.text_blob_hash IS NOT NULL
+                   AND t.timestamp_ms < ?1
+                   AND COALESCE(c.pinned, 0) = 0",
+                params![cutoff],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        report.expired_blobs = expired_act + expired_turns;
+        if !dry_run && report.expired_blobs > 0 {
+            let _ = conn.execute(
+                "UPDATE session_activities SET output_blob_hash = NULL
+                 WHERE id IN (
+                     SELECT a.id FROM session_activities a
+                     JOIN sessions s ON s.id = a.session_id
+                     LEFT JOIN channels c ON c.id = s.channel_id
+                     WHERE a.output_blob_hash IS NOT NULL
+                       AND a.timestamp_ms < ?1
+                       AND COALESCE(c.pinned, 0) = 0
+                 )",
+                params![cutoff],
+            );
+            let _ = conn.execute(
+                "UPDATE session_turns SET text_blob_hash = NULL
+                 WHERE rowid IN (
+                     SELECT t.rowid FROM session_turns t
+                     JOIN sessions s ON s.id = t.session_id
+                     LEFT JOIN channels c ON c.id = s.channel_id
+                     WHERE t.text_blob_hash IS NOT NULL
+                       AND t.timestamp_ms < ?1
+                       AND COALESCE(c.pinned, 0) = 0
+                 )",
+                params![cutoff],
+            );
+        }
+    }
+
+    // 2) Expire unpinned closed rooms older than `closed_room_ttl_days` (0 = keep forever).
+    if cfg.closed_room_ttl_days > 0 {
+        let cutoff = now_ms
+            .saturating_sub((cfg.closed_room_ttl_days as u64).saturating_mul(MS_PER_DAY))
+            as i64;
+        let expired_rooms: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM channels
+                     WHERE closed = 1 AND pinned = 0 AND updated_at < ?1
+                     ORDER BY updated_at ASC",
+                )
+                .map_err(|e| format!("prepare closed rooms gc: {e}"))?;
+            let out = stmt
+                .query_map(params![cutoff], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query closed rooms gc: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+        report.expired_closed_rooms = expired_rooms.len();
+        for cid in expired_rooms {
+            let pi_freed =
+                remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
+            report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
+            if !dry_run {
+                delete_channel_and_fts(conn, &cid)?;
+            }
+        }
+    }
+
+    // 3) Sweep unreferenced & orphan blobs.
+    let (orphans, orphan_freed) = sweep_unreferenced_blobs(conn, blobs, dry_run)?;
+    report.orphan_files_removed = orphans;
+    report.freed_bytes = report.freed_bytes.saturating_add(orphan_freed);
+
+    // 4) Enforce `max_total_mb` hard disk budget (evict unpinned cold blobs first, then oldest closed unpinned rooms).
+    let max_bytes = cfg.max_total_bytes();
+    if max_bytes > 0 {
+        let mut stats = compute_stats(conn, db_path, blobs.blobs_dir(), driver_sessions_dir, cfg)?;
+        if stats.total_bytes > max_bytes {
+            let mut excess = stats.total_bytes - max_bytes;
+            // 4a) Oldest unpinned activity blobs (closed rooms first, then open rooms).
+            let candidates: Vec<(i64, String, u64)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT a.id, a.output_blob_hash, COALESCE(b.compressed_bytes, 0)
+                         FROM session_activities a
+                         JOIN sessions s ON s.id = a.session_id
+                         LEFT JOIN channels c ON c.id = s.channel_id
+                         LEFT JOIN blobs b ON b.hash = a.output_blob_hash
+                         WHERE a.output_blob_hash IS NOT NULL
+                           AND COALESCE(c.pinned, 0) = 0
+                         ORDER BY COALESCE(c.closed, 0) DESC, a.timestamp_ms ASC",
+                    )
+                    .map_err(|e| format!("prepare budget act gc: {e}"))?;
+                let out = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?.max(0) as u64,
+                        ))
+                    })
+                    .map_err(|e| format!("query budget act gc: {e}"))?
+                    .flatten()
+                    .collect();
+                out
+            };
+            for (act_id, _hash, comp_bytes) in candidates {
+                if excess == 0 {
+                    break;
+                }
+                report.budget_evicted_blobs += 1;
+                if !dry_run {
+                    let _ = conn.execute(
+                        "UPDATE session_activities SET output_blob_hash = NULL WHERE id = ?1",
+                        params![act_id],
+                    );
+                }
+                excess = excess.saturating_sub(comp_bytes.max(1));
+            }
+            if !dry_run && report.budget_evicted_blobs > 0 {
+                let (_n, freed) = sweep_unreferenced_blobs(conn, blobs, false)?;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+
+            // 4b) If still over budget, evict oldest unpinned closed rooms (never open or pinned).
+            stats = compute_stats(conn, db_path, blobs.blobs_dir(), driver_sessions_dir, cfg)?;
+            if stats.total_bytes > max_bytes {
+                let closed_rooms: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id FROM channels
+                             WHERE closed = 1 AND pinned = 0
+                             ORDER BY updated_at ASC",
+                        )
+                        .map_err(|e| format!("prepare budget room gc: {e}"))?;
+                    let out = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| format!("query budget room gc: {e}"))?
+                        .flatten()
+                        .collect();
+                    out
+                };
+                for cid in closed_rooms {
+                    let cur =
+                        compute_stats(conn, db_path, blobs.blobs_dir(), driver_sessions_dir, cfg)?;
+                    if cur.total_bytes <= max_bytes {
+                        break;
+                    }
+                    report.budget_evicted_rooms += 1;
+                    let pi_freed = remove_pi_session_files_for_channel(
+                        conn,
+                        driver_sessions_dir,
+                        &cid,
+                        dry_run,
+                    );
+                    report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
+                    if !dry_run {
+                        delete_channel_and_fts(conn, &cid)?;
+                        let (_n, freed) = sweep_unreferenced_blobs(conn, blobs, false)?;
+                        report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5) SQLite hygiene (non-blocking bounded reclamation).
+    if !dry_run && db_path.is_some() {
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA incremental_vacuum(256);
+             PRAGMA optimize;",
+        );
+    }
+
+    Ok(report)
+}

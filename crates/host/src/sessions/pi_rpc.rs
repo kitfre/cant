@@ -1,6 +1,8 @@
 //! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
 
-use super::driver::{kill_pg, InteractiveSpawnEnv, SessionEvent, MAX_FRAME};
+use super::driver::{
+    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, MAX_FRAME,
+};
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -38,6 +40,8 @@ pub struct PiRpcProcess {
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     frame: Vec<u8>,
     next_req_id: u64,
+    session_file: Option<std::path::PathBuf>,
+    resumed_existing_file: bool,
 }
 
 impl Drop for PiRpcProcess {
@@ -63,10 +67,25 @@ impl PiRpcProcess {
             .to_str()
             .ok_or_else(|| "pi working directory must be UTF-8".to_string())?;
 
+        let session_file = match &env.resume_handle {
+            Some(DriverSessionHandle::Pi { session_file }) => Some(session_file.clone()),
+            _ => env.pi_session_file.clone(),
+        };
+        let resumed_existing_file = session_file
+            .as_ref()
+            .is_some_and(|p| p.exists() && std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
+
         let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.prefix_args)
-            .args(["--mode", "rpc", "--no-session"])
-            .current_dir(cwd_str)
+        cmd.args(&launch.prefix_args).args(["--mode", "rpc"]);
+        if let Some(ref sf) = session_file {
+            if let Some(parent) = sf.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            cmd.arg("--session").arg(sf);
+        } else {
+            cmd.arg("--no-session");
+        }
+        cmd.current_dir(cwd_str)
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
@@ -127,6 +146,8 @@ impl PiRpcProcess {
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
             next_req_id: 1,
+            session_file,
+            resumed_existing_file,
         })
     }
 
@@ -174,7 +195,11 @@ impl PiRpcProcess {
         }
     }
 
-    pub async fn initialize(&mut self, stop: &CancellationToken) -> Result<(), String> {
+    pub async fn initialize(
+        &mut self,
+        _env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<InitOutcome, String> {
         let req_id = format!("init-{}", self.next_req_id);
         self.next_req_id += 1;
         self.send(json!({"id": req_id, "type": "get_state"}))
@@ -190,7 +215,17 @@ impl PiRpcProcess {
                     let err = msg["error"].as_str().unwrap_or("pi RPC get_state failed");
                     return Err(format!("pi RPC initialize: {err}"));
                 }
-                return Ok(());
+                let reported_file = msg["data"]["sessionFile"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| self.session_file.clone());
+                let driver_handle =
+                    reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
+                return Ok(InitOutcome {
+                    driver_handle,
+                    resumed_natively: self.resumed_existing_file,
+                });
             }
         }
     }

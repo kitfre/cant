@@ -143,6 +143,7 @@ export interface AdapterHandle {
 export interface SubscribeOptions {
 	timeoutMs?: number;
 	onClose?: () => void;
+	includeChannelUpdates?: boolean;
 }
 
 export function defaultSocketPath(): string {
@@ -355,6 +356,7 @@ export class CantClient {
 	): Promise<() => void> {
 		const timeoutMs = typeof options === "number" ? options : (options.timeoutMs ?? 3_000);
 		const onClose = typeof options === "number" ? undefined : options.onClose;
+		const includeChannelUpdates = typeof options === "number" ? true : (options.includeChannelUpdates ?? true);
 		const socket = await this.connectOrSpawn();
 		let closed = false;
 		let closeNotified = false;
@@ -413,7 +415,7 @@ export class CantClient {
 					// ignore malformed frame
 				}
 			});
-			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId, include_channel_updates: true })}\n`);
+			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId, include_channel_updates: includeChannelUpdates })}\n`);
 		});
 		return () => {
 			if (!closed) {

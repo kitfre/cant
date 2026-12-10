@@ -905,3 +905,109 @@ async fn session_steel_capabilities_start_list_and_stop() {
         .unwrap();
     assert_eq!(stopped["stopped"], true);
 }
+
+#[tokio::test]
+async fn agy_coalesces_consecutive_thought_chunks_per_burst() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+read -r p1
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 1"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 2"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 3"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"repl","status":"in_progress"}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 1"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 2"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+exec sleep 30
+"#,
+    ));
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        comms,
+        fixture.launch_config(),
+    ));
+    let mut rx = mgr.subscribe_events();
+    let sess = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut rx, &sess.id, SessionStatus::Idle).await;
+    mgr.prompt(&sess.id, "think hard".into()).await.unwrap();
+
+    let mut thought_events = 0usize;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok((sid, DaemonEvent::SessionActivity { call_id, .. }))
+                    if sid == sess.id && call_id.as_deref() == Some("thought") =>
+                {
+                    thought_events += 1;
+                }
+                Ok((sid, DaemonEvent::SessionUpdated { session }))
+                    if sid == sess.id && session.status == SessionStatus::Idle =>
+                {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("turn timed out");
+
+    assert_eq!(
+        thought_events, 2,
+        "expected 1 thought activity per thinking burst"
+    );
+}
+
+#[test]
+fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
+    let t0 = std::time::Instant::now();
+    let mut tracker = TurnTimingTracker::new(t0);
+    // Thinking chunks should not count as TTFT or tool calls.
+    tracker.on_activity(t0 + Duration::from_millis(50), Some("thought"), None, true);
+    tracker.on_activity(
+        t0 + Duration::from_millis(100),
+        Some("c1"),
+        Some("repl"),
+        true,
+    );
+    // Overlapping second tool starts while c1 is still active.
+    tracker.on_activity(
+        t0 + Duration::from_millis(200),
+        Some("c2"),
+        Some("repl"),
+        true,
+    );
+    tracker.on_activity(
+        t0 + Duration::from_millis(300),
+        Some("c1"),
+        Some("repl"),
+        false,
+    );
+    tracker.on_activity(
+        t0 + Duration::from_millis(450),
+        Some("c2"),
+        Some("repl"),
+        false,
+    );
+    // First assistant text arrives at 600ms, turn ends at 800ms.
+    tracker.on_delta(t0 + Duration::from_millis(600));
+    let m = tracker.finish(t0 + Duration::from_millis(800), 1, Some(120));
+    assert_eq!(m.turn_seq, 1);
+    assert_eq!(m.init_ms, Some(120));
+    assert_eq!(m.ttft_ms, Some(100));
+    assert_eq!(m.first_text_ms, Some(600));
+    assert_eq!(m.tool_calls, 2);
+    assert_eq!(m.tool_exec_ms, 350); // [100..450], not double-counted
+    assert_eq!(m.turn_total_ms, 800);
+    assert_eq!(m.llm_ms(), 450);
+}

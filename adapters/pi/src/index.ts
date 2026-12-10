@@ -21,6 +21,7 @@ export type CantMode = "strict" | "hybrid" | "off";
 const REPLACED_DIRECT_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls", "bash"]);
 const FORWARDED_ENV_PREFIXES = ["BEAVER_", "CARGO_", "SCCACHE_"];
 const FORWARDED_ENV_KEYS = new Set([
+	"CANT_ROOM_CHANNEL",
 	"RUSTFLAGS",
 	"RUSTC_WRAPPER",
 	"RUSTC_WORKSPACE_WRAPPER",
@@ -78,29 +79,41 @@ export interface CantPiOptions {
 	defaultLanguage?: string;
 	defaultDriver?: "pi" | "agy" | string;
 	disabledNamespaces?: string[];
+	env?: NodeJS.ProcessEnv;
+	descriptionWaitMs?: number;
+}
+
+export function resolveSessionIdentity(source: NodeJS.ProcessEnv = process.env): { sessionId: string; isWorker: boolean } {
+	const isWorker = source.CANT_WORKER === "1";
+	const workerSid = isWorker ? source.CANT_WORKER_SESSION_ID?.trim() : undefined;
+	const sessionId = workerSid && workerSid.length > 0 ? workerSid : `pi-${randomUUID().slice(0, 12)}`;
+	return { sessionId, isWorker };
 }
 
 export function createCantPiExtension(options: CantPiOptions = {}) {
 	return (pi: ExtensionAPI) => {
+		const envSource = options.env ?? process.env;
+		const descriptionWaitMs = options.descriptionWaitMs ?? 1_500;
 		const client = new CantClient({
 			socketPath: options.socketPath,
 			binaryPath: options.binaryPath,
 		});
 		const transcript = new ReplTranscript();
-		const sessionId = `pi-${randomUUID().slice(0, 12)}`;
+		const { sessionId, isWorker } = resolveSessionIdentity(envSource);
 		let mode: CantMode = options.defaultMode ?? "strict";
 		let language = options.defaultLanguage ?? "steel";
 		let workerDriver = options.defaultDriver ?? "pi";
 		const disabledNamespaces = options.disabledNamespaces ?? [];
 		let startupTools: string[] | undefined;
 		let connecting: Promise<void> | undefined;
+		let descriptionReady: Promise<void> | undefined;
 
 		const bridge = new PiBridge(client, sessionId, () => {
 			void refreshDescription();
 		});
-		const jobsUi = registerJobsUi(pi, client, sessionId);
+		const jobsUi = registerJobsUi(pi, client, sessionId, { workerMode: isWorker });
 
-		const forwardedEnv = collectForwardedEnv();
+		const forwardedEnv = collectForwardedEnv(envSource);
 		const workspaceKey = (cwd: string) => ({
 			sessionId,
 			cwd,
@@ -270,8 +283,10 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		const connectDaemon = async (ctx: ExtensionContext) => {
 			const tryConnect = async () => {
 				await bridge.attach();
-				await jobsUi.startSubscription(ctx);
-				await refreshDescription();
+				const sub = jobsUi.startSubscription(ctx);
+				const desc = refreshDescription();
+				descriptionReady = desc;
+				await Promise.all([desc, sub]);
 			};
 			try {
 				await tryConnect();
@@ -288,8 +303,25 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			}
 		};
 
-		pi.on("before_agent_start", ({ systemPromptOptions: prompt }) => {
+		pi.on("before_agent_start", async ({ systemPromptOptions: prompt }) => {
 			if (mode === "off" || !prompt) return;
+			// Wait briefly for initial daemon attach + repl tool description refresh so Turn 1
+			// starts with the final tool schema and never busts the LLM KV prompt cache on Turn 2.
+			const pending = descriptionReady ?? connecting;
+			if (pending) {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						pending,
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, descriptionWaitMs);
+							timer.unref?.();
+						}),
+					]);
+				} finally {
+					if (timer) clearTimeout(timer);
+				}
+			}
 			const selected = (name: string) => prompt.selectedTools.includes(name);
 			const declared = (name: string) => selected(name) && !prompt.hiddenTools.includes(name);
 			const directRepl = declared("repl");

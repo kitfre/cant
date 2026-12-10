@@ -9,7 +9,9 @@ use crate::comms::CommsHub;
 use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
 use crate::jobs::JobManager;
 use crate::language::{GuestLanguage, LanguageRegistry};
+use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::SessionManager;
+use crate::store::StateStore;
 use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary};
 use cant_protocol::runner::{
     Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, MAX_INPUTS_BYTES,
@@ -280,6 +282,26 @@ impl ReplWorkspace {
         }
     }
 
+    /// Pre-spawn the persistent guest runner process without freezing capability bindings yet.
+    /// Safe to race with external adapter attachment: `installed_catalog` stays `None` until the
+    /// first real `run()` executes.
+    pub async fn warm(&mut self) -> Result<(), String> {
+        if self.executor.as_ref().is_some_and(|e| e.is_alive()) {
+            return Ok(());
+        }
+        if self.executor.is_none() {
+            let command = self.language.runner_command()?;
+            self.executor = Some(RunnerExecutor::new(command));
+        }
+        if let Err(err) = self.executor.as_mut().unwrap().warm().await {
+            self.executor = None;
+            self.sync_meta();
+            return Err(format!("{err:?}"));
+        }
+        self.sync_meta();
+        Ok(())
+    }
+
     pub async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
         match request {
             ReplRequest::Reset => {
@@ -461,6 +483,8 @@ impl ReplWorkspace {
                 }
             };
             self.executor = Some(RunnerExecutor::new(command));
+        }
+        if self.installed_catalog.is_none() {
             self.installed_catalog = Some(WorkspaceCatalog {
                 builtin_version,
                 external: external.to_vec(),
@@ -755,6 +779,7 @@ pub struct ReplManager {
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
+    store: Arc<StateStore>,
     comms: Arc<CommsHub>,
     sessions: Arc<SessionManager>,
     workspaces: Mutex<HashMap<(String, String, String), WorkspaceSlot>>,
@@ -767,17 +792,42 @@ impl ReplManager {
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
     ) -> Self {
-        let comms = Arc::new(CommsHub::new());
-        let sessions = Arc::new(SessionManager::new(Arc::clone(&comms)));
+        Self::with_store(
+            languages,
+            catalog,
+            adapters,
+            jobs,
+            Arc::new(StateStore::in_memory()),
+        )
+    }
+
+    pub fn with_store(
+        languages: Arc<LanguageRegistry>,
+        catalog: Arc<CapabilityCatalog>,
+        adapters: Arc<AdapterHub>,
+        jobs: Arc<JobManager>,
+        store: Arc<StateStore>,
+    ) -> Self {
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let sessions = Arc::new(SessionManager::with_store(
+            Arc::clone(&comms),
+            InteractiveLaunchConfig::default(),
+            Arc::clone(&store),
+        ));
         Self {
             languages,
             catalog,
             adapters,
             jobs,
+            store,
             comms,
             sessions,
             workspaces: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn store(&self) -> &Arc<StateStore> {
+        &self.store
     }
 
     pub fn sessions(&self) -> &Arc<SessionManager> {
@@ -802,6 +852,75 @@ impl ReplManager {
 
     pub fn comms(&self) -> &Arc<CommsHub> {
         &self.comms
+    }
+
+    /// Pre-warm a workspace's persistent guest runner in the background (idempotent and race-safe
+    /// with concurrent `run()` calls because both synchronize on the per-workspace mutex).
+    pub async fn warm_workspace(&self, key: WorkspaceKey) -> Result<(), String> {
+        let lang = self
+            .languages
+            .get(&key.language)
+            .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
+        let map_key = (
+            key.session_id.clone(),
+            key.cwd.clone(),
+            key.language.clone(),
+        );
+        let incoming_env = key.env.clone();
+        let workspace = {
+            let mut guard = self.workspaces.lock().await;
+            guard
+                .entry(map_key)
+                .or_insert_with(|| {
+                    let ws = ReplWorkspace::new(
+                        key,
+                        lang,
+                        Arc::clone(&self.catalog),
+                        Arc::clone(&self.adapters),
+                        Arc::clone(&self.jobs),
+                        Arc::clone(&self.comms),
+                        Arc::clone(&self.sessions),
+                    );
+                    let meta = ws.meta();
+                    WorkspaceSlot {
+                        meta,
+                        workspace: Arc::new(Mutex::new(ws)),
+                    }
+                })
+                .workspace
+                .clone()
+        };
+        let mut ws = workspace.lock().await;
+        if !incoming_env.is_empty() {
+            ws.env = incoming_env;
+        }
+        ws.warm().await
+    }
+
+    /// Register a non-owning boot hook on `SessionManager` so every newly spawned or woken
+    /// interactive session pre-warms its Steel runner in parallel with driver initialization.
+    pub fn install_session_warmer(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.sessions.set_on_session_boot(Arc::new(move |session| {
+            let Some(mgr) = weak.upgrade() else {
+                return;
+            };
+            let mut env = BTreeMap::new();
+            if let Some(ref ch) = session.channel_id {
+                env.insert("CANT_ROOM_CHANNEL".to_string(), ch.clone());
+            }
+            let key = WorkspaceKey {
+                session_id: session.id.clone(),
+                cwd: session.cwd.clone(),
+                language: "steel".into(),
+                disabled_namespaces: Vec::new(),
+                worker_driver: session.driver.clone(),
+                env,
+            };
+            tokio::spawn(async move {
+                let _ = mgr.warm_workspace(key).await;
+            });
+        }));
     }
 
     pub async fn run(
@@ -985,6 +1104,7 @@ impl ReplManager {
             let mut guard = ws.lock().await;
             let _ = guard.drop_executor().await;
         }
+        self.store.shutdown();
     }
 }
 
@@ -1144,5 +1264,24 @@ mod tests {
         let merged = merge_visible_metas(base, &extras, &[]);
         let tools: Vec<&str> = merged.iter().map(|m| m.tool_name.as_str()).collect();
         assert_eq!(tools, vec!["files_read", "good_a"]);
+    }
+
+    #[tokio::test]
+    async fn warm_workspace_leaves_installed_catalog_unfrozen_for_late_adapter_attach() {
+        let mgr = make_manager();
+        let key = WorkspaceKey {
+            session_id: "sess-warm".into(),
+            cwd: "/tmp/repo".into(),
+            language: "steel".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "pi".into(),
+            env: BTreeMap::new(),
+        };
+        // StubLang fails runner_command(), so warm returns Err cleanly without poisoning state.
+        assert!(mgr.warm_workspace(key.clone()).await.is_err());
+        let ws = mgr.workspace_mutex_for_test(&key).await.unwrap();
+        let guard = ws.lock().await;
+        assert!(guard.installed_catalog.is_none());
+        assert!(guard.executor.is_none());
     }
 }
