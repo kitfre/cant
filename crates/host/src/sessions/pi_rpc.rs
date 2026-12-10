@@ -1,0 +1,543 @@
+//! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
+
+use super::driver::{kill_pg, InteractiveSpawnEnv, SessionEvent, MAX_FRAME};
+use cant_protocol::daemon::{PermissionOption, PermissionRequest};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+const CLOSED_STDOUT: &str = "pi RPC closed stdout before replying";
+
+#[derive(Debug, Clone)]
+pub struct PiLaunchConfig {
+    pub program: OsString,
+    pub prefix_args: Vec<OsString>,
+}
+
+impl Default for PiLaunchConfig {
+    fn default() -> Self {
+        Self {
+            program: std::env::var_os("CANT_PI_BIN").unwrap_or_else(|| "pi".into()),
+            prefix_args: Vec::new(),
+        }
+    }
+}
+
+pub struct PiRpcProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    frame: Vec<u8>,
+    next_req_id: u64,
+}
+
+impl Drop for PiRpcProcess {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            kill_pg(pid);
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl PiRpcProcess {
+    pub fn spawn(
+        launch: &PiLaunchConfig,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+    ) -> Result<Self, String> {
+        let abs_cwd =
+            std::path::absolute(cwd).map_err(|e| format!("resolving pi working directory: {e}"))?;
+        let cwd_str = abs_cwd
+            .to_str()
+            .ok_or_else(|| "pi working directory must be UTF-8".to_string())?;
+
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.prefix_args)
+            .args(["--mode", "rpc", "--no-session"])
+            .current_dir(cwd_str)
+            .env("CANT_WORKER", "1")
+            .env("CANT_WORKER_SESSION_ID", &env.session_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(ref ch) = env.room_channel {
+            cmd.env("CANT_ROOM_CHANNEL", ch);
+        }
+        if let Some(m) = env
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.args(["--model", m]);
+        }
+        if let Some(sp) = env
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.args(["--append-system-prompt", sp]);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "starting interactive pi RPC ({:?}): {e}",
+                cmd.as_std().get_program()
+            )
+        })?;
+
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut captured = Vec::new();
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let room = 4096usize.saturating_sub(captured.len());
+                if room > 0 {
+                    captured.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_owned()
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr_task: Some(stderr_task),
+            frame: Vec::new(),
+            next_req_id: 1,
+        })
+    }
+
+    async fn send(&mut self, msg: Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        self.stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("writing pi RPC message: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("flushing pi RPC message: {e}"))
+    }
+
+    /// Strict LF-only JSONL record reader (never splits on U+2028/U+2029 inside strings).
+    async fn read_raw_record(&mut self) -> Result<Value, String> {
+        loop {
+            (&mut self.stdout)
+                .take((MAX_FRAME - self.frame.len()) as u64)
+                .read_until(b'\n', &mut self.frame)
+                .await
+                .map_err(|e| format!("reading pi RPC message: {e}"))?;
+            if self.frame.last() != Some(&b'\n') {
+                return Err(if self.frame.len() == MAX_FRAME {
+                    "pi RPC exceeded frame limit".into()
+                } else {
+                    CLOSED_STDOUT.into()
+                });
+            }
+            let slice = self
+                .frame
+                .strip_suffix(b"\r\n")
+                .or_else(|| self.frame.strip_suffix(b"\n"))
+                .unwrap_or(&self.frame);
+            if slice.is_empty() {
+                self.frame.clear();
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(slice)
+                .map_err(|e| format!("invalid pi RPC JSON record: {e}"))?;
+            self.frame.clear();
+            return Ok(msg);
+        }
+    }
+
+    pub async fn initialize(&mut self, stop: &CancellationToken) -> Result<(), String> {
+        let req_id = format!("init-{}", self.next_req_id);
+        self.next_req_id += 1;
+        self.send(json!({"id": req_id, "type": "get_state"}))
+            .await?;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err("session stopped".into()),
+                res = self.read_raw_record() => res?,
+            };
+            if msg["type"] == "response" && msg["id"].as_str() == Some(req_id.as_str()) {
+                if msg["success"] == false {
+                    let err = msg["error"].as_str().unwrap_or("pi RPC get_state failed");
+                    return Err(format!("pi RPC initialize: {err}"));
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    async fn send_extension_ui_reply(
+        &mut self,
+        rpc_id: Value,
+        option_id: Option<&str>,
+    ) -> Result<(), String> {
+        let req_id = rpc_id["id"].as_str().unwrap_or_default();
+        let method = rpc_id["method"].as_str().unwrap_or("confirm");
+        let reply = match (method, option_id) {
+            ("confirm", Some("allow")) => {
+                json!({"type": "extension_ui_response", "id": req_id, "confirmed": true})
+            }
+            ("confirm", Some("deny")) => {
+                json!({"type": "extension_ui_response", "id": req_id, "confirmed": false})
+            }
+            ("select", Some(val)) if !val.is_empty() && val != "__cancel__" => {
+                json!({"type": "extension_ui_response", "id": req_id, "value": val})
+            }
+            _ => json!({"type": "extension_ui_response", "id": req_id, "cancelled": true}),
+        };
+        self.send(reply).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn<F>(
+        &mut self,
+        session_id: &str,
+        handle: Option<&str>,
+        prompt: &str,
+        perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
+        cancel_rx: &mut mpsc::UnboundedReceiver<()>,
+        stop: &CancellationToken,
+        mut on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(SessionEvent),
+    {
+        let req_id = format!("prompt-{}", self.next_req_id);
+        self.next_req_id += 1;
+
+        self.send(json!({
+            "id": req_id,
+            "type": "prompt",
+            "message": prompt,
+        }))
+        .await?;
+
+        let mut assistant_text = String::new();
+        let mut fallback_text = String::new();
+        let mut turn_error: Option<String> = None;
+        let mut stop_reason = "end_turn".to_string();
+        let mut cancelled_sent = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    let _ = self.send(json!({"id": "abort-stop", "type": "abort"})).await;
+                    return Err("session stopped".into());
+                }
+                Some((perm_rpc_id, option_id)) = perm_reply_rx.recv() => {
+                    self.send_extension_ui_reply(perm_rpc_id, option_id.as_deref()).await?;
+                }
+                Some(()) = cancel_rx.recv() => {
+                    if !cancelled_sent {
+                        cancelled_sent = true;
+                        let abort_id = format!("abort-{}", self.next_req_id);
+                        self.next_req_id += 1;
+                        let _ = self.send(json!({"id": abort_id, "type": "abort"})).await;
+                    }
+                }
+                rec_res = self.read_raw_record() => {
+                    let rec = rec_res?;
+                    match rec["type"].as_str() {
+                        Some("response") => {
+                            if rec["id"].as_str() == Some(req_id.as_str()) {
+                                if rec["success"] == false {
+                                    let err = rec["error"]
+                                        .as_str()
+                                        .unwrap_or("pi prompt rejected")
+                                        .to_string();
+                                    on_event(SessionEvent::TurnComplete {
+                                        assistant_text,
+                                        stop_reason: "error".into(),
+                                        error: Some(err),
+                                    });
+                                    return Ok(());
+                                }
+                                if rec["data"]["disposition"].as_str() == Some("handled") {
+                                    on_event(SessionEvent::TurnComplete {
+                                        assistant_text,
+                                        stop_reason: "handled".into(),
+                                        error: None,
+                                    });
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Some("message_update") => {
+                            let ev = &rec["assistantMessageEvent"];
+                            match ev["type"].as_str() {
+                                Some("text_delta") => {
+                                    if let Some(delta) = ev["delta"].as_str() {
+                                        if !delta.is_empty() {
+                                            assistant_text.push_str(delta);
+                                            on_event(SessionEvent::Delta(delta.to_string()));
+                                        }
+                                    }
+                                }
+                                Some("error") => {
+                                    if let Some(msg) = ev["error"]["errorMessage"]
+                                        .as_str()
+                                        .or_else(|| ev["reason"].as_str())
+                                    {
+                                        turn_error = Some(msg.to_string());
+                                        stop_reason = "error".into();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("message_end") => {
+                            let msg = &rec["message"];
+                            if msg["role"] == "assistant" {
+                                if let Some(sr) = msg["stopReason"].as_str() {
+                                    stop_reason = sr.to_string();
+                                }
+                                if let Some(err) = msg["errorMessage"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    turn_error = Some(err.to_string());
+                                }
+                                if assistant_text.is_empty() {
+                                    if let Some(blocks) = msg["content"].as_array() {
+                                    let joined: String = blocks
+                                        .iter()
+                                        .filter(|b| b["type"] == "text")
+                                        .filter_map(|b| b["text"].as_str())
+                                        .collect();
+                                        if !joined.is_empty() {
+                                            fallback_text = joined;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some("tool_execution_start") => {
+                            let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
+                            let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
+                            let args = &rec["args"];
+                            let (code, language, summary) =
+                                summarize_pi_tool_start(&tool_name, args);
+                            on_event(SessionEvent::Activity {
+                                summary,
+                                active: true,
+                                call_id,
+                                tool_name: Some(tool_name),
+                                code,
+                                language,
+                                output: None,
+                            });
+                        }
+                        Some("tool_execution_end") => {
+                            let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
+                            let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
+                            let is_err = rec["isError"] == true;
+                            let summary = if is_err {
+                                format!("{tool_name} ✗")
+                            } else {
+                                format!("{tool_name} ✓")
+                            };
+                            let output = extract_pi_tool_result(&rec["result"]);
+                            on_event(SessionEvent::Activity {
+                                summary,
+                                active: false,
+                                call_id,
+                                tool_name: Some(tool_name),
+                                code: None,
+                                language: None,
+                                output,
+                            });
+                        }
+                        Some("extension_ui_request") => {
+                            let ui_id = rec["id"].as_str().unwrap_or_default().to_string();
+                            let method = rec["method"].as_str().unwrap_or_default();
+                            match method {
+                                "confirm" | "select" if !cancelled_sent => {
+                                    let title = rec["title"]
+                                        .as_str()
+                                        .unwrap_or("Pi confirmation")
+                                        .to_string();
+                                    let detail = rec["message"].as_str().map(ToString::to_string);
+                                    let options = if method == "confirm" {
+                                        vec![
+                                            PermissionOption {
+                                                option_id: "allow".into(),
+                                                label: "Confirm".into(),
+                                                kind: Some("allow_once".into()),
+                                            },
+                                            PermissionOption {
+                                                option_id: "deny".into(),
+                                                label: "Deny".into(),
+                                                kind: Some("reject_once".into()),
+                                            },
+                                        ]
+                                    } else {
+                                        let mut opts: Vec<PermissionOption> = rec["options"]
+                                            .as_array()
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|v| v.as_str())
+                                                    .map(|s| PermissionOption {
+                                                        option_id: s.to_string(),
+                                                        label: s.to_string(),
+                                                        kind: None,
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        opts.push(PermissionOption {
+                                            option_id: "__cancel__".into(),
+                                            label: "Cancel".into(),
+                                            kind: Some("reject_once".into()),
+                                        });
+                                        opts
+                                    };
+                                    on_event(SessionEvent::PermissionRequested {
+                                        rpc_id: json!({"id": ui_id, "method": method}),
+                                        request: PermissionRequest {
+                                            request_id: format!(
+                                                "perm_{}",
+                                                &Uuid::new_v4().simple().to_string()[..12]
+                                            ),
+                                            session_id: session_id.to_string(),
+                                            handle: handle.map(ToString::to_string),
+                                            title,
+                                            detail,
+                                            options,
+                                        },
+                                    });
+                                }
+                                "confirm" | "select" | "input" | "editor" => {
+                                    let _ = self
+                                        .send(json!({
+                                            "type": "extension_ui_response",
+                                            "id": ui_id,
+                                            "cancelled": true,
+                                        }))
+                                        .await;
+                                }
+                                _ => {
+                                    // Fire-and-forget UI notifications (notify, setStatus, etc.)
+                                }
+                            }
+                        }
+                        Some("agent_settled") => {
+                            let final_text = if assistant_text.is_empty() {
+                                fallback_text
+                            } else {
+                                assistant_text
+                            };
+                            on_event(SessionEvent::TurnComplete {
+                                assistant_text: final_text,
+                                stop_reason,
+                                error: turn_error,
+                            });
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(mut self) -> String {
+        let _ = self.stdin.shutdown().await;
+        if timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .is_err()
+        {
+            if let Some(pid) = self.child.id() {
+                kill_pg(pid);
+            }
+            let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
+        }
+        if let Some(task) = self.stderr_task.take() {
+            timeout(Duration::from_millis(250), task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+}
+
+fn summarize_pi_tool_start(
+    tool_name: &str,
+    args: &Value,
+) -> (Option<String>, Option<String>, String) {
+    if let Some(code) = args["code"].as_str() {
+        let lang = args["language"].as_str().unwrap_or("scheme").to_string();
+        let summary = args["toolSummary"]
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{tool_name} ({lang})"));
+        return (Some(code.to_string()), Some(lang), summary);
+    }
+    if let Some(cmd) = args["command"].as_str() {
+        let first = cmd.lines().next().unwrap_or(cmd);
+        let short = if first.len() > 72 {
+            format!("{}…", &first[..72])
+        } else {
+            first.to_string()
+        };
+        return (
+            Some(cmd.to_string()),
+            Some("bash".into()),
+            format!("$ {short}"),
+        );
+    }
+    if let Some(path) = args["path"].as_str() {
+        return (None, None, format!("{tool_name} {path}"));
+    }
+    (None, None, tool_name.to_string())
+}
+
+fn extract_pi_tool_result(result: &Value) -> Option<String> {
+    if let Some(s) = result.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    if let Some(blocks) = result["content"].as_array() {
+        let text: String = blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.trim().is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}

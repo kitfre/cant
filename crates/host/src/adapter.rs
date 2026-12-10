@@ -6,8 +6,9 @@ use crate::capability::{ArgumentMode, CallContext, Capability, CapabilityError, 
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec};
 use async_trait::async_trait;
 use cant_protocol::daemon::{
-    AdapterScope, DaemonResponse, ExternalCapabilitySpec, ExternalWorkerSpec,
+    AdapterScope, DaemonResponse, ExternalCapabilitySpec, ExternalWorkerSpec, RejectedCapability,
 };
+use cant_protocol::runner::is_valid_api_path;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -34,33 +35,87 @@ pub struct AdapterSession {
 }
 
 impl AdapterSession {
-    pub fn set_capabilities(self: &Arc<Self>, specs: Vec<ExternalCapabilitySpec>) {
-        let caps: Vec<Arc<dyn Capability>> = specs
-            .into_iter()
-            .map(|spec| {
-                let mut hints = Map::new();
-                if let Some(steel_pos) = spec.steel_positional {
-                    hints.insert(
-                        "steel".into(),
-                        serde_json::json!({ "positional": steel_pos }),
-                    );
-                }
-                let meta = CapabilityMeta {
+    /// Validate and replace this adapter's registered capabilities. Specs with invalid or
+    /// duplicate `api_path` / `tool_name` are rejected and returned so the daemon can report
+    /// them back to the adapter rather than silently dropping them at REPL-build time.
+    pub fn set_capabilities(
+        self: &Arc<Self>,
+        specs: Vec<ExternalCapabilitySpec>,
+    ) -> Vec<RejectedCapability> {
+        let mut caps: Vec<Arc<dyn Capability>> = Vec::with_capacity(specs.len());
+        let mut rejected: Vec<RejectedCapability> = Vec::new();
+        let mut seen_tools = HashSet::new();
+        let mut seen_paths = HashSet::new();
+
+        for spec in specs {
+            if !is_valid_api_path(&spec.api_path) {
+                let reason = "invalid api_path: each segment must match [A-Za-z_$][A-Za-z0-9_$]* (use camelCase or snake_case, e.g. [\"ui\", \"getState\"])".to_string();
+                eprintln!(
+                    "[cantd] adapter {:?} rejected capability {:?} ({:?}): {}",
+                    self.adapter_id, spec.tool_name, spec.api_path, reason
+                );
+                rejected.push(RejectedCapability {
                     tool_name: spec.tool_name,
                     api_path: spec.api_path,
-                    description: spec.description,
-                    params_schema: spec.params_schema,
-                    result_schema: spec.result_schema,
-                    argument_mode: ArgumentMode::Single,
-                    language_hints: hints,
-                };
-                Arc::new(ExternalAdapterCapability {
-                    meta,
-                    adapter: Arc::clone(self),
-                }) as Arc<dyn Capability>
-            })
-            .collect();
+                    reason,
+                });
+                continue;
+            }
+            if !seen_tools.insert(spec.tool_name.clone()) {
+                let reason = format!(
+                    "duplicate tool_name {:?} in adapter capability batch",
+                    spec.tool_name
+                );
+                eprintln!(
+                    "[cantd] adapter {:?} rejected capability {:?} ({:?}): {}",
+                    self.adapter_id, spec.tool_name, spec.api_path, reason
+                );
+                rejected.push(RejectedCapability {
+                    tool_name: spec.tool_name,
+                    api_path: spec.api_path,
+                    reason,
+                });
+                continue;
+            }
+            if !seen_paths.insert(spec.api_path.clone()) {
+                let reason = format!(
+                    "duplicate api_path {:?} in adapter capability batch",
+                    spec.api_path
+                );
+                eprintln!(
+                    "[cantd] adapter {:?} rejected capability {:?} ({:?}): {}",
+                    self.adapter_id, spec.tool_name, spec.api_path, reason
+                );
+                rejected.push(RejectedCapability {
+                    tool_name: spec.tool_name,
+                    api_path: spec.api_path,
+                    reason,
+                });
+                continue;
+            }
+            let mut hints = Map::new();
+            if let Some(steel_pos) = spec.steel_positional {
+                hints.insert(
+                    "steel".into(),
+                    serde_json::json!({ "positional": steel_pos }),
+                );
+            }
+            let meta = CapabilityMeta {
+                tool_name: spec.tool_name,
+                api_path: spec.api_path,
+                description: spec.description,
+                params_schema: spec.params_schema,
+                result_schema: spec.result_schema,
+                argument_mode: ArgumentMode::Single,
+                language_hints: hints,
+            };
+            caps.push(Arc::new(ExternalAdapterCapability {
+                meta,
+                adapter: Arc::clone(self),
+            }) as Arc<dyn Capability>);
+        }
         *self.capabilities.write().unwrap() = caps;
+        rejected
     }
 
     pub fn resolve_result(
@@ -185,7 +240,7 @@ impl AdapterHub {
         driver_name: Option<String>,
         capabilities: Vec<ExternalCapabilitySpec>,
         outbound: mpsc::Sender<DaemonResponse>,
-    ) -> Arc<AdapterSession> {
+    ) -> (Arc<AdapterSession>, Vec<RejectedCapability>) {
         let session = Arc::new(AdapterSession {
             adapter_id: adapter_id.clone(),
             session_id: session_id.clone(),
@@ -196,7 +251,7 @@ impl AdapterHub {
             pending_caps: Mutex::new(HashMap::new()),
             pending_workers: Mutex::new(HashMap::new()),
         });
-        session.set_capabilities(capabilities);
+        let rejected = session.set_capabilities(capabilities);
 
         let replaced = {
             let mut g = self.inner.write().unwrap();
@@ -232,10 +287,14 @@ impl AdapterHub {
         if let Some(prev) = replaced {
             prev.fail_all_pending("Harness adapter replaced.");
         }
-        session
+        (session, rejected)
     }
 
-    pub fn update_capabilities(&self, adapter_id: &str, specs: Vec<ExternalCapabilitySpec>) {
+    pub fn update_capabilities(
+        &self,
+        adapter_id: &str,
+        specs: Vec<ExternalCapabilitySpec>,
+    ) -> Vec<RejectedCapability> {
         let adapter = self
             .inner
             .read()
@@ -244,7 +303,9 @@ impl AdapterHub {
             .get(adapter_id)
             .cloned();
         if let Some(a) = adapter {
-            a.set_capabilities(specs);
+            a.set_capabilities(specs)
+        } else {
+            Vec::new()
         }
     }
 
@@ -520,5 +581,35 @@ mod tests {
             .map(|c| c.meta().tool_name.as_str())
             .collect();
         assert_eq!(remaining_a, vec!["ext_local", "ext_override"]);
+    }
+
+    #[test]
+    fn adapter_rejects_invalid_and_duplicate_capabilities_at_registration() {
+        let hub = AdapterHub::new();
+        let (tx, _rx) = mpsc::channel(8);
+        let (_session, rejected) = hub.attach(
+            "ui-adapter".into(),
+            "emu-user".into(),
+            AdapterScope::Global,
+            None,
+            vec![
+                spec("ui/get-state", &["ui", "get-state"], "invalid hyphen"),
+                spec("ui/split", &["ui", "split"], "valid"),
+                spec("ui/split-dup", &["ui", "split"], "duplicate path"),
+                spec("ui/split", &["ui", "other"], "duplicate tool"),
+            ],
+            tx,
+        );
+
+        let caps = hub.capabilities_for_session("any");
+        let stored: Vec<&str> = caps.iter().map(|c| c.meta().tool_name.as_str()).collect();
+        assert_eq!(stored, vec!["ui/split"]);
+        assert_eq!(rejected.len(), 3);
+        assert_eq!(rejected[0].tool_name, "ui/get-state");
+        assert!(rejected[0].reason.contains("invalid api_path"));
+        assert_eq!(rejected[1].tool_name, "ui/split-dup");
+        assert!(rejected[1].reason.contains("duplicate api_path"));
+        assert_eq!(rejected[2].tool_name, "ui/split");
+        assert!(rejected[2].reason.contains("duplicate tool_name"));
     }
 }

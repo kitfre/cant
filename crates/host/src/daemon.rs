@@ -563,6 +563,8 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 channel,
                 handle,
                 parent_session_id,
+                system_prompt,
+                role,
             } => match manager
                 .sessions()
                 .start_session(crate::sessions::StartSessionOpts {
@@ -572,12 +574,32 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     channel,
                     handle,
                     parent_session_id,
+                    system_prompt,
+                    role,
                 })
                 .await
             {
                 Ok(session) => DaemonResponse::SessionStarted { session },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::GetAgentProfiles => {
+                let cfg = crate::config::CantConfig::load();
+                DaemonResponse::AgentProfiles {
+                    default_steward: cfg.default_steward,
+                    profiles: cfg.agent_profiles,
+                }
+            }
+            DaemonRequest::SetDefaultSteward { profile } => {
+                let mut cfg = crate::config::CantConfig::load();
+                cfg.default_steward = Some(profile);
+                match cfg.save() {
+                    Ok(_) => DaemonResponse::AgentProfiles {
+                        default_steward: cfg.default_steward,
+                        profiles: cfg.agent_profiles,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::SessionPrompt { session_id, prompt } => {
                 match manager.sessions().prompt(&session_id, prompt).await {
                     Ok(()) => DaemonResponse::Ok,
@@ -926,7 +948,7 @@ async fn run_adapter_connection(
     shutdown: CancellationToken,
 ) {
     let (out_tx, mut out_rx) = mpsc::channel::<DaemonResponse>(64);
-    let session = manager.adapters().attach(
+    let (session, rejected_capabilities) = manager.adapters().attach(
         adapter_id.clone(),
         session_id,
         scope,
@@ -939,6 +961,7 @@ async fn run_adapter_connection(
         &mut write_half,
         &DaemonResponse::AdapterAttached {
             adapter_id: adapter_id.clone(),
+            rejected_capabilities,
         },
     )
     .await
@@ -968,7 +991,27 @@ async fn run_adapter_connection(
                         };
                         match req {
                             DaemonRequest::UpdateCapabilities { capabilities } => {
-                                manager.adapters().update_capabilities(&adapter_id, capabilities);
+                                let rejected = manager
+                                    .adapters()
+                                    .update_capabilities(&adapter_id, capabilities);
+                                if !rejected.is_empty() {
+                                    let summary = rejected
+                                        .iter()
+                                        .map(|r| format!("{} ({:?}): {}", r.tool_name, r.api_path, r.reason))
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                    if write_response(
+                                        &mut write_half,
+                                        &DaemonResponse::Error {
+                                            message: format!("Rejected {} external capability spec(s): {summary}", rejected.len()),
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                             DaemonRequest::AdapterResult { call_id, ok, value, error } => {
                                 session.resolve_result(&call_id, ok, value, error);
@@ -1198,6 +1241,7 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "VIRTUAL_ENV",
     "CANT_WORKER",
     "CANT_WORKER_SESSION_ID",
+    "CANT_ROOM_CHANNEL",
 ];
 
 const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
@@ -2119,6 +2163,99 @@ mod tests {
             .adapters()
             .capabilities_for_session("other-session")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn adapter_attach_and_update_report_rejected_invalid_capabilities() {
+        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+
+        let manager = test_manager();
+        let shutdown = CancellationToken::new();
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_client(
+            server,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+
+        let (r, mut w) = client.into_split();
+        let attach = DaemonRequest::AttachAdapter {
+            adapter_id: "emu-ui".into(),
+            session_id: "emu-user".into(),
+            scope: AdapterScope::Global,
+            capabilities: vec![
+                ExternalCapabilitySpec {
+                    tool_name: "ui/get-state".into(),
+                    api_path: vec!["ui".into(), "get-state".into()],
+                    description: "bad hyphen".into(),
+                    params_schema: serde_json::json!({ "type": "object" }),
+                    result_schema: serde_json::json!({ "type": "object" }),
+                    steel_positional: None,
+                },
+                ExternalCapabilitySpec {
+                    tool_name: "ui/split".into(),
+                    api_path: vec!["ui".into(), "split".into()],
+                    description: "valid".into(),
+                    params_schema: serde_json::json!({ "type": "object" }),
+                    result_schema: serde_json::json!({ "type": "object" }),
+                    steel_positional: None,
+                },
+            ],
+            worker_driver: None,
+        };
+        w.write_all(format!("{}\n", serde_json::to_string(&attach).unwrap()).as_bytes())
+            .await
+            .unwrap();
+
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
+            DaemonResponse::AdapterAttached {
+                adapter_id,
+                rejected_capabilities,
+            } => {
+                assert_eq!(adapter_id, "emu-ui");
+                assert_eq!(rejected_capabilities.len(), 1);
+                assert_eq!(rejected_capabilities[0].tool_name, "ui/get-state");
+            }
+            other => panic!("expected AdapterAttached, got {other:?}"),
+        }
+
+        // Only the valid capability is visible.
+        let caps = manager.adapters().capabilities_for_session("any");
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].meta().tool_name, "ui/split");
+
+        // UpdateCapabilities with an invalid spec returns an explicit Error frame.
+        let update = DaemonRequest::UpdateCapabilities {
+            capabilities: vec![ExternalCapabilitySpec {
+                tool_name: "ui/set-chrome".into(),
+                api_path: vec!["ui".into(), "set-chrome".into()],
+                description: "bad hyphen".into(),
+                params_schema: serde_json::json!({ "type": "object" }),
+                result_schema: serde_json::json!({ "type": "object" }),
+                steel_positional: None,
+            }],
+        };
+        w.write_all(format!("{}\n", serde_json::to_string(&update).unwrap()).as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
+            DaemonResponse::Error { message } => {
+                assert!(message.contains("ui/set-chrome"), "{message}");
+            }
+            other => panic!("expected Error response, got {other:?}"),
+        }
+
+        drop(w);
+        drop(reader);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

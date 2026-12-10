@@ -1,0 +1,184 @@
+//! Unified interactive agent protocol session abstraction (`agy`, `pi`, `codex`).
+
+use super::agy_acp::{AgyInteractiveProcess, AgyLaunchConfig};
+use super::codex_app::{CodexAppProcess, CodexLaunchConfig};
+use super::pi_rpc::{PiLaunchConfig, PiRpcProcess};
+use cant_protocol::daemon::{HarnessKind, PermissionRequest};
+use serde_json::Value;
+use std::path::Path;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct InteractiveLaunchConfig {
+    pub agy: AgyLaunchConfig,
+    pub pi: PiLaunchConfig,
+    pub codex: CodexLaunchConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractiveSpawnEnv {
+    pub session_id: String,
+    pub room_channel: Option<String>,
+    pub model: Option<String>,
+    pub system_prompt: Option<String>,
+}
+
+pub enum SessionEvent {
+    Delta(String),
+    Activity {
+        summary: String,
+        active: bool,
+        call_id: Option<String>,
+        tool_name: Option<String>,
+        code: Option<String>,
+        language: Option<String>,
+        output: Option<String>,
+    },
+    PermissionRequested {
+        rpc_id: Value,
+        request: PermissionRequest,
+    },
+    TurnComplete {
+        assistant_text: String,
+        stop_reason: String,
+        error: Option<String>,
+    },
+}
+
+pub enum InteractiveBackend {
+    Agy(AgyInteractiveProcess),
+    Pi(PiRpcProcess),
+    Codex(CodexAppProcess),
+}
+
+impl InteractiveBackend {
+    pub fn harness_kind(driver: &str) -> HarnessKind {
+        match driver {
+            "pi" => HarnessKind::Pi,
+            "codex" => HarnessKind::Codex,
+            _ => HarnessKind::Antigravity,
+        }
+    }
+
+    pub fn spawn(
+        driver: &str,
+        launch: &InteractiveLaunchConfig,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+    ) -> Result<Self, String> {
+        match driver {
+            "agy" => Ok(Self::Agy(AgyInteractiveProcess::spawn(
+                &launch.agy,
+                cwd,
+                env,
+            )?)),
+            "pi" => Ok(Self::Pi(PiRpcProcess::spawn(&launch.pi, cwd, env)?)),
+            "codex" => Ok(Self::Codex(CodexAppProcess::spawn(
+                &launch.codex,
+                cwd,
+                env,
+            )?)),
+            other => Err(format!(
+                "Unsupported interactive session driver '{other}'. Supported drivers: agy, pi, codex."
+            )),
+        }
+    }
+
+    pub async fn initialize(
+        &mut self,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<(), String> {
+        match self {
+            Self::Agy(p) => p.initialize(cwd, env.model.as_deref(), stop).await,
+            Self::Pi(p) => p.initialize(stop).await,
+            Self::Codex(p) => p.initialize(cwd, env, stop).await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn<F>(
+        &mut self,
+        session_id: &str,
+        handle: Option<&str>,
+        prompt: &str,
+        perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
+        cancel_rx: &mut mpsc::UnboundedReceiver<()>,
+        stop: &CancellationToken,
+        on_event: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(SessionEvent),
+    {
+        match self {
+            Self::Agy(p) => {
+                p.run_turn(
+                    session_id,
+                    handle,
+                    prompt,
+                    perm_reply_rx,
+                    cancel_rx,
+                    stop,
+                    on_event,
+                )
+                .await
+            }
+            Self::Pi(p) => {
+                p.run_turn(
+                    session_id,
+                    handle,
+                    prompt,
+                    perm_reply_rx,
+                    cancel_rx,
+                    stop,
+                    on_event,
+                )
+                .await
+            }
+            Self::Codex(p) => {
+                p.run_turn(
+                    session_id,
+                    handle,
+                    prompt,
+                    perm_reply_rx,
+                    cancel_rx,
+                    stop,
+                    on_event,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn shutdown(self) -> String {
+        match self {
+            Self::Agy(p) => p.shutdown().await,
+            Self::Pi(p) => p.shutdown().await,
+            Self::Codex(p) => p.shutdown().await,
+        }
+    }
+}
+
+pub(crate) fn enrich_error(err: String, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        err
+    } else {
+        format!("{err}\nstderr: {stderr}")
+    }
+}
+
+pub(crate) fn kill_pg(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        if let Ok(pgid) = i32::try_from(pid) {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}

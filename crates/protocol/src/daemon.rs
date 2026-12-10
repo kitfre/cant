@@ -68,6 +68,7 @@ pub struct WorkspaceKey {
 
 const FORWARDED_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_", "SCCACHE_"];
 const FORWARDED_ENV_KEYS: &[&str] = &[
+    "CANT_ROOM_CHANNEL",
     "RUSTFLAGS",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
@@ -356,6 +357,38 @@ pub enum SessionStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    #[default]
+    Peer,
+    Steward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeMode {
+    #[default]
+    Lazy,
+    Eager,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfile {
+    pub id: String,
+    pub handle: String,
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub role: AgentRole,
+    #[serde(default)]
+    pub wake: WakeMode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -370,6 +403,8 @@ pub struct SessionSummary {
     pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub role: AgentRole,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -545,6 +580,14 @@ pub enum DaemonRequest {
         handle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        role: AgentRole,
+    },
+    GetAgentProfiles,
+    SetDefaultSteward {
+        profile: AgentProfile,
     },
     SessionPrompt {
         session_id: String,
@@ -754,6 +797,14 @@ pub struct ReplToolResponse {
     pub raw_value: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedCapability {
+    pub tool_name: String,
+    pub api_path: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
@@ -816,6 +867,12 @@ pub enum DaemonResponse {
     SessionStarted {
         session: SessionSummary,
     },
+    AgentProfiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_steward: Option<AgentProfile>,
+        #[serde(default)]
+        profiles: Vec<AgentProfile>,
+    },
     SessionRenamed {
         session: SessionSummary,
     },
@@ -836,6 +893,8 @@ pub enum DaemonResponse {
     Event(DaemonEvent),
     AdapterAttached {
         adapter_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected_capabilities: Vec<RejectedCapability>,
     },
     InvokeCapability {
         call_id: String,

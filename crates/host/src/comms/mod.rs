@@ -425,14 +425,24 @@ impl CommsHub {
             if slug.is_empty() {
                 return Err("Peer name must contain at least one letter or digit.".into());
             }
-            let conflict = inner
-                .peers
-                .values()
-                .any(|p| p.id != session_id && p.handle.eq_ignore_ascii_case(&slug));
+            let conflict = inner.peers.values().any(|p| {
+                p.id != session_id
+                    && !p.is_stale(now, self.stale_after_ms)
+                    && p.handle.eq_ignore_ascii_case(&slug)
+            });
             if conflict {
                 return Err(format!(
                     "Peer handle '{slug}' is already in use by another active session."
                 ));
+            }
+            // Reclaim handle from any stale/disconnected peer that previously held it.
+            for other in inner.peers.values_mut() {
+                if other.id != session_id
+                    && other.is_stale(now, self.stale_after_ms)
+                    && other.handle.eq_ignore_ascii_case(&slug)
+                {
+                    other.handle = format!("{slug}-stale");
+                }
             }
             let peer = inner.peers.get_mut(session_id).unwrap();
             peer.handle = slug;
@@ -1285,8 +1295,30 @@ impl CommsHub {
         }
         let primary_channel_id = channel_ids.first().cloned().unwrap_or_default();
         lines.push(format!(
-            "Use `(channels/send \"{primary_channel_id}\" \"...\")` to coordinate, `(channels/read \"{primary_channel_id}\")` for unread messages, and `(channels/wait \"{primary_channel_id}\" #:timeout 30)` to wait for a reply."
+            "Use `(room/list)`, `(room/get key #:channel \"{primary_channel_id}\")`, and `(room/def name val)` to share structured state via Room Env; use `(channels/send \"{primary_channel_id}\" \"...\")` only for intentional room updates."
         ));
+        if let Some(ch) = inner.channels.get(&primary_channel_id) {
+            let items = ch.env.list(None);
+            if !items.is_empty() {
+                lines.push(format!(
+                    "Active Room Env manifest (r{}, {} bindings):",
+                    ch.env.rev(),
+                    items.len()
+                ));
+                for b in items.iter().take(15) {
+                    let doc_suffix = b
+                        .doc
+                        .as_deref()
+                        .filter(|d| !d.trim().is_empty())
+                        .map(|d| format!(" — {d}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- `{}` (r{} · {}){doc_suffix}",
+                        b.key, b.rev, b.shape
+                    ));
+                }
+            }
+        }
 
         drop(inner);
         for ch_id in &channel_ids {

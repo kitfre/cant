@@ -1,5 +1,6 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
+use super::driver::{kill_pg, InteractiveSpawnEnv, MAX_FRAME};
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -13,8 +14,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_FRAME: usize = 8 * 1024 * 1024;
 const CLOSED_STDOUT: &str = "agy ACP closed stdout before replying";
+
+pub use super::driver::SessionEvent as AcpEvent;
 
 #[derive(Debug, Clone)]
 pub struct AgyLaunchConfig {
@@ -29,28 +31,6 @@ impl Default for AgyLaunchConfig {
             prefix_args: Vec::new(),
         }
     }
-}
-
-pub enum AcpEvent {
-    Delta(String),
-    Activity {
-        summary: String,
-        active: bool,
-        call_id: Option<String>,
-        tool_name: Option<String>,
-        code: Option<String>,
-        language: Option<String>,
-        output: Option<String>,
-    },
-    PermissionRequested {
-        rpc_id: Value,
-        request: PermissionRequest,
-    },
-    TurnComplete {
-        assistant_text: String,
-        stop_reason: String,
-        error: Option<String>,
-    },
 }
 
 pub struct AgyInteractiveProcess {
@@ -75,7 +55,11 @@ impl Drop for AgyInteractiveProcess {
 }
 
 impl AgyInteractiveProcess {
-    pub fn spawn(launch: &AgyLaunchConfig, cwd: &Path, session_id: &str) -> Result<Self, String> {
+    pub fn spawn(
+        launch: &AgyLaunchConfig,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+    ) -> Result<Self, String> {
         let abs_cwd = std::path::absolute(cwd)
             .map_err(|e| format!("resolving agy ACP working directory: {e}"))?;
         let cwd_str = abs_cwd
@@ -87,11 +71,14 @@ impl AgyInteractiveProcess {
             .args(["acp", "--stdio"])
             .current_dir(cwd_str)
             .env("CANT_WORKER", "1")
-            .env("CANT_WORKER_SESSION_ID", session_id)
+            .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(ref ch) = env.room_channel {
+            cmd.env("CANT_ROOM_CHANNEL", ch);
+        }
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -770,15 +757,3 @@ fn parse_permission_request(
         options,
     }
 }
-
-#[cfg(unix)]
-fn kill_pg(pid: u32) {
-    if let Ok(pgid) = i32::try_from(pid) {
-        unsafe {
-            libc::killpg(pgid, libc::SIGTERM);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_pg(_pid: u32) {}

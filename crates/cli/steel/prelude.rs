@@ -153,6 +153,52 @@ const SOURCE: &str = r#"
            (if (equal? (get meta 'kind) "fn")
                (eval (read (open-input-string (get meta 'source))))
                (get meta 'value))))))))
+
+(define-syntax room/import
+  (syntax-rules ()
+    ((_ src-channel key target)
+     (let* ([src src-channel]
+            [k key]
+            [key-str (if (symbol? k) (symbol->string k) k)]
+            [t target]
+            [target-name (if (symbol? t) (symbol->string t) t)]
+            [meta (room/get key-str #:channel src #:meta #t)])
+       (if (equal? (get meta 'kind) "fn")
+           (room/set-fn target-name (get meta 'source) #:params (get meta 'params) #:doc (string-append "imported from " src ":" key-str) #:shared #t)
+           (room/set target-name (get meta 'value) #:doc (string-append "imported from " src ":" key-str) #:shared #t))))
+    ((_ src-channel key)
+     (let* ([src src-channel]
+            [k key]
+            [key-str (if (symbol? k) (symbol->string k) k)]
+            [slash-parts (split-many key-str "/")]
+            [target-name (if (pair? slash-parts) (car (reverse slash-parts)) key-str)]
+            [meta (room/get key-str #:channel src #:meta #t)])
+       (if (equal? (get meta 'kind) "fn")
+           (room/set-fn target-name (get meta 'source) #:params (get meta 'params) #:doc (string-append "imported from " src ":" key-str) #:shared #t)
+           (room/set target-name (get meta 'value) #:doc (string-append "imported from " src ":" key-str) #:shared #t))))))
+
+(define-syntax steward/digest!
+  (syntax-rules ()
+    ((_ digest)
+     (room/set "digest" digest #:doc "Room Living Brief" #:shared #t))))
+
+(define-syntax steward/task!
+  (syntax-rules ()
+    ((_ task-id spec)
+     (let* ([tid task-id]
+            [id-str (if (symbol? tid) (symbol->string tid) tid)])
+       (room/set (string-append "task-" id-str) spec #:doc (string-append "task " id-str) #:shared #t)))))
+
+(define-syntax steward/watch-done!
+  (syntax-rules ()
+    ((_ key note)
+     (let* ([k key]
+            [key-str (if (symbol? k) (symbol->string k) k)])
+       (room/watch key-str #:when-field "status" #:equals "done" #:once #t #:note note)))
+    ((_ key)
+     (let* ([k key]
+            [key-str (if (symbol? k) (symbol->string k) k)])
+       (room/watch key-str #:when-field "status" #:equals "done" #:once #t)))))
 "#;
 
 pub fn install(engine: &mut Engine) -> SteelResult<()> {

@@ -4,7 +4,7 @@ use crate::jobs::driver::WorkerDriverRegistry;
 use crate::jobs::JobManager;
 use crate::language::{GuestLanguage, LanguageIdentity};
 use crate::runner_process::RunnerCommand;
-use cant_protocol::daemon::DaemonEvent;
+use cant_protocol::daemon::{DaemonEvent, HarnessKind};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -108,6 +108,7 @@ exec sleep 30
             channel: None,
             handle: None,
             parent_session_id: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -225,6 +226,7 @@ exec sleep 30
             channel: None,
             handle: Some("builder".into()),
             parent_session_id: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -351,6 +353,7 @@ done
             channel: Some("#demo".into()),
             handle: Some("alpha".into()),
             parent_session_id: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -392,6 +395,7 @@ done
             channel: Some("#demo".into()),
             handle: Some("beta".into()),
             parent_session_id: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -468,6 +472,313 @@ fn mentions_handle_enforces_token_boundaries() {
         "beta"
     ));
     assert!(mentions_handle("code `@other` then real @beta", "beta"));
+}
+
+#[tokio::test]
+async fn pi_rpc_session_streams_deltas_tools_permissions_and_waits_for_agent_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock_pi.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "--mode" ] && [ "$2" = "rpc" ] && [ "$3" = "--no-session" ] || exit 2
+[ "$CANT_WORKER" = "1" ]
+read -r init_line
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{}}'
+read -r prompt_line
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"tool_execution_start","toolCallId":"tc-1","toolName":"cant_repl","args":{"code":"(room/list)","language":"scheme"}}'
+echo '{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"Apply patch?","message":"Edit src/lib.rs"}'
+read -r ui_reply
+printf '%s' "$ui_reply" > ui_reply.json
+echo '{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"cant_repl","result":"ok","isError":false}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Done "}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"via pi"}}'
+echo '{"type":"agent_end"}'
+echo '{"type":"agent_settled"}'
+exec sleep 30
+"#,
+    )
+    .unwrap();
+
+    let comms = Arc::new(CommsHub::new());
+    let launch = InteractiveLaunchConfig {
+        pi: super::pi_rpc::PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec![script.as_os_str().to_os_string()],
+        },
+        ..Default::default()
+    };
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        Arc::clone(&comms),
+        launch,
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let summary = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            handle: Some("chief".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+
+    mgr.prompt(&summary.id, "inspect workspace".into())
+        .await
+        .unwrap();
+
+    let perm_id = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok((sid, DaemonEvent::SessionPermissionRequested { request }))
+                    if sid == summary.id =>
+                {
+                    assert_eq!(request.title, "Apply patch?");
+                    return request.request_id;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("stream closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("expected pi extension_ui_request permission");
+
+    mgr.respond_permission(&summary.id, &perm_id, Some("allow".into()))
+        .unwrap();
+    wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+
+    let (_, turns) = mgr.session_history(&summary.id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].text, "Done via pi");
+    let reply_json: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("ui_reply.json")).unwrap()).unwrap();
+    assert_eq!(reply_json["type"], "extension_ui_response");
+    assert_eq!(reply_json["confirmed"], true);
+
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn codex_app_server_session_streams_deltas_and_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock_codex.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "app-server" ] || exit 2
+[ "$CANT_WORKER" = "1" ]
+read -r init_line
+echo '{"id":1,"result":{"serverInfo":{"name":"mock-codex"}}}'
+read -r initialized_line
+read -r thread_line
+echo '{"id":2,"result":{"thread":{"id":"th-1"}}}'
+read -r turn_line
+echo '{"id":3,"result":{"turn":{"id":"tu-1"}}}'
+echo '{"id":99,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}'
+read -r appr_reply
+printf '%s' "$appr_reply" > appr_reply.json
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m1","delta":"Codex "}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m1","delta":"ready"}}'
+echo '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed","items":[]}}}'
+exec sleep 30
+"#,
+    )
+    .unwrap();
+
+    let comms = Arc::new(CommsHub::new());
+    let launch = InteractiveLaunchConfig {
+        codex: super::codex_app::CodexLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec![script.as_os_str().to_os_string()],
+        },
+        ..Default::default()
+    };
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        Arc::clone(&comms),
+        launch,
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let summary = mgr
+        .start_session(StartSessionOpts {
+            driver: "codex".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            handle: Some("codex".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+
+    mgr.prompt(&summary.id, "run tests".into()).await.unwrap();
+
+    let perm_id = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok((sid, DaemonEvent::SessionPermissionRequested { request }))
+                    if sid == summary.id =>
+                {
+                    assert!(request.title.contains("cargo test"));
+                    return request.request_id;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("stream closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("expected codex approval request");
+
+    mgr.respond_permission(&summary.id, &perm_id, Some("accept".into()))
+        .unwrap();
+    wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+
+    let (_, turns) = mgr.session_history(&summary.id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].text, "Codex ready");
+    let reply_json: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("appr_reply.json")).unwrap()).unwrap();
+    assert_eq!(reply_json["result"]["decision"], "accept");
+
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn steward_fallback_and_specialist_bypass_routing_with_headless_room_inheritance() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+i=0
+while read -r line; do
+  i=$((i + 1))
+  rpc_id=$((9 + i))
+  echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"room=${{CANT_ROOM_CHANNEL:-}}\"}}}}}}}}"
+  echo "{{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+done
+"#
+    ));
+    let comms = Arc::new(CommsHub::new());
+    let room = comms
+        .open_channel(
+            "user-1",
+            Path::new("/workspace/demo"),
+            OpenChannelOpts {
+                name: Some("#steward-room".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#steward-room".into()),
+            handle: Some("chief".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let specialist = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#steward-room".into()),
+            handle: Some("specialist".into()),
+            role: AgentRole::Peer,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &specialist.id, SessionStatus::Idle).await;
+
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#steward-room",
+            "what is the plan?".into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if mgr.session_history(&steward.id).unwrap().1.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steward should receive unaddressed message");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(mgr.session_history(&specialist.id).unwrap().1.len(), 0);
+
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#steward-room",
+            "@specialist check module X".into(),
+        )
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if mgr.session_history(&specialist.id).unwrap().1.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("specialist should receive @mention");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        mgr.session_history(&steward.id).unwrap().1.len(),
+        2,
+        "steward must not wake on explicit @specialist mention"
+    );
+
+    let child = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: None,
+            handle: Some("scout".into()),
+            parent_session_id: Some(steward.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+    assert_eq!(child.channel_id, None);
+    assert_eq!(
+        mgr.room_channel_for_session(&child.id).as_deref(),
+        Some(room.id.as_str())
+    );
+
+    mgr.prompt(&child.id, "report your room".into())
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+    let (_, turns) = mgr.session_history(&child.id).unwrap();
+    assert_eq!(turns[1].text, format!("room={}", room.id));
+
+    mgr.shutdown_all();
 }
 
 struct DummyLang;
