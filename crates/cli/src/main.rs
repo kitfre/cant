@@ -14,6 +14,7 @@ use cant_host::jobs::JobManager;
 use cant_host::language::LanguageRegistry;
 use cant_host::mcp::{run_mcp_stdio, McpOptions};
 use cant_host::repl::ReplManager;
+use cant_host::store::StateStore;
 use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
@@ -139,6 +140,23 @@ enum Commands {
     Shutdown,
     /// Restart the daemon (or start it if idle) and wait until ready
     Restart,
+    /// Inspect or garbage-collect Cant's durable state store
+    Storage {
+        #[command(subcommand)]
+        action: Option<StorageCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageCommand {
+    /// Show database, blob, and driver-session disk usage (default)
+    Status,
+    /// Run retention TTL and budget garbage collection
+    Gc {
+        /// Preview what would be pruned without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -228,11 +246,24 @@ fn build_manager(cfg: &CantConfig) -> Arc<ReplManager> {
     let catalog = Arc::new(CapabilityCatalog::new());
     register_builtin_capabilities(&catalog);
 
-    Arc::new(ReplManager::new(
+    let store = match StateStore::open(&cfg.persistence) {
+        Ok((st, notice)) => {
+            if let Some(msg) = notice {
+                eprintln!("[cantd] {msg}");
+            }
+            Arc::new(st)
+        }
+        Err(e) => {
+            eprintln!("[cantd] persistence disabled (failed opening state store: {e})");
+            Arc::new(StateStore::in_memory())
+        }
+    };
+    Arc::new(ReplManager::with_store(
         Arc::new(languages),
         catalog,
         adapters,
         jobs,
+        store,
     ))
 }
 
@@ -430,6 +461,68 @@ async fn main() {
                 Err(e) => Err(e),
             }
         }
+        Commands::Storage { action } => match action.unwrap_or(StorageCommand::Status) {
+            StorageCommand::Status => {
+                match send_daemon_request(&socket, &DaemonRequest::StorageStatus).await {
+                    Ok(DaemonResponse::StorageStatus { status }) => {
+                        let mb = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
+                        println!(
+                            "persistence: {}",
+                            if status.enabled {
+                                "enabled"
+                            } else {
+                                "disabled (in-memory)"
+                            }
+                        );
+                        if let Some(dir) = status.data_dir {
+                            println!("data dir:    {dir}");
+                        }
+                        println!(
+                            "disk usage:  {} / {} (db {}, blobs {}, driver sessions {})",
+                            mb(status.total_bytes),
+                            mb(status.max_total_bytes),
+                            mb(status.db_bytes),
+                            mb(status.blobs_bytes),
+                            mb(status.driver_sessions_bytes),
+                        );
+                        println!(
+                                "entities:    {} channels ({} open, {} closed, {} pinned), {} messages, {} sessions, {} blobs",
+                                status.channel_count,
+                                status.open_channel_count,
+                                status.closed_channel_count,
+                                status.pinned_channel_count,
+                                status.message_count,
+                                status.session_count,
+                                status.blob_count,
+                            );
+                        Ok(())
+                    }
+                    Ok(DaemonResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("Unexpected daemon response.".into()),
+                    Err(e) => Err(e),
+                }
+            }
+            StorageCommand::Gc { dry_run } => {
+                match send_daemon_request(&socket, &DaemonRequest::StorageGc { dry_run }).await {
+                    Ok(DaemonResponse::StorageGc { report }) => {
+                        let mode = if report.dry_run { "dry-run" } else { "applied" };
+                        let freed_mb = report.freed_bytes as f64 / (1024.0 * 1024.0);
+                        println!(
+                                "gc ({mode}): expired_blobs={}, expired_closed_rooms={}, budget_evicted_blobs={}, budget_evicted_rooms={}, orphan_files={}, freed={freed_mb:.2} MiB",
+                                report.expired_blobs,
+                                report.expired_closed_rooms,
+                                report.budget_evicted_blobs,
+                                report.budget_evicted_rooms,
+                                report.orphan_files_removed,
+                            );
+                        Ok(())
+                    }
+                    Ok(DaemonResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("Unexpected daemon response.".into()),
+                    Err(e) => Err(e),
+                }
+            }
+        },
         Commands::Workspaces => {
             match send_daemon_request(&socket, &DaemonRequest::ListWorkspaces).await {
                 Ok(resp) => {

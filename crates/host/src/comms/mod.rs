@@ -6,6 +6,7 @@ pub mod env_capabilities;
 #[cfg(test)]
 mod tests;
 
+use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelWorkspace, DaemonEvent,
     HarnessKind, PeerReachability, PeerSummary, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
@@ -193,6 +194,10 @@ struct ChannelRecord {
     topic: Option<String>,
     closed: bool,
     summary: Option<String>,
+    pinned: bool,
+    archived_at: Option<u64>,
+    created_at: u64,
+    updated_at: u64,
     members: BTreeSet<String>,
     workspaces: Vec<ChannelWorkspace>,
     read_cursors: HashMap<String, u64>,
@@ -200,6 +205,30 @@ struct ChannelRecord {
     messages: Vec<ChannelMessage>,
     next_seq: u64,
     env: env::RoomEnv,
+}
+
+impl ChannelRecord {
+    fn to_row(&self) -> ChannelRow {
+        ChannelRow {
+            id: self.id.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            topic: self.topic.clone(),
+            closed: self.closed,
+            summary: self.summary.clone(),
+            pinned: self.pinned,
+            archived_at: self.archived_at,
+            workspaces: self.workspaces.clone(),
+            members: self.members.clone(),
+            read_cursors: self.read_cursors.clone(),
+            notified_cursors: self.notified_cursors.clone(),
+            next_seq: self.next_seq,
+            env_rev: self.env.rev(),
+            next_watch_seq: self.env.next_watch_seq(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +299,8 @@ impl ChannelRecord {
             message_count: self.messages.len(),
             unread,
             workspaces: self.workspaces.clone(),
+            pinned: self.pinned,
+            archived_at: self.archived_at,
         }
     }
 }
@@ -329,6 +360,7 @@ impl Drop for ActiveGuard {
 
 pub struct CommsHub {
     inner: Mutex<CommsInner>,
+    store: Option<Arc<StateStore>>,
     stale_after_ms: u64,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     channel_updates_tx: broadcast::Sender<(String, Option<ChannelMessage>)>,
@@ -348,12 +380,94 @@ impl CommsHub {
     }
 
     pub fn with_stale_after(stale_after: Duration) -> Self {
+        Self::build(stale_after, None)
+    }
+
+    pub fn with_store(store: Arc<StateStore>) -> Self {
+        Self::build(DEFAULT_STALE_PEER_AFTER, Some(store))
+    }
+
+    fn build(stale_after: Duration, store: Option<Arc<StateStore>>) -> Self {
+        let mut comms_inner = CommsInner::default();
+        if let Some(ref st) = store {
+            match st.load_comms_snapshot() {
+                Ok(snap) => {
+                    comms_inner.next_channel_num = snap.next_channel_num;
+                    for pc in snap.channels {
+                        if let Some(num) = pc
+                            .row
+                            .id
+                            .strip_prefix("ch-")
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            comms_inner.next_channel_num = comms_inner.next_channel_num.max(num);
+                        }
+                        if !pc.row.closed {
+                            if let Some(ref name) = pc.row.name {
+                                comms_inner
+                                    .room_by_name
+                                    .insert(name.clone(), pc.row.id.clone());
+                            }
+                        }
+                        let watches: Vec<env::RoomWatch> = pc
+                            .watches
+                            .into_iter()
+                            .filter_map(|w| {
+                                let pattern = serde_json::from_str(&w.pattern_json).ok()?;
+                                let filter = serde_json::from_str(&w.filter_json).ok()?;
+                                Some(env::RoomWatch {
+                                    id: w.watch_id,
+                                    watcher_session_id: w.watcher_session_id,
+                                    watcher_handle: w.watcher_handle,
+                                    pattern,
+                                    filter,
+                                    once: w.once,
+                                    note: w.note,
+                                })
+                            })
+                            .collect();
+                        let room_env = env::RoomEnv::from_persisted(
+                            pc.row.env_rev,
+                            pc.row.next_watch_seq,
+                            pc.bindings,
+                            pc.changelog,
+                            watches,
+                        );
+                        let cid = pc.row.id.clone();
+                        comms_inner.channels.insert(
+                            cid,
+                            ChannelRecord {
+                                id: pc.row.id,
+                                kind: pc.row.kind,
+                                name: pc.row.name,
+                                topic: pc.row.topic,
+                                closed: pc.row.closed,
+                                summary: pc.row.summary,
+                                pinned: pc.row.pinned,
+                                archived_at: pc.row.archived_at,
+                                created_at: pc.row.created_at,
+                                updated_at: pc.row.updated_at,
+                                members: pc.row.members,
+                                workspaces: pc.row.workspaces,
+                                read_cursors: pc.row.read_cursors,
+                                notified_cursors: pc.row.notified_cursors,
+                                messages: pc.messages,
+                                next_seq: pc.row.next_seq,
+                                env: room_env,
+                            },
+                        );
+                    }
+                }
+                Err(e) => eprintln!("cant comms hydrate error: {e}"),
+            }
+        }
         let (event_tx, _) = broadcast::channel(256);
         let (channel_updates_tx, _) = broadcast::channel(256);
         let (env_updates_tx, _) = broadcast::channel(256);
         let (wait_tx, _) = broadcast::channel(256);
         Self {
-            inner: Mutex::new(CommsInner::default()),
+            inner: Mutex::new(comms_inner),
+            store,
             stale_after_ms: stale_after.as_millis().min(u64::MAX as u128) as u64,
             event_tx,
             channel_updates_tx,
@@ -398,7 +512,77 @@ impl CommsHub {
     }
 
     fn emit_channel_update(&self, channel_id: String, last_message: Option<ChannelMessage>) {
+        if let Some(ref store) = self.store {
+            let snap = {
+                let mut inner = self.inner.lock().unwrap();
+                let next_num = inner.next_channel_num;
+                let row = inner.channels.get_mut(&channel_id).map(|ch| {
+                    ch.updated_at = now_ms();
+                    ch.to_row()
+                });
+                (next_num, row)
+            };
+            store.send(StoreOp::SetNextChannelNum(snap.0));
+            if let Some(row) = snap.1 {
+                store.send(StoreOp::UpsertChannel(row));
+            }
+            if let Some(ref msg) = last_message {
+                store.send(StoreOp::InsertMessage {
+                    channel_id: channel_id.clone(),
+                    message: msg.clone(),
+                });
+            }
+        }
         let _ = self.channel_updates_tx.send((channel_id, last_message));
+    }
+
+    pub fn pin_channel(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        pinned: bool,
+    ) -> Result<ChannelSummary, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, channel)?;
+        let ch = inner.channels.get_mut(&ch_id).unwrap();
+        ch.ensure_access(caller_id)?;
+        ch.pinned = pinned;
+        ch.updated_at = now_ms();
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        drop(inner);
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::SetChannelPinned {
+                channel_id: ch_id.clone(),
+                pinned,
+            });
+        }
+        let _ = self.channel_updates_tx.send((ch_id, None));
+        Ok(out)
+    }
+
+    pub fn archive_channel(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        archived: bool,
+    ) -> Result<ChannelSummary, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, channel)?;
+        let ch = inner.channels.get_mut(&ch_id).unwrap();
+        ch.ensure_access(caller_id)?;
+        let ts = now_ms();
+        ch.archived_at = archived.then_some(ts);
+        ch.updated_at = ts;
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        drop(inner);
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::SetChannelArchived {
+                channel_id: ch_id.clone(),
+                archived_at: archived.then_some(ts),
+            });
+        }
+        let _ = self.channel_updates_tx.send((ch_id, None));
+        Ok(out)
     }
 
     pub fn touch_peer(&self, session_id: &str, cwd: &Path, harness: HarnessKind) -> PeerSummary {
@@ -725,7 +909,10 @@ impl CommsHub {
         let mut out: Vec<ChannelSummary> = inner
             .channels
             .values()
-            .filter(|ch| ch.can_access(caller_id) && (include_all || !ch.closed))
+            .filter(|ch| {
+                ch.can_access(caller_id)
+                    && (include_all || (!ch.closed && ch.archived_at.is_none()))
+            })
             .map(|ch| ch.summary(caller_id, &inner.peers))
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1443,6 +1630,7 @@ fn create_channel_locked(
     let clean_topic = topic
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    let ts = now_ms();
     inner.channels.insert(
         id.clone(),
         ChannelRecord {
@@ -1452,6 +1640,10 @@ fn create_channel_locked(
             topic: clean_topic,
             closed: false,
             summary: None,
+            pinned: false,
+            archived_at: None,
+            created_at: ts,
+            updated_at: ts,
             members,
             workspaces: Vec::new(),
             read_cursors: HashMap::new(),
@@ -1910,7 +2102,7 @@ impl CommsHub {
         opts: env::RoomSetOpts,
     ) -> Result<(String, RoomBinding, RoomEnvChange), String> {
         let now = now_ms();
-        let (channel_id, channel_name, binding, change, watch_hits) = {
+        let (channel_id, channel_name, env_rev, binding, change, watch_hits) = {
             let mut inner = self.inner.lock().unwrap();
             let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
             let handle = inner
@@ -1928,8 +2120,17 @@ impl CommsHub {
             }
             let (binding, change) = ch.env.set(caller_id, &handle, opts, now)?;
             let hits = ch.env.evaluate_watches(&change, Some(&binding));
-            (ch_id, ch.name.clone(), binding, change, hits)
+            let env_rev = ch.env.rev();
+            (ch_id, ch.name.clone(), env_rev, binding, change, hits)
         };
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::UpsertRoomBinding {
+                channel_id: channel_id.clone(),
+                env_rev,
+                binding: binding.clone(),
+                change: change.clone(),
+            });
+        }
         let ev = DaemonEvent::RoomEnvUpdated {
             channel_id: channel_id.clone(),
             channel_name: channel_name.clone(),
@@ -2007,6 +2208,14 @@ impl CommsHub {
             let hits = ch.env.evaluate_watches(&change, None);
             (ch_id, ch.name.clone(), ch.env.rev(), change, hits)
         };
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::DeleteRoomBinding {
+                channel_id: channel_id.clone(),
+                env_rev: rev,
+                key: change.key.clone(),
+                change: change.clone(),
+            });
+        }
         let ev = DaemonEvent::RoomEnvUpdated {
             channel_id: channel_id.clone(),
             channel_name: channel_name.clone(),
@@ -2087,6 +2296,28 @@ impl CommsHub {
         let watch = ch
             .env
             .add_watch(caller_id, &handle, pattern, filter, once, note)?;
+        let next_watch_seq = ch.env.next_watch_seq();
+        drop(inner);
+        if let Some(ref store) = self.store {
+            if let (Ok(pattern_json), Ok(filter_json)) = (
+                serde_json::to_string(&watch.pattern),
+                serde_json::to_string(&watch.filter),
+            ) {
+                store.send(StoreOp::UpsertRoomWatch {
+                    channel_id: ch_id.clone(),
+                    next_watch_seq,
+                    watch: PersistedWatch {
+                        watch_id: watch.id.clone(),
+                        watcher_session_id: watch.watcher_session_id.clone(),
+                        watcher_handle: watch.watcher_handle.clone(),
+                        pattern_json,
+                        filter_json,
+                        once: watch.once,
+                        note: watch.note.clone(),
+                    },
+                });
+            }
+        }
         Ok((ch_id, watch))
     }
 
@@ -2104,6 +2335,15 @@ impl CommsHub {
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
         ch.ensure_access(Some(caller_id))?;
         let removed = ch.env.remove_watch(caller_id, watch_id)?;
+        drop(inner);
+        if removed > 0 {
+            if let Some(ref store) = self.store {
+                store.send(StoreOp::DeleteRoomWatch {
+                    channel_id: ch_id.clone(),
+                    watch_id: watch_id.to_string(),
+                });
+            }
+        }
         Ok((ch_id, removed))
     }
 

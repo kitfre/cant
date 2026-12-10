@@ -182,6 +182,16 @@ const SOURCE: &str = r#"
     ((_ digest)
      (room/set "digest" digest #:doc "Room Living Brief" #:shared #t))))
 
+(define-syntax steward/notes!
+  (syntax-rules ()
+    ((_ notes)
+     (room/set "notes" notes #:doc "Staged Room Notes" #:shared #t))))
+
+(define-syntax peer/status!
+  (syntax-rules ()
+    ((_ status-obj)
+     (room/set "status" status-obj #:doc "Peer workstream status"))))
+
 (define-syntax steward/task!
   (syntax-rules ()
     ((_ task-id spec)

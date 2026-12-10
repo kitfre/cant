@@ -3,6 +3,7 @@
 use cant_protocol::daemon::{
     RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomEnvSnapshot,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -137,7 +138,8 @@ pub struct RoomBindingManifest {
     pub updated_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WatchPattern {
     Any,
     Namespace(String),
@@ -187,7 +189,8 @@ impl WatchPattern {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoomWatchFilter {
     AnyChange,
     Equals { value: Value },
@@ -260,8 +263,38 @@ pub struct RoomEnv {
 }
 
 impl RoomEnv {
+    pub fn from_persisted(
+        rev: u64,
+        next_watch_seq: u64,
+        bindings: Vec<RoomBinding>,
+        changelog: Vec<RoomEnvChange>,
+        watches: Vec<RoomWatch>,
+    ) -> Self {
+        let mut bmap = BTreeMap::new();
+        for b in bindings {
+            bmap.insert(b.key.clone(), b);
+        }
+        let mut log: VecDeque<RoomEnvChange> = changelog.into();
+        while log.len() > MAX_CHANGELOG_LEN {
+            log.pop_front();
+        }
+        Self {
+            rev,
+            bindings: bmap,
+            changelog: log,
+            seen_rev: HashMap::new(),
+            read_sets: HashMap::new(),
+            watches,
+            next_watch_seq,
+        }
+    }
+
     pub fn rev(&self) -> u64 {
         self.rev
+    }
+
+    pub fn next_watch_seq(&self) -> u64 {
+        self.next_watch_seq
     }
 
     pub fn set(

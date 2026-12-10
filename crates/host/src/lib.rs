@@ -12,3 +12,4 @@ pub mod repl;
 pub mod runner_process;
 pub mod sessions;
 pub mod statusline;
+pub mod store;

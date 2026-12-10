@@ -149,6 +149,32 @@ pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result
 
     let bound_id = socket_id(socket_path)?;
     let shutdown = CancellationToken::new();
+    // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
+    manager.sessions().start_channel_router();
+    // Pre-warm each session's Steel runner in parallel with driver boot.
+    manager.install_session_warmer();
+    // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
+    if manager.store().is_persistent() {
+        let gc_store = Arc::clone(manager.store());
+        let gc_stop = shutdown.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // consume immediate 0s tick
+            tokio::select! {
+                _ = gc_stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+            }
+            loop {
+                let st = Arc::clone(&gc_store);
+                let _ = tokio::task::spawn_blocking(move || st.run_gc(false)).await;
+                tokio::select! {
+                    _ = gc_stop.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+            }
+        });
+    }
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -635,6 +661,16 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::SessionResume {
+                session_id,
+                retry_interrupted,
+            } => match manager
+                .sessions()
+                .wake_session(&session_id, retry_interrupted)
+            {
+                Ok(session) => DaemonResponse::SessionStarted { session },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ListSessions => {
                 let (sessions, pending_permissions) = manager.sessions().list_sessions();
                 DaemonResponse::Sessions {
@@ -648,6 +684,71 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::SessionActivities { session_id, limit } => {
+                match manager
+                    .sessions()
+                    .session_activities(&session_id, limit.unwrap_or(100))
+                {
+                    Ok(activities) => DaemonResponse::SessionActivities {
+                        session_id,
+                        activities,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ChannelPin {
+                channel,
+                pinned,
+                session_id,
+            } => match manager
+                .comms()
+                .pin_channel(session_id.as_deref(), &channel, pinned)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::ChannelArchive {
+                channel,
+                archived,
+                session_id,
+            } => match manager
+                .comms()
+                .archive_channel(session_id.as_deref(), &channel, archived)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::SearchMessages { query, limit } => {
+                let st = Arc::clone(manager.store());
+                let lim = limit.unwrap_or(30);
+                match tokio::task::spawn_blocking(move || st.search_messages(&query, lim)).await {
+                    Ok(Ok(hits)) => DaemonResponse::SearchResults { hits },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("search task failed: {e}"),
+                    },
+                }
+            }
+            DaemonRequest::StorageStatus => {
+                let st = Arc::clone(manager.store());
+                match tokio::task::spawn_blocking(move || st.storage_stats()).await {
+                    Ok(Ok(status)) => DaemonResponse::StorageStatus { status },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("storage status failed: {e}"),
+                    },
+                }
+            }
+            DaemonRequest::StorageGc { dry_run } => {
+                let st = Arc::clone(manager.store());
+                match tokio::task::spawn_blocking(move || st.run_gc(dry_run)).await {
+                    Ok(Ok(report)) => DaemonResponse::StorageGc { report },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("storage gc failed: {e}"),
+                    },
+                }
+            }
             DaemonRequest::RoomEnvSnapshot {
                 channel,
                 session_id,
@@ -658,6 +759,36 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::RoomEnvSet {
+                channel,
+                name,
+                value,
+                doc,
+                shared,
+                session_id,
+            } => {
+                let caller_id = session_id.as_deref().unwrap_or("human");
+                let opts = crate::comms::env::RoomSetOpts {
+                    name,
+                    kind: cant_protocol::daemon::RoomBindingKind::Value { value },
+                    doc,
+                    shared,
+                    based_on: None,
+                };
+                match manager
+                    .comms()
+                    .room_env_set(caller_id, Some(&channel), opts)
+                {
+                    Ok((ch_id, _, _)) => match manager
+                        .comms()
+                        .room_env_snapshot(session_id.as_deref(), &ch_id)
+                    {
+                        Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
+                        Err(message) => DaemonResponse::Error { message },
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::Shutdown => {
                 stop_after = true;
                 DaemonResponse::Ok
@@ -1350,6 +1481,7 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
         .stderr(Stdio::null());
     strip_ephemeral_daemon_env(&mut cmd);
     absolutize_env_path(&mut cmd, "CANT_CONFIG");
+    absolutize_env_path(&mut cmd, "CANT_DATA_DIR");
     absolutize_env_path(&mut cmd, "CANT_SOCKET");
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     #[cfg(unix)]
@@ -1495,7 +1627,8 @@ mod tests {
                     | DaemonEvent::SessionDelta { .. }
                     | DaemonEvent::SessionActivity { .. }
                     | DaemonEvent::SessionPermissionRequested { .. }
-                    | DaemonEvent::SessionPermissionResolved { .. } => {}
+                    | DaemonEvent::SessionPermissionResolved { .. }
+                    | DaemonEvent::SessionTurnCompleted { .. } => {}
                 }
             }
         }

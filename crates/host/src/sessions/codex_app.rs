@@ -1,6 +1,9 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
-use super::driver::{enrich_error, kill_pg, InteractiveSpawnEnv, SessionEvent, MAX_FRAME};
+use super::driver::{
+    enrich_error, kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
+    MAX_FRAME,
+};
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -201,7 +204,7 @@ impl CodexAppProcess {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
         stop: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<InitOutcome, String> {
         let abs_cwd = std::path::absolute(cwd)
             .map_err(|e| format!("resolving codex working directory: {e}"))?;
         let cwd_str = abs_cwd
@@ -244,6 +247,25 @@ impl CodexAppProcess {
         {
             thread_params["developerInstructions"] = json!(sp);
         }
+        if let Some(DriverSessionHandle::Codex { thread_id }) = &env.resume_handle {
+            let mut resume_params = thread_params.clone();
+            resume_params["threadId"] = json!(thread_id);
+            if let Ok(res) = self
+                .request_with_early("thread/resume", resume_params, stop, &mut early)
+                .await
+            {
+                let tid = res["thread"]["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(thread_id.as_str())
+                    .to_string();
+                self.thread_id = Some(tid.clone());
+                return Ok(InitOutcome {
+                    driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
+                    resumed_natively: true,
+                });
+            }
+        }
         let res = self
             .request_with_early("thread/start", thread_params, stop, &mut early)
             .await?;
@@ -252,8 +274,11 @@ impl CodexAppProcess {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "codex thread/start: missing thread id".to_string())?
             .to_string();
-        self.thread_id = Some(tid);
-        Ok(())
+        self.thread_id = Some(tid.clone());
+        Ok(InitOutcome {
+            driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
+            resumed_natively: false,
+        })
     }
 
     async fn send_approval_reply(

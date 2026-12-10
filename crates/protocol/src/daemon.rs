@@ -271,6 +271,10 @@ pub struct ChannelSummary {
     pub unread: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<ChannelWorkspace>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,8 +357,17 @@ pub enum SessionStatus {
     Idle,
     Running,
     WaitingPermission,
+    Hibernated,
+    Interrupted,
     Stopped,
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeMode {
+    Native,
+    ContextReplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -408,6 +421,98 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_mode: Option<ResumeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_turn_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_metrics: Option<TurnMetrics>,
+}
+
+/// Per-turn phase timing breakdown for interactive sessions (ms).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnMetrics {
+    pub turn_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_text_ms: Option<u64>,
+    pub tool_calls: u32,
+    pub tool_exec_ms: u64,
+    pub turn_total_ms: u64,
+}
+
+impl TurnMetrics {
+    /// Approximate wall time spent outside tool execution (LLM prefill/thinking/streaming + protocol).
+    pub fn llm_ms(&self) -> u64 {
+        self.turn_total_ms.saturating_sub(self.tool_exec_ms)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActivityRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub turn_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub kind: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMessageHit {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    pub seq: u64,
+    pub from_handle: String,
+    pub snippet: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatusSummary {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    pub db_bytes: u64,
+    pub blobs_bytes: u64,
+    pub driver_sessions_bytes: u64,
+    pub total_bytes: u64,
+    pub max_total_bytes: u64,
+    pub channel_count: u64,
+    pub open_channel_count: u64,
+    pub closed_channel_count: u64,
+    pub pinned_channel_count: u64,
+    pub message_count: u64,
+    pub session_count: u64,
+    pub blob_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageGcReport {
+    pub dry_run: bool,
+    pub expired_blobs: usize,
+    pub expired_closed_rooms: usize,
+    pub budget_evicted_blobs: usize,
+    pub budget_evicted_rooms: usize,
+    pub orphan_files_removed: usize,
+    pub freed_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -569,6 +674,28 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    ChannelPin {
+        channel: String,
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    ChannelArchive {
+        channel: String,
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    SearchMessages {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    StorageStatus,
+    StorageGc {
+        #[serde(default)]
+        dry_run: bool,
+    },
     SessionStart {
         driver: String,
         cwd: String,
@@ -609,12 +736,33 @@ pub enum DaemonRequest {
     SessionStop {
         session_id: String,
     },
+    SessionResume {
+        session_id: String,
+        #[serde(default)]
+        retry_interrupted: bool,
+    },
     ListSessions,
     SessionHistory {
         session_id: String,
     },
+    SessionActivities {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     RoomEnvSnapshot {
         channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    RoomEnvSet {
+        channel: String,
+        name: String,
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc: Option<String>,
+        #[serde(default = "default_true")]
+        shared: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
@@ -781,6 +929,10 @@ pub enum DaemonEvent {
         session_id: String,
         request_id: String,
     },
+    SessionTurnCompleted {
+        session_id: String,
+        metrics: TurnMetrics,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -866,6 +1018,19 @@ pub enum DaemonResponse {
     },
     SessionStarted {
         session: SessionSummary,
+    },
+    SessionActivities {
+        session_id: String,
+        activities: Vec<SessionActivityRecord>,
+    },
+    SearchResults {
+        hits: Vec<SearchMessageHit>,
+    },
+    StorageStatus {
+        status: StorageStatusSummary,
+    },
+    StorageGc {
+        report: StorageGcReport,
     },
     AgentProfiles {
         #[serde(default, skip_serializing_if = "Option::is_none")]

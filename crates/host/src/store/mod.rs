@@ -1,0 +1,1784 @@
+//! Durable daemon state store (`cant.db` SQLite WAL + content-addressed `zstd` blobs).
+//!
+//! All SQLite and blob I/O executes on a single dedicated background writer thread (`cant-store`),
+//! keeping `CommsHub` and `SessionManager` sync `Mutex` locks non-blocking while providing
+//! batched transactions, startup hydration, epoch-based crash reconciliation, and bounded GC.
+
+pub mod blobs;
+pub mod gc;
+pub mod schema;
+
+use self::blobs::BlobStore;
+use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
+use self::schema::{open_in_memory, open_or_recover_disk};
+use crate::config::PersistenceConfig;
+use cant_protocol::daemon::{
+    AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ResumeMode, RoomBinding,
+    RoomBindingKind, RoomChangeOp, RoomEnvChange, SessionStatus, SessionSummary, SessionTurn,
+};
+pub use cant_protocol::daemon::{
+    SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
+    StorageStatusSummary,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const MAX_FTS_BODY_BYTES: usize = 64 * 1024;
+const MAX_PERSISTED_CHANGELOG: usize = 128;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelRow {
+    pub id: String,
+    pub kind: ChannelKind,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub closed: bool,
+    pub summary: Option<String>,
+    pub pinned: bool,
+    pub archived_at: Option<u64>,
+    pub workspaces: Vec<ChannelWorkspace>,
+    pub members: BTreeSet<String>,
+    pub read_cursors: HashMap<String, u64>,
+    pub notified_cursors: HashMap<String, u64>,
+    pub next_seq: u64,
+    pub env_rev: u64,
+    pub next_watch_seq: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWatch {
+    pub watch_id: String,
+    pub watcher_session_id: String,
+    pub watcher_handle: String,
+    pub pattern_json: String,
+    pub filter_json: String,
+    pub once: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistedChannel {
+    pub row: ChannelRow,
+    pub messages: Vec<ChannelMessage>,
+    pub bindings: Vec<RoomBinding>,
+    pub changelog: Vec<RoomEnvChange>,
+    pub watches: Vec<PersistedWatch>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommsSnapshot {
+    pub next_channel_num: u64,
+    pub channels: Vec<PersistedChannel>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub summary: SessionSummary,
+    pub daemon_epoch_id: Option<String>,
+    pub driver_handle_json: Option<String>,
+    pub in_flight_turn_seq: Option<u64>,
+    pub interrupted_turn_seq: Option<u64>,
+    pub resume_mode: Option<String>,
+    pub system_prompt: Option<String>,
+    pub next_turn_seq: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PersistedSession {
+    pub row: SessionRow,
+    pub turns: Vec<SessionTurn>,
+    pub activities: Vec<PersistedActivity>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionsSnapshot {
+    pub sessions: Vec<PersistedSession>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpochReconciliation {
+    pub hibernated: usize,
+    pub interrupted: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreOp {
+    SetNextChannelNum(u64),
+    UpsertChannel(ChannelRow),
+    DeleteChannel(String),
+    InsertMessage {
+        channel_id: String,
+        message: ChannelMessage,
+    },
+    UpsertRoomBinding {
+        channel_id: String,
+        env_rev: u64,
+        binding: RoomBinding,
+        change: RoomEnvChange,
+    },
+    DeleteRoomBinding {
+        channel_id: String,
+        env_rev: u64,
+        key: String,
+        change: RoomEnvChange,
+    },
+    UpsertRoomWatch {
+        channel_id: String,
+        next_watch_seq: u64,
+        watch: PersistedWatch,
+    },
+    DeleteRoomWatch {
+        channel_id: String,
+        watch_id: String,
+    },
+    UpsertSession(SessionRow),
+    InsertTurn {
+        session_id: String,
+        next_turn_seq: u64,
+        turn: SessionTurn,
+    },
+    InsertActivity {
+        session_id: String,
+        turn_seq: u64,
+        call_id: Option<String>,
+        kind: String,
+        summary: String,
+        code: Option<String>,
+        output: Option<String>,
+        is_error: bool,
+        timestamp_ms: u64,
+    },
+    ClaimTurn {
+        session_id: String,
+        turn_seq: u64,
+        daemon_epoch_id: String,
+    },
+    ReleaseTurnClaim {
+        session_id: String,
+    },
+    UpdateDriverHandle {
+        session_id: String,
+        driver_handle_json: Option<String>,
+    },
+    SetChannelPinned {
+        channel_id: String,
+        pinned: bool,
+    },
+    SetChannelArchived {
+        channel_id: String,
+        archived_at: Option<u64>,
+    },
+}
+
+enum StoreCmd {
+    Write(Box<StoreOp>),
+    LoadComms(Sender<Result<CommsSnapshot, String>>),
+    LoadSessions(Sender<Result<SessionsSnapshot, String>>),
+    LoadActivities {
+        session_id: String,
+        limit: usize,
+        reply: Sender<Result<Vec<PersistedActivity>, String>>,
+    },
+    ReconcileEpoch {
+        current_epoch: String,
+        reply: Sender<Result<EpochReconciliation, String>>,
+    },
+    Stats(Sender<Result<StorageStats, String>>),
+    Gc {
+        dry_run: bool,
+        reply: Sender<Result<GcReport, String>>,
+    },
+    Search {
+        query: String,
+        limit: usize,
+        reply: Sender<Result<Vec<SearchHit>, String>>,
+    },
+    Flush(Sender<()>),
+    Shutdown(Sender<()>),
+}
+
+pub struct StateStore {
+    tx: Sender<StoreCmd>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    daemon_epoch_id: String,
+    data_dir: Option<PathBuf>,
+    persistent: bool,
+}
+
+impl StateStore {
+    /// Ephemeral in-memory store (used in unit tests or when `persistence.enabled == false`).
+    pub fn in_memory() -> Self {
+        let cfg = PersistenceConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let conn = open_in_memory().expect("open in-memory cant store");
+        let blobs = BlobStore::new(None, cfg.inline_threshold_bytes, cfg.max_blob_bytes);
+        Self::spawn(conn, None, blobs, None, cfg, false)
+    }
+
+    /// Open the durable on-disk store according to `cfg` (returns in-memory store if disabled).
+    pub fn open(cfg: &PersistenceConfig) -> Result<(Self, Option<String>), String> {
+        if !cfg.enabled {
+            return Ok((Self::in_memory(), None));
+        }
+        let Some(data_dir) = cfg.resolved_data_dir() else {
+            return Err(
+                "Unable to resolve cant data directory (HOME/XDG_DATA_HOME/CANT_DATA_DIR unset)."
+                    .into(),
+            );
+        };
+        let db_path = data_dir.join("cant.db");
+        let blobs_dir = data_dir.join("blobs");
+        let driver_sessions_dir = data_dir.join("driver-sessions");
+        let (conn, notice) = open_or_recover_disk(&db_path)?;
+        let blobs = BlobStore::new(
+            Some(blobs_dir),
+            cfg.inline_threshold_bytes,
+            cfg.max_blob_bytes,
+        );
+        let store = Self::spawn(
+            conn,
+            Some(db_path),
+            blobs,
+            Some(driver_sessions_dir),
+            cfg.clone(),
+            true,
+        );
+        Ok((store, notice))
+    }
+
+    fn spawn(
+        conn: Connection,
+        db_path: Option<PathBuf>,
+        blobs: BlobStore,
+        driver_sessions_dir: Option<PathBuf>,
+        cfg: PersistenceConfig,
+        persistent: bool,
+    ) -> Self {
+        let daemon_epoch_id = format!("ep_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let _ = conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('daemon_epoch_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![&daemon_epoch_id],
+        );
+        let data_dir = db_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let (tx, rx) = mpsc::channel::<StoreCmd>();
+        let handle = std::thread::Builder::new()
+            .name("cant-store".into())
+            .spawn(move || {
+                run_actor(conn, db_path, blobs, driver_sessions_dir, cfg, rx);
+            })
+            .expect("spawn cant-store thread");
+        Self {
+            tx,
+            worker: Mutex::new(Some(handle)),
+            daemon_epoch_id,
+            data_dir,
+            persistent,
+        }
+    }
+
+    pub fn daemon_epoch_id(&self) -> &str {
+        &self.daemon_epoch_id
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    pub fn pi_session_path(&self, session_id: &str) -> Option<PathBuf> {
+        if !self.persistent {
+            return None;
+        }
+        let dir = self.data_dir.as_ref()?.join("driver-sessions").join("pi");
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir.join(format!("{session_id}.jsonl")))
+    }
+
+    pub fn send(&self, op: StoreOp) {
+        let _ = self.tx.send(StoreCmd::Write(Box::new(op)));
+    }
+
+    pub fn load_comms_snapshot(&self) -> Result<CommsSnapshot, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::LoadComms(reply_tx))
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn load_sessions_snapshot(&self) -> Result<SessionsSnapshot, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::LoadSessions(reply_tx))
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn load_session_activities(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PersistedActivity>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::LoadActivities {
+                session_id: session_id.to_string(),
+                limit,
+                reply: reply_tx,
+            })
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn reconcile_previous_epoch(&self) -> Result<EpochReconciliation, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::ReconcileEpoch {
+                current_epoch: self.daemon_epoch_id.clone(),
+                reply: reply_tx,
+            })
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn storage_stats(&self) -> Result<StorageStats, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::Stats(reply_tx))
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn run_gc(&self, dry_run: bool) -> Result<GcReport, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::Gc {
+                dry_run,
+                reply: reply_tx,
+            })
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::Search {
+                query: query.to_string(),
+                limit,
+                reply: reply_tx,
+            })
+            .map_err(|_| "store actor closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    pub fn flush(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(StoreCmd::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(StoreCmd::Shutdown(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_actor(
+    mut conn: Connection,
+    db_path: Option<PathBuf>,
+    blobs: BlobStore,
+    driver_sessions_dir: Option<PathBuf>,
+    cfg: PersistenceConfig,
+    rx: Receiver<StoreCmd>,
+) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            StoreCmd::Write(first_op) => {
+                // Coalesce burst writes into a single SQLite transaction.
+                let mut batch = vec![*first_op];
+                let mut deferred: Option<StoreCmd> = None;
+                while batch.len() < 128 {
+                    match rx.try_recv() {
+                        Ok(StoreCmd::Write(op)) => batch.push(*op),
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Err(e) = apply_batch(&mut conn, &blobs, &batch) {
+                    eprintln!("cant-store write error: {e}");
+                }
+                if let Some(next) = deferred {
+                    if handle_control(
+                        next,
+                        &mut conn,
+                        db_path.as_deref(),
+                        &blobs,
+                        driver_sessions_dir.as_deref(),
+                        &cfg,
+                    ) {
+                        break;
+                    }
+                }
+            }
+            other => {
+                if handle_control(
+                    other,
+                    &mut conn,
+                    db_path.as_deref(),
+                    &blobs,
+                    driver_sessions_dir.as_deref(),
+                    &cfg,
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn handle_control(
+    cmd: StoreCmd,
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+    blobs: &BlobStore,
+    driver_sessions_dir: Option<&Path>,
+    cfg: &PersistenceConfig,
+) -> bool {
+    match cmd {
+        StoreCmd::Write(op) => {
+            if let Err(e) = apply_batch(conn, blobs, &[*op]) {
+                eprintln!("cant-store write error: {e}");
+            }
+            false
+        }
+        StoreCmd::LoadComms(reply) => {
+            let _ = reply.send(load_comms(conn, blobs));
+            false
+        }
+        StoreCmd::LoadSessions(reply) => {
+            let _ = reply.send(load_sessions(conn, blobs));
+            false
+        }
+        StoreCmd::LoadActivities {
+            session_id,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(load_activities(conn, blobs, &session_id, limit));
+            false
+        }
+        StoreCmd::ReconcileEpoch {
+            current_epoch,
+            reply,
+        } => {
+            let _ = reply.send(reconcile_epoch(conn, &current_epoch));
+            false
+        }
+        StoreCmd::Stats(reply) => {
+            let _ = reply.send(compute_stats(
+                conn,
+                db_path,
+                blobs.blobs_dir(),
+                driver_sessions_dir,
+                cfg,
+            ));
+            false
+        }
+        StoreCmd::Gc { dry_run, reply } => {
+            let _ = reply.send(run_gc(
+                conn,
+                db_path,
+                blobs,
+                driver_sessions_dir,
+                cfg,
+                now_ms(),
+                dry_run,
+            ));
+            false
+        }
+        StoreCmd::Search {
+            query,
+            limit,
+            reply,
+        } => {
+            let _ = reply.send(search_fts(conn, &query, limit));
+            false
+        }
+        StoreCmd::Flush(reply) => {
+            let _ = reply.send(());
+            false
+        }
+        StoreCmd::Shutdown(reply) => {
+            if db_path.is_some() {
+                let _ = conn.execute_batch(
+                    "PRAGMA wal_checkpoint(TRUNCATE);
+                     PRAGMA incremental_vacuum(256);
+                     PRAGMA optimize;",
+                );
+            }
+            let _ = reply.send(());
+            true
+        }
+    }
+}
+
+fn record_blob_meta(conn: &Connection, hash: &str, raw_bytes: usize, compressed_bytes: usize) {
+    let ts = now_ms() as i64;
+    let _ = conn.execute(
+        "INSERT INTO blobs(hash, raw_bytes, compressed_bytes, created_at, last_accessed_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)
+         ON CONFLICT(hash) DO UPDATE SET last_accessed_at = excluded.last_accessed_at",
+        params![hash, raw_bytes as i64, compressed_bytes as i64, ts],
+    );
+}
+
+fn apply_batch(conn: &mut Connection, blobs: &BlobStore, ops: &[StoreOp]) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin write tx: {e}"))?;
+    for op in ops {
+        apply_op(&tx, blobs, op)?;
+    }
+    tx.commit().map_err(|e| format!("commit write tx: {e}"))?;
+    Ok(())
+}
+
+fn kind_to_str(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Direct => "direct",
+        ChannelKind::Room => "room",
+    }
+}
+
+fn str_to_kind(s: &str) -> ChannelKind {
+    match s {
+        "direct" => ChannelKind::Direct,
+        _ => ChannelKind::Room,
+    }
+}
+
+fn role_to_str(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Peer => "peer",
+        AgentRole::Steward => "steward",
+    }
+}
+
+fn str_to_role(s: &str) -> AgentRole {
+    match s {
+        "steward" => AgentRole::Steward,
+        _ => AgentRole::Peer,
+    }
+}
+
+fn status_to_str(status: SessionStatus) -> &'static str {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| {
+            v.as_str().map(|s| match s {
+                "starting" => "starting",
+                "idle" => "idle",
+                "running" => "running",
+                "waiting_permission" => "waiting_permission",
+                "stopped" => "stopped",
+                "error" => "error",
+                "hibernated" => "hibernated",
+                "interrupted" => "interrupted",
+                _ => "idle",
+            })
+        })
+        .unwrap_or("idle")
+}
+
+fn str_to_status(s: &str) -> SessionStatus {
+    serde_json::from_value(serde_json::Value::String(s.to_string())).unwrap_or(SessionStatus::Idle)
+}
+
+fn op_to_str(op: RoomChangeOp) -> &'static str {
+    match op {
+        RoomChangeOp::Added => "added",
+        RoomChangeOp::Updated => "updated",
+        RoomChangeOp::Removed => "removed",
+    }
+}
+
+fn str_to_op(s: &str) -> RoomChangeOp {
+    match s {
+        "added" => RoomChangeOp::Added,
+        "removed" => RoomChangeOp::Removed,
+        _ => RoomChangeOp::Updated,
+    }
+}
+
+fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), String> {
+    match op {
+        StoreOp::SetNextChannelNum(n) => {
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('next_channel_num', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![n.to_string()],
+            )
+            .map_err(|e| format!("set next_channel_num: {e}"))?;
+        }
+        StoreOp::UpsertChannel(row) => {
+            let ws_json = serde_json::to_string(&row.workspaces).unwrap_or_else(|_| "[]".into());
+            let members_vec: Vec<&String> = row.members.iter().collect();
+            let members_json = serde_json::to_string(&members_vec).unwrap_or_else(|_| "[]".into());
+            let read_json =
+                serde_json::to_string(&row.read_cursors).unwrap_or_else(|_| "{}".into());
+            let notif_json =
+                serde_json::to_string(&row.notified_cursors).unwrap_or_else(|_| "{}".into());
+            conn.execute(
+                "INSERT INTO channels(
+                    id, kind, name, topic, closed, summary, pinned, archived_at,
+                    workspaces_json, members_json, read_cursors_json, notified_cursors_json,
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                 ON CONFLICT(id) DO UPDATE SET
+                    kind=excluded.kind, name=excluded.name, topic=excluded.topic,
+                    closed=excluded.closed, summary=excluded.summary,
+                    pinned=excluded.pinned, archived_at=excluded.archived_at,
+                    workspaces_json=excluded.workspaces_json,
+                    members_json=excluded.members_json,
+                    read_cursors_json=excluded.read_cursors_json,
+                    notified_cursors_json=excluded.notified_cursors_json,
+                    next_seq=excluded.next_seq, env_rev=excluded.env_rev,
+                    next_watch_seq=excluded.next_watch_seq,
+                    updated_at=excluded.updated_at",
+                params![
+                    row.id,
+                    kind_to_str(row.kind),
+                    row.name,
+                    row.topic,
+                    row.closed as i64,
+                    row.summary,
+                    row.pinned as i64,
+                    row.archived_at.map(|v| v as i64),
+                    ws_json,
+                    members_json,
+                    read_json,
+                    notif_json,
+                    row.next_seq as i64,
+                    row.env_rev as i64,
+                    row.next_watch_seq as i64,
+                    row.created_at as i64,
+                    row.updated_at as i64,
+                ],
+            )
+            .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
+        }
+        StoreOp::DeleteChannel(cid) => {
+            let _ = conn.execute(
+                "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
+                params![cid],
+            );
+            conn.execute("DELETE FROM channels WHERE id = ?1", params![cid])
+                .map_err(|e| format!("delete channel {cid}: {e}"))?;
+        }
+        StoreOp::InsertMessage {
+            channel_id,
+            message,
+        } => {
+            let payload = blobs.put_text(&message.body)?;
+            if let Some(ref h) = payload.blob_hash {
+                record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO channel_messages(
+                    channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    channel_id,
+                    message.seq as i64,
+                    message.from,
+                    message.from_handle,
+                    payload.inline_text,
+                    payload.blob_hash,
+                    payload.raw_bytes as i64,
+                    message.timestamp_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
+            let _ = conn.execute(
+                "UPDATE channels SET next_seq = MAX(next_seq, ?2), updated_at = ?3 WHERE id = ?1",
+                params![channel_id, message.seq as i64, message.timestamp_ms as i64],
+            );
+            // Index intentional chat message in FTS5 (capped at 64 KiB).
+            let fts_body = if message.body.len() <= MAX_FTS_BODY_BYTES {
+                &message.body
+            } else {
+                let mut end = MAX_FTS_BODY_BYTES;
+                while end > 0 && !message.body.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &message.body[..end]
+            };
+            let rowid: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM channel_messages WHERE channel_id = ?1 AND seq = ?2",
+                    params![channel_id, message.seq as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if let Some(rid) = rowid {
+                let _ = conn.execute("DELETE FROM search_fts WHERE rowid = ?1", params![rid]);
+                let _ = conn.execute(
+                    "INSERT INTO search_fts(rowid, from_handle, body) VALUES (?1, ?2, ?3)",
+                    params![rid, message.from_handle, fts_body],
+                );
+            }
+        }
+        StoreOp::UpsertRoomBinding {
+            channel_id,
+            env_rev,
+            binding,
+            change,
+        } => {
+            let raw_kind = serde_json::to_string(&binding.kind)
+                .map_err(|e| format!("serialize room binding {}: {e}", binding.key))?;
+            let payload = blobs.put_text(&raw_kind)?;
+            if let Some(ref h) = payload.blob_hash {
+                record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
+            }
+            conn.execute(
+                "INSERT INTO room_env_bindings(
+                    channel_id, key, kind_json, value_blob_hash, value_raw_bytes,
+                    owner_handle, owner_session_id, doc, shape, rev, updated_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                 ON CONFLICT(channel_id, key) DO UPDATE SET
+                    kind_json=excluded.kind_json,
+                    value_blob_hash=excluded.value_blob_hash,
+                    value_raw_bytes=excluded.value_raw_bytes,
+                    owner_handle=excluded.owner_handle,
+                    owner_session_id=excluded.owner_session_id,
+                    doc=excluded.doc, shape=excluded.shape,
+                    rev=excluded.rev, updated_ms=excluded.updated_ms",
+                params![
+                    channel_id,
+                    binding.key,
+                    payload.inline_text,
+                    payload.blob_hash,
+                    payload.raw_bytes as i64,
+                    binding.owner_handle,
+                    binding.owner_session_id,
+                    binding.doc,
+                    binding.shape,
+                    binding.rev as i64,
+                    binding.updated_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("upsert room binding {}: {e}", binding.key))?;
+            insert_room_change(conn, channel_id, *env_rev, change)?;
+        }
+        StoreOp::DeleteRoomBinding {
+            channel_id,
+            env_rev,
+            key,
+            change,
+        } => {
+            conn.execute(
+                "DELETE FROM room_env_bindings WHERE channel_id = ?1 AND key = ?2",
+                params![channel_id, key],
+            )
+            .map_err(|e| format!("delete room binding {key}: {e}"))?;
+            insert_room_change(conn, channel_id, *env_rev, change)?;
+        }
+        StoreOp::UpsertRoomWatch {
+            channel_id,
+            next_watch_seq,
+            watch,
+        } => {
+            conn.execute(
+                "INSERT OR REPLACE INTO room_env_watches(
+                    channel_id, watch_id, watcher_session_id, watcher_handle,
+                    pattern_json, filter_json, once, note
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    channel_id,
+                    watch.watch_id,
+                    watch.watcher_session_id,
+                    watch.watcher_handle,
+                    watch.pattern_json,
+                    watch.filter_json,
+                    watch.once as i64,
+                    watch.note,
+                ],
+            )
+            .map_err(|e| format!("upsert room watch: {e}"))?;
+            let _ = conn.execute(
+                "UPDATE channels SET next_watch_seq = MAX(next_watch_seq, ?2) WHERE id = ?1",
+                params![channel_id, *next_watch_seq as i64],
+            );
+        }
+        StoreOp::DeleteRoomWatch {
+            channel_id,
+            watch_id,
+        } => {
+            let _ = conn.execute(
+                "DELETE FROM room_env_watches WHERE channel_id = ?1 AND watch_id = ?2",
+                params![channel_id, watch_id],
+            );
+        }
+        StoreOp::UpsertSession(row) => {
+            conn.execute(
+                "INSERT INTO sessions(
+                    id, channel_id, parent_session_id, driver, cwd, model, handle, role, status,
+                    daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
+                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                 ON CONFLICT(id) DO UPDATE SET
+                    channel_id=excluded.channel_id,
+                    parent_session_id=excluded.parent_session_id,
+                    driver=excluded.driver, cwd=excluded.cwd, model=excluded.model,
+                    handle=excluded.handle, role=excluded.role, status=excluded.status,
+                    daemon_epoch_id=COALESCE(excluded.daemon_epoch_id, sessions.daemon_epoch_id),
+                    driver_handle_json=COALESCE(excluded.driver_handle_json, sessions.driver_handle_json),
+                    in_flight_turn_seq=excluded.in_flight_turn_seq,
+                    interrupted_turn_seq=excluded.interrupted_turn_seq,
+                    resume_mode=COALESCE(excluded.resume_mode, sessions.resume_mode),
+                    system_prompt=COALESCE(excluded.system_prompt, sessions.system_prompt),
+                    last_error=excluded.last_error,
+                    next_turn_seq=MAX(sessions.next_turn_seq, excluded.next_turn_seq),
+                    updated_at=excluded.updated_at",
+                params![
+                    row.summary.id,
+                    row.summary.channel_id,
+                    row.summary.parent_session_id,
+                    row.summary.driver,
+                    row.summary.cwd,
+                    row.summary.model,
+                    row.summary.handle,
+                    role_to_str(row.summary.role),
+                    status_to_str(row.summary.status),
+                    row.daemon_epoch_id,
+                    row.driver_handle_json,
+                    row.in_flight_turn_seq.map(|v| v as i64),
+                    row.interrupted_turn_seq.map(|v| v as i64),
+                    row.resume_mode,
+                    row.system_prompt,
+                    row.summary.last_error,
+                    row.next_turn_seq as i64,
+                    row.created_at as i64,
+                    row.updated_at as i64,
+                ],
+            )
+            .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
+        }
+        StoreOp::InsertTurn {
+            session_id,
+            next_turn_seq,
+            turn,
+        } => {
+            let payload = blobs.put_text(&turn.text)?;
+            if let Some(ref h) = payload.blob_hash {
+                record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO session_turns(
+                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    session_id,
+                    turn.seq as i64,
+                    turn.role,
+                    payload.inline_text,
+                    payload.blob_hash,
+                    payload.raw_bytes as i64,
+                    turn.timestamp_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
+            let _ = conn.execute(
+                "UPDATE sessions SET next_turn_seq = MAX(next_turn_seq, ?2), updated_at = ?3 WHERE id = ?1",
+                params![session_id, *next_turn_seq as i64, turn.timestamp_ms as i64],
+            );
+        }
+        StoreOp::InsertActivity {
+            session_id,
+            turn_seq,
+            call_id,
+            kind,
+            summary,
+            code,
+            output,
+            is_error,
+            timestamp_ms,
+        } => {
+            let (output_preview, output_blob_hash, output_raw_bytes) = if let Some(out) = output {
+                let p = blobs.put_text(out)?;
+                if let Some(ref h) = p.blob_hash {
+                    record_blob_meta(conn, h, p.raw_bytes, p.compressed_bytes);
+                }
+                (Some(p.inline_text), p.blob_hash, p.raw_bytes)
+            } else {
+                (None, None, 0)
+            };
+            let code_preview = code
+                .as_deref()
+                .map(|c| blobs::middle_truncate_utf8(c, 8192));
+            conn.execute(
+                "INSERT INTO session_activities(
+                    session_id, turn_seq, call_id, kind, summary, code_preview,
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    session_id,
+                    *turn_seq as i64,
+                    call_id,
+                    kind,
+                    summary,
+                    code_preview,
+                    output_preview,
+                    output_blob_hash,
+                    output_raw_bytes as i64,
+                    *is_error as i64,
+                    *timestamp_ms as i64,
+                ],
+            )
+            .map_err(|e| format!("insert activity {session_id}: {e}"))?;
+        }
+        StoreOp::ClaimTurn {
+            session_id,
+            turn_seq,
+            daemon_epoch_id,
+        } => {
+            let _ = conn.execute(
+                "UPDATE sessions SET in_flight_turn_seq = ?2, daemon_epoch_id = ?3, updated_at = ?4 WHERE id = ?1",
+                params![session_id, *turn_seq as i64, daemon_epoch_id, now_ms() as i64],
+            );
+        }
+        StoreOp::ReleaseTurnClaim { session_id } => {
+            let _ = conn.execute(
+                "UPDATE sessions SET in_flight_turn_seq = NULL, interrupted_turn_seq = NULL, updated_at = ?2 WHERE id = ?1",
+                params![session_id, now_ms() as i64],
+            );
+        }
+        StoreOp::UpdateDriverHandle {
+            session_id,
+            driver_handle_json,
+        } => {
+            let _ = conn.execute(
+                "UPDATE sessions SET driver_handle_json = ?2, updated_at = ?3 WHERE id = ?1",
+                params![session_id, driver_handle_json, now_ms() as i64],
+            );
+        }
+        StoreOp::SetChannelPinned { channel_id, pinned } => {
+            let _ = conn.execute(
+                "UPDATE channels SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
+                params![channel_id, *pinned as i64, now_ms() as i64],
+            );
+        }
+        StoreOp::SetChannelArchived {
+            channel_id,
+            archived_at,
+        } => {
+            let _ = conn.execute(
+                "UPDATE channels SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+                params![channel_id, archived_at.map(|v| v as i64), now_ms() as i64],
+            );
+        }
+    }
+    Ok(())
+}
+
+fn insert_room_change(
+    conn: &Connection,
+    channel_id: &str,
+    env_rev: u64,
+    change: &RoomEnvChange,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO room_env_changes(
+            channel_id, rev, key, op, by_handle, by_session_id, shape, diff, doc, timestamp_ms
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            channel_id,
+            change.rev as i64,
+            change.key,
+            op_to_str(change.op),
+            change.by_handle,
+            change.by_session_id,
+            change.shape,
+            change.diff,
+            change.doc,
+            change.timestamp_ms as i64,
+        ],
+    )
+    .map_err(|e| format!("insert room_env_change: {e}"))?;
+    let _ = conn.execute(
+        "UPDATE channels SET env_rev = MAX(env_rev, ?2), updated_at = ?3 WHERE id = ?1",
+        params![channel_id, env_rev as i64, change.timestamp_ms as i64],
+    );
+    // Keep changelog bounded per channel.
+    let min_keep = env_rev.saturating_sub(MAX_PERSISTED_CHANGELOG as u64) as i64;
+    if min_keep > 0 {
+        let _ = conn.execute(
+            "DELETE FROM room_env_changes WHERE channel_id = ?1 AND rev <= ?2",
+            params![channel_id, min_keep],
+        );
+    }
+    Ok(())
+}
+
+fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, String> {
+    let next_channel_num: u64 = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'next_channel_num'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("read next_channel_num: {e}"))?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let mut ch_stmt = conn
+        .prepare(
+            "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
+                    workspaces_json, members_json, read_cursors_json, notified_cursors_json,
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at
+             FROM channels ORDER BY created_at ASC",
+        )
+        .map_err(|e| format!("prepare load channels: {e}"))?;
+
+    let rows: Vec<ChannelRow> = ch_stmt
+        .query_map([], |r| {
+            let ws_json: String = r.get(8)?;
+            let members_json: String = r.get(9)?;
+            let read_json: String = r.get(10)?;
+            let notif_json: String = r.get(11)?;
+            Ok(ChannelRow {
+                id: r.get(0)?,
+                kind: str_to_kind(&r.get::<_, String>(1)?),
+                name: r.get(2)?,
+                topic: r.get(3)?,
+                closed: r.get::<_, i64>(4)? != 0,
+                summary: r.get(5)?,
+                pinned: r.get::<_, i64>(6)? != 0,
+                archived_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                workspaces: serde_json::from_str(&ws_json).unwrap_or_default(),
+                members: serde_json::from_str(&members_json).unwrap_or_default(),
+                read_cursors: serde_json::from_str(&read_json).unwrap_or_default(),
+                notified_cursors: serde_json::from_str(&notif_json).unwrap_or_default(),
+                next_seq: r.get::<_, i64>(12)?.max(0) as u64,
+                env_rev: r.get::<_, i64>(13)?.max(0) as u64,
+                next_watch_seq: r.get::<_, i64>(14)?.max(0) as u64,
+                created_at: r.get::<_, i64>(15)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(16)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| format!("query channels: {e}"))?
+        .flatten()
+        .collect();
+    drop(ch_stmt);
+
+    let mut channels = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cid = row.id.clone();
+        let messages = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms
+                     FROM channel_messages WHERE channel_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| format!("prepare load messages: {e}"))?;
+            let out: Vec<ChannelMessage> = stmt
+                .query_map(params![&cid], |r| {
+                    let inline: String = r.get(3)?;
+                    let hash: Option<String> = r.get(4)?;
+                    let raw_bytes = r.get::<_, i64>(5)?.max(0) as usize;
+                    Ok(ChannelMessage {
+                        seq: r.get::<_, i64>(0)?.max(0) as u64,
+                        channel_id: cid.clone(),
+                        from: r.get(1)?,
+                        from_handle: r.get(2)?,
+                        body: blobs.get_text(&inline, hash.as_deref(), raw_bytes),
+                        timestamp_ms: r.get::<_, i64>(6)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("query messages: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+
+        let bindings = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT key, kind_json, value_blob_hash, value_raw_bytes,
+                            owner_handle, owner_session_id, doc, shape, rev, updated_ms
+                     FROM room_env_bindings WHERE channel_id = ?1 ORDER BY key ASC",
+                )
+                .map_err(|e| format!("prepare load bindings: {e}"))?;
+            let out: Vec<RoomBinding> = stmt
+                .query_map(params![&cid], |r| {
+                    let inline: String = r.get(1)?;
+                    let hash: Option<String> = r.get(2)?;
+                    let raw_bytes = r.get::<_, i64>(3)?.max(0) as usize;
+                    let resolved = blobs.get_text(&inline, hash.as_deref(), raw_bytes);
+                    let kind: RoomBindingKind =
+                        serde_json::from_str(&resolved).unwrap_or(RoomBindingKind::Value {
+                            value: serde_json::Value::String(resolved),
+                        });
+                    Ok(RoomBinding {
+                        key: r.get(0)?,
+                        kind,
+                        owner_handle: r.get(4)?,
+                        owner_session_id: r.get(5)?,
+                        doc: r.get(6)?,
+                        shape: r.get(7)?,
+                        rev: r.get::<_, i64>(8)?.max(0) as u64,
+                        updated_ms: r.get::<_, i64>(9)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("query bindings: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+
+        let changelog = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rev, key, op, by_handle, by_session_id, shape, diff, doc, timestamp_ms
+                     FROM room_env_changes WHERE channel_id = ?1 ORDER BY rev ASC",
+                )
+                .map_err(|e| format!("prepare load changelog: {e}"))?;
+            let out: Vec<RoomEnvChange> = stmt
+                .query_map(params![&cid], |r| {
+                    Ok(RoomEnvChange {
+                        rev: r.get::<_, i64>(0)?.max(0) as u64,
+                        key: r.get(1)?,
+                        op: str_to_op(&r.get::<_, String>(2)?),
+                        by_handle: r.get(3)?,
+                        by_session_id: r.get(4)?,
+                        shape: r.get(5)?,
+                        diff: r.get(6)?,
+                        doc: r.get(7)?,
+                        timestamp_ms: r.get::<_, i64>(8)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("query changelog: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+
+        let watches = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT watch_id, watcher_session_id, watcher_handle, pattern_json, filter_json, once, note
+                     FROM room_env_watches WHERE channel_id = ?1",
+                )
+                .map_err(|e| format!("prepare load watches: {e}"))?;
+            let out: Vec<PersistedWatch> = stmt
+                .query_map(params![&cid], |r| {
+                    Ok(PersistedWatch {
+                        watch_id: r.get(0)?,
+                        watcher_session_id: r.get(1)?,
+                        watcher_handle: r.get(2)?,
+                        pattern_json: r.get(3)?,
+                        filter_json: r.get(4)?,
+                        once: r.get::<_, i64>(5)? != 0,
+                        note: r.get(6)?,
+                    })
+                })
+                .map_err(|e| format!("query watches: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+
+        channels.push(PersistedChannel {
+            row,
+            messages,
+            bindings,
+            changelog,
+            watches,
+        });
+    }
+
+    Ok(CommsSnapshot {
+        next_channel_num,
+        channels,
+    })
+}
+
+fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapshot, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, channel_id, parent_session_id, driver, cwd, model, handle, role, status,
+                    daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
+                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
+             FROM sessions ORDER BY created_at ASC",
+        )
+        .map_err(|e| format!("prepare load sessions: {e}"))?;
+    let rows: Vec<SessionRow> = stmt
+        .query_map([], |r| {
+            let interrupted_turn_seq = r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
+            let resume_mode: Option<String> = r.get(13)?;
+            let parsed_resume_mode = resume_mode.as_deref().and_then(|s| match s {
+                "native" => Some(ResumeMode::Native),
+                "context_replay" => Some(ResumeMode::ContextReplay),
+                _ => None,
+            });
+            Ok(SessionRow {
+                summary: SessionSummary {
+                    id: r.get(0)?,
+                    channel_id: r.get(1)?,
+                    parent_session_id: r.get(2)?,
+                    driver: r.get(3)?,
+                    cwd: r.get(4)?,
+                    model: r.get(5)?,
+                    handle: r.get(6)?,
+                    role: str_to_role(&r.get::<_, String>(7)?),
+                    status: str_to_status(&r.get::<_, String>(8)?),
+                    last_error: r.get(15)?,
+                    resume_mode: parsed_resume_mode,
+                    interrupted_turn_seq,
+                    last_turn_metrics: None,
+                },
+                daemon_epoch_id: r.get(9)?,
+                driver_handle_json: r.get(10)?,
+                in_flight_turn_seq: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                interrupted_turn_seq,
+                resume_mode,
+                system_prompt: r.get(14)?,
+                next_turn_seq: r.get::<_, i64>(16)?.max(0) as u64,
+                created_at: r.get::<_, i64>(17)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(18)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| format!("query sessions: {e}"))?
+        .flatten()
+        .collect();
+    drop(stmt);
+
+    let mut sessions = Vec::with_capacity(rows.len());
+    for row in rows {
+        let sid = row.summary.id.clone();
+        let turns = {
+            let mut tstmt = conn
+                .prepare(
+                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms
+                     FROM session_turns WHERE session_id = ?1 ORDER BY seq ASC",
+                )
+                .map_err(|e| format!("prepare load turns: {e}"))?;
+            let out: Vec<SessionTurn> = tstmt
+                .query_map(params![&sid], |r| {
+                    let inline: String = r.get(2)?;
+                    let hash: Option<String> = r.get(3)?;
+                    let raw_bytes = r.get::<_, i64>(4)?.max(0) as usize;
+                    Ok(SessionTurn {
+                        seq: r.get::<_, i64>(0)?.max(0) as u64,
+                        role: r.get(1)?,
+                        text: blobs.get_text(&inline, hash.as_deref(), raw_bytes),
+                        timestamp_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("query turns: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+        let activities = load_activities(conn, blobs, &sid, 200)?;
+        sessions.push(PersistedSession {
+            row,
+            turns,
+            activities,
+        });
+    }
+    Ok(SessionsSnapshot { sessions })
+}
+
+fn load_activities(
+    conn: &Connection,
+    blobs: &BlobStore,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<PersistedActivity>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, session_id, turn_seq, call_id, kind, summary, code_preview,
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms
+             FROM session_activities
+             WHERE session_id = ?1
+             ORDER BY id DESC LIMIT ?2",
+        )
+        .map_err(|e| format!("prepare load activities: {e}"))?;
+    let mut rows: Vec<PersistedActivity> = stmt
+        .query_map(params![session_id, limit as i64], |r| {
+            let out_preview: Option<String> = r.get(7)?;
+            let out_hash: Option<String> = r.get(8)?;
+            let out_raw = r.get::<_, i64>(9)?.max(0) as usize;
+            let output = out_preview
+                .as_deref()
+                .map(|p| blobs.get_text(p, out_hash.as_deref(), out_raw));
+            Ok(PersistedActivity {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                turn_seq: r.get::<_, i64>(2)?.max(0) as u64,
+                call_id: r.get(3)?,
+                kind: r.get(4)?,
+                summary: r.get(5)?,
+                code: r.get(6)?,
+                output,
+                is_error: r.get::<_, i64>(10)? != 0,
+                timestamp_ms: r.get::<_, i64>(11)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| format!("query activities: {e}"))?
+        .flatten()
+        .collect();
+    rows.reverse();
+    Ok(rows)
+}
+
+fn reconcile_epoch(
+    conn: &mut Connection,
+    current_epoch: &str,
+) -> Result<EpochReconciliation, String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin reconcile_epoch: {e}"))?;
+    let interrupted = tx
+        .execute(
+            "UPDATE sessions
+             SET status = 'interrupted',
+                 interrupted_turn_seq = in_flight_turn_seq,
+                 in_flight_turn_seq = NULL,
+                 last_error = COALESCE(last_error, 'Interrupted by daemon restart')
+             WHERE COALESCE(daemon_epoch_id, '') != ?1
+               AND status NOT IN ('stopped', 'error')
+               AND in_flight_turn_seq IS NOT NULL",
+            params![current_epoch],
+        )
+        .map_err(|e| format!("reconcile interrupted: {e}"))?;
+    let hibernated = tx
+        .execute(
+            "UPDATE sessions
+             SET status = 'hibernated'
+             WHERE COALESCE(daemon_epoch_id, '') != ?1
+               AND status IN ('starting', 'idle', 'running', 'waiting_permission')",
+            params![current_epoch],
+        )
+        .map_err(|e| format!("reconcile hibernated: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("commit reconcile_epoch: {e}"))?;
+    Ok(EpochReconciliation {
+        hibernated,
+        interrupted,
+    })
+}
+
+fn search_fts(conn: &Connection, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Quote each token safely so punctuation/hyphens never trigger FTS5 syntax errors.
+    let fts_query: String = trimmed
+        .split_whitespace()
+        .map(|tok| format!("\"{}\"*", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.channel_id, c.name, m.seq, m.from_handle, m.body, m.timestamp_ms
+             FROM search_fts f
+             JOIN channel_messages m ON m.rowid = f.rowid
+             LEFT JOIN channels c ON c.id = m.channel_id
+             WHERE search_fts MATCH ?1
+             ORDER BY m.timestamp_ms DESC
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("prepare fts search: {e}"))?;
+    let hits = stmt
+        .query_map(params![fts_query, limit.clamp(1, 100) as i64], |r| {
+            let body: String = r.get(4)?;
+            let snippet = blobs::middle_truncate_utf8(&body, 240);
+            Ok(SearchHit {
+                channel_id: r.get(0)?,
+                channel_name: r.get(1)?,
+                seq: r.get::<_, i64>(2)?.max(0) as u64,
+                from_handle: r.get(3)?,
+                snippet,
+                timestamp_ms: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| format!("query fts search: {e}"))?
+        .flatten()
+        .collect();
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disk_roundtrip_with_blobs_missing_blob_fallback_and_gc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            max_total_mb: 64,
+            blob_ttl_days: 7,
+            closed_room_ttl_days: 30,
+            max_blob_bytes: 256 * 1024,
+            inline_threshold_bytes: 1024,
+        };
+
+        let big_body = "alpha-beta-gamma ".repeat(400); // ~6.8 KiB > 1 KiB threshold
+        let big_output = "cargo test output line\n".repeat(300);
+        let old_ts = now_ms().saturating_sub(20 * 24 * 60 * 60 * 1000);
+
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("open store");
+            assert!(notice.is_none());
+            store.send(StoreOp::SetNextChannelNum(3));
+            store.send(StoreOp::UpsertChannel(ChannelRow {
+                id: "ch-3".into(),
+                kind: ChannelKind::Room,
+                name: Some("design".into()),
+                topic: Some("persistence".into()),
+                closed: false,
+                summary: None,
+                pinned: false,
+                archived_at: None,
+                workspaces: vec![],
+                members: BTreeSet::from(["human".to_string()]),
+                read_cursors: HashMap::new(),
+                notified_cursors: HashMap::new(),
+                next_seq: 1,
+                env_rev: 1,
+                next_watch_seq: 0,
+                created_at: old_ts,
+                updated_at: old_ts,
+            }));
+            store.send(StoreOp::InsertMessage {
+                channel_id: "ch-3".into(),
+                message: ChannelMessage {
+                    seq: 1,
+                    channel_id: "ch-3".into(),
+                    from: "human".into(),
+                    from_handle: "kitfre".into(),
+                    body: big_body.clone(),
+                    timestamp_ms: old_ts,
+                },
+            });
+            store.send(StoreOp::UpsertRoomBinding {
+                channel_id: "ch-3".into(),
+                env_rev: 1,
+                binding: RoomBinding {
+                    key: "room/goal".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"title": "Persist everything"}),
+                    },
+                    owner_handle: "kitfre".into(),
+                    owner_session_id: "human".into(),
+                    doc: Some("goal".into()),
+                    shape: "obj".into(),
+                    rev: 1,
+                    updated_ms: old_ts,
+                },
+                change: RoomEnvChange {
+                    rev: 1,
+                    key: "room/goal".into(),
+                    op: RoomChangeOp::Added,
+                    by_handle: "kitfre".into(),
+                    by_session_id: "human".into(),
+                    shape: "obj".into(),
+                    diff: None,
+                    doc: Some("goal".into()),
+                    timestamp_ms: old_ts,
+                },
+            });
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: "sess_abc".into(),
+                    channel_id: Some("ch-3".into()),
+                    parent_session_id: None,
+                    driver: "pi".into(),
+                    cwd: "/tmp".into(),
+                    model: None,
+                    handle: Some("steward".into()),
+                    role: AgentRole::Steward,
+                    status: SessionStatus::Idle,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                },
+                daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
+                driver_handle_json: Some("{\"piSessionFile\":\"/tmp/a.jsonl\"}".into()),
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                next_turn_seq: 1,
+                created_at: old_ts,
+                updated_at: old_ts,
+            }));
+            store.send(StoreOp::InsertActivity {
+                session_id: "sess_abc".into(),
+                turn_seq: 1,
+                call_id: Some("call-1".into()),
+                kind: "tool".into(),
+                summary: "cargo test".into(),
+                code: Some("cargo test".into()),
+                output: Some(big_output.clone()),
+                is_error: false,
+                timestamp_ms: old_ts,
+            });
+            store.flush();
+            store.shutdown();
+        }
+
+        // Reopen from disk — simulate daemon restart.
+        let (store2, notice2) = StateStore::open(&cfg).expect("reopen store");
+        assert!(notice2.is_none());
+        let comms = store2.load_comms_snapshot().expect("load comms");
+        assert_eq!(comms.next_channel_num, 3);
+        assert_eq!(comms.channels.len(), 1);
+        assert_eq!(comms.channels[0].messages[0].body, big_body);
+        assert_eq!(comms.channels[0].bindings.len(), 1);
+        assert_eq!(comms.channels[0].bindings[0].key, "room/goal");
+
+        let hits = store2
+            .search_messages("alpha-beta", 10)
+            .expect("fts search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].channel_id, "ch-3");
+
+        // Run GC: old activity blob (>7d) expires while keeping preview + chat intact.
+        let gc = store2.run_gc(false).expect("run gc");
+        assert_eq!(gc.expired_blobs, 1);
+        let acts = store2
+            .load_session_activities("sess_abc", 10)
+            .expect("acts");
+        assert_eq!(acts.len(), 1);
+        let pruned_out = acts[0].output.as_deref().unwrap_or("");
+        assert!(
+            pruned_out.contains("stored in compressed blob")
+                || pruned_out.contains("cargo test output line")
+        );
+        assert!(pruned_out.len() < big_output.len());
+
+        let stats = store2.storage_stats().expect("stats");
+        assert!(stats.enabled);
+        assert_eq!(stats.channel_count, 1);
+        assert_eq!(stats.message_count, 1);
+        store2.shutdown();
+    }
+
+    #[test]
+    fn epoch_reconciliation_hibernates_idle_and_marks_in_flight_interrupted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let ts = now_ms();
+        {
+            let (store, _) = StateStore::open(&cfg).expect("open 1");
+            let ep = store.daemon_epoch_id().to_string();
+            for (sid, status, in_flight) in [
+                ("sess_idle", SessionStatus::Idle, None),
+                ("sess_busy", SessionStatus::Running, Some(7)),
+                ("sess_stop", SessionStatus::Stopped, None),
+            ] {
+                store.send(StoreOp::UpsertSession(SessionRow {
+                    summary: SessionSummary {
+                        id: sid.into(),
+                        channel_id: Some("ch-1".into()),
+                        parent_session_id: None,
+                        driver: "pi".into(),
+                        cwd: "/tmp".into(),
+                        model: None,
+                        handle: Some(sid.into()),
+                        role: AgentRole::Peer,
+                        status,
+                        last_error: None,
+                        resume_mode: None,
+                        interrupted_turn_seq: None,
+                        last_turn_metrics: None,
+                    },
+                    daemon_epoch_id: Some(ep.clone()),
+                    driver_handle_json: None,
+                    in_flight_turn_seq: in_flight,
+                    interrupted_turn_seq: None,
+                    resume_mode: None,
+                    system_prompt: None,
+                    next_turn_seq: in_flight.unwrap_or(1),
+                    created_at: ts,
+                    updated_at: ts,
+                }));
+            }
+            store.flush();
+            store.shutdown();
+        }
+
+        // Second boot gets a fresh epoch and reconciles prior epoch sessions.
+        let (store2, _) = StateStore::open(&cfg).expect("open 2");
+        let rec = store2.reconcile_previous_epoch().expect("reconcile");
+        assert_eq!(rec.hibernated, 1);
+        assert_eq!(rec.interrupted, 1);
+
+        let snap = store2.load_sessions_snapshot().expect("load sessions");
+        let by_id: HashMap<String, SessionSummary> = snap
+            .sessions
+            .into_iter()
+            .map(|s| (s.row.summary.id.clone(), s.row.summary))
+            .collect();
+        assert_eq!(by_id["sess_idle"].status, SessionStatus::Hibernated);
+        assert_eq!(by_id["sess_busy"].status, SessionStatus::Interrupted);
+        assert_eq!(by_id["sess_busy"].interrupted_turn_seq, Some(7));
+        assert_eq!(by_id["sess_stop"].status, SessionStatus::Stopped);
+        store2.shutdown();
+    }
+
+    #[test]
+    fn comms_hub_restart_preserves_ids_messages_board_and_pin_protection() {
+        use crate::comms::{env::RoomSetOpts, CommsHub, OpenChannelOpts};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            closed_room_ttl_days: 7,
+            ..Default::default()
+        };
+
+        let cwd = std::path::Path::new("/tmp");
+        {
+            let (store, _) = StateStore::open(&cfg).expect("open");
+            let store = Arc::new(store);
+            let hub = CommsHub::with_store(Arc::clone(&store));
+            let opened = hub
+                .open_channel(
+                    "human",
+                    cwd,
+                    OpenChannelOpts {
+                        name: Some("roadmap".into()),
+                        message: Some("Let's ship persistence!".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("open room");
+            assert_eq!(opened.channel.id, "ch-1");
+            hub.pin_channel(Some("human"), "ch-1", true).expect("pin");
+            hub.room_env_set(
+                "human",
+                Some("ch-1"),
+                RoomSetOpts {
+                    name: "goal".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"milestone": 1}),
+                    },
+                    doc: Some("active goal".into()),
+                    shared: true,
+                    based_on: None,
+                },
+            )
+            .expect("set room/goal");
+            store.flush();
+            store.shutdown();
+        }
+
+        // Reopen hub after simulated cant restart.
+        let (store2, _) = StateStore::open(&cfg).expect("reopen");
+        let store2 = Arc::new(store2);
+        let hub2 = CommsHub::with_store(Arc::clone(&store2));
+        let list = hub2.list_channels(Some("human"), true);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "ch-1");
+        assert!(list[0].pinned);
+        assert_eq!(list[0].message_count, 1);
+
+        // Opening a second room allocates ch-2 (no ch-1 collision!).
+        let opened2 = hub2
+            .open_channel(
+                "human",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("second".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("open 2");
+        assert_eq!(opened2.channel.id, "ch-2");
+
+        let env_snap = hub2
+            .room_env_snapshot(Some("human"), "ch-1")
+            .expect("room env");
+        assert_eq!(env_snap.rev, 1);
+        assert_eq!(env_snap.bindings.len(), 1);
+        assert_eq!(env_snap.bindings[0].key, "room/goal");
+        store2.shutdown();
+    }
+}

@@ -134,7 +134,8 @@ impl JobManager {
             | DaemonEvent::SessionDelta { .. }
             | DaemonEvent::SessionActivity { .. }
             | DaemonEvent::SessionPermissionRequested { .. }
-            | DaemonEvent::SessionPermissionResolved { .. } => {
+            | DaemonEvent::SessionPermissionResolved { .. }
+            | DaemonEvent::SessionTurnCompleted { .. } => {
                 let _ = self.lifecycle_tx.send((session_id.to_string(), event));
             }
         }

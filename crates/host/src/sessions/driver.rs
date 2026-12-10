@@ -4,8 +4,9 @@ use super::agy_acp::{AgyInteractiveProcess, AgyLaunchConfig};
 use super::codex_app::{CodexAppProcess, CodexLaunchConfig};
 use super::pi_rpc::{PiLaunchConfig, PiRpcProcess};
 use cant_protocol::daemon::{HarnessKind, PermissionRequest};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -18,12 +19,36 @@ pub struct InteractiveLaunchConfig {
     pub codex: CodexLaunchConfig,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "driver", rename_all = "snake_case")]
+pub enum DriverSessionHandle {
+    Pi {
+        session_file: PathBuf,
+    },
+    Codex {
+        thread_id: String,
+    },
+    Agy {
+        acp_session_id: String,
+        #[serde(default)]
+        supports_load: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InitOutcome {
+    pub driver_handle: Option<DriverSessionHandle>,
+    pub resumed_natively: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
     pub session_id: String,
     pub room_channel: Option<String>,
     pub model: Option<String>,
     pub system_prompt: Option<String>,
+    pub pi_session_file: Option<PathBuf>,
+    pub resume_handle: Option<DriverSessionHandle>,
 }
 
 pub enum SessionEvent {
@@ -92,10 +117,10 @@ impl InteractiveBackend {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
         stop: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<InitOutcome, String> {
         match self {
-            Self::Agy(p) => p.initialize(cwd, env.model.as_deref(), stop).await,
-            Self::Pi(p) => p.initialize(stop).await,
+            Self::Agy(p) => p.initialize(cwd, env, stop).await,
+            Self::Pi(p) => p.initialize(env, stop).await,
             Self::Codex(p) => p.initialize(cwd, env, stop).await,
         }
     }
