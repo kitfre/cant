@@ -653,12 +653,11 @@ exec sleep 30
 async fn steward_fallback_and_specialist_bypass_routing_with_headless_room_inheritance() {
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}
-printf '%s' "${{CANT_ROOM_CHANNEL:-}}" > room_env.txt
 i=0
 while read -r line; do
   i=$((i + 1))
   rpc_id=$((9 + i))
-  echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"reply $i\"}}}}}}}}"
+  echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"room=${{CANT_ROOM_CHANNEL:-}}\"}}}}}}}}"
   echo "{{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
 done
 "#
@@ -771,22 +770,13 @@ done
         mgr.room_channel_for_session(&child.id).as_deref(),
         Some(room.id.as_str())
     );
-    let env_written = fs::read_to_string(fixture.dir.path().join("room_env.txt")).unwrap();
-    assert_eq!(env_written, room.id);
 
-    mgr.prompt(&child.id, "gather call sites".into())
+    mgr.prompt(&child.id, "report your room".into())
         .await
         .unwrap();
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if mgr.session_history(&child.id).unwrap().1.len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("headless child should complete prompted turn");
+    wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+    let (_, turns) = mgr.session_history(&child.id).unwrap();
+    assert_eq!(turns[1].text, format!("room={}", room.id));
 
     mgr.shutdown_all();
 }
