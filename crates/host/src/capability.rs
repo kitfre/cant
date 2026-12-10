@@ -4,8 +4,9 @@ use crate::comms::CommsHub;
 use crate::jobs::JobManager;
 use crate::sessions::SessionManager;
 use async_trait::async_trait;
+use cant_protocol::runner::is_valid_api_path;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
@@ -196,14 +197,12 @@ impl CallContext {
     }
 
     pub fn visible_metas(&self) -> Vec<CapabilityMeta> {
-        let mut metas = self.catalog.metas_filtered(&self.disabled_namespaces);
-        for cap in &self.extra_capabilities {
-            let m = cap.meta();
-            if !is_path_disabled(&m.api_path, &self.disabled_namespaces) {
-                metas.push(m.clone());
-            }
-        }
-        metas
+        let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
+        merge_visible_metas(
+            builtins,
+            &self.extra_capabilities,
+            &self.disabled_namespaces,
+        )
     }
 }
 
@@ -277,4 +276,37 @@ impl CapabilityCatalog {
     pub fn get_by_tool_name(&self, name: &str) -> Option<Arc<dyn Capability>> {
         self.inner.read().unwrap().by_tool_name.get(name).cloned()
     }
+}
+
+/// Merge built-in capability metadata with external adapter capabilities using one shared filter
+/// so discovery (`capabilities/list`, `capabilities/describe`) and REPL binding projection never
+/// diverge.
+pub fn merge_visible_metas(
+    mut metas: Vec<CapabilityMeta>,
+    extras: &[Arc<dyn Capability>],
+    disabled_namespaces: &[String],
+) -> Vec<CapabilityMeta> {
+    let mut seen: HashSet<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
+    for cap in extras {
+        let m = cap.meta();
+        if is_path_disabled(&m.api_path, disabled_namespaces) {
+            continue;
+        }
+        if !is_valid_api_path(&m.api_path) {
+            eprintln!(
+                "[cantd] skipping external capability {:?} with invalid api_path {:?}",
+                m.tool_name, m.api_path
+            );
+            continue;
+        }
+        if !seen.insert(m.api_path.clone()) {
+            eprintln!(
+                "[cantd] skipping external capability {:?} with duplicate api_path {:?}",
+                m.tool_name, m.api_path
+            );
+            continue;
+        }
+        metas.push(m.clone());
+    }
+    metas
 }

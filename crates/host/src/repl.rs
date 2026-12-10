@@ -2,7 +2,7 @@
 
 use crate::adapter::AdapterHub;
 use crate::capability::{
-    is_path_disabled, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta,
+    merge_visible_metas, ArgumentMode, CallContext, CapabilityCatalog, CapabilityMeta,
     FileCoverageLedger,
 };
 use crate::comms::CommsHub;
@@ -12,11 +12,11 @@ use crate::language::{GuestLanguage, LanguageRegistry};
 use crate::sessions::SessionManager;
 use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary};
 use cant_protocol::runner::{
-    is_valid_api_path, Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp,
-    MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
+    Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, MAX_INPUTS_BYTES,
+    MAX_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -336,7 +336,7 @@ impl ReplWorkspace {
         let builtin_version = self.catalog.version();
         let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
         let builtin_count = builtins.len();
-        let metas = merge_session_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
+        let metas = merge_visible_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
         let external = &metas[builtin_count..];
         if self.installed_catalog.as_ref().is_some_and(|prev| {
             prev.builtin_version != builtin_version || prev.external.as_slice() != external
@@ -902,7 +902,7 @@ impl ReplManager {
             .get(language_id)
             .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
         let extras = self.adapters.capabilities_for_optional_session(session_id);
-        let metas = merge_session_metas(
+        let metas = merge_visible_metas(
             self.catalog.metas_filtered(disabled_namespaces),
             &extras,
             disabled_namespaces,
@@ -986,36 +986,6 @@ impl ReplManager {
             let _ = guard.drop_executor().await;
         }
     }
-}
-
-fn merge_session_metas(
-    mut metas: Vec<CapabilityMeta>,
-    extras: &[Arc<dyn Capability>],
-    disabled_namespaces: &[String],
-) -> Vec<CapabilityMeta> {
-    let mut seen: HashSet<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
-    for cap in extras {
-        let m = cap.meta();
-        if is_path_disabled(&m.api_path, disabled_namespaces) {
-            continue;
-        }
-        if !is_valid_api_path(&m.api_path) {
-            eprintln!(
-                "[cantd] skipping external capability {:?} with invalid api_path {:?}",
-                m.tool_name, m.api_path
-            );
-            continue;
-        }
-        if !seen.insert(m.api_path.clone()) {
-            eprintln!(
-                "[cantd] skipping external capability {:?} with duplicate api_path {:?}",
-                m.tool_name, m.api_path
-            );
-            continue;
-        }
-        metas.push(m.clone());
-    }
-    metas
 }
 
 #[cfg(test)]
@@ -1133,7 +1103,7 @@ mod tests {
 
     #[test]
     fn merge_session_metas_skips_invalid_and_duplicate_external_paths() {
-        use crate::capability::CapabilityError;
+        use crate::capability::{Capability, CapabilityError};
         use async_trait::async_trait;
 
         struct StubCap(CapabilityMeta);
@@ -1171,7 +1141,7 @@ mod tests {
             ))),
         ];
 
-        let merged = merge_session_metas(base, &extras, &[]);
+        let merged = merge_visible_metas(base, &extras, &[]);
         let tools: Vec<&str> = merged.iter().map(|m| m.tool_name.as_str()).collect();
         assert_eq!(tools, vec!["files_read", "good_a"]);
     }

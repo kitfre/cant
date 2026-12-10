@@ -300,7 +300,7 @@ impl SessionManager {
              - Replies auto-post to this room — do not call `channels/send` to reply (use it only for mid-turn updates or other rooms).\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
              - Shared Room Env (`room/*`): keep chat focused on conversation; publish reusable datasets/checks via `(room/def ...)` / `(room/share ...)` and consume via `(room/use 'ns/name)` or `(room/get ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings. Use `(room/watch ...)` for opt-in reactive wakeups.\n\
-             - Workbench UI (`ui/*`, when attached): you can open/focus splits or floats (`ui/split`, `ui/float`, `ui/focus`) for diffs, inspectors, or shells.\n\
+             - Workbench UI (`ui/*`, when attached): inspect `(capabilities/list #:namespace \"ui\")` to live-reconfigure panes, split ratios, layout presets, sidebar, Brief drawer, tabs, and views.\n\
              - Full Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
                 .into(),
         );
@@ -308,8 +308,9 @@ impl SessionManager {
             header.push(
                 "Steward role (Player-Coach):\n\
                  - Execute quick single-thread questions/edits directly (no unnecessary middleman hop).\n\
-                 - When parallelism, isolation, or deep exploration helps, spawn headless workers (`sessions/start` without `#:channel`, or `agents/*`) and coordinate via `room/*` + `(room/watch ...)` rather than prose chatter.\n\
-                 - Keep `room/digest` concise and up to date on meaningful milestones using `(steward/digest! ...)` (goal, phase, workstreams, decisions, verify).\n\
+                 - For fast silent read-only exploration, use lightweight research subagents; for parallel edits, cross-driver work (`codex`/`pi`/`agy`), or work the human should inspect in `Lanes`/`Inspector`/`room/*`, spawn headless Cant workers (`sessions/start` without `#:channel`) and coordinate via `room/*` + `(room/watch ...)`.\n\
+                 - Do not post filler 'still waiting' replies while workers run — update `room/digest` silently and reply once results are ready.\n\
+                 - Keep `room/digest` crisp via `(steward/digest! ...)`: short workstream `id` (1–2 words), single-line `summary`; prune completed workstreams when starting a new task or clear with `(room/del \"room/digest\")` when finished.\n\
                  - Escalate a specialist to a visible `RoomPeer` (`sessions/start #:channel ...`) only when the human benefits from conversing with them directly."
                     .into(),
             );

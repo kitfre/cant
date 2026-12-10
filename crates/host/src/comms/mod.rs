@@ -425,14 +425,24 @@ impl CommsHub {
             if slug.is_empty() {
                 return Err("Peer name must contain at least one letter or digit.".into());
             }
-            let conflict = inner
-                .peers
-                .values()
-                .any(|p| p.id != session_id && p.handle.eq_ignore_ascii_case(&slug));
+            let conflict = inner.peers.values().any(|p| {
+                p.id != session_id
+                    && !p.is_stale(now, self.stale_after_ms)
+                    && p.handle.eq_ignore_ascii_case(&slug)
+            });
             if conflict {
                 return Err(format!(
                     "Peer handle '{slug}' is already in use by another active session."
                 ));
+            }
+            // Reclaim handle from any stale/disconnected peer that previously held it.
+            for other in inner.peers.values_mut() {
+                if other.id != session_id
+                    && other.is_stale(now, self.stale_after_ms)
+                    && other.handle.eq_ignore_ascii_case(&slug)
+                {
+                    other.handle = format!("{slug}-stale");
+                }
             }
             let peer = inner.peers.get_mut(session_id).unwrap();
             peer.handle = slug;

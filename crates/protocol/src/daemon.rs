@@ -797,6 +797,14 @@ pub struct ReplToolResponse {
     pub raw_value: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedCapability {
+    pub tool_name: String,
+    pub api_path: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
@@ -885,6 +893,8 @@ pub enum DaemonResponse {
     Event(DaemonEvent),
     AdapterAttached {
         adapter_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rejected_capabilities: Vec<RejectedCapability>,
     },
     InvokeCapability {
         call_id: String,
