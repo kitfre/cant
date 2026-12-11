@@ -57,6 +57,12 @@ struct PendingPermission {
     rpc_id: Value,
 }
 
+struct ParentStewardTarget {
+    parent_session_id: String,
+    parent_handle: Option<String>,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+}
+
 enum SessionRuntime {
     Detached,
     Live {
@@ -538,7 +544,8 @@ impl SessionManager {
                  - Context-affinity routing: handle quick generic one-offs (`jj status`, reading `room/*`, design Q&A) directly ONLY when no retained peer already holds context on that subsystem; if a warm peer owns that domain, route the question/task to them (or read their `<peer>/*` bindings) instead of duplicating investigation.\n\
                  - Retain & retire peers intentionally: keep domain peers warm while work in their area continues (track peer ownership in `room/digest`), and retire (`sessions/stop`) one-off specialists once finished.\n\
                  - Staged notes (`room/notes`): when the human drops a mid-flight note (or writes via `/note`), record/triage it via `(steward/notes! ...)` (`id`, `text`, `status`: `queued`|`assigned`|`done`, optional `owner`) without derailing an in-flight peer. Feed queued notes at clean task boundaries (or spin up an orthogonal peer when appropriate).\n\
-                 - Shared REPL & reactive watches: publish reusable checks/datasets via `(room/share ...)`, keep `room/digest` crisp via `(steward/digest! ...)`, and watch peer handoffs via `(steward/watch-done! \"<peer>/status\" \"...\")` instead of polling or posting filler 'still waiting' messages."
+                 - Shared REPL & reactive watches: publish reusable checks/datasets via `(room/share ...)`, keep `room/digest` crisp via `(steward/digest! ...)`, watch peer handoffs via `(steward/watch-done! \"<peer>/status\" \"...\")` instead of polling or posting filler 'still waiting' messages, and prune finished `room/spec-*` bindings via `(room/del ...)` when wrapping up a workstream.\n\
+                 - High-signal synthesis: when a peer reports done, add delta, review, or verdict rather than parroting the peer's summary into the room."
                     .into(),
             );
         } else {
@@ -546,7 +553,7 @@ impl SessionManager {
                 "Peer role (Focused Specialist):\n\
                  - Stay scoped to your assigned task and context; do not chase unrelated room notes unless assigned to you.\n\
                  - Consume shared helpers/specs from `room/*` via `(room/use 'room/<name>)` / `(room/get ...)` and publish reusable findings under your own namespace (`(room/def ...)`).\n\
-                 - When finishing or blocking on a delegated task, publish a compact status via `(peer/status! (obj (status \"done\"|\"blocked\") (summary \"...\")))` so `@steward`'s watch wakes cleanly."
+                 - When finishing or blocking on a delegated task, publish a compact status via `(peer/status! (obj (status \"done\"|\"blocked\") (summary \"...\")))` so `@steward`'s watch wakes cleanly, and keep your channel chat sign-off to a crisp 1-liner so Stream does not duplicate the full status card."
                     .into(),
             );
         }
@@ -619,6 +626,121 @@ impl SessionManager {
             change.rev, change.key, detail, change.by_handle
         );
         let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            prompt,
+            reply_to_channel: true,
+        });
+    }
+
+    /// If `session_id` is a room child whose `parent_session_id` points to a live `Steward`
+    /// in the same `channel_id`, return `(child_handle, ParentStewardTarget)`.
+    fn live_parent_steward(
+        &self,
+        session_id: &str,
+        channel_id: &str,
+    ) -> Option<(String, ParentStewardTarget)> {
+        let inner = self.inner.lock().unwrap();
+        let child = inner.sessions.get(session_id)?;
+        if child.summary.channel_id.as_deref() != Some(channel_id) {
+            return None;
+        }
+        let parent_id = child.summary.parent_session_id.as_deref()?;
+        if parent_id == session_id {
+            return None;
+        }
+        let parent = inner.sessions.get(parent_id)?;
+        if parent.summary.role != AgentRole::Steward
+            || parent.summary.channel_id.as_deref() != Some(channel_id)
+            || matches!(
+                parent.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            )
+        {
+            return None;
+        }
+        let cmd_tx = match &parent.runtime {
+            SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+            SessionRuntime::Detached => return None,
+        };
+        let child_handle = child
+            .summary
+            .handle
+            .clone()
+            .unwrap_or_else(|| session_id.to_string());
+        Some((
+            child_handle,
+            ParentStewardTarget {
+                parent_session_id: parent.summary.id.clone(),
+                parent_handle: parent.summary.handle.clone(),
+                cmd_tx,
+            },
+        ))
+    }
+
+    fn peer_status_rev(&self, viewer_id: &str, channel_id: &str, peer_handle: &str) -> Option<u64> {
+        let key =
+            crate::comms::env::RoomBindingKey::for_write("status", peer_handle, false).ok()?;
+        let snap = self
+            .comms
+            .room_env_snapshot(Some(viewer_id), channel_id)
+            .ok()?;
+        snap.bindings
+            .into_iter()
+            .find(|b| b.key == key.as_str())
+            .map(|b| b.rev)
+    }
+
+    /// Record `<handle>/status` rev before a turn starts when `session_id` has a live parent
+    /// Steward in `channel_id`. Returns `None` when no live parent Steward is attached.
+    fn snapshot_child_status_rev(&self, session_id: &str, channel_id: &str) -> Option<Option<u64>> {
+        let (peer_handle, parent) = self.live_parent_steward(session_id, channel_id)?;
+        Some(self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle))
+    }
+
+    fn maybe_notify_parent_steward_turn_ended(
+        &self,
+        session_id: &str,
+        channel_id: &str,
+        status_rev_before: Option<u64>,
+        reply_to_channel: bool,
+        assistant_text: &str,
+        turn_error: Option<&str>,
+    ) {
+        let Some((peer_handle, parent)) = self.live_parent_steward(session_id, channel_id) else {
+            return;
+        };
+        let errored = turn_error.is_some();
+        if !errored {
+            let after_rev =
+                self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle);
+            let status_updated = after_rev > status_rev_before;
+            let mentioned_parent = reply_to_channel
+                && !assistant_text.is_empty()
+                && parent
+                    .parent_handle
+                    .as_deref()
+                    .is_some_and(|h| mentions_handle(assistant_text, h));
+            if status_updated || mentioned_parent {
+                return;
+            }
+        }
+        let (kind, raw_excerpt) = match turn_error {
+            Some(err) => ("error", err),
+            None => ("idle", assistant_text),
+        };
+        let excerpt = compact_single_line_excerpt(
+            raw_excerpt,
+            200,
+            if errored { "turn failed" } else { "(no reply)" },
+        );
+        let notice = format!("[peer-turn-ended @{peer_handle} ({kind})]: {excerpt}");
+        let prompt = match self
+            .comms
+            .take_env_delta_for_channel(&parent.parent_session_id, channel_id)
+        {
+            Some(delta) => format!("{delta}\n\n{notice}"),
+            None => notice,
+        };
+        let _ = parent.cmd_tx.try_send(SessionCommand::Prompt {
             prompt,
             reply_to_channel: true,
         });
@@ -1166,6 +1288,10 @@ impl SessionManager {
                         prompt.clone()
                     };
 
+                    let status_rev_before = channel_id
+                        .as_deref()
+                        .and_then(|ch_id| self.snapshot_child_status_rev(&session_id, ch_id));
+
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
                     let turn_res = proc
@@ -1262,27 +1388,46 @@ impl SessionManager {
                                     metrics,
                                 },
                             );
-                            if let Some((assistant_text, _stop_reason, error)) = turn_outcome {
-                                if !assistant_text.is_empty() {
-                                    self.record_turn(
-                                        &session_id,
-                                        "assistant",
-                                        assistant_text.clone(),
-                                    );
-                                    if reply_to_channel {
-                                        if let Some(ref ch_id) = channel_id {
-                                            let _ = self.comms.send_message(
-                                                &session_id,
-                                                &cwd_path,
-                                                ch_id,
-                                                assistant_text,
-                                            );
+                            let (assistant_text, turn_error) =
+                                if let Some((assistant_text, _stop_reason, error)) = turn_outcome {
+                                    if !assistant_text.is_empty() {
+                                        self.record_turn(
+                                            &session_id,
+                                            "assistant",
+                                            assistant_text.clone(),
+                                        );
+                                        if reply_to_channel {
+                                            if let Some(ref ch_id) = channel_id {
+                                                let _ = self.comms.send_message(
+                                                    &session_id,
+                                                    &cwd_path,
+                                                    ch_id,
+                                                    assistant_text.clone(),
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                self.set_status(&session_id, SessionStatus::Idle, error);
-                            } else {
-                                self.set_status(&session_id, SessionStatus::Idle, None);
+                                    self.set_status(
+                                        &session_id,
+                                        SessionStatus::Idle,
+                                        error.clone(),
+                                    );
+                                    (assistant_text, error)
+                                } else {
+                                    self.set_status(&session_id, SessionStatus::Idle, None);
+                                    (String::new(), None)
+                                };
+                            if let (Some(ref ch_id), Some(before_rev)) =
+                                (&channel_id, status_rev_before)
+                            {
+                                self.maybe_notify_parent_steward_turn_ended(
+                                    &session_id,
+                                    ch_id,
+                                    before_rev,
+                                    reply_to_channel,
+                                    &assistant_text,
+                                    turn_error.as_deref(),
+                                );
                             }
                         }
                         Err(err) => {
@@ -1294,7 +1439,22 @@ impl SessionManager {
                             if stop.is_cancelled() {
                                 self.finish_stopped(&session_id);
                             } else {
-                                self.finish_error(&session_id, enrich_error(err, &stderr));
+                                let enriched = enrich_error(err, &stderr);
+                                self.finish_error(&session_id, enriched.clone());
+                                if !self.shutting_down.load(Ordering::SeqCst) {
+                                    if let (Some(ref ch_id), Some(before_rev)) =
+                                        (&channel_id, status_rev_before)
+                                    {
+                                        self.maybe_notify_parent_steward_turn_ended(
+                                            &session_id,
+                                            ch_id,
+                                            before_rev,
+                                            false,
+                                            "",
+                                            Some(&enriched),
+                                        );
+                                    }
+                                }
                             }
                             return;
                         }
@@ -1868,6 +2028,41 @@ impl SessionManager {
             });
         }
         seq
+    }
+}
+
+fn compact_single_line_excerpt(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if chars + 1 > max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if out.is_empty() {
+        fallback.to_string()
+    } else if truncated {
+        out.push('…');
+        out
+    } else {
+        out
     }
 }
 
