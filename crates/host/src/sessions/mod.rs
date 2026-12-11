@@ -11,13 +11,13 @@ mod tests;
 use self::agy_acp::AgyLaunchConfig;
 use self::driver::{
     enrich_error, DriverSessionHandle, InteractiveBackend, InteractiveLaunchConfig,
-    InteractiveSpawnEnv, SessionEvent,
+    InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
 use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, ChannelNotice, DaemonEvent, PermissionRequest, ResumeMode, SessionActivityRecord,
-    SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
+    AgentRole, ChannelNotice, DaemonEvent, ModelSwitchMode, PermissionRequest, ResumeMode,
+    SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -49,6 +49,10 @@ enum SessionCommand {
     Prompt {
         prompt: String,
         reply_to_channel: bool,
+    },
+    SetModel {
+        model: String,
+        reply: oneshot::Sender<Result<(SessionSummary, ModelSwitchMode), String>>,
     },
 }
 
@@ -875,6 +879,7 @@ impl SessionManager {
             driver,
             cwd: cwd_trimmed.to_string(),
             model: model.clone(),
+            available_models: Vec::new(),
             channel_id: channel_id.clone(),
             handle: resolved_handle.clone(),
             parent_session_id,
@@ -1211,6 +1216,12 @@ impl SessionManager {
                 if handle_json.is_some() {
                     entry.driver_handle_json = handle_json.clone();
                 }
+                if let Some(m) = init_outcome.model {
+                    entry.summary.model = Some(m);
+                }
+                if !init_outcome.available_models.is_empty() {
+                    entry.summary.available_models = init_outcome.available_models;
+                }
                 if let Some(rm) = resume_mode {
                     entry.summary.resume_mode = Some(rm);
                     entry.resume_mode = Some(match rm {
@@ -1458,6 +1469,110 @@ impl SessionManager {
                         }
                     }
                 }
+                SessionCommand::SetModel { model, reply } => {
+                    if let InteractiveBackend::Agy(ref mut agy) = proc {
+                        match agy.set_model(&model, &stop).await {
+                            Ok(outcome) => {
+                                let summary = {
+                                    let mut inner = self.inner.lock().unwrap();
+                                    let Some(entry) = inner.sessions.get_mut(&session_id) else {
+                                        let _ = reply
+                                            .send(Err(format!("Unknown session '{session_id}'.")));
+                                        continue;
+                                    };
+                                    entry.summary.model = Some(outcome.model);
+                                    if !outcome.available_models.is_empty() {
+                                        entry.summary.available_models = outcome.available_models;
+                                    }
+                                    entry.summary.last_error = None;
+                                    if let Some(ref store) = self.store {
+                                        let epoch = Some(store.daemon_epoch_id().to_string());
+                                        store.send(StoreOp::UpsertSession(
+                                            entry.to_store_row(epoch),
+                                        ));
+                                    }
+                                    entry.summary.clone()
+                                };
+                                self.emit(
+                                    &session_id,
+                                    DaemonEvent::SessionUpdated {
+                                        session: summary.clone(),
+                                    },
+                                );
+                                let _ = reply.send(Ok((summary, ModelSwitchMode::InPlace)));
+                            }
+                            Err(SetModelError::Rejected(err)) => {
+                                let _ = reply.send(Err(err));
+                            }
+                            Err(SetModelError::Transport(err)) => {
+                                let stderr = proc.shutdown().await;
+                                drop(push_guard);
+                                if channel_id.is_some() {
+                                    self.comms.remove_peer(&session_id);
+                                }
+                                let enriched = enrich_error(err, &stderr);
+                                if stop.is_cancelled() {
+                                    self.finish_stopped(&session_id);
+                                } else {
+                                    self.finish_error(&session_id, enriched.clone());
+                                }
+                                let _ = reply.send(Err(enriched));
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = proc.shutdown().await;
+                        drop(push_guard);
+                        let hibernated_summary = {
+                            let mut inner = self.inner.lock().unwrap();
+                            let Some(entry) = inner.sessions.get_mut(&session_id) else {
+                                let _ = reply.send(Err(format!("Unknown session '{session_id}'.")));
+                                return;
+                            };
+                            entry.runtime = SessionRuntime::Detached;
+                            entry.summary.status = SessionStatus::Hibernated;
+                            entry.summary.model = Some(model);
+                            entry.summary.last_error = None;
+                            if let Some(ref store) = self.store {
+                                let epoch = Some(store.daemon_epoch_id().to_string());
+                                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+                            }
+                            entry.summary.clone()
+                        };
+                        match self.wake_session(&session_id, false) {
+                            Ok(summary) => {
+                                let new_cmd_tx = {
+                                    let inner = self.inner.lock().unwrap();
+                                    inner
+                                        .sessions
+                                        .get(&session_id)
+                                        .and_then(|e| match &e.runtime {
+                                            SessionRuntime::Live { cmd_tx, .. } => {
+                                                Some(cmd_tx.clone())
+                                            }
+                                            SessionRuntime::Detached => None,
+                                        })
+                                };
+                                if let Some(tx) = new_cmd_tx {
+                                    while let Ok(pending) = cmd_rx.try_recv() {
+                                        let _ = tx.try_send(pending);
+                                    }
+                                }
+                                let _ = reply.send(Ok((summary, ModelSwitchMode::Resumed)));
+                            }
+                            Err(err) => {
+                                self.emit(
+                                    &session_id,
+                                    DaemonEvent::SessionUpdated {
+                                        session: hibernated_summary,
+                                    },
+                                );
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                        return;
+                    }
+                }
             }
         }
 
@@ -1665,6 +1780,107 @@ impl SessionManager {
             },
         );
         Ok(summary)
+    }
+
+    pub async fn set_model(
+        self: &Arc<Self>,
+        session_id: &str,
+        model: &str,
+    ) -> Result<(SessionSummary, ModelSwitchMode), String> {
+        let clean = model.trim();
+        if clean.is_empty() {
+            return Err("Model cannot be empty.".into());
+        }
+
+        enum Target {
+            Live(mpsc::Sender<SessionCommand>),
+            Detached {
+                summary: Box<SessionSummary>,
+                reannounce: Option<(PathBuf, Option<String>)>,
+            },
+        }
+
+        let target = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            match entry.summary.status {
+                SessionStatus::Running | SessionStatus::WaitingPermission => {
+                    return Err(
+                        "Cannot switch model while a turn is running; interrupt or wait for completion."
+                            .into(),
+                    );
+                }
+                SessionStatus::Starting => {
+                    return Err(
+                        "Cannot switch model while session is starting; wait for initialization to finish."
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
+            match &entry.runtime {
+                SessionRuntime::Live { cmd_tx, .. } => Target::Live(cmd_tx.clone()),
+                SessionRuntime::Detached => {
+                    let was_error = entry.summary.status == SessionStatus::Error;
+                    entry.summary.model = Some(clean.to_string());
+                    entry.summary.last_error = None;
+                    if was_error {
+                        entry.summary.status = SessionStatus::Hibernated;
+                    }
+                    if let Some(ref store) = self.store {
+                        let epoch = Some(store.daemon_epoch_id().to_string());
+                        store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+                    }
+                    let reannounce = (was_error && entry.summary.channel_id.is_some()).then(|| {
+                        (
+                            PathBuf::from(&entry.summary.cwd),
+                            entry.summary.handle.clone(),
+                        )
+                    });
+                    Target::Detached {
+                        summary: Box::new(entry.summary.clone()),
+                        reannounce,
+                    }
+                }
+            }
+        };
+
+        match target {
+            Target::Detached {
+                summary,
+                reannounce,
+            } => {
+                if let Some((cwd, handle)) = reannounce {
+                    let _ = self
+                        .comms
+                        .announce(session_id, &cwd, handle.as_deref(), None, None);
+                }
+                let summary = *summary;
+                self.emit(
+                    session_id,
+                    DaemonEvent::SessionUpdated {
+                        session: summary.clone(),
+                    },
+                );
+                Ok((summary, ModelSwitchMode::DeferredOnWake))
+            }
+            Target::Live(cmd_tx) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                cmd_tx
+                    .send(SessionCommand::SetModel {
+                        model: clean.to_string(),
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| format!("Session '{session_id}' is no longer running."))?;
+                reply_rx.await.map_err(|_| {
+                    format!("Session '{session_id}' exited before confirming model switch.")
+                })?
+            }
+        }
     }
 
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {

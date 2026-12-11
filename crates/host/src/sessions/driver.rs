@@ -3,7 +3,7 @@
 use super::agy_acp::{AgyInteractiveProcess, AgyLaunchConfig};
 use super::codex_app::{CodexAppProcess, CodexLaunchConfig};
 use super::pi_rpc::{PiLaunchConfig, PiRpcProcess};
-use cant_protocol::daemon::{HarnessKind, PermissionRequest};
+use cant_protocol::daemon::{HarnessKind, ModelOption, PermissionRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,22 @@ pub enum DriverSessionHandle {
 pub struct InitOutcome {
     pub driver_handle: Option<DriverSessionHandle>,
     pub resumed_natively: bool,
+    pub model: Option<String>,
+    pub available_models: Vec<ModelOption>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SetModelOutcome {
+    pub model: String,
+    pub available_models: Vec<ModelOption>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SetModelError {
+    /// ACP/driver rejected the requested model, but the process remains healthy.
+    Rejected(String),
+    /// Transport/process failure or cancellation; the backend process is no longer usable.
+    Transport(String),
 }
 
 #[derive(Debug, Clone)]

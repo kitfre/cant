@@ -1,7 +1,10 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
-use super::driver::{kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, MAX_FRAME};
-use cant_protocol::daemon::{PermissionOption, PermissionRequest};
+use super::driver::{
+    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
+    MAX_FRAME,
+};
+use cant_protocol::daemon::{ModelOption, PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::Path;
@@ -154,6 +157,68 @@ impl AgyInteractiveProcess {
         Ok(msg)
     }
 
+    async fn send_rpc(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        stop: &CancellationToken,
+    ) -> Result<Value, SetModelError> {
+        self.send(json!({"id": id, "method": method, "params": params}))
+            .await
+            .map_err(SetModelError::Transport)?;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(SetModelError::Transport("session stopped".into())),
+                res = self.read_raw_message() => res.map_err(SetModelError::Transport)?,
+            };
+            match (msg.get("id"), msg["method"].as_str()) {
+                (Some(req_id), Some("session/request_permission")) => {
+                    self.send(
+                        json!({"id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}),
+                    )
+                    .await
+                    .map_err(SetModelError::Transport)?;
+                }
+                (Some(req_id), Some(_)) => {
+                    self.send(json!({
+                        "id": req_id,
+                        "error": {"code": -32601, "message": "Unsupported while awaiting ACP control response"}
+                    }))
+                    .await
+                    .map_err(SetModelError::Transport)?;
+                }
+                (None, Some(_)) => {
+                    // Ignore asynchronous notifications while awaiting control reply.
+                }
+                _ => {
+                    if msg["id"].as_u64() != Some(id) {
+                        return Err(SetModelError::Transport(format!(
+                            "unexpected response waiting for agy ACP {method}"
+                        )));
+                    }
+                    if let Some(error) = msg.get("error") {
+                        let code = error["code"].as_i64().unwrap_or_default();
+                        let message = error["message"].as_str().unwrap_or("unknown error");
+                        return Err(SetModelError::Rejected(format!(
+                            "agy ACP {method}: {message} ({code})"
+                        )));
+                    }
+                    let mut msg = msg;
+                    return msg
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("result"))
+                        .ok_or_else(|| {
+                            SetModelError::Rejected(format!(
+                                "agy ACP {method} response missing result"
+                            ))
+                        });
+                }
+            }
+        }
+    }
+
     async fn init_request(
         &mut self,
         id: u64,
@@ -161,48 +226,11 @@ impl AgyInteractiveProcess {
         params: Value,
         stop: &CancellationToken,
     ) -> Result<Value, String> {
-        self.send(json!({"id": id, "method": method, "params": params}))
-            .await?;
-        loop {
-            let msg = tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Err("session stopped".into()),
-                res = self.read_raw_message() => res?,
-            };
-            match (msg.get("id"), msg["method"].as_str()) {
-                (Some(req_id), Some("session/request_permission")) => {
-                    self.send(
-                        json!({"id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}),
-                    )
-                    .await?;
-                }
-                (Some(req_id), Some(_)) => {
-                    self.send(json!({
-                        "id": req_id,
-                        "error": {"code": -32601, "message": "Unsupported during session initialization"}
-                    }))
-                    .await?;
-                }
-                (None, Some(_)) => {
-                    // Ignore notifications during handshake.
-                }
-                _ => {
-                    if msg["id"].as_u64() != Some(id) {
-                        return Err(format!("unexpected response waiting for agy ACP {method}"));
-                    }
-                    if let Some(error) = msg.get("error") {
-                        let code = error["code"].as_i64().unwrap_or_default();
-                        let message = error["message"].as_str().unwrap_or("unknown error");
-                        return Err(format!("agy ACP {method}: {message} ({code})"));
-                    }
-                    let mut msg = msg;
-                    return msg
-                        .as_object_mut()
-                        .and_then(|obj| obj.remove("result"))
-                        .ok_or_else(|| format!("agy ACP {method} response missing result"));
-                }
-            }
-        }
+        self.send_rpc(id, method, params, stop)
+            .await
+            .map_err(|e| match e {
+                SetModelError::Rejected(m) | SetModelError::Transport(m) => m,
+            })
     }
 
     pub async fn initialize(
@@ -308,8 +336,11 @@ impl AgyInteractiveProcess {
             (cfg, sid)
         };
 
+        let mut available_models = extract_available_models(&config);
+        let mut active_model = extract_current_model(&config);
+
         if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
-            if !has_config(&config, "model", model) {
+            if !confirm_model_config(&config, model) {
                 let res = self
                     .init_request(
                         3,
@@ -318,10 +349,15 @@ impl AgyInteractiveProcess {
                         stop,
                     )
                     .await?;
-                if !has_config(&res, "model", model) {
+                if !confirm_model_config(&res, model) {
                     return Err(format!("agy ACP did not confirm model={model}"));
                 }
+                let refreshed = extract_available_models(&res);
+                if !refreshed.is_empty() {
+                    available_models = refreshed;
+                }
             }
+            active_model = Some(model.to_string());
         }
 
         if has_config_key(&config, "mode") && !has_config(&config, "mode", "default") {
@@ -345,6 +381,38 @@ impl AgyInteractiveProcess {
                 supports_load,
             }),
             resumed_natively,
+            model: active_model,
+            available_models,
+        })
+    }
+
+    pub async fn set_model(
+        &mut self,
+        model: &str,
+        stop: &CancellationToken,
+    ) -> Result<SetModelOutcome, SetModelError> {
+        let acp_sid = self
+            .acp_session_id
+            .clone()
+            .ok_or_else(|| SetModelError::Rejected("agy ACP session is not initialized".into()))?;
+        let rpc_id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        let res = self
+            .send_rpc(
+                rpc_id,
+                "session/set_config_option",
+                json!({"sessionId": acp_sid, "configId": "model", "value": model}),
+                stop,
+            )
+            .await?;
+        if !confirm_model_config(&res, model) {
+            return Err(SetModelError::Rejected(format!(
+                "agy ACP did not confirm model={model}"
+            )));
+        }
+        Ok(SetModelOutcome {
+            model: model.to_string(),
+            available_models: extract_available_models(&res),
         })
     }
 
@@ -589,6 +657,114 @@ fn has_config(config: &Value, key: &str, value: &str) -> bool {
             .iter()
             .any(|o| o["id"] == key && o["currentValue"] == value)
     })
+}
+
+fn config_current_value<'a>(config: &'a Value, key: &str) -> Option<&'a str> {
+    config["configOptions"].as_array().and_then(|options| {
+        options.iter().find_map(|o| {
+            let matches_key = o["id"].as_str() == Some(key)
+                || (key == "model" && o["category"].as_str() == Some("model"));
+            matches_key
+                .then(|| o["currentValue"].as_str())
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    })
+}
+
+fn confirm_model_config(config: &Value, requested: &str) -> bool {
+    let Some(current_model) = config_current_value(config, "model") else {
+        return false;
+    };
+    if current_model == requested {
+        return true;
+    }
+    if let Some(thought) = config_current_value(config, "thought_level") {
+        if let Some(rest) = requested.strip_prefix(current_model) {
+            if rest.strip_prefix('-') == Some(thought) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_current_model(config: &Value) -> Option<String> {
+    config_current_value(config, "model")
+        .or_else(|| {
+            config["models"]["currentModelId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string)
+}
+
+fn parse_model_option_entry(entry: &Value, out: &mut Vec<ModelOption>) {
+    if let Some(sub_options) = entry.get("options").and_then(Value::as_array) {
+        for sub in sub_options {
+            parse_model_option_entry(sub, out);
+        }
+        return;
+    }
+    let Some(id) = entry
+        .get("value")
+        .or_else(|| entry.get("modelId"))
+        .or_else(|| entry.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if out.iter().any(|existing| existing.id == id) {
+        return;
+    }
+    let label = entry
+        .get("name")
+        .or_else(|| entry.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let description = entry
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    out.push(ModelOption {
+        id: id.to_string(),
+        label,
+        description,
+    });
+}
+
+pub(crate) fn extract_available_models(config: &Value) -> Vec<ModelOption> {
+    let mut out = Vec::new();
+    if let Some(options) = config["configOptions"].as_array() {
+        for opt in options {
+            let is_model =
+                opt["id"].as_str() == Some("model") || opt["category"].as_str() == Some("model");
+            if is_model {
+                if let Some(choices) = opt["options"].as_array() {
+                    for choice in choices {
+                        parse_model_option_entry(choice, &mut out);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(models) = config["models"]["availableModels"].as_array() {
+            for entry in models {
+                parse_model_option_entry(entry, &mut out);
+            }
+        }
+    }
+    out
 }
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;

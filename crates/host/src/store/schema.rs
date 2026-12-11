@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -293,6 +293,10 @@ const MIGRATION_V2: &str = r#"
 ALTER TABLE channels ADD COLUMN prompts_json TEXT;
 "#;
 
+const MIGRATION_V3: &str = r#"
+ALTER TABLE sessions ADD COLUMN available_models_json TEXT;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -338,10 +342,21 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("begin v2 migration", e))?;
         tx.execute_batch(MIGRATION_V2)
             .map_err(|e| classify_migration_error("apply v2 migration", e))?;
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 2u32)
             .map_err(|e| classify_migration_error("set user_version v2", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v2 migration", e))?;
+    }
+    if version < 3 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v3 migration", e))?;
+        tx.execute_batch(MIGRATION_V3)
+            .map_err(|e| classify_migration_error("apply v3 migration", e))?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|e| classify_migration_error("set user_version v3", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v3 migration", e))?;
     }
     Ok(())
 }

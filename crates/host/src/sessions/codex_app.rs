@@ -263,6 +263,7 @@ impl CodexAppProcess {
                 return Ok(InitOutcome {
                     driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
                     resumed_natively: true,
+                    ..Default::default()
                 });
             }
         }
@@ -278,6 +279,7 @@ impl CodexAppProcess {
         Ok(InitOutcome {
             driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
             resumed_natively: false,
+            ..Default::default()
         })
     }
 

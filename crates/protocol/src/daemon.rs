@@ -441,12 +441,31 @@ pub struct AgentProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSwitchMode {
+    InPlace,
+    Resumed,
+    DeferredOnWake,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub id: String,
     pub driver: String,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<ModelOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -779,6 +798,10 @@ pub enum DaemonRequest {
         session_id: String,
         handle: String,
     },
+    SessionSetModel {
+        session_id: String,
+        model: String,
+    },
     SessionStop {
         session_id: String,
     },
@@ -1092,6 +1115,10 @@ pub enum DaemonResponse {
     },
     SessionRenamed {
         session: SessionSummary,
+    },
+    SessionModelSet {
+        session: SessionSummary,
+        mode: ModelSwitchMode,
     },
     Sessions {
         sessions: Vec<SessionSummary>,

@@ -158,6 +158,29 @@ impl Capability for SessionsStop {
     }
 }
 
+struct SessionsSetModel {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsSetModel {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let session_id = req_str(&args, "sessionId", "sessions/set-model")?;
+        let model = req_str(&args, "model", "sessions/set-model")?;
+        let (session, mode) = ctx
+            .sessions
+            .set_model(session_id, model)
+            .await
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({
+            "session": session,
+            "mode": mode,
+        }))
+    }
+}
+
 struct SessionsRemove {
     meta: CapabilityMeta,
 }
@@ -274,6 +297,26 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsSetModel {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_set_model".into(),
+            api_path: vec!["sessions".into(), "setModel".into()],
+            description: "Switch an interactive session's model (in-place on live agy, resumed on live pi/codex, or deferred on wake when detached).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sessionId", "model"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Session ID whose model to switch." },
+                    "model": { "type": "string", "description": "Target model identifier." }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["sessionId", "model"], &[("sessionId", "session-id")]),
         },
     }));
 

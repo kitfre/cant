@@ -774,6 +774,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::SessionSetModel { session_id, model } => {
+                match manager.sessions().set_model(&session_id, &model).await {
+                    Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::SessionStop { session_id } => {
                 match manager.sessions().stop_session(&session_id) {
                     Ok(()) => DaemonResponse::Ok,
@@ -2825,6 +2831,7 @@ mod tests {
                     driver: "pi".into(),
                     cwd: "/workspace/demo".into(),
                     model: None,
+                    available_models: Vec::new(),
                     handle: Some("dead-pi".into()),
                     role: AgentRole::Peer,
                     status: SessionStatus::Stopped,
@@ -2878,6 +2885,34 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
             DaemonResponse::Ok
+        ));
+
+        let set_resp = rpc(
+            &manager,
+            &DaemonRequest::SessionSetModel {
+                session_id: "sess_dead".into(),
+                model: "fixture-switched".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            set_resp,
+            DaemonResponse::SessionModelSet {
+                ref session,
+                mode: cant_protocol::daemon::ModelSwitchMode::DeferredOnWake,
+            } if session.id == "sess_dead" && session.model.as_deref() == Some("fixture-switched")
+        ));
+
+        line.clear();
+        timeout(Duration::from_secs(2), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Event(DaemonEvent::SessionUpdated { ref session })
+                if session.id == "sess_dead"
+                    && session.model.as_deref() == Some("fixture-switched")
         ));
 
         let resp = rpc(

@@ -1543,6 +1543,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                     driver: driver.into(),
                     cwd: "/workspace/demo".into(),
                     model: None,
+                    available_models: Vec::new(),
                     handle: Some(handle.into()),
                     role: AgentRole::Peer,
                     status,
@@ -1697,4 +1698,541 @@ exec sleep 30"#
     })
     .await
     .expect("child process was not reaped after remove_session");
+}
+
+#[test]
+fn agy_available_models_extraction_flat_grouped_and_fallback() {
+    use super::agy_acp::extract_available_models;
+
+    let flat = json!({
+        "configOptions": [{
+            "id": "model",
+            "currentValue": "fixture-alpha",
+            "options": [
+                {"value": "fixture-alpha", "name": "Fixture Alpha", "description": "Fast"},
+                {"value": "fixture-beta", "name": "Fixture Beta"},
+                {"value": "fixture-alpha", "name": "Duplicate Alpha"}
+            ]
+        }]
+    });
+    let parsed = extract_available_models(&flat);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].id, "fixture-alpha");
+    assert_eq!(parsed[0].label, "Fixture Alpha");
+    assert_eq!(parsed[0].description.as_deref(), Some("Fast"));
+    assert_eq!(parsed[1].id, "fixture-beta");
+    assert_eq!(parsed[1].label, "Fixture Beta");
+
+    let grouped = json!({
+        "configOptions": [{
+            "id": "model",
+            "options": [{
+                "group": "primary",
+                "name": "Primary",
+                "options": [
+                    {"value": "fixture-gamma", "name": "Fixture Gamma"},
+                    {"value": "fixture-delta"}
+                ]
+            }]
+        }]
+    });
+    let parsed_grouped = extract_available_models(&grouped);
+    assert_eq!(parsed_grouped.len(), 2);
+    assert_eq!(parsed_grouped[0].id, "fixture-gamma");
+    assert_eq!(parsed_grouped[1].id, "fixture-delta");
+    assert_eq!(parsed_grouped[1].label, "fixture-delta");
+
+    let fallback = json!({
+        "models": {
+            "currentModelId": "fixture-legacy",
+            "availableModels": [
+                {"modelId": "fixture-legacy", "name": "Fixture Legacy"}
+            ]
+        }
+    });
+    let parsed_fb = extract_available_models(&fallback);
+    assert_eq!(parsed_fb.len(), 1);
+    assert_eq!(parsed_fb[0].id, "fixture-legacy");
+    assert_eq!(parsed_fb[0].label, "Fixture Legacy");
+}
+
+#[tokio::test]
+async fn agy_live_set_model_in_place_clears_last_error_and_persists() {
+    use crate::config::PersistenceConfig;
+    use crate::store::StateStore;
+    use cant_protocol::daemon::ModelSwitchMode;
+
+    let fixture = MockAcpFixture::new(
+        r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-live-1","configOptions":[{"id":"model","currentValue":"fixture-alpha","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-beta","name":"Fixture Beta"},{"value":"fixture-gamma","name":"Fixture Gamma"}]},{"id":"thought_level","currentValue":"medium"},{"id":"mode","currentValue":"default"}]}}'
+
+# Turn 1: soft turn error (429 / quota)
+read -r p1
+echo '{"jsonrpc":"2.0","id":10,"error":{"code":429,"message":"Rate limit exceeded"}}'
+
+# SetModel 1: hot switch to fixture-beta
+read -r sm1
+printf '%s' "$sm1" > set_model_1.json
+echo '{"jsonrpc":"2.0","id":11,"result":{"configOptions":[{"id":"model","currentValue":"fixture-beta","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-beta","name":"Fixture Beta"},{"value":"fixture-gamma","name":"Fixture Gamma"}]},{"id":"thought_level","currentValue":"medium"}]}}'
+
+# SetModel 2: combined model-thought_level value (fixture-gamma-high)
+read -r sm2
+printf '%s' "$sm2" > set_model_2.json
+echo '{"jsonrpc":"2.0","id":12,"result":{"configOptions":[{"id":"model","currentValue":"fixture-gamma","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-beta","name":"Fixture Beta"},{"value":"fixture-gamma","name":"Fixture Gamma"}]},{"id":"thought_level","currentValue":"high"}]}}'
+
+# SetModel 3: unknown model rejected without killing session
+read -r sm3
+echo '{"jsonrpc":"2.0","id":13,"error":{"code":-32602,"message":"Unknown model ID: fixture-bad"}}'
+
+# Turn 2: succeeds on same live process after rejection
+read -r p2
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-live-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok-after-switch"}}}}'
+echo '{"jsonrpc":"2.0","id":14,"result":{"stopReason":"end_turn"}}'
+exec sleep 30
+"#,
+    );
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let (store, _) = StateStore::open(&cfg).expect("open store");
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
+        comms,
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        Arc::clone(&store),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let idle = wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+    assert_eq!(idle.model.as_deref(), Some("fixture-alpha"));
+    assert_eq!(idle.available_models.len(), 3);
+    assert_eq!(idle.available_models[1].id, "fixture-beta");
+    assert_eq!(idle.available_models[1].label, "Fixture Beta");
+
+    // Soft turn error leaves session Idle with last_error populated.
+    mgr.prompt(&started.id, "trigger quota".into())
+        .await
+        .unwrap();
+    let errored = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok((sid, DaemonEvent::SessionUpdated { session }))
+                    if sid == started.id
+                        && session.status == SessionStatus::Idle
+                        && session.last_error.is_some() =>
+                {
+                    return session;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("events closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("soft turn error");
+    assert!(errored.last_error.as_deref().unwrap().contains("429"));
+
+    // Hot in-place switch clears last_error and updates model.
+    let (switched, mode) = mgr.set_model(&started.id, "fixture-beta").await.unwrap();
+    assert_eq!(mode, ModelSwitchMode::InPlace);
+    assert_eq!(switched.model.as_deref(), Some("fixture-beta"));
+    assert_eq!(switched.status, SessionStatus::Idle);
+    assert!(switched.last_error.is_none());
+    let req1 = fixture.read_json("set_model_1.json");
+    assert_eq!(req1["method"], "session/set_config_option");
+    assert_eq!(req1["params"]["sessionId"], "acp-live-1");
+    assert_eq!(req1["params"]["configId"], "model");
+    assert_eq!(req1["params"]["value"], "fixture-beta");
+
+    // Combined model-thought_level value is confirmed cleanly.
+    let (switched2, mode2) = mgr
+        .set_model(&started.id, "fixture-gamma-high")
+        .await
+        .unwrap();
+    assert_eq!(mode2, ModelSwitchMode::InPlace);
+    assert_eq!(switched2.model.as_deref(), Some("fixture-gamma-high"));
+
+    // Unknown model returns error without mutating model or killing session.
+    let err = mgr
+        .set_model(&started.id, "fixture-bad")
+        .await
+        .expect_err("unknown model should be rejected");
+    assert!(err.contains("Unknown model ID"), "unexpected err: {err}");
+    let current = mgr
+        .list_sessions()
+        .0
+        .into_iter()
+        .find(|s| s.id == started.id)
+        .unwrap();
+    assert_eq!(current.model.as_deref(), Some("fixture-gamma-high"));
+    assert_eq!(current.status, SessionStatus::Idle);
+
+    // Process is still healthy for follow-up turns.
+    mgr.prompt(&started.id, "still alive?".into())
+        .await
+        .unwrap();
+    let (_, turns) = timeout(Duration::from_secs(5), async {
+        loop {
+            let (s, t) = mgr.session_history(&started.id).unwrap();
+            if t.iter().any(|x| x.text.contains("ok-after-switch")) {
+                return (s, t);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second turn reply");
+    assert!(turns.iter().any(|t| t.text.contains("ok-after-switch")));
+
+    // Persist across store reload.
+    mgr.shutdown_all();
+    store.flush();
+    store.shutdown();
+
+    let (store2, _) = StateStore::open(&cfg).expect("reopen store");
+    let snap = store2.load_sessions_snapshot().expect("load snapshot");
+    let persisted = snap
+        .sessions
+        .iter()
+        .find(|s| s.row.summary.id == started.id)
+        .expect("persisted session");
+    assert_eq!(
+        persisted.row.summary.model.as_deref(),
+        Some("fixture-gamma-high")
+    );
+    assert_eq!(persisted.row.summary.available_models.len(), 3);
+    assert!(persisted.row.summary.last_error.is_none());
+    store2.shutdown();
+}
+
+#[tokio::test]
+async fn hibernated_and_error_set_model_defers_on_wake_and_persists() {
+    use crate::config::PersistenceConfig;
+    use crate::store::{SessionRow, StateStore, StoreOp};
+    use cant_protocol::daemon::{ModelOption, ModelSwitchMode};
+
+    let fixture = MockAcpFixture::new(
+        r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r load_line
+printf '%s' "$load_line" > load.json
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-old-1","configOptions":[{"id":"model","currentValue":"fixture-alpha","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-next","name":"Fixture Next"}]},{"id":"mode","currentValue":"default"}]}}'
+read -r set_model_line
+printf '%s' "$set_model_line" > wake_set_model.json
+echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","currentValue":"fixture-next","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-next","name":"Fixture Next"}]},{"id":"mode","currentValue":"default"}]}}'
+exec sleep 30
+"#,
+    );
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let handle_json = serde_json::to_string(&DriverSessionHandle::Agy {
+        acp_session_id: "acp-old-1".into(),
+        supports_load: true,
+    })
+    .unwrap();
+    {
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        for (sid, status, err) in [
+            ("sess_hib", SessionStatus::Hibernated, None),
+            ("sess_err", SessionStatus::Error, Some("fatal 429".into())),
+        ] {
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    driver: "agy".into(),
+                    cwd: fixture.dir.path().to_string_lossy().into_owned(),
+                    model: Some("fixture-alpha".into()),
+                    available_models: vec![ModelOption {
+                        id: "fixture-alpha".into(),
+                        label: "Fixture Alpha".into(),
+                        description: None,
+                    }],
+                    channel_id: None,
+                    handle: None,
+                    parent_session_id: None,
+                    role: AgentRole::Peer,
+                    status,
+                    last_error: err,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                },
+                daemon_epoch_id: Some("old-epoch".into()),
+                driver_handle_json: Some(handle_json.clone()),
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                next_turn_seq: 1,
+                created_at: 1000,
+                updated_at: 1000,
+            }));
+        }
+        store.flush();
+        store.shutdown();
+    }
+
+    let (store, _) = StateStore::open(&cfg).unwrap();
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
+        comms,
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        Arc::clone(&store),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let (hib, mode_hib) = mgr.set_model("sess_hib", "fixture-next").await.unwrap();
+    assert_eq!(mode_hib, ModelSwitchMode::DeferredOnWake);
+    assert_eq!(hib.model.as_deref(), Some("fixture-next"));
+    assert_eq!(hib.status, SessionStatus::Hibernated);
+    assert!(hib.last_error.is_none());
+
+    let (err_s, mode_err) = mgr.set_model("sess_err", "fixture-next").await.unwrap();
+    assert_eq!(mode_err, ModelSwitchMode::DeferredOnWake);
+    assert_eq!(err_s.model.as_deref(), Some("fixture-next"));
+    assert_eq!(err_s.status, SessionStatus::Hibernated);
+    assert!(err_s.last_error.is_none());
+
+    // Waking the hibernated session resumes via session/load and applies the new model.
+    mgr.wake_session("sess_hib", false).unwrap();
+    let woken = wait_for_status(&mut events, "sess_hib", SessionStatus::Idle).await;
+    assert_eq!(woken.model.as_deref(), Some("fixture-next"));
+    assert_eq!(woken.available_models.len(), 2);
+    let load_req = fixture.read_json("load.json");
+    assert_eq!(load_req["method"], "session/load");
+    assert_eq!(load_req["params"]["sessionId"], "acp-old-1");
+    let wake_sm = fixture.read_json("wake_set_model.json");
+    assert_eq!(wake_sm["params"]["value"], "fixture-next");
+
+    mgr.shutdown_all();
+    store.flush();
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn set_model_rejected_while_turn_is_running() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+read -r p1
+echo 'started' > turn_started
+while [ ! -f release_turn ]; do sleep 0.02; done
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"finished"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+exec sleep 30
+"#
+    ));
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        comms,
+        fixture.launch_config(),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            model: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    mgr.prompt(&started.id, "long turn".into()).await.unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Running).await;
+
+    let err = mgr
+        .set_model(&started.id, "fixture-beta")
+        .await
+        .expect_err("set_model must reject while running");
+    assert!(err.contains("while a turn is running"), "err={err}");
+
+    // Model untouched and turn finishes cleanly.
+    let mid = mgr.list_sessions().0.into_iter().next().unwrap();
+    assert_eq!(mid.model, None);
+    assert_eq!(mid.status, SessionStatus::Running);
+
+    fs::write(fixture.dir.path().join("release_turn"), "go").unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+    let (_, turns) = mgr.session_history(&started.id).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("finished")));
+    mgr.stop_session(&started.id).unwrap();
+}
+
+#[tokio::test]
+async fn pi_live_set_model_cycles_and_resumes_with_new_model() {
+    use super::pi_rpc::PiLaunchConfig;
+    use cant_protocol::daemon::ModelSwitchMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock_pi.sh");
+    let args_log = dir.path().join("pi_args.log");
+    let session_file = dir.path().join("session.jsonl");
+    fs::write(&session_file, "{\"type\":\"session\"}\n").unwrap();
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s
+' "$*" >> '{}'
+read -r req
+echo '{{"type":"response","id":"init-1","success":true,"data":{{"sessionFile":"{}"}}}}'
+exec sleep 30
+"#,
+            args_log.display(),
+            session_file.display()
+        ),
+    )
+    .unwrap();
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        comms,
+        InteractiveLaunchConfig {
+            pi: PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![script.as_os_str().to_os_string()],
+            },
+            ..Default::default()
+        },
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model: Some("fixture-pi-a".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    let (switched, mode) = mgr.set_model(&started.id, "fixture-pi-b").await.unwrap();
+    assert_eq!(mode, ModelSwitchMode::Resumed);
+    assert_eq!(switched.model.as_deref(), Some("fixture-pi-b"));
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    let logged = fs::read_to_string(&args_log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected initial spawn + resumed spawn: {logged}"
+    );
+    assert!(
+        lines[0].contains("--model fixture-pi-a"),
+        "line0={}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("--model fixture-pi-b"),
+        "line1={}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains(&format!("--session {}", session_file.display())),
+        "resumed spawn must preserve session file: {}",
+        lines[1]
+    );
+    mgr.stop_session(&started.id).unwrap();
+}
+
+#[tokio::test]
+async fn sessions_set_model_capability_switches_model() {
+    use cant_protocol::daemon::ModelSwitchMode;
+
+    let fixture = MockAcpFixture::new(
+        r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-cap","configOptions":[{"id":"model","currentValue":"fixture-alpha","options":[{"value":"fixture-alpha","name":"Fixture Alpha"},{"value":"fixture-beta","name":"Fixture Beta"}]}]}}'
+read -r sm
+echo '{"jsonrpc":"2.0","id":10,"result":{"configOptions":[{"id":"model","currentValue":"fixture-beta"}]}}'
+exec sleep 30
+"#,
+    );
+    let comms = Arc::new(CommsHub::new());
+    let sessions = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    let mut events = sessions.subscribe_events();
+    let started = sessions
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    let catalog = Arc::new(CapabilityCatalog::new());
+    register_session_capabilities(&catalog);
+    let cap = catalog
+        .get_by_api_path(&["sessions".into(), "setModel".into()])
+        .expect("sessions/set-model registered");
+
+    let ctx = CallContext {
+        cwd: fixture.dir.path().to_path_buf(),
+        session_id: "caller-1".into(),
+        language_id: "steel".into(),
+        worker_driver: "agy".into(),
+        disabled_namespaces: Vec::new(),
+        env: Default::default(),
+        file_coverage: Arc::new(FileCoverageLedger::default()),
+        catalog: Arc::clone(&catalog),
+        extra_capabilities: Vec::new(),
+        language: Arc::new(DummyLang),
+        jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+        comms: Arc::clone(&comms),
+        sessions: Arc::clone(&sessions),
+    };
+    let res = cap
+        .call(
+            &ctx,
+            json!({"sessionId": started.id, "model": "fixture-beta"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["session"]["model"], "fixture-beta");
+    assert_eq!(
+        serde_json::from_value::<ModelSwitchMode>(res["mode"].clone()).unwrap(),
+        ModelSwitchMode::InPlace
+    );
+    sessions.stop_session(&started.id).unwrap();
 }

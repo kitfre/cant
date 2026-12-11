@@ -225,6 +225,7 @@ impl PiRpcProcess {
                 return Ok(InitOutcome {
                     driver_handle,
                     resumed_natively: self.resumed_existing_file,
+                    ..Default::default()
                 });
             }
         }

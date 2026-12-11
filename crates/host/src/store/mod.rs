@@ -14,7 +14,7 @@ pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::config::PersistenceConfig;
 use cant_protocol::daemon::{
-    AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ResumeMode, RoomBinding,
+    AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ModelOption, ResumeMode, RoomBinding,
     RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
     SessionTurn,
 };
@@ -905,16 +905,23 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             );
         }
         StoreOp::UpsertSession(row) => {
+            let available_models_json: Option<String> = if row.summary.available_models.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&row.summary.available_models).ok()
+            };
             conn.execute(
                 "INSERT INTO sessions(
-                    id, channel_id, parent_session_id, driver, cwd, model, handle, role, status,
+                    id, channel_id, parent_session_id, driver, cwd, model, available_models_json,
+                    handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
                  ON CONFLICT(id) DO UPDATE SET
                     channel_id=excluded.channel_id,
                     parent_session_id=excluded.parent_session_id,
                     driver=excluded.driver, cwd=excluded.cwd, model=excluded.model,
+                    available_models_json=COALESCE(excluded.available_models_json, sessions.available_models_json),
                     handle=excluded.handle, role=excluded.role, status=excluded.status,
                     daemon_epoch_id=COALESCE(excluded.daemon_epoch_id, sessions.daemon_epoch_id),
                     driver_handle_json=COALESCE(excluded.driver_handle_json, sessions.driver_handle_json),
@@ -932,6 +939,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.summary.driver,
                     row.summary.cwd,
                     row.summary.model,
+                    available_models_json,
                     row.summary.handle,
                     role_to_str(row.summary.role),
                     status_to_str(row.summary.status),
@@ -1301,7 +1309,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
 fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapshot, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, channel_id, parent_session_id, driver, cwd, model, handle, role, status,
+            "SELECT id, channel_id, parent_session_id, driver, cwd, model, available_models_json,
+                    handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
              FROM sessions ORDER BY created_at ASC",
@@ -1309,8 +1318,12 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         .map_err(|e| format!("prepare load sessions: {e}"))?;
     let rows: Vec<SessionRow> = stmt
         .query_map([], |r| {
-            let interrupted_turn_seq = r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
-            let resume_mode: Option<String> = r.get(13)?;
+            let available_models: Vec<ModelOption> = r
+                .get::<_, Option<String>>(6)?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let interrupted_turn_seq = r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64);
+            let resume_mode: Option<String> = r.get(14)?;
             let parsed_resume_mode = resume_mode.as_deref().and_then(|s| match s {
                 "native" => Some(ResumeMode::Native),
                 "context_replay" => Some(ResumeMode::ContextReplay),
@@ -1324,23 +1337,24 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     driver: r.get(3)?,
                     cwd: r.get(4)?,
                     model: r.get(5)?,
-                    handle: r.get(6)?,
-                    role: str_to_role(&r.get::<_, String>(7)?),
-                    status: str_to_status(&r.get::<_, String>(8)?),
-                    last_error: r.get(15)?,
+                    available_models,
+                    handle: r.get(7)?,
+                    role: str_to_role(&r.get::<_, String>(8)?),
+                    status: str_to_status(&r.get::<_, String>(9)?),
+                    last_error: r.get(16)?,
                     resume_mode: parsed_resume_mode,
                     interrupted_turn_seq,
                     last_turn_metrics: None,
                 },
-                daemon_epoch_id: r.get(9)?,
-                driver_handle_json: r.get(10)?,
-                in_flight_turn_seq: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                daemon_epoch_id: r.get(10)?,
+                driver_handle_json: r.get(11)?,
+                in_flight_turn_seq: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
                 interrupted_turn_seq,
                 resume_mode,
-                system_prompt: r.get(14)?,
-                next_turn_seq: r.get::<_, i64>(16)?.max(0) as u64,
-                created_at: r.get::<_, i64>(17)?.max(0) as u64,
-                updated_at: r.get::<_, i64>(18)?.max(0) as u64,
+                system_prompt: r.get(15)?,
+                next_turn_seq: r.get::<_, i64>(17)?.max(0) as u64,
+                created_at: r.get::<_, i64>(18)?.max(0) as u64,
+                updated_at: r.get::<_, i64>(19)?.max(0) as u64,
             })
         })
         .map_err(|e| format!("query sessions: {e}"))?
@@ -1598,6 +1612,7 @@ mod tests {
                     driver: "pi".into(),
                     cwd: "/tmp".into(),
                     model: None,
+                    available_models: Vec::new(),
                     handle: Some("steward".into()),
                     role: AgentRole::Steward,
                     status: SessionStatus::Idle,
@@ -1693,6 +1708,7 @@ mod tests {
                         driver: "pi".into(),
                         cwd: "/tmp".into(),
                         model: None,
+                        available_models: Vec::new(),
                         handle: Some(sid.into()),
                         role: AgentRole::Peer,
                         status,
