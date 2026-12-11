@@ -1157,3 +1157,138 @@ fn rename_channel_updates_lookup_and_rejects_collisions() {
         .unwrap_err();
     assert!(err.contains("already exists"), "unexpected error: {err}");
 }
+
+#[tokio::test]
+async fn room_watch_in_filter_matches_handoff_statuses_and_validates_args() {
+    let hub = Arc::new(CommsHub::new());
+    hub.announce(
+        "s-steward",
+        Path::new("/workspace/demo"),
+        Some("steward"),
+        None,
+        None,
+    )
+    .unwrap();
+    hub.announce(
+        "s-peer",
+        Path::new("/workspace/demo"),
+        Some("peer"),
+        None,
+        None,
+    )
+    .unwrap();
+    let opened = hub
+        .open_channel(
+            "s-steward",
+            Path::new("/workspace/demo"),
+            OpenChannelOpts {
+                name: Some("handoff".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.join_channel("s-peer", Path::new("/workspace/demo"), "#handoff")
+        .unwrap();
+
+    let steward_ctx = test_ctx(Arc::clone(&hub), "s-steward", "/workspace/demo");
+    let peer_ctx = test_ctx(Arc::clone(&hub), "s-peer", "/workspace/demo");
+    let watch_cap = steward_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "watch".into()])
+        .expect("room/watch registered");
+    let set_cap = peer_ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "set".into()])
+        .expect("room/set registered");
+
+    // Validation errors: empty list, non-list, combining equals+in, whenField alone.
+    assert!(watch_cap
+        .call(
+            &steward_ctx,
+            json!({ "key": "peer/status", "whenField": "status", "in": [] }),
+        )
+        .await
+        .is_err());
+    assert!(watch_cap
+        .call(
+            &steward_ctx,
+            json!({ "key": "peer/status", "whenField": "status", "in": "done" }),
+        )
+        .await
+        .is_err());
+    assert!(watch_cap
+        .call(
+            &steward_ctx,
+            json!({
+                "key": "peer/status",
+                "whenField": "status",
+                "equals": "done",
+                "in": ["done"]
+            }),
+        )
+        .await
+        .is_err());
+    assert!(watch_cap
+        .call(
+            &steward_ctx,
+            json!({ "key": "peer/status", "whenField": "status" }),
+        )
+        .await
+        .is_err());
+
+    let mut ev_rx = hub.subscribe_events();
+    let w = watch_cap
+        .call(
+            &steward_ctx,
+            json!({
+                "key": "peer/status",
+                "whenField": "status",
+                "in": ["done", "blocked", "proposal", "question"],
+                "once": true,
+                "note": "review peer handoff",
+                "channel": opened.channel.id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w["filter"],
+        ".status in [\"done\", \"blocked\", \"proposal\", \"question\"]"
+    );
+
+    // Active status does NOT wake steward.
+    set_cap
+        .call(
+            &peer_ctx,
+            json!({
+                "name": "status",
+                "value": { "status": "active", "summary": "working" },
+                "channel": opened.channel.id,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ev_rx.try_recv().is_err());
+
+    // Question status wakes steward and auto-removes because once=true.
+    set_cap
+        .call(
+            &peer_ctx,
+            json!({
+                "name": "status",
+                "value": { "status": "question", "summary": "confirm API" },
+                "channel": opened.channel.id,
+            }),
+        )
+        .await
+        .unwrap();
+    let (recipient, ev) = ev_rx.try_recv().expect("watch should fire");
+    assert_eq!(recipient, "s-steward");
+    assert!(matches!(
+        ev,
+        DaemonEvent::RoomWatchTriggered {
+            note: Some(ref n),
+            ..
+        } if n == "review peer handoff"
+    ));
+}

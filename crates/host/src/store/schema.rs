@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -159,6 +159,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 );
 "#;
 
+const MIGRATION_V2: &str = r#"
+ALTER TABLE channels ADD COLUMN prompts_json TEXT;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -197,10 +201,21 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .map_err(|e| format!("begin v1 migration: {e}"))?;
         tx.execute_batch(MIGRATION_V1)
             .map_err(|e| format!("apply v1 migration: {e}"))?;
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 1u32)
             .map_err(|e| format!("set user_version: {e}"))?;
         tx.commit()
             .map_err(|e| format!("commit v1 migration: {e}"))?;
+    }
+    if version < 2 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin v2 migration: {e}"))?;
+        tx.execute_batch(MIGRATION_V2)
+            .map_err(|e| format!("apply v2 migration: {e}"))?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+            .map_err(|e| format!("set user_version: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit v2 migration: {e}"))?;
     }
     Ok(())
 }

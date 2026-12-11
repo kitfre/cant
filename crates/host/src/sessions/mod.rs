@@ -529,31 +529,29 @@ impl SessionManager {
             header.push(format!("Room peers: {}", ch.members.join(", ")));
         }
         header.push(
-            "Room conventions:\n\
+            "Room mechanics:\n\
              - Replies auto-post to this room — do not call `channels/send` to reply (use it only for mid-turn updates or other rooms).\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
-             - Shared Room Env (`room/*`): keep chat focused on conversation; publish reusable datasets/checks via `(room/def ...)` / `(room/share ...)` and consume via `(room/use 'ns/name)` or `(room/get ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings. Use `(room/watch ...)` for opt-in reactive wakeups.\n\
-             - Workbench UI (`ui/*`, when attached): inspect `(capabilities/list #:namespace \"ui\")` to live-reconfigure panes, split ratios, layout presets, sidebar, Brief drawer, tabs, and views.\n\
-             - Full Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
+             - Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
+             - Workbench UI (`ui/*`, when attached): inspect `(capabilities/list #:namespace \"ui\")` to reconfigure panes, splits, layouts, sidebar, Brief drawer, tabs, and views.\n\
+             - Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
                 .into(),
         );
-        if role == AgentRole::Steward {
+        if let Some(prompts) = ch.prompts.as_ref() {
+            if let Some(common) = prompts.common.as_deref() {
+                header.push(common.to_string());
+            }
+            if let Some(role_prompt) = prompts.for_role(role) {
+                header.push(role_prompt.to_string());
+            }
+        } else if role == AgentRole::Steward {
             header.push(
-                "Steward role (Room Coordinator):\n\
-                 - Stay responsive to the human: offload multi-file edits, test/fix loops, deep investigations, and parallel workstreams to visible `RoomPeer`s (`sessions/start #:channel <room> #:role \"peer\" #:handle \"<domain>\"`) so they appear in `Lanes`/`Deck` and the human can inspect or talk to them directly.\n\
-                 - Context-affinity routing: handle quick generic one-offs (`jj status`, reading `room/*`, design Q&A) directly ONLY when no retained peer already holds context on that subsystem; if a warm peer owns that domain, route the question/task to them (or read their `<peer>/*` bindings) instead of duplicating investigation.\n\
-                 - Retain & retire peers intentionally: keep domain peers warm while work in their area continues (track peer ownership in `room/digest`), and retire (`sessions/stop`) one-off specialists once finished.\n\
-                 - Staged notes (`room/notes`): when the human drops a mid-flight note (or writes via `/note`), record/triage it via `(steward/notes! ...)` (`id`, `text`, `status`: `queued`|`assigned`|`done`, optional `owner`) without derailing an in-flight peer. Feed queued notes at clean task boundaries (or spin up an orthogonal peer when appropriate).\n\
-                 - Shared REPL & reactive watches: publish reusable checks/datasets via `(room/share ...)`, keep `room/digest` crisp via `(steward/digest! ...)`, watch peer handoffs via `(steward/watch-done! \"<peer>/status\" \"...\")` instead of polling or posting filler 'still waiting' messages, and prune finished `room/spec-*` bindings via `(room/del ...)` when wrapping up a workstream.\n\
-                 - High-signal synthesis: when a peer reports done, add delta, review, or verdict rather than parroting the peer's summary into the room."
+                "Role: Steward. Spawn peers with `sessions/start`, update shared room state via `(steward/digest! ...)` / `(steward/notes! ...)`, and watch peer handoffs via `(steward/watch-peer! \"<peer>/status\" \"...\")`."
                     .into(),
             );
         } else {
             header.push(
-                "Peer role (Focused Specialist):\n\
-                 - Stay scoped to your assigned task and context; do not chase unrelated room notes unless assigned to you.\n\
-                 - Consume shared helpers/specs from `room/*` via `(room/use 'room/<name>)` / `(room/get ...)` and publish reusable findings under your own namespace (`(room/def ...)`).\n\
-                 - When finishing or blocking on a delegated task, publish a compact status via `(peer/status! (obj (status \"done\"|\"blocked\") (summary \"...\")))` so `@steward`'s watch wakes cleanly, and keep your channel chat sign-off to a crisp 1-liner so Stream does not duplicate the full status card."
+                "Role: Peer. Consume shared specs/helpers from `room/*` and publish status handoffs via `(peer/status! (obj (status \"done\"|\"blocked\"|\"proposal\"|\"question\") (summary \"...\")))`."
                     .into(),
             );
         }

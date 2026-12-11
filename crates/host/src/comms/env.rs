@@ -195,6 +195,8 @@ pub enum RoomWatchFilter {
     AnyChange,
     Equals { value: Value },
     FieldEquals { field: String, value: Value },
+    OneOf { values: Vec<Value> },
+    FieldOneOf { field: String, values: Vec<Value> },
 }
 
 impl RoomWatchFilter {
@@ -209,6 +211,15 @@ impl RoomWatchFilter {
                 binding.map(|b| &b.kind),
                 Some(RoomBindingKind::Value { value: Value::Object(map) }) if map.get(field) == Some(value)
             ),
+            Self::OneOf { values } => matches!(
+                binding.map(|b| &b.kind),
+                Some(RoomBindingKind::Value { value: cur }) if values.iter().any(|v| v == cur)
+            ),
+            Self::FieldOneOf { field, values } => matches!(
+                binding.map(|b| &b.kind),
+                Some(RoomBindingKind::Value { value: Value::Object(map) })
+                    if map.get(field).is_some_and(|cur| values.iter().any(|v| v == cur))
+            ),
         }
     }
 
@@ -218,6 +229,14 @@ impl RoomWatchFilter {
             Self::Equals { value } => format!("== {}", preview_scalar(value)),
             Self::FieldEquals { field, value } => {
                 format!(".{field} == {}", preview_scalar(value))
+            }
+            Self::OneOf { values } => {
+                let items: Vec<String> = values.iter().map(preview_scalar).collect();
+                format!("in [{}]", items.join(", "))
+            }
+            Self::FieldOneOf { field, values } => {
+                let items: Vec<String> = values.iter().map(preview_scalar).collect();
+                format!(".{field} in [{}]", items.join(", "))
             }
         }
     }
@@ -1170,5 +1189,117 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].watcher_session_id, "s-reviewer");
         assert!(env.list_watches().is_empty());
+    }
+
+    #[test]
+    fn reactive_watches_filter_one_of_and_field_one_of() {
+        let mut env = RoomEnv::default();
+        let w = env
+            .add_watch(
+                "s-steward",
+                "steward",
+                "cant/status",
+                RoomWatchFilter::FieldOneOf {
+                    field: "status".into(),
+                    values: vec![
+                        json!("done"),
+                        json!("blocked"),
+                        json!("proposal"),
+                        json!("question"),
+                    ],
+                },
+                true,
+                Some("review handoff".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            w.filter.describe(),
+            ".status in [\"done\", \"blocked\", \"proposal\", \"question\"]"
+        );
+
+        let (b1, c1) = env
+            .set(
+                "s-cant",
+                "cant",
+                RoomSetOpts {
+                    name: "status".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"status": "active", "summary": "working"}),
+                    },
+                    doc: None,
+                    shared: false,
+                    based_on: None,
+                },
+                100,
+            )
+            .unwrap();
+        assert!(env.evaluate_watches(&c1, Some(&b1)).is_empty());
+
+        let (b2, c2) = env
+            .set(
+                "s-cant",
+                "cant",
+                RoomSetOpts {
+                    name: "status".into(),
+                    kind: RoomBindingKind::Value {
+                        value: json!({"status": "proposal", "summary": "cleaner API"}),
+                    },
+                    doc: None,
+                    shared: false,
+                    based_on: None,
+                },
+                200,
+            )
+            .unwrap();
+        let hits = env.evaluate_watches(&c2, Some(&b2));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].watcher_session_id, "s-steward");
+        assert!(env.list_watches().is_empty());
+
+        let scalar_watch = env
+            .add_watch(
+                "s-steward",
+                "steward",
+                "room/phase",
+                RoomWatchFilter::OneOf {
+                    values: vec![json!("M4"), json!("M5")],
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(scalar_watch.filter.describe(), "in [\"M4\", \"M5\"]");
+
+        let (b3, c3) = env
+            .set(
+                "s-cant",
+                "cant",
+                RoomSetOpts {
+                    name: "phase".into(),
+                    kind: RoomBindingKind::Value { value: json!("M3") },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+                300,
+            )
+            .unwrap();
+        assert!(env.evaluate_watches(&c3, Some(&b3)).is_empty());
+
+        let (b4, c4) = env
+            .set(
+                "s-cant",
+                "cant",
+                RoomSetOpts {
+                    name: "phase".into(),
+                    kind: RoomBindingKind::Value { value: json!("M4") },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+                400,
+            )
+            .unwrap();
+        assert_eq!(env.evaluate_watches(&c4, Some(&b4)).len(), 1);
     }
 }

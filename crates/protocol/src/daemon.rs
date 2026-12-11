@@ -253,6 +253,41 @@ pub struct ChannelWorkspace {
     pub added_by: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomPrompts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steward: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+impl RoomPrompts {
+    pub fn is_empty(&self) -> bool {
+        self.common.is_none() && self.steward.is_none() && self.peer.is_none()
+    }
+
+    pub fn normalized(self) -> Option<Self> {
+        let clean =
+            |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let norm = Self {
+            common: clean(self.common),
+            steward: clean(self.steward),
+            peer: clean(self.peer),
+        };
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    pub fn for_role(&self, role: AgentRole) -> Option<&str> {
+        match role {
+            AgentRole::Steward => self.steward.as_deref(),
+            AgentRole::Peer => self.peer.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
@@ -271,6 +306,8 @@ pub struct ChannelSummary {
     pub unread: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<ChannelWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<RoomPrompts>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,6 +676,8 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         workspaces: Vec<ChannelWorkspace>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompts: Option<RoomPrompts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
@@ -646,6 +685,13 @@ pub enum DaemonRequest {
         handle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+    },
+    ChannelSetPrompts {
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompts: Option<RoomPrompts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     ChannelAddWorkspace {
         channel: String,

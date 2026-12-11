@@ -79,6 +79,14 @@ By default, Room Env updates are silent to idle agents (zero wasted wakeups). Wh
             #:once #t
             #:note "all sites migrated; run parity review")
 
+;; Wake on any value in a set (or use the steward/watch-peer! shorthand for peer status handoffs)
+(room/watch "ui/status"
+            #:when-field "status"
+            #:in (list "done" "blocked" "proposal" "question")
+            #:once #t
+            #:note "review peer handoff")
+(steward/watch-peer! "ui/status" "review peer handoff")
+
 ;; Inspect or clear watches
 (room/watches)
 (room/unwatch "w-1")

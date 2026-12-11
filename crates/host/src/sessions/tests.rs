@@ -1378,3 +1378,89 @@ done
 
     mgr.shutdown_all();
 }
+
+#[test]
+fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset() {
+    let comms = Arc::new(CommsHub::new());
+    let mgr =
+        SessionManager::with_launch_config(Arc::clone(&comms), InteractiveLaunchConfig::default());
+    let opened = comms
+        .open_channel(
+            "human",
+            Path::new("/workspace/demo"),
+            crate::comms::OpenChannelOpts {
+                name: Some("custom".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Without RoomPrompts configured, cant provides only thin mechanics + minimal role hint.
+    let default_steward = mgr
+        .build_room_primer(
+            "s-st",
+            &opened.channel.id,
+            Some("steward"),
+            AgentRole::Steward,
+            None,
+        )
+        .unwrap();
+    assert!(default_steward.contains("Room mechanics:"));
+    assert!(default_steward.contains("Role: Steward."));
+    assert!(default_steward.contains("steward/watch-peer!"));
+
+    let default_peer = mgr
+        .build_room_primer(
+            "s-pr",
+            &opened.channel.id,
+            Some("cant"),
+            AgentRole::Peer,
+            None,
+        )
+        .unwrap();
+    assert!(default_peer.contains("Role: Peer."));
+    assert!(default_peer.contains("proposal"));
+
+    // With RoomPrompts configured, cant renders common + role prompt instead of fallback hints.
+    comms
+        .set_channel_prompts(
+            Some("human"),
+            &opened.channel.id,
+            Some(cant_protocol::daemon::RoomPrompts {
+                common: Some("Client common collaboration prompt.".into()),
+                steward: Some("Client steward prompt.".into()),
+                peer: Some("Client peer prompt.".into()),
+            }),
+        )
+        .unwrap();
+
+    let custom_steward = mgr
+        .build_room_primer(
+            "s-st",
+            &opened.channel.id,
+            Some("steward"),
+            AgentRole::Steward,
+            Some("Extra session prompt."),
+        )
+        .unwrap();
+    assert!(custom_steward.contains("Room mechanics:"));
+    assert!(custom_steward.contains("Client common collaboration prompt."));
+    assert!(custom_steward.contains("Client steward prompt."));
+    assert!(custom_steward.contains("Extra session prompt."));
+    assert!(!custom_steward.contains("Client peer prompt."));
+    assert!(!custom_steward.contains("Role: Steward."));
+
+    let custom_peer = mgr
+        .build_room_primer(
+            "s-pr",
+            &opened.channel.id,
+            Some("cant"),
+            AgentRole::Peer,
+            None,
+        )
+        .unwrap();
+    assert!(custom_peer.contains("Client common collaboration prompt."));
+    assert!(custom_peer.contains("Client peer prompt."));
+    assert!(!custom_peer.contains("Client steward prompt."));
+    assert!(!custom_peer.contains("Role: Peer."));
+}

@@ -315,16 +315,40 @@ impl Capability for RoomWatch {
         let pattern = req_str(&args, "key", "room/watch")?;
         let when_field = opt_str(&args, "whenField").map(str::to_string);
         let equals = args.get("equals").cloned();
-        let filter = match (when_field, equals) {
-            (Some(field), Some(value)) => RoomWatchFilter::FieldEquals { field, value },
-            (Some(_), None) => {
+        let one_of = match args.get("in") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) if !items.is_empty() => Some(items.clone()),
+            Some(Value::Array(_)) => {
                 return Err(CapabilityError::invalid_args(
                     "room/watch",
-                    "'whenField' requires '#:equals' to specify the target value.",
+                    "'in' must be a non-empty list of values.",
                 ));
             }
-            (None, Some(value)) => RoomWatchFilter::Equals { value },
-            (None, None) => RoomWatchFilter::AnyChange,
+            Some(_) => {
+                return Err(CapabilityError::invalid_args(
+                    "room/watch",
+                    "'in' must be a list of values.",
+                ));
+            }
+        };
+        let filter = match (when_field, equals, one_of) {
+            (_, Some(_), Some(_)) => {
+                return Err(CapabilityError::invalid_args(
+                    "room/watch",
+                    "Specify either '#:equals' or '#:in', not both.",
+                ));
+            }
+            (Some(field), Some(value), None) => RoomWatchFilter::FieldEquals { field, value },
+            (Some(field), None, Some(values)) => RoomWatchFilter::FieldOneOf { field, values },
+            (Some(_), None, None) => {
+                return Err(CapabilityError::invalid_args(
+                    "room/watch",
+                    "'whenField' requires '#:equals' or '#:in' to specify the target value(s).",
+                ));
+            }
+            (None, Some(value), None) => RoomWatchFilter::Equals { value },
+            (None, None, Some(values)) => RoomWatchFilter::OneOf { values },
+            (None, None, None) => RoomWatchFilter::AnyChange,
         };
         let once = args.get("once").and_then(Value::as_bool).unwrap_or(false);
         let note = opt_str(&args, "note").map(str::to_string);
@@ -548,15 +572,16 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_watch".into(),
             api_path: vec!["room".into(), "watch".into()],
-            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches #:equals / #:when-field.".into(),
+            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches #:equals / #:in / #:when-field.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string", "description": "Binding key, 'ns/*', or '*'." },
-                    "whenField": { "type": "string", "description": "Optional object field name to match against #:equals." },
+                    "whenField": { "type": "string", "description": "Optional object field name to match against #:equals or #:in." },
                     "equals": { "description": "Optional value that the binding (or #:when-field) must equal to trigger." },
+                    "in": { "type": "array", "description": "Optional non-empty list of values; triggers when the binding (or #:when-field) matches any element." },
                     "once": { "type": "boolean", "description": "Auto-remove watch after it triggers once." },
                     "note": { "type": "string", "description": "Optional context included when this watch wakes you." },
                     "channel": { "type": "string" }

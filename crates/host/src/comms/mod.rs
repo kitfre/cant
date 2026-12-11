@@ -10,6 +10,7 @@ use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelWorkspace, DaemonEvent,
     HarnessKind, PeerReachability, PeerSummary, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
+    RoomPrompts,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -46,6 +47,7 @@ pub struct OpenChannelOpts {
     pub members: Vec<String>,
     pub topic: Option<String>,
     pub workspaces: Vec<ChannelWorkspace>,
+    pub prompts: Option<RoomPrompts>,
     pub message: Option<String>,
 }
 
@@ -200,6 +202,7 @@ struct ChannelRecord {
     updated_at: u64,
     members: BTreeSet<String>,
     workspaces: Vec<ChannelWorkspace>,
+    prompts: Option<RoomPrompts>,
     read_cursors: HashMap<String, u64>,
     notified_cursors: HashMap<String, u64>,
     messages: Vec<ChannelMessage>,
@@ -219,6 +222,7 @@ impl ChannelRecord {
             pinned: self.pinned,
             archived_at: self.archived_at,
             workspaces: self.workspaces.clone(),
+            prompts: self.prompts.clone(),
             members: self.members.clone(),
             read_cursors: self.read_cursors.clone(),
             notified_cursors: self.notified_cursors.clone(),
@@ -299,6 +303,7 @@ impl ChannelRecord {
             message_count: self.messages.len(),
             unread,
             workspaces: self.workspaces.clone(),
+            prompts: self.prompts.clone(),
             pinned: self.pinned,
             archived_at: self.archived_at,
         }
@@ -449,6 +454,7 @@ impl CommsHub {
                                 updated_at: pc.row.updated_at,
                                 members: pc.row.members,
                                 workspaces: pc.row.workspaces,
+                                prompts: pc.row.prompts,
                                 read_cursors: pc.row.read_cursors,
                                 notified_cursors: pc.row.notified_cursors,
                                 messages: pc.messages,
@@ -879,6 +885,14 @@ impl CommsHub {
                 }
             }
 
+            if let Some(prompts) = opts.prompts.and_then(RoomPrompts::normalized) {
+                if let Some(ch) = inner.channels.get_mut(&channel_id) {
+                    if ch.prompts.is_none() {
+                        ch.prompts = Some(prompts);
+                    }
+                }
+            }
+
             let (message, deliveries, events, wakeups) = if let Some(body) = opts.message {
                 let (msg, deliveries, events, wakeups) =
                     append_message_locked(&mut inner, caller_id, &channel_id, body, now)?;
@@ -1247,6 +1261,27 @@ impl CommsHub {
             return Err(format!("Channel '{}' is closed.", ch.display_label()));
         }
         ch.workspaces.retain(|w| w.path != norm_path);
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        drop(inner);
+        self.emit_channel_update(ch_id, None);
+        Ok(out)
+    }
+
+    pub fn set_channel_prompts(
+        &self,
+        caller_id: Option<&str>,
+        channel: &str,
+        prompts: Option<RoomPrompts>,
+    ) -> Result<ChannelSummary, String> {
+        let normalized = prompts.and_then(RoomPrompts::normalized);
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, channel)?;
+        let ch = inner.channels.get_mut(&ch_id).unwrap();
+        ch.ensure_access(caller_id)?;
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        }
+        ch.prompts = normalized;
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
         drop(inner);
         self.emit_channel_update(ch_id, None);
@@ -1646,6 +1681,7 @@ fn create_channel_locked(
             updated_at: ts,
             members,
             workspaces: Vec::new(),
+            prompts: None,
             read_cursors: HashMap::new(),
             notified_cursors: HashMap::new(),
             messages: Vec::new(),

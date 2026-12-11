@@ -506,6 +506,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 name,
                 topic,
                 workspaces,
+                prompts,
                 message,
                 session_id,
                 handle,
@@ -527,6 +528,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         members: Vec::new(),
                         topic,
                         workspaces,
+                        prompts,
                         message,
                     },
                 ) {
@@ -537,6 +539,17 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::ChannelSetPrompts {
+                channel,
+                prompts,
+                session_id,
+            } => match manager
+                .comms()
+                .set_channel_prompts(session_id.as_deref(), &channel, prompts)
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelAddWorkspace {
                 channel,
                 path,
@@ -2144,6 +2157,7 @@ mod tests {
                     label: Some("demo".into()),
                     added_by: None,
                 }],
+                prompts: None,
                 message: None,
                 session_id: Some("cli-1".into()),
                 handle: Some("coord".into()),
@@ -2550,5 +2564,99 @@ mod tests {
 
         shutdown.cancel();
         let _ = sub_task.await;
+    }
+
+    #[tokio::test]
+    async fn channel_prompts_rpc_sets_updates_and_clears_prompts() {
+        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+            let (server, client) = UnixStream::pair().unwrap();
+            let sd = CancellationToken::new();
+            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
+            let (r, mut w) = client.into_split();
+            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
+            w.write_all(payload.as_bytes()).await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let _ = task.await;
+            serde_json::from_str(line.trim_end()).unwrap()
+        }
+
+        let manager = test_manager();
+        let open_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                name: Some("#prompted".into()),
+                topic: None,
+                workspaces: Vec::new(),
+                prompts: Some(cant_protocol::daemon::RoomPrompts {
+                    common: Some("  shared guidance  ".into()),
+                    steward: Some("steward guidance".into()),
+                    peer: Some("   ".into()),
+                }),
+                message: None,
+                session_id: Some("cli-1".into()),
+                handle: Some("coord".into()),
+                cwd: Some("/workspace/demo".into()),
+            },
+        )
+        .await;
+        match open_resp {
+            DaemonResponse::ChannelOpened { channel, .. } => {
+                assert_eq!(
+                    channel.prompts,
+                    Some(cant_protocol::daemon::RoomPrompts {
+                        common: Some("shared guidance".into()),
+                        steward: Some("steward guidance".into()),
+                        peer: None,
+                    })
+                );
+            }
+            other => panic!("expected ChannelOpened, got {other:?}"),
+        }
+
+        let set_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelSetPrompts {
+                channel: "#prompted".into(),
+                prompts: Some(cant_protocol::daemon::RoomPrompts {
+                    common: Some("updated common".into()),
+                    steward: None,
+                    peer: Some("peer guidance".into()),
+                }),
+                session_id: Some("cli-1".into()),
+            },
+        )
+        .await;
+        match set_resp {
+            DaemonResponse::ChannelUpdatedResp { channel } => {
+                assert_eq!(
+                    channel.prompts,
+                    Some(cant_protocol::daemon::RoomPrompts {
+                        common: Some("updated common".into()),
+                        steward: None,
+                        peer: Some("peer guidance".into()),
+                    })
+                );
+            }
+            other => panic!("expected ChannelUpdatedResp, got {other:?}"),
+        }
+
+        let clear_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelSetPrompts {
+                channel: "#prompted".into(),
+                prompts: None,
+                session_id: Some("cli-1".into()),
+            },
+        )
+        .await;
+        match clear_resp {
+            DaemonResponse::ChannelUpdatedResp { channel } => {
+                assert!(channel.prompts.is_none());
+            }
+            other => panic!("expected ChannelUpdatedResp on clear, got {other:?}"),
+        }
     }
 }

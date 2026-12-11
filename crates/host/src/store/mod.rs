@@ -14,7 +14,8 @@ use self::schema::{open_in_memory, open_or_recover_disk};
 use crate::config::PersistenceConfig;
 use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ResumeMode, RoomBinding,
-    RoomBindingKind, RoomChangeOp, RoomEnvChange, SessionStatus, SessionSummary, SessionTurn,
+    RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
+    SessionTurn,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -52,6 +53,8 @@ pub struct ChannelRow {
     pub pinned: bool,
     pub archived_at: Option<u64>,
     pub workspaces: Vec<ChannelWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<RoomPrompts>,
     pub members: BTreeSet<String>,
     pub read_cursors: HashMap<String, u64>,
     pub notified_cursors: HashMap<String, u64>,
@@ -682,6 +685,10 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
         }
         StoreOp::UpsertChannel(row) => {
             let ws_json = serde_json::to_string(&row.workspaces).unwrap_or_else(|_| "[]".into());
+            let prompts_json = row
+                .prompts
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok());
             let members_vec: Vec<&String> = row.members.iter().collect();
             let members_json = serde_json::to_string(&members_vec).unwrap_or_else(|_| "[]".into());
             let read_json =
@@ -692,8 +699,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
                  ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind, name=excluded.name, topic=excluded.topic,
                     closed=excluded.closed, summary=excluded.summary,
@@ -704,7 +711,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     notified_cursors_json=excluded.notified_cursors_json,
                     next_seq=excluded.next_seq, env_rev=excluded.env_rev,
                     next_watch_seq=excluded.next_watch_seq,
-                    updated_at=excluded.updated_at",
+                    updated_at=excluded.updated_at,
+                    prompts_json=excluded.prompts_json",
                 params![
                     row.id,
                     kind_to_str(row.kind),
@@ -723,6 +731,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.next_watch_seq as i64,
                     row.created_at as i64,
                     row.updated_at as i64,
+                    prompts_json,
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
@@ -1097,7 +1106,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
@@ -1108,6 +1117,10 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             let members_json: String = r.get(9)?;
             let read_json: String = r.get(10)?;
             let notif_json: String = r.get(11)?;
+            let prompts_json: Option<String> = r.get(17)?;
+            let prompts = prompts_json
+                .and_then(|s| serde_json::from_str::<RoomPrompts>(&s).ok())
+                .and_then(RoomPrompts::normalized);
             Ok(ChannelRow {
                 id: r.get(0)?,
                 kind: str_to_kind(&r.get::<_, String>(1)?),
@@ -1118,6 +1131,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                 pinned: r.get::<_, i64>(6)? != 0,
                 archived_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
                 workspaces: serde_json::from_str(&ws_json).unwrap_or_default(),
+                prompts,
                 members: serde_json::from_str(&members_json).unwrap_or_default(),
                 read_cursors: serde_json::from_str(&read_json).unwrap_or_default(),
                 notified_cursors: serde_json::from_str(&notif_json).unwrap_or_default(),
@@ -1509,6 +1523,7 @@ mod tests {
                 pinned: false,
                 archived_at: None,
                 workspaces: vec![],
+                prompts: None,
                 members: BTreeSet::from(["human".to_string()]),
                 read_cursors: HashMap::new(),
                 notified_cursors: HashMap::new(),
@@ -1780,5 +1795,135 @@ mod tests {
         assert_eq!(env_snap.bindings.len(), 1);
         assert_eq!(env_snap.bindings[0].key, "room/goal");
         store2.shutdown();
+    }
+
+    #[test]
+    fn channel_prompts_persist_across_reopen_and_v1_migration() {
+        use crate::comms::CommsHub;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+
+        // Simulate a v1 database (without prompts_json column) to verify v1 -> v2 migration.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE channels (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    name TEXT,
+                    topic TEXT,
+                    closed INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    archived_at INTEGER,
+                    workspaces_json TEXT NOT NULL DEFAULT '[]',
+                    members_json TEXT NOT NULL DEFAULT '[]',
+                    read_cursors_json TEXT NOT NULL DEFAULT '{}',
+                    notified_cursors_json TEXT NOT NULL DEFAULT '{}',
+                    next_seq INTEGER NOT NULL DEFAULT 0,
+                    env_rev INTEGER NOT NULL DEFAULT 0,
+                    next_watch_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE channel_messages (
+                    channel_id TEXT NOT NULL, seq INTEGER NOT NULL, from_id TEXT NOT NULL,
+                    from_handle TEXT NOT NULL, body TEXT NOT NULL, body_blob_hash TEXT,
+                    body_raw_bytes INTEGER NOT NULL DEFAULT 0, timestamp_ms INTEGER NOT NULL,
+                    PRIMARY KEY (channel_id, seq)
+                );
+                CREATE TABLE room_env_bindings (
+                    channel_id TEXT NOT NULL, key TEXT NOT NULL, kind_json TEXT NOT NULL,
+                    value_blob_hash TEXT, value_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    owner_handle TEXT NOT NULL, owner_session_id TEXT NOT NULL, doc TEXT,
+                    shape TEXT NOT NULL, rev INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (channel_id, key)
+                );
+                CREATE TABLE room_env_changes (
+                    channel_id TEXT NOT NULL, rev INTEGER NOT NULL, key TEXT NOT NULL,
+                    op TEXT NOT NULL, by_handle TEXT NOT NULL, by_session_id TEXT NOT NULL,
+                    shape TEXT NOT NULL, diff TEXT, doc TEXT, timestamp_ms INTEGER NOT NULL,
+                    PRIMARY KEY (channel_id, rev)
+                );
+                CREATE TABLE room_env_watches (
+                    channel_id TEXT NOT NULL, watch_id TEXT NOT NULL, watcher_session_id TEXT NOT NULL,
+                    watcher_handle TEXT NOT NULL, pattern_json TEXT NOT NULL, filter_json TEXT NOT NULL,
+                    once INTEGER NOT NULL DEFAULT 0, note TEXT,
+                    PRIMARY KEY (channel_id, watch_id)
+                );
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, channel_id TEXT, parent_session_id TEXT,
+                    driver TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT, handle TEXT,
+                    role TEXT NOT NULL DEFAULT 'peer', status TEXT NOT NULL DEFAULT 'idle',
+                    daemon_epoch_id TEXT, driver_handle_json TEXT, in_flight_turn_seq INTEGER,
+                    interrupted_turn_seq INTEGER, resume_mode TEXT, system_prompt TEXT,
+                    last_error TEXT, next_turn_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE session_turns (
+                    session_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL,
+                    text TEXT NOT NULL, text_blob_hash TEXT, text_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    timestamp_ms INTEGER NOT NULL, PRIMARY KEY (session_id, seq)
+                );
+                CREATE TABLE session_activities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                    turn_seq INTEGER NOT NULL DEFAULT 0, call_id TEXT, kind TEXT NOT NULL,
+                    summary TEXT NOT NULL, code_preview TEXT, output_preview TEXT,
+                    output_blob_hash TEXT, output_raw_bytes INTEGER NOT NULL DEFAULT 0,
+                    is_error INTEGER NOT NULL DEFAULT 0, timestamp_ms INTEGER NOT NULL
+                );
+                CREATE TABLE blobs (
+                    hash TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, compressed_bytes INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, last_accessed_at INTEGER NOT NULL
+                );
+                INSERT INTO channels(id, kind, name, created_at, updated_at)
+                VALUES ('ch-1', 'room', 'legacy', 100, 100);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let expected_prompts = RoomPrompts {
+            common: Some("shared room rules".into()),
+            steward: Some("steward prompt".into()),
+            peer: Some("peer prompt".into()),
+        };
+
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("migrate v1 -> v2");
+            assert!(notice.is_none(), "unexpected recovery notice: {notice:?}");
+            let store = Arc::new(store);
+            let hub = CommsHub::with_store(Arc::clone(&store));
+            let channels = hub.list_channels(Some("human"), true);
+            assert_eq!(channels.len(), 1);
+            assert_eq!(channels[0].name.as_deref(), Some("legacy"));
+            assert!(channels[0].prompts.is_none());
+
+            let updated = hub
+                .set_channel_prompts(Some("human"), "#legacy", Some(expected_prompts.clone()))
+                .expect("set prompts");
+            assert_eq!(updated.prompts.as_ref(), Some(&expected_prompts));
+            store.flush();
+            store.shutdown();
+        }
+
+        {
+            let (store2, notice) = StateStore::open(&cfg).expect("reopen migrated");
+            assert!(notice.is_none());
+            let store2 = Arc::new(store2);
+            let hub2 = CommsHub::with_store(Arc::clone(&store2));
+            let channels = hub2.list_channels(Some("human"), true);
+            assert_eq!(channels.len(), 1);
+            assert_eq!(channels[0].prompts.as_ref(), Some(&expected_prompts));
+            store2.shutdown();
+        }
     }
 }

@@ -209,6 +209,24 @@ const SOURCE: &str = r#"
      (let* ([k key]
             [key-str (if (symbol? k) (symbol->string k) k)])
        (room/watch key-str #:when-field "status" #:equals "done" #:once #t)))))
+
+(define-syntax steward/watch-peer!
+  (syntax-rules ()
+    ((_ key note)
+     (let* ([k key]
+            [key-str (if (symbol? k) (symbol->string k) k)])
+       (room/watch key-str
+                   #:when-field "status"
+                   #:in (list "done" "blocked" "proposal" "question")
+                   #:once #t
+                   #:note note)))
+    ((_ key)
+     (let* ([k key]
+            [key-str (if (symbol? k) (symbol->string k) k)])
+       (room/watch key-str
+                   #:when-field "status"
+                   #:in (list "done" "blocked" "proposal" "question")
+                   #:once #t)))))
 "#;
 
 pub fn install(engine: &mut Engine) -> SteelResult<()> {
@@ -356,6 +374,67 @@ mod tests {
         assert_eq!(
             json::to_json(out.last().unwrap()).unwrap(),
             serde_json::json!([42, [1, 2, 3], 3, [1, 2, 3]])
+        );
+    }
+
+    #[test]
+    fn steward_watch_peer_and_done_macros_expand_expected_room_watch_calls() {
+        let mut eng = engine();
+        let out = eng
+            .compile_and_run_raw_program(
+                r#"
+                (define _calls '())
+                (define (room/watch key
+                                    #:when-field [when-field #f]
+                                    #:equals [equals #f]
+                                    #:in [in-vals #f]
+                                    #:once [once #f]
+                                    #:note [note #f])
+                  (let ([entry (obj (key key)
+                                    (whenField when-field)
+                                    (equals equals)
+                                    (in in-vals)
+                                    (once once)
+                                    (note note))])
+                    (set! _calls (append _calls (list entry)))
+                    entry))
+
+                (steward/watch-peer! 'cant/status "review cant")
+                (steward/watch-peer! "ui/status")
+                (steward/watch-done! 'cant/status "done only")
+                _calls
+                "#
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            json::to_json(out.last().unwrap()).unwrap(),
+            serde_json::json!([
+                {
+                    "key": "cant/status",
+                    "whenField": "status",
+                    "equals": false,
+                    "in": ["done", "blocked", "proposal", "question"],
+                    "once": true,
+                    "note": "review cant"
+                },
+                {
+                    "key": "ui/status",
+                    "whenField": "status",
+                    "equals": false,
+                    "in": ["done", "blocked", "proposal", "question"],
+                    "once": true,
+                    "note": false
+                },
+                {
+                    "key": "cant/status",
+                    "whenField": "status",
+                    "equals": "done",
+                    "in": false,
+                    "once": true,
+                    "note": "done only"
+                }
+            ])
         );
     }
 }

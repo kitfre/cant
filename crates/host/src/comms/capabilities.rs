@@ -167,6 +167,7 @@ impl Capability for ChannelsOpen {
             members: opt_str_list(&args, "members", "channels/open")?.unwrap_or_default(),
             topic: opt_str(&args, "topic").map(ToString::to_string),
             workspaces: opt_workspaces(&args, "channels/open")?,
+            prompts: None,
             message: args
                 .get("message")
                 .and_then(Value::as_str)

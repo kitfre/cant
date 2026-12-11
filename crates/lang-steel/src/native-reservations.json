@@ -24,6 +24,7 @@
 	"steward/notes!",
 	"steward/task!",
 	"steward/watch-done!",
+	"steward/watch-peer!",
 	"steel/base",
 	"syntax/loc",
 	"system-time/now",
