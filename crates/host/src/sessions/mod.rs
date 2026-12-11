@@ -15,7 +15,7 @@ use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
-use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
+use crate::comms::{CommsHub, HandleScope, OpenChannelOpts, PushGuard};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelNotice, DaemonEvent, ModelOption, ModelSwitchMode,
@@ -178,9 +178,16 @@ impl SessionManager {
                             SessionStatus::Stopped | SessionStatus::Error
                         ) && ps.row.summary.channel_id.is_some()
                         {
-                            if let Some(ref handle) = ps.row.summary.handle {
+                            if let (Some(handle), Some(ch_id)) =
+                                (&ps.row.summary.handle, &ps.row.summary.channel_id)
+                            {
                                 let cwd_p = PathBuf::from(&ps.row.summary.cwd);
-                                let _ = comms.announce(&sid, &cwd_p, Some(handle), None, None);
+                                let _ = comms.claim_handle(
+                                    &sid,
+                                    &cwd_p,
+                                    handle,
+                                    HandleScope::Room(ch_id),
+                                );
                             }
                         }
                         let mut turns = ps.turns;
@@ -849,7 +856,7 @@ impl SessionManager {
             if let Some(ref h) = requested_handle {
                 match self
                     .comms
-                    .announce(&session_id, &cwd_path, Some(h), None, None)
+                    .claim_handle(&session_id, &cwd_path, h, HandleScope::Room(&ch_ref))
                 {
                     Ok(peer) => {
                         resolved_handle = Some(peer.handle);
@@ -1103,7 +1110,7 @@ impl SessionManager {
             if let Some(ref h) = handle {
                 let _ = self
                     .comms
-                    .announce(session_id, &cwd_path, Some(h), None, None);
+                    .claim_handle(session_id, &cwd_path, h, HandleScope::Room(ch_id));
             } else {
                 let _ = self.comms.peer_me(session_id, &cwd_path);
             }
@@ -1874,10 +1881,10 @@ impl SessionManager {
             )
         };
 
-        let resolved = if channel_id.is_some() {
-            let peer = self
-                .comms
-                .announce(session_id, &cwd, Some(clean), None, None)?;
+        let resolved = if let Some(ref ch_id) = channel_id {
+            let peer =
+                self.comms
+                    .claim_handle(session_id, &cwd, clean, HandleScope::Room(ch_id))?;
             peer.handle
         } else {
             clean.to_string()
@@ -1941,7 +1948,7 @@ impl SessionManager {
             Live(mpsc::Sender<SessionCommand>),
             Detached {
                 summary: Box<SessionSummary>,
-                reannounce: Option<(PathBuf, Option<String>)>,
+                reannounce: Option<(PathBuf, String, Option<String>)>,
             },
         }
 
@@ -1988,12 +1995,19 @@ impl SessionManager {
                         let epoch = Some(store.daemon_epoch_id().to_string());
                         store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
                     }
-                    let reannounce = (was_error && entry.summary.channel_id.is_some()).then(|| {
-                        (
-                            PathBuf::from(&entry.summary.cwd),
-                            entry.summary.handle.clone(),
-                        )
-                    });
+                    let reannounce =
+                        entry
+                            .summary
+                            .channel_id
+                            .clone()
+                            .filter(|_| was_error)
+                            .map(|ch_id| {
+                                (
+                                    PathBuf::from(&entry.summary.cwd),
+                                    ch_id,
+                                    entry.summary.handle.clone(),
+                                )
+                            });
                     Target::Detached {
                         summary: Box::new(entry.summary.clone()),
                         reannounce,
@@ -2007,10 +2021,20 @@ impl SessionManager {
                 summary,
                 reannounce,
             } => {
-                if let Some((cwd, handle)) = reannounce {
-                    let _ = self
-                        .comms
-                        .announce(session_id, &cwd, handle.as_deref(), None, None);
+                if let Some((cwd, ch_id, handle)) = reannounce {
+                    match handle {
+                        Some(h) => {
+                            let _ = self.comms.claim_handle(
+                                session_id,
+                                &cwd,
+                                &h,
+                                HandleScope::Room(&ch_id),
+                            );
+                        }
+                        None => {
+                            self.comms.peer_me(session_id, &cwd);
+                        }
+                    }
                 }
                 let summary = *summary;
                 self.emit(

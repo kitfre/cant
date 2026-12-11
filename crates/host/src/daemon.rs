@@ -621,9 +621,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
                 if let Some(h) = handle.as_deref() {
-                    let _ = manager
-                        .comms()
-                        .announce(&sid, cwd_path, Some(h), None, None);
+                    let scope = name
+                        .as_deref()
+                        .map_or(crate::comms::HandleScope::Current, |room| {
+                            crate::comms::HandleScope::Room(room)
+                        });
+                    let _ = manager.comms().claim_handle(&sid, cwd_path, h, scope);
                 }
                 match manager.comms().open_channel(
                     &sid,

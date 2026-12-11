@@ -405,7 +405,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "name": { "type": "string", "description": "Short unique handle (e.g. 'auth-backend')." },
+                    "name": { "type": "string", "description": "Short handle (e.g. 'auth-backend'), unique within each room you belong to." },
                     "topic": { "type": "string", "description": "Short summary of what this agent is working on." },
                     "tags": { "type": "array", "items": { "type": "string" } }
                 }
@@ -425,9 +425,9 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                    "to": { "type": "string", "description": "Target peer handle or session ID for a direct channel." },
+                    "to": { "type": "string", "description": "Target peer handle, handle@room (e.g. 'steward@#ops'), or session ID for a direct channel." },
                     "name": { "type": "string", "description": "Named room slug (e.g. 'api-contract' or '#api-contract'). Idempotent if already open." },
-                    "members": { "type": "array", "items": { "type": "string" }, "description": "Additional peer handles or session IDs to invite." },
+                    "members": { "type": "array", "items": { "type": "string" }, "description": "Additional peer handles, handle@room refs, or session IDs to invite." },
                     "topic": { "type": "string", "description": "Channel topic/purpose." },
                     "workspaces": { "type": "array", "description": "Optional list of workspace paths (strings or {path, label?} objects) associated with this channel." },
                     "message": { "type": "string", "description": "Optional initial message to send immediately." }

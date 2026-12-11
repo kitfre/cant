@@ -781,6 +781,77 @@ done
     mgr.shutdown_all();
 }
 
+#[tokio::test]
+async fn same_handles_in_different_rooms_route_mentions_only_within_their_room() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+i=0
+while read -r line; do
+  i=$((i + 1))
+  rpc_id=$((9 + i))
+  echo "{{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+done
+"#
+    ));
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    let mut events = mgr.subscribe_events();
+    let start = |room: &str, handle: &str, role: AgentRole| {
+        mgr.start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some(room.into()),
+            handle: Some(handle.into()),
+            role,
+            ..Default::default()
+        })
+    };
+
+    let mut ids = HashMap::new();
+    for room in ["#alpha", "#beta"] {
+        for (handle, role) in [("steward", AgentRole::Steward), ("ui", AgentRole::Peer)] {
+            let session = start(room, handle, role).await.unwrap();
+            assert_eq!(session.handle.as_deref(), Some(handle));
+            wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+            ids.insert((room, handle), session.id);
+        }
+    }
+
+    let err = start("#alpha", "steward", AgentRole::Steward)
+        .await
+        .unwrap_err();
+    assert!(err.contains("already in use"), "{err}");
+
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#beta",
+            "@steward hi".into(),
+        )
+        .unwrap();
+    let beta_steward = &ids[&("#beta", "steward")];
+    timeout(Duration::from_secs(5), async {
+        while mgr.session_history(beta_steward).unwrap().1.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("#beta steward should receive its @mention");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for key in [("#alpha", "steward"), ("#alpha", "ui"), ("#beta", "ui")] {
+        assert!(
+            mgr.session_history(&ids[&key]).unwrap().1.is_empty(),
+            "{key:?} must not wake on #beta's @steward"
+        );
+    }
+
+    mgr.shutdown_all();
+}
+
 struct DummyLang;
 impl GuestLanguage for DummyLang {
     fn identity(&self) -> LanguageIdentity {
