@@ -1,11 +1,141 @@
 //! SQLite schema, pragmas, migrations, and corrupt-DB quarantine for `cantd`.
 
-use rusqlite::Connection;
-use std::fs;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use rusqlite::{Connection, ErrorCode};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
+const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbOpenError {
+    #[error("state store database is corrupt ({context}): {detail}")]
+    Corrupt {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("state store lock is held by another cantd instance ({})", path.display())]
+    Locked { path: PathBuf },
+
+    #[error("state store database is busy ({context}): {detail}")]
+    Busy {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("cant.db schema version {found} is newer than supported v{supported}")]
+    SchemaTooNew { found: u32, supported: u32 },
+
+    #[error("state store migration failed ({context}): {detail}")]
+    Migration {
+        context: &'static str,
+        detail: String,
+    },
+
+    #[error("state store I/O error ({context}): {source}")]
+    Io {
+        context: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("state store sqlite error ({context}): {source}")]
+    Sqlite {
+        context: &'static str,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    #[error("unable to resolve cant data directory (HOME/XDG_DATA_HOME/CANT_DATA_DIR unset)")]
+    NoDataDir,
+}
+
+/// Proof that this process holds an exclusive `flock` on `<data_dir>/cant.db.lock`.
+///
+/// Required by [`open_or_recover_disk`] so SQLite opening, migrations, and
+/// corrupt-DB quarantine can never run without store exclusivity.
+pub(crate) struct DbLockGuard {
+    _file: File,
+}
+
+impl DbLockGuard {
+    pub(crate) fn acquire(lock_path: &Path, timeout: Duration) -> Result<Self, DbOpenError> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|source| DbOpenError::Io {
+                context: "create data dir",
+                source,
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .map_err(|source| DbOpenError::Io {
+                context: "open cant.db.lock",
+                source,
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o600));
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(DbOpenError::Locked {
+                            path: lock_path.to_path_buf(),
+                        });
+                    }
+                    std::thread::sleep(DB_LOCK_POLL_INTERVAL.min(deadline - now));
+                }
+                Err(TryLockError::Error(source)) => {
+                    return Err(DbOpenError::Io {
+                        context: "lock cant.db.lock",
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn classify_sqlite_error(context: &'static str, err: rusqlite::Error) -> DbOpenError {
+    match err.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => DbOpenError::Corrupt {
+            context,
+            detail: err.to_string(),
+        },
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => DbOpenError::Busy {
+            context,
+            detail: err.to_string(),
+        },
+        _ => DbOpenError::Sqlite {
+            context,
+            source: err,
+        },
+    }
+}
+
+fn classify_migration_error(context: &'static str, err: rusqlite::Error) -> DbOpenError {
+    match classify_sqlite_error(context, err) {
+        DbOpenError::Sqlite { context, source } => DbOpenError::Migration {
+            context,
+            detail: source.to_string(),
+        },
+        other => other,
+    }
+}
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -170,52 +300,48 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn configure_connection(conn: &Connection, on_disk: bool) -> Result<(), String> {
+fn configure_connection(conn: &Connection, on_disk: bool) -> Result<(), DbOpenError> {
     if on_disk {
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
-            .map_err(|e| format!("pragma auto_vacuum: {e}"))?;
+            .map_err(|e| classify_sqlite_error("pragma auto_vacuum", e))?;
         conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|e| format!("pragma journal_mode: {e}"))?;
+            .map_err(|e| classify_sqlite_error("pragma journal_mode", e))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|e| format!("pragma synchronous: {e}"))?;
+            .map_err(|e| classify_sqlite_error("pragma synchronous", e))?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(|e| format!("pragma foreign_keys: {e}"))?;
-    conn.pragma_update(None, "busy_timeout", 5000i64)
-        .map_err(|e| format!("pragma busy_timeout: {e}"))?;
+        .map_err(|e| classify_sqlite_error("pragma foreign_keys", e))?;
     Ok(())
 }
 
-fn run_migrations(conn: &mut Connection) -> Result<(), String> {
-    let version: u32 = conn
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| format!("read user_version: {e}"))?;
+fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError> {
     if version > CURRENT_SCHEMA_VERSION {
-        return Err(format!(
-            "cant.db schema version {version} is newer than supported v{CURRENT_SCHEMA_VERSION}"
-        ));
+        return Err(DbOpenError::SchemaTooNew {
+            found: version,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
     }
     if version < 1 {
         let tx = conn
             .transaction()
-            .map_err(|e| format!("begin v1 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("begin v1 migration", e))?;
         tx.execute_batch(MIGRATION_V1)
-            .map_err(|e| format!("apply v1 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("apply v1 migration", e))?;
         tx.pragma_update(None, "user_version", 1u32)
-            .map_err(|e| format!("set user_version: {e}"))?;
+            .map_err(|e| classify_migration_error("set user_version v1", e))?;
         tx.commit()
-            .map_err(|e| format!("commit v1 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("commit v1 migration", e))?;
     }
     if version < 2 {
         let tx = conn
             .transaction()
-            .map_err(|e| format!("begin v2 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("begin v2 migration", e))?;
         tx.execute_batch(MIGRATION_V2)
-            .map_err(|e| format!("apply v2 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("apply v2 migration", e))?;
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
-            .map_err(|e| format!("set user_version: {e}"))?;
+            .map_err(|e| classify_migration_error("set user_version v2", e))?;
         tx.commit()
-            .map_err(|e| format!("commit v2 migration: {e}"))?;
+            .map_err(|e| classify_migration_error("commit v2 migration", e))?;
     }
     Ok(())
 }
@@ -239,39 +365,63 @@ fn quarantine_corrupt_db(path: &Path) {
     }
 }
 
-pub fn open_in_memory() -> Result<Connection, String> {
-    let mut conn = Connection::open_in_memory().map_err(|e| format!("open in-memory db: {e}"))?;
+pub fn open_in_memory() -> Result<Connection, DbOpenError> {
+    let mut conn =
+        Connection::open_in_memory().map_err(|e| classify_sqlite_error("open in-memory db", e))?;
+    conn.pragma_update(None, "busy_timeout", 5000i64)
+        .map_err(|e| classify_sqlite_error("pragma busy_timeout", e))?;
     configure_connection(&conn, false)?;
-    run_migrations(&mut conn)?;
+    run_migrations(&mut conn, 0)?;
     Ok(conn)
 }
 
-pub fn open_or_recover_disk(path: &Path) -> Result<(Connection, Option<String>), String> {
+pub(crate) fn open_or_recover_disk(
+    path: &Path,
+    _lock: &DbLockGuard,
+) -> Result<(Connection, Option<String>), DbOpenError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create data dir {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|source| DbOpenError::Io {
+            context: "create data dir",
+            source,
+        })?;
     }
-    let try_open = || -> Result<Connection, String> {
+    let try_open = || -> Result<Connection, DbOpenError> {
         let mut conn =
-            Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        configure_connection(&conn, true)?;
+            Connection::open(path).map_err(|e| classify_sqlite_error("open cant.db", e))?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)
+            .map_err(|e| classify_sqlite_error("pragma busy_timeout", e))?;
+        // Read-only integrity and version checks run BEFORE write pragmas so a
+        // newer schema version is rejected without modifying cant.db on disk.
         let check: String = conn
             .pragma_query_value(None, "quick_check", |r| r.get(0))
-            .map_err(|e| format!("quick_check: {e}"))?;
+            .map_err(|e| classify_sqlite_error("pragma quick_check", e))?;
         if check != "ok" {
-            return Err(format!("sqlite quick_check failed: {check}"));
+            return Err(DbOpenError::Corrupt {
+                context: "pragma quick_check",
+                detail: check,
+            });
         }
-        run_migrations(&mut conn)?;
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(|e| classify_sqlite_error("read user_version", e))?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(DbOpenError::SchemaTooNew {
+                found: version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        configure_connection(&conn, true)?;
+        run_migrations(&mut conn, version)?;
         Ok(conn)
     };
 
     match try_open() {
         Ok(conn) => Ok((conn, None)),
-        Err(first_err) if path.exists() => {
+        // Only genuine SQLite corruption may quarantine cant.db; never Locked,
+        // Busy, SchemaTooNew, Migration, or I/O errors.
+        Err(first_err @ DbOpenError::Corrupt { .. }) if path.exists() => {
             quarantine_corrupt_db(path);
-            let conn = try_open().map_err(|e| {
-                format!("recovered db open failed ({e}) after initial error: {first_err}")
-            })?;
+            let conn = try_open()?;
             Ok((
                 conn,
                 Some(format!(

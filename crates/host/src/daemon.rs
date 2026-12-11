@@ -5,6 +5,7 @@ use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
 use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse};
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -114,40 +115,147 @@ fn socket_id(path: &Path) -> Result<Option<(u64, u64)>, String> {
     }
 }
 
-pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result<(), String> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating socket directory {}: {e}", parent.display()))?;
-    }
-    if let Some(id) = socket_id(socket_path)? {
-        match UnixStream::connect(socket_path).await {
-            Ok(_) => {
+fn socket_lock_path(socket_path: &Path) -> PathBuf {
+    let mut os = socket_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Exclusive ownership of a daemon Unix socket and its sibling `<socket>.lock` flock.
+///
+/// Acquired and bound BEFORE opening SQLite / constructing `ReplManager` so
+/// duplicate `cant daemon` invocations fail fast without touching `cant.db`.
+pub struct DaemonSocketGuard {
+    listener: Option<UnixListener>,
+    socket_path: PathBuf,
+    bound_id: Option<(u64, u64)>,
+    cleaned: bool,
+    // Dropped last so the sibling flock stays held until after socket unlink.
+    _lock_file: File,
+}
+
+impl DaemonSocketGuard {
+    pub async fn bind(socket_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = socket_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed creating socket directory {}: {e}", parent.display())
+            })?;
+        }
+        let lock_path = socket_lock_path(socket_path);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("Failed opening daemon lock {}: {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+        }
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
                 return Err(format!(
-                    "Cant daemon is already listening on {}",
-                    socket_path.display()
-                ))
+                    "Cant daemon is already running on {} (lock held: {})",
+                    socket_path.display(),
+                    lock_path.display()
+                ));
             }
-            Err(e)
-                if e.kind() == ErrorKind::ConnectionRefused
-                    && socket_id(socket_path)? == Some(id) =>
-            {
-                std::fs::remove_file(socket_path)
-                    .map_err(|e| format!("Removing stale socket: {e}"))?;
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("Failed locking {}: {e}", lock_path.display()));
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Cannot probe {}: {e}", socket_path.display())),
+        }
+
+        // Also probe the socket path itself in case an older cantd (without
+        // `<socket>.lock`) is already listening on it.
+        if let Some(id) = socket_id(socket_path)? {
+            match UnixStream::connect(socket_path).await {
+                Ok(_) => {
+                    return Err(format!(
+                        "Cant daemon is already listening on {}",
+                        socket_path.display()
+                    ));
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::ConnectionRefused
+                        && socket_id(socket_path)? == Some(id) =>
+                {
+                    std::fs::remove_file(socket_path)
+                        .map_err(|e| format!("Removing stale socket: {e}"))?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Cannot probe {}: {e}", socket_path.display())),
+            }
+        }
+
+        let listener = UnixListener::bind(socket_path)
+            .map_err(|e| format!("Failed binding {}: {e}", socket_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let bound_id = socket_id(socket_path)?;
+        Ok(Self {
+            listener: Some(listener),
+            socket_path: socket_path.to_path_buf(),
+            bound_id,
+            cleaned: false,
+            _lock_file: lock_file,
+        })
+    }
+
+    fn listener(&self) -> &UnixListener {
+        self.listener
+            .as_ref()
+            .expect("DaemonSocketGuard listener is live until cleanup")
+    }
+
+    pub fn cleanup(mut self) -> Result<(), String> {
+        self.listener.take();
+        self.cleaned = true;
+        if socket_id(&self.socket_path)? == self.bound_id {
+            std::fs::remove_file(&self.socket_path)
+                .map_err(|e| format!("Removing daemon socket: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DaemonSocketGuard {
+    fn drop(&mut self) {
+        self.listener.take();
+        if !self.cleaned {
+            if let Ok(current) = socket_id(&self.socket_path) {
+                if current == self.bound_id {
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
+            self.cleaned = true;
         }
     }
+}
 
-    let listener = UnixListener::bind(socket_path)
-        .map_err(|e| format!("Failed binding {}: {e}", socket_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
-    }
+pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result<(), String> {
+    run_daemon_with(socket_path, move || Ok(manager)).await
+}
 
-    let bound_id = socket_id(socket_path)?;
+pub async fn run_daemon_with<F>(socket_path: &Path, make_manager: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<Arc<ReplManager>, String>,
+{
+    let guard = DaemonSocketGuard::bind(socket_path).await?;
+    let manager = make_manager()?;
+    run_daemon_with_guard(guard, manager).await
+}
+
+pub async fn run_daemon_with_guard(
+    guard: DaemonSocketGuard,
+    manager: Arc<ReplManager>,
+) -> Result<(), String> {
     let shutdown = CancellationToken::new();
     // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
     manager.sessions().start_channel_router();
@@ -183,7 +291,7 @@ pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
-            accept_res = listener.accept() => {
+            accept_res = guard.listener().accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
                         let mgr = Arc::clone(&manager);
@@ -202,9 +310,7 @@ pub async fn run_daemon(socket_path: &Path, manager: Arc<ReplManager>) -> Result
 
     shutdown.cancel();
     manager.shutdown().await;
-    if socket_id(socket_path)? == bound_id {
-        std::fs::remove_file(socket_path).map_err(|e| format!("Removing daemon socket: {e}"))?;
-    }
+    guard.cleanup()?;
     Ok(())
 }
 
@@ -1265,6 +1371,21 @@ pub async fn shutdown_daemon(path: &Path) -> Result<(), String> {
                 Ok(Err(_)) => break,
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Wait for the outgoing daemon to drop `<socket>.lock` too so an immediate
+        // `restart_daemon` spawn cannot race the final drop after socket unlink.
+        let lock_path = socket_lock_path(path);
+        while socket_id(path)?.is_none() && lock_path.exists() {
+            match OpenOptions::new().read(true).write(true).open(&lock_path) {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
         }
         Ok(())
     })
@@ -2792,5 +2913,84 @@ mod tests {
         let _ = sub_task.await;
         store.flush();
         store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn duplicate_daemon_startup_fails_fast_before_manager_factory() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Existing daemon holding DaemonSocketGuard (`<sock>.lock` + listener).
+        let sock_locked = dir.path().join("locked.sock");
+        let guard = DaemonSocketGuard::bind(&sock_locked)
+            .await
+            .expect("bind first");
+        let called = Arc::new(AtomicBool::new(false));
+        let called_flag = Arc::clone(&called);
+        let err = run_daemon_with(&sock_locked, move || {
+            called_flag.store(true, Ordering::SeqCst);
+            Ok(test_manager())
+        })
+        .await
+        .expect_err("duplicate daemon must fail");
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "manager factory must not run when daemon lock is held"
+        );
+        assert!(
+            err.contains("already running"),
+            "unexpected duplicate error: {err}"
+        );
+        guard.cleanup().expect("cleanup first guard");
+
+        // 2. Legacy daemon listening on the socket without `<sock>.lock`.
+        let sock_legacy = dir.path().join("legacy.sock");
+        let legacy_listener = UnixListener::bind(&sock_legacy).expect("bind legacy listener");
+        let called_flag = Arc::clone(&called);
+        let err = run_daemon_with(&sock_legacy, move || {
+            called_flag.store(true, Ordering::SeqCst);
+            Ok(test_manager())
+        })
+        .await
+        .expect_err("duplicate against legacy listener must fail");
+        assert!(
+            !called.load(Ordering::SeqCst),
+            "manager factory must not run when socket is already listening"
+        );
+        assert!(
+            err.contains("already listening"),
+            "unexpected legacy listener error: {err}"
+        );
+        drop(legacy_listener);
+        let _ = std::fs::remove_file(&sock_legacy);
+
+        // 3. Factory failure releases both the freshly bound socket and `<sock>.lock`.
+        let sock_fail = dir.path().join("factory-fail.sock");
+        let err = run_daemon_with(&sock_fail, || Err("simulated store failure".into()))
+            .await
+            .expect_err("factory error must propagate");
+        assert!(
+            err.contains("simulated store failure"),
+            "unexpected factory error: {err}"
+        );
+        assert!(
+            !sock_fail.exists(),
+            "socket should be unlinked when manager factory fails"
+        );
+        // Retry briefly in case a parallel test thread forked before execve while
+        // `sock_fail.lock` was open (O_CLOEXEC clears on execve).
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let rebound = loop {
+            match DaemonSocketGuard::bind(&sock_fail).await {
+                Ok(g) => break g,
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = e;
+                }
+                Err(e) => panic!("rebind after factory failure: {e}"),
+            }
+        };
+        rebound.cleanup().expect("cleanup rebound guard");
     }
 }

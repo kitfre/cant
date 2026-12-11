@@ -5,7 +5,7 @@ use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
 use cant_host::config::CantConfig;
 use cant_host::daemon::{
-    default_socket_path, restart_daemon, run_daemon, send_daemon_request, shutdown_daemon,
+    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, shutdown_daemon,
 };
 use cant_host::jobs::driver::{
     agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, AgyPrintWorkerDriver, WorkerDriverRegistry,
@@ -226,7 +226,7 @@ enum ChannelsCommand {
     },
 }
 
-fn build_manager(cfg: &CantConfig) -> Arc<ReplManager> {
+fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
     let mut languages = LanguageRegistry::new();
     languages.register(Arc::new(SteelLanguage::new()));
 
@@ -246,25 +246,19 @@ fn build_manager(cfg: &CantConfig) -> Arc<ReplManager> {
     let catalog = Arc::new(CapabilityCatalog::new());
     register_builtin_capabilities(&catalog);
 
-    let store = match StateStore::open(&cfg.persistence) {
-        Ok((st, notice)) => {
-            if let Some(msg) = notice {
-                eprintln!("[cantd] {msg}");
-            }
-            Arc::new(st)
-        }
-        Err(e) => {
-            eprintln!("[cantd] persistence disabled (failed opening state store: {e})");
-            Arc::new(StateStore::in_memory())
-        }
-    };
-    Arc::new(ReplManager::with_store(
+    let (st, notice) = StateStore::open(&cfg.persistence)
+        .map_err(|e| format!("failed opening state store: {e}"))?;
+    if let Some(msg) = notice {
+        eprintln!("[cantd] {msg}");
+    }
+    let store = Arc::new(st);
+    Ok(Arc::new(ReplManager::with_store(
         Arc::new(languages),
         catalog,
         adapters,
         jobs,
         store,
-    ))
+    )))
 }
 
 fn merge_disabled(cfg: &CantConfig, cli_disable: Vec<String>) -> Vec<String> {
@@ -284,7 +278,7 @@ async fn main() {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     let res = match cli.command {
-        Commands::Daemon => run_daemon(&socket, build_manager(&cfg)).await,
+        Commands::Daemon => run_daemon_with(&socket, || build_manager(&cfg)).await,
         Commands::Mcp {
             disable,
             driver,

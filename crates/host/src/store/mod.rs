@@ -10,7 +10,8 @@ pub mod schema;
 
 use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
-use self::schema::{open_in_memory, open_or_recover_disk};
+pub use self::schema::DbOpenError;
+use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::config::PersistenceConfig;
 use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ResumeMode, RoomBinding,
@@ -224,6 +225,7 @@ enum StoreCmd {
 pub struct StateStore {
     tx: Sender<StoreCmd>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    lock_guard: Mutex<Option<DbLockGuard>>,
     daemon_epoch_id: String,
     data_dir: Option<PathBuf>,
     persistent: bool,
@@ -238,24 +240,30 @@ impl StateStore {
         };
         let conn = open_in_memory().expect("open in-memory cant store");
         let blobs = BlobStore::new(None, cfg.inline_threshold_bytes, cfg.max_blob_bytes);
-        Self::spawn(conn, None, blobs, None, cfg, false)
+        Self::spawn(conn, None, blobs, None, cfg, false, None)
     }
 
     /// Open the durable on-disk store according to `cfg` (returns in-memory store if disabled).
-    pub fn open(cfg: &PersistenceConfig) -> Result<(Self, Option<String>), String> {
+    pub fn open(cfg: &PersistenceConfig) -> Result<(Self, Option<String>), DbOpenError> {
+        Self::open_with_lock_timeout(cfg, DEFAULT_DB_LOCK_TIMEOUT)
+    }
+
+    pub(crate) fn open_with_lock_timeout(
+        cfg: &PersistenceConfig,
+        lock_timeout: std::time::Duration,
+    ) -> Result<(Self, Option<String>), DbOpenError> {
         if !cfg.enabled {
             return Ok((Self::in_memory(), None));
         }
         let Some(data_dir) = cfg.resolved_data_dir() else {
-            return Err(
-                "Unable to resolve cant data directory (HOME/XDG_DATA_HOME/CANT_DATA_DIR unset)."
-                    .into(),
-            );
+            return Err(DbOpenError::NoDataDir);
         };
+        let lock_path = data_dir.join("cant.db.lock");
+        let lock_guard = DbLockGuard::acquire(&lock_path, lock_timeout)?;
         let db_path = data_dir.join("cant.db");
         let blobs_dir = data_dir.join("blobs");
         let driver_sessions_dir = data_dir.join("driver-sessions");
-        let (conn, notice) = open_or_recover_disk(&db_path)?;
+        let (conn, notice) = open_or_recover_disk(&db_path, &lock_guard)?;
         let blobs = BlobStore::new(
             Some(blobs_dir),
             cfg.inline_threshold_bytes,
@@ -268,6 +276,7 @@ impl StateStore {
             Some(driver_sessions_dir),
             cfg.clone(),
             true,
+            Some(lock_guard),
         );
         Ok((store, notice))
     }
@@ -279,6 +288,7 @@ impl StateStore {
         driver_sessions_dir: Option<PathBuf>,
         cfg: PersistenceConfig,
         persistent: bool,
+        lock_guard: Option<DbLockGuard>,
     ) -> Self {
         let daemon_epoch_id = format!("ep_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let _ = conn.execute(
@@ -299,6 +309,7 @@ impl StateStore {
         Self {
             tx,
             worker: Mutex::new(Some(handle)),
+            lock_guard: Mutex::new(lock_guard),
             daemon_epoch_id,
             data_dir,
             persistent,
@@ -434,6 +445,9 @@ impl StateStore {
             if let Some(h) = guard.take() {
                 let _ = h.join();
             }
+        }
+        if let Ok(mut lock) = self.lock_guard.lock() {
+            let _ = lock.take();
         }
     }
 }
@@ -1930,5 +1944,186 @@ mod tests {
             assert_eq!(channels[0].prompts.as_ref(), Some(&expected_prompts));
             store2.shutdown();
         }
+    }
+
+    fn corrupt_backups(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".corrupt."))
+            .collect()
+    }
+
+    #[test]
+    fn schema_too_new_returns_err_without_quarantining() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sentinel (k TEXT PRIMARY KEY);
+                 INSERT INTO sentinel(k) VALUES ('keep-me');
+                 PRAGMA user_version = 999;",
+            )
+            .unwrap();
+        }
+        let original_bytes = std::fs::read(&db_path).unwrap();
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let err = match StateStore::open(&cfg) {
+            Ok(_) => panic!("expected SchemaTooNew error"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                DbOpenError::SchemaTooNew {
+                    found: 999,
+                    supported: schema::CURRENT_SCHEMA_VERSION,
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            corrupt_backups(dir.path()).is_empty(),
+            "SchemaTooNew must never quarantine cant.db"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            original_bytes,
+            "cant.db bytes must remain untouched on SchemaTooNew"
+        );
+    }
+
+    #[test]
+    fn held_lock_and_concurrent_open_return_locked_without_quarantining() {
+        use std::fs::OpenOptions;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+
+        let (store1, notice) = StateStore::open(&cfg).expect("open store1");
+        assert!(notice.is_none());
+        store1.send(StoreOp::UpsertChannel(ChannelRow {
+            id: "ch-1".into(),
+            kind: ChannelKind::Room,
+            name: Some("demo-room".into()),
+            topic: None,
+            closed: false,
+            summary: None,
+            pinned: false,
+            archived_at: None,
+            workspaces: vec![],
+            prompts: None,
+            members: BTreeSet::from(["human".to_string()]),
+            read_cursors: HashMap::new(),
+            notified_cursors: HashMap::new(),
+            next_seq: 0,
+            env_rev: 0,
+            next_watch_seq: 0,
+            created_at: 100,
+            updated_at: 100,
+        }));
+        store1.flush();
+
+        // Concurrent open while store1 is alive must fail with Locked and never quarantine.
+        let err = match StateStore::open_with_lock_timeout(&cfg, Duration::from_millis(120)) {
+            Ok(_) => panic!("expected Locked error on concurrent open"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DbOpenError::Locked { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            corrupt_backups(dir.path()).is_empty(),
+            "lock contention must never quarantine cant.db"
+        );
+
+        store1.shutdown();
+
+        // Externally held cant.db.lock must also fail cleanly without modifying cant.db.
+        let lock_path = dir.path().join("cant.db.lock");
+        let db_path = dir.path().join("cant.db");
+        let db_bytes_before = std::fs::read(&db_path).unwrap();
+        let external_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        external_lock.try_lock().expect("acquire external lock");
+
+        let err = match StateStore::open_with_lock_timeout(&cfg, Duration::from_millis(120)) {
+            Ok(_) => panic!("expected Locked error on external lock"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DbOpenError::Locked { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(corrupt_backups(dir.path()).is_empty());
+        assert_eq!(std::fs::read(&db_path).unwrap(), db_bytes_before);
+
+        // Releasing the external lock within the default retry window allows clean handoff.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(external_lock);
+        });
+        let (store2, notice2) = StateStore::open(&cfg).expect("handoff open after lock release");
+        releaser.join().unwrap();
+        assert!(notice2.is_none());
+        let snap = store2.load_comms_snapshot().expect("load comms");
+        assert_eq!(snap.channels.len(), 1);
+        assert_eq!(snap.channels[0].row.name.as_deref(), Some("demo-room"));
+        store2.shutdown();
+    }
+
+    #[test]
+    fn genuine_corrupt_db_quarantines_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+        let garbage = b"not a valid sqlite database header at all";
+        std::fs::write(&db_path, garbage).unwrap();
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("recover corrupt db");
+        let notice = notice.expect("expected quarantine recovery notice");
+        assert!(
+            notice.contains("Quarantined corrupt"),
+            "unexpected recovery notice: {notice}"
+        );
+
+        let backups = corrupt_backups(dir.path());
+        let quarantined = backups
+            .iter()
+            .find(|name| name.starts_with("cant.db.corrupt.") && !name.ends_with("-wal"))
+            .unwrap_or_else(|| {
+                panic!("expected quarantined cant.db.corrupt.<ts>, found: {backups:?}")
+            });
+        assert_eq!(
+            std::fs::read(dir.path().join(quarantined)).unwrap(),
+            garbage,
+            "quarantined backup should preserve original corrupt bytes"
+        );
+
+        let snap = store.load_comms_snapshot().expect("fresh db works");
+        assert!(snap.channels.is_empty());
+        store.shutdown();
     }
 }

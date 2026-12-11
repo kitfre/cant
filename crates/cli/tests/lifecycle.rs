@@ -24,8 +24,11 @@ impl Drop for TestDir {
     }
 }
 fn cli(socket: &Path, cmd: &str) {
+    let base = socket.parent().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cant"))
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", base.join("data"))
+        .env("CANT_CONFIG", base.join("config.toml"))
         .arg("--socket")
         .arg(socket)
         .arg(cmd)
@@ -64,6 +67,8 @@ fn repl_ignores_non_unicode_environment_entries() {
     let socket = dir.0.join("cant.sock");
     let output = Command::new(env!("CARGO_BIN_EXE_cant"))
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_CONFIG", dir.0.join("config.toml"))
         .env("CARGO_DEMO", OsStr::from_bytes(b"\xff"))
         .arg("--socket")
         .arg(&socket)
@@ -295,6 +300,8 @@ fn spawned_daemon_does_not_inherit_flock_fd() {
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cant"));
     cmd.env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_CONFIG", dir.0.join("config.toml"))
         .arg("--socket")
         .arg(&socket)
         .arg("ping");
@@ -344,6 +351,8 @@ fn spawned_daemon_strips_ephemeral_env_and_detaches_cwd() {
     let output = Command::new(env!("CARGO_BIN_EXE_cant"))
         .current_dir(&ephemeral_cwd)
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_CONFIG", dir.0.join("config.toml"))
         .env("CARGO_TARGET_DIR", "/workspace/demo-target")
         .env("BEAVER_RUN_ID", "demo-run-1")
         .env("VIRTUAL_ENV", "/workspace/demo-venv")
@@ -390,6 +399,8 @@ fn spawned_daemon_handles_relative_socket_path() {
     let ping = Command::new(env!("CARGO_BIN_EXE_cant"))
         .current_dir(&dir.0)
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", "./data")
+        .env("CANT_CONFIG", "./config.toml")
         .args(["--socket", "./cant.sock", "ping"])
         .output()
         .unwrap();
@@ -404,6 +415,8 @@ fn spawned_daemon_handles_relative_socket_path() {
     let shutdown = Command::new(env!("CARGO_BIN_EXE_cant"))
         .current_dir(&dir.0)
         .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", "./data")
+        .env("CANT_CONFIG", "./config.toml")
         .args(["--socket", "./cant.sock", "shutdown"])
         .output()
         .unwrap();
