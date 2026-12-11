@@ -7,10 +7,182 @@ use cant_protocol::daemon::{HarnessKind, ModelOption, PermissionRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
+pub(crate) const THOUGHT_TOOL_NAME: &str = "thought";
+pub(crate) const THOUGHT_MAX_BYTES: usize = 16 * 1024;
+pub(crate) const THOUGHT_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+const THOUGHT_SUMMARY_MAX_CHARS: usize = 100;
+const THOUGHT_TRUNCATION_SUFFIX: &str = "\n… [truncated]";
+
+pub(crate) fn is_thought_activity(call_id: Option<&str>, tool_name: Option<&str>) -> bool {
+    tool_name == Some(THOUGHT_TOOL_NAME)
+        || call_id.is_some_and(|id| id == THOUGHT_TOOL_NAME || id.starts_with("thought-"))
+}
+
+pub(crate) fn summarize_thought(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .map(|l| l.trim_start_matches('#').trim())
+        .map(|l| l.trim_matches('*').trim())
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("```")
+                && !l.chars().all(|c| matches!(c, '-' | '=' | '_'))
+        });
+    let Some(line) = line else {
+        return "Thinking...".into();
+    };
+    if line.chars().count() <= THOUGHT_SUMMARY_MAX_CHARS {
+        line.to_string()
+    } else {
+        let mut out: String = line.chars().take(THOUGHT_SUMMARY_MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+struct ActiveThoughtBurst {
+    call_id: String,
+    text: String,
+    truncated: bool,
+    last_emit: Instant,
+}
+
+impl ActiveThoughtBurst {
+    fn append_capped(&mut self, delta: &str) -> bool {
+        if self.truncated || delta.is_empty() {
+            return false;
+        }
+        let remaining = THOUGHT_MAX_BYTES.saturating_sub(self.text.len());
+        if delta.len() <= remaining {
+            self.text.push_str(delta);
+            return true;
+        }
+        let max_body = THOUGHT_MAX_BYTES.saturating_sub(THOUGHT_TRUNCATION_SUFFIX.len());
+        if self.text.len() > max_body {
+            let mut trim = max_body;
+            while trim > 0 && !self.text.is_char_boundary(trim) {
+                trim -= 1;
+            }
+            self.text.truncate(trim);
+        } else {
+            let room = max_body - self.text.len();
+            let mut cut = room.min(delta.len());
+            while cut > 0 && !delta.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut > 0 {
+                self.text.push_str(&delta[..cut]);
+            }
+        }
+        self.text.push_str(THOUGHT_TRUNCATION_SUFFIX);
+        self.truncated = true;
+        true
+    }
+
+    fn to_event(&self, active: bool) -> SessionEvent {
+        let output = (!self.text.trim().is_empty()).then(|| self.text.clone());
+        SessionEvent::Activity {
+            summary: summarize_thought(&self.text),
+            active,
+            call_id: Some(self.call_id.clone()),
+            tool_name: Some(THOUGHT_TOOL_NAME.into()),
+            code: None,
+            language: None,
+            output,
+        }
+    }
+}
+
+/// Accumulates streaming thinking/reasoning deltas into per-burst `SessionEvent::Activity` updates.
+///
+/// Emits an immediate `active: true` update on the first delta of each burst, throttled (~200ms)
+/// live `active: true` updates thereafter, and a single finalizing `active: false` update when the
+/// burst ends (tool call, message delta, plan, or turn completion). Capped at 16 KiB per burst.
+pub(crate) struct ThoughtBurstTracker {
+    turn_seq: u64,
+    next_burst_idx: usize,
+    active: Option<ActiveThoughtBurst>,
+}
+
+impl ThoughtBurstTracker {
+    pub(crate) fn new(turn_seq: u64) -> Self {
+        Self {
+            turn_seq,
+            next_burst_idx: 0,
+            active: None,
+        }
+    }
+
+    fn alloc_call_id(&mut self) -> String {
+        let idx = self.next_burst_idx;
+        self.next_burst_idx += 1;
+        format!("thought-{}-{idx}", self.turn_seq)
+    }
+
+    pub(crate) fn push_delta(&mut self, delta: &str, now: Instant) -> Option<SessionEvent> {
+        if delta.is_empty() {
+            return None;
+        }
+        if let Some(ref mut burst) = self.active {
+            let changed = burst.append_capped(delta);
+            if changed && now.saturating_duration_since(burst.last_emit) >= THOUGHT_EMIT_INTERVAL {
+                burst.last_emit = now;
+                Some(burst.to_event(true))
+            } else {
+                None
+            }
+        } else {
+            let call_id = self.alloc_call_id();
+            let mut burst = ActiveThoughtBurst {
+                call_id,
+                text: String::new(),
+                truncated: false,
+                last_emit: now,
+            };
+            burst.append_capped(delta);
+            let ev = burst.to_event(true);
+            self.active = Some(burst);
+            Some(ev)
+        }
+    }
+
+    pub(crate) fn push_separator(&mut self) {
+        if let Some(ref mut burst) = self.active {
+            if !burst.text.is_empty() && !burst.text.ends_with('\n') {
+                burst.append_capped("\n");
+            }
+        }
+    }
+
+    pub(crate) fn finalize(&mut self) -> Option<SessionEvent> {
+        self.active.take().map(|burst| burst.to_event(false))
+    }
+
+    pub(crate) fn finalize_with_fallback(
+        &mut self,
+        fallback: Option<&str>,
+    ) -> Option<SessionEvent> {
+        if self.active.is_some() {
+            return self.finalize();
+        }
+        let text = fallback.filter(|s| !s.trim().is_empty())?;
+        let call_id = self.alloc_call_id();
+        let mut burst = ActiveThoughtBurst {
+            call_id,
+            text: String::new(),
+            truncated: false,
+            last_emit: Instant::now(),
+        };
+        burst.append_capped(text);
+        Some(burst.to_event(false))
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct InteractiveLaunchConfig {
@@ -146,6 +318,7 @@ impl InteractiveBackend {
         &mut self,
         session_id: &str,
         handle: Option<&str>,
+        turn_seq: u64,
         prompt: &str,
         perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
         cancel_rx: &mut mpsc::UnboundedReceiver<()>,
@@ -160,6 +333,7 @@ impl InteractiveBackend {
                 p.run_turn(
                     session_id,
                     handle,
+                    turn_seq,
                     prompt,
                     perm_reply_rx,
                     cancel_rx,
@@ -172,6 +346,7 @@ impl InteractiveBackend {
                 p.run_turn(
                     session_id,
                     handle,
+                    turn_seq,
                     prompt,
                     perm_reply_rx,
                     cancel_rx,
@@ -184,6 +359,7 @@ impl InteractiveBackend {
                 p.run_turn(
                     session_id,
                     handle,
+                    turn_seq,
                     prompt,
                     perm_reply_rx,
                     cancel_rx,

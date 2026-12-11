@@ -918,26 +918,44 @@ async fn session_steel_capabilities_start_list_and_stop() {
 }
 
 #[tokio::test]
-async fn agy_coalesces_consecutive_thought_chunks_per_burst() {
+async fn agy_streams_thinking_bursts_and_persists_once_per_burst() {
+    use crate::config::PersistenceConfig;
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}
 read -r p1
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 1"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"**Inspecting workspace**\n"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 1\n"}}}}}}}}'
+sleep 0.25
 echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 2"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 3"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"repl","status":"in_progress"}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 1"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"read_file","status":"in_progress"}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","title":"read_file","status":"completed"}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 1\n"}}}}}}}}'
 echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 2"}}}}}}}}'
 echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
 echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+read -r p2
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"silent turn thought"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":11,"result":{{"stopReason":"end_turn"}}}}'
 exec sleep 30
 "#,
     ));
 
-    let comms = Arc::new(CommsHub::new());
-    let mgr = Arc::new(SessionManager::with_agy_launch(
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let (store, _) = StateStore::open(&cfg).expect("open store");
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
         comms,
-        fixture.launch_config(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        Arc::clone(&store),
     ));
     let mut rx = mgr.subscribe_events();
     let sess = mgr
@@ -951,14 +969,128 @@ exec sleep 30
     wait_for_status(&mut rx, &sess.id, SessionStatus::Idle).await;
     mgr.prompt(&sess.id, "think hard".into()).await.unwrap();
 
-    let mut thought_events = 0usize;
+    #[derive(Debug)]
+    enum Trace {
+        Thought {
+            call_id: String,
+            active: bool,
+            summary: String,
+            output: Option<String>,
+        },
+        ToolStart(String),
+        Delta(String),
+    }
+    let mut trace = Vec::new();
     timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
-                Ok((sid, DaemonEvent::SessionActivity { call_id, .. }))
-                    if sid == sess.id && call_id.as_deref() == Some("thought") =>
+                Ok((
+                    sid,
+                    DaemonEvent::SessionActivity {
+                        call_id,
+                        tool_name,
+                        active,
+                        summary,
+                        output,
+                        ..
+                    },
+                )) if sid == sess.id => {
+                    if tool_name.as_deref() == Some("thought") {
+                        trace.push(Trace::Thought {
+                            call_id: call_id.expect("thought call_id"),
+                            active,
+                            summary,
+                            output,
+                        });
+                    } else if active && call_id.as_deref() == Some("c1") {
+                        trace.push(Trace::ToolStart("c1".into()));
+                    }
+                }
+                Ok((sid, DaemonEvent::SessionDelta { text, .. })) if sid == sess.id => {
+                    trace.push(Trace::Delta(text));
+                }
+                Ok((sid, DaemonEvent::SessionUpdated { session }))
+                    if sid == sess.id && session.status == SessionStatus::Idle =>
                 {
-                    thought_events += 1;
+                    assert_eq!(
+                        session.last_turn_metrics.as_ref().map(|m| m.tool_calls),
+                        Some(1),
+                        "thinking bursts must not inflate tool_calls"
+                    );
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("turn 1 timed out");
+
+    // Burst 0 received an initial active emit + a throttled live update after 250ms, then finalized
+    // BEFORE tool c1 started.
+    let tool_pos = trace
+        .iter()
+        .position(|t| matches!(t, Trace::ToolStart(id) if id == "c1"))
+        .expect("expected tool c1");
+    let delta_pos = trace
+        .iter()
+        .position(|t| matches!(t, Trace::Delta(s) if s == "done"))
+        .expect("expected done delta");
+    let burst0_active: Vec<_> = trace[..tool_pos]
+        .iter()
+        .filter(|t| matches!(t, Trace::Thought { call_id, active: true, .. } if call_id == "thought-1-0"))
+        .collect();
+    assert!(
+        burst0_active.len() >= 2,
+        "expected immediate + throttled live updates for burst 0, got {trace:?}"
+    );
+    assert!(
+        matches!(
+            &trace[tool_pos - 1],
+            Trace::Thought {
+                call_id,
+                active: false,
+                summary,
+                output: Some(out),
+            } if call_id == "thought-1-0"
+                && summary == "Inspecting workspace"
+                && out == "**Inspecting workspace**\nstep 1\nstep 2"
+        ),
+        "burst 0 must finalize immediately before tool c1: {trace:?}"
+    );
+    assert!(
+        matches!(
+            &trace[delta_pos - 1],
+            Trace::Thought {
+                call_id,
+                active: false,
+                summary,
+                output: Some(out),
+            } if call_id == "thought-1-1"
+                && summary == "after tool 1"
+                && out == "after tool 1\nafter tool 2"
+        ),
+        "burst 1 must finalize with distinct call_id before message delta: {trace:?}"
+    );
+
+    // Turn 2 ends with a thought burst finalized directly on turn completion.
+    mgr.prompt(&sess.id, "think silently".into()).await.unwrap();
+    let mut turn2_finalized = None;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok((
+                    sid,
+                    DaemonEvent::SessionActivity {
+                        call_id,
+                        tool_name,
+                        active: false,
+                        output,
+                        ..
+                    },
+                )) if sid == sess.id && tool_name.as_deref() == Some("thought") => {
+                    turn2_finalized = Some((call_id, output));
                 }
                 Ok((sid, DaemonEvent::SessionUpdated { session }))
                     if sid == sess.id && session.status == SessionStatus::Idle =>
@@ -971,11 +1103,243 @@ exec sleep 30
         }
     })
     .await
-    .expect("turn timed out");
-
+    .expect("turn 2 timed out");
     assert_eq!(
-        thought_events, 2,
-        "expected 1 thought activity per thinking burst"
+        turn2_finalized,
+        Some((
+            Some("thought-3-0".to_string()),
+            Some("silent turn thought".to_string()),
+        )),
+        "turn 2 thought must finalize on turn completion with distinct turn_seq call_id"
+    );
+
+    // SQLite must contain EXACTLY 1 persisted row per burst (no duplicate rows from live updates).
+    store.flush();
+    let activities = mgr.session_activities(&sess.id, 50).unwrap();
+    let thought_rows: Vec<_> = activities.iter().filter(|a| a.kind == "thought").collect();
+    assert_eq!(
+        thought_rows.len(),
+        3,
+        "expected exactly 1 SQLite row per thinking burst, got: {thought_rows:?}"
+    );
+    assert_eq!(thought_rows[0].call_id.as_deref(), Some("thought-1-0"));
+    assert_eq!(
+        thought_rows[0].output.as_deref(),
+        Some("**Inspecting workspace**\nstep 1\nstep 2")
+    );
+    assert_eq!(thought_rows[1].call_id.as_deref(), Some("thought-1-1"));
+    assert_eq!(
+        thought_rows[1].output.as_deref(),
+        Some("after tool 1\nafter tool 2")
+    );
+    assert_eq!(thought_rows[2].call_id.as_deref(), Some("thought-3-0"));
+    assert_eq!(
+        thought_rows[2].output.as_deref(),
+        Some("silent turn thought")
+    );
+}
+
+#[test]
+fn thought_burst_tracker_throttles_caps_utf8_and_summarizes() {
+    use super::driver::{summarize_thought, ThoughtBurstTracker, THOUGHT_MAX_BYTES};
+
+    let t0 = std::time::Instant::now();
+    let mut tracker = ThoughtBurstTracker::new(7);
+
+    // Initial chunk emits immediately.
+    let first = tracker.push_delta("first ", t0).expect("initial emit");
+    assert!(matches!(
+        first,
+        SessionEvent::Activity {
+            active: true,
+            call_id: Some(ref id),
+            tool_name: Some(ref tool),
+            output: Some(ref out),
+            ..
+        } if id == "thought-7-0" && tool == "thought" && out == "first "
+    ));
+
+    // Within 200ms throttle window: accumulates silently.
+    assert!(tracker
+        .push_delta("second ", t0 + Duration::from_millis(50))
+        .is_none());
+
+    // Past 200ms window: emits accumulated text.
+    let live = tracker
+        .push_delta("third", t0 + Duration::from_millis(210))
+        .expect("throttled emit");
+    assert!(matches!(
+        live,
+        SessionEvent::Activity {
+            active: true,
+            output: Some(ref out),
+            ..
+        } if out == "first second third"
+    ));
+
+    // Finalizes once and clears active burst.
+    let fin = tracker.finalize().expect("finalize burst 0");
+    assert!(matches!(
+        fin,
+        SessionEvent::Activity {
+            active: false,
+            call_id: Some(ref id),
+            output: Some(ref out),
+            ..
+        } if id == "thought-7-0" && out == "first second third"
+    ));
+    assert!(tracker.finalize().is_none());
+
+    // Second burst caps at 16 KiB cleanly on a multi-byte UTF-8 boundary.
+    let big_emoji = "🦀".repeat(5000); // 20,000 bytes
+    let capped = tracker
+        .push_delta(&big_emoji, t0 + Duration::from_secs(1))
+        .expect("burst 1 emit");
+    let SessionEvent::Activity {
+        call_id,
+        output: Some(out),
+        ..
+    } = capped
+    else {
+        panic!("expected activity with output");
+    };
+    assert_eq!(call_id.as_deref(), Some("thought-7-1"));
+    assert!(out.len() <= THOUGHT_MAX_BYTES);
+    assert!(out.ends_with("… [truncated]"));
+    // Further chunks after hitting cap are dropped without panic.
+    assert!(tracker
+        .push_delta("more", t0 + Duration::from_secs(2))
+        .is_none());
+
+    // Summary extraction skips blanks/markdown decoration and clamps long lines.
+    assert_eq!(summarize_thought("   \n\t  "), "Thinking...");
+    assert_eq!(summarize_thought("\n### **Plan**\ndetails"), "Plan");
+    let long = "a".repeat(140);
+    let clamped = summarize_thought(&long);
+    assert_eq!(clamped.chars().count(), 100);
+    assert!(clamped.ends_with('…'));
+}
+
+#[tokio::test]
+async fn pi_rpc_and_codex_stream_thinking_bursts_and_persist_once() {
+    use crate::config::PersistenceConfig;
+    // 1. Pi RPC thinking_delta + thinking_end.
+    let dir = tempfile::tempdir().unwrap();
+    let pi_script = dir.path().join("mock_pi_think.sh");
+    std::fs::write(
+        &pi_script,
+        r#"#!/bin/sh
+read -r cmd
+id=$(printf '%s' "$cmd" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+echo '{"type":"response","id":"'"$id"'","command":"prompt","success":true}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Checking Pi "}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"reasoning"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"thinking_end"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Pi answer"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Pi answer"}]}}'
+echo '{"type":"agent_settled"}'
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pi_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 2. Codex app-server reasoning summaryTextDelta + completed.
+    let codex_script = dir.path().join("mock_codex_think.sh");
+    std::fs::write(
+        &codex_script,
+        r#"#!/bin/sh
+read -r init
+echo '{"id":1,"result":{"serverInfo":{"name":"mock-codex"}}}'
+read -r initialized
+read -r tstart
+echo '{"id":2,"result":{"thread":{"id":"th-think"}}}'
+read -r turnstart
+echo '{"id":3,"result":{"turn":{"id":"tu-think"}}}'
+echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-think","turnId":"tu-think","itemId":"r1","delta":"Codex plan "}}'
+echo '{"method":"item/reasoning/summaryPartAdded","params":{"threadId":"th-think","turnId":"tu-think","itemId":"r1"}}'
+echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-think","turnId":"tu-think","itemId":"r1","delta":"step two"}}'
+echo '{"method":"item/completed","params":{"threadId":"th-think","item":{"id":"r1","type":"reasoning"}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-think","turnId":"tu-think","itemId":"m1","delta":"Codex answer"}}'
+echo '{"method":"turn/completed","params":{"threadId":"th-think","turn":{"id":"tu-think","status":"completed","items":[]}}}'
+exec sleep 30
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let (store, _) = StateStore::open(&cfg).expect("open store");
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
+        comms,
+        InteractiveLaunchConfig {
+            pi: super::pi_rpc::PiLaunchConfig {
+                program: pi_script.into_os_string(),
+                prefix_args: Vec::new(),
+            },
+            codex: super::codex_app::CodexLaunchConfig {
+                program: codex_script.into_os_string(),
+                prefix_args: Vec::new(),
+            },
+            ..Default::default()
+        },
+        Arc::clone(&store),
+    ));
+    let mut rx = mgr.subscribe_events();
+
+    let pi_sess = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut rx, &pi_sess.id, SessionStatus::Idle).await;
+    mgr.prompt(&pi_sess.id, "think".into()).await.unwrap();
+    wait_for_status(&mut rx, &pi_sess.id, SessionStatus::Idle).await;
+
+    let codex_sess = mgr
+        .start_session(StartSessionOpts {
+            driver: "codex".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut rx, &codex_sess.id, SessionStatus::Idle).await;
+    mgr.prompt(&codex_sess.id, "think".into()).await.unwrap();
+    wait_for_status(&mut rx, &codex_sess.id, SessionStatus::Idle).await;
+
+    store.flush();
+    let pi_acts = mgr.session_activities(&pi_sess.id, 20).unwrap();
+    assert_eq!(pi_acts.len(), 1);
+    assert_eq!(pi_acts[0].kind, "thought");
+    assert_eq!(pi_acts[0].call_id.as_deref(), Some("thought-1-0"));
+    assert_eq!(pi_acts[0].output.as_deref(), Some("Checking Pi reasoning"));
+
+    let codex_acts = mgr.session_activities(&codex_sess.id, 20).unwrap();
+    assert_eq!(codex_acts.len(), 1);
+    assert_eq!(codex_acts[0].kind, "thought");
+    assert_eq!(codex_acts[0].call_id.as_deref(), Some("thought-1-0"));
+    assert_eq!(
+        codex_acts[0].output.as_deref(),
+        Some("Codex plan \nstep two")
     );
 }
 
@@ -983,8 +1347,26 @@ exec sleep 30
 fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
     let t0 = std::time::Instant::now();
     let mut tracker = TurnTimingTracker::new(t0);
-    // Thinking chunks should not count as TTFT or tool calls.
-    tracker.on_activity(t0 + Duration::from_millis(50), Some("thought"), None, true);
+    // Thinking chunks (legacy and per-burst thought-{turn}-{n}) must not count as TTFT or tools.
+    tracker.on_activity(t0 + Duration::from_millis(30), Some("thought"), None, true);
+    tracker.on_activity(
+        t0 + Duration::from_millis(50),
+        Some("thought-1-0"),
+        Some("thought"),
+        true,
+    );
+    tracker.on_activity(
+        t0 + Duration::from_millis(75),
+        Some("thought-1-0"),
+        Some("thought"),
+        false,
+    );
+    tracker.on_activity(
+        t0 + Duration::from_millis(85),
+        Some("thought-1-1"),
+        None,
+        true,
+    );
     tracker.on_activity(
         t0 + Duration::from_millis(100),
         Some("c1"),

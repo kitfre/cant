@@ -1,14 +1,15 @@
 //! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
 
 use super::driver::{
-    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, MAX_FRAME,
+    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
+    ThoughtBurstTracker, MAX_FRAME,
 };
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -258,6 +259,7 @@ impl PiRpcProcess {
         &mut self,
         session_id: &str,
         handle: Option<&str>,
+        turn_seq: u64,
         prompt: &str,
         perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
         cancel_rx: &mut mpsc::UnboundedReceiver<()>,
@@ -282,6 +284,7 @@ impl PiRpcProcess {
         let mut turn_error: Option<String> = None;
         let mut stop_reason = "end_turn".to_string();
         let mut cancelled_sent = false;
+        let mut thoughts = ThoughtBurstTracker::new(turn_seq);
 
         loop {
             tokio::select! {
@@ -307,6 +310,9 @@ impl PiRpcProcess {
                         Some("response") => {
                             if rec["id"].as_str() == Some(req_id.as_str()) {
                                 if rec["success"] == false {
+                                    if let Some(ev) = thoughts.finalize() {
+                                        on_event(ev);
+                                    }
                                     let err = rec["error"]
                                         .as_str()
                                         .unwrap_or("pi prompt rejected")
@@ -319,6 +325,9 @@ impl PiRpcProcess {
                                     return Ok(());
                                 }
                                 if rec["data"]["disposition"].as_str() == Some("handled") {
+                                    if let Some(ev) = thoughts.finalize() {
+                                        on_event(ev);
+                                    }
                                     on_event(SessionEvent::TurnComplete {
                                         assistant_text,
                                         stop_reason: "handled".into(),
@@ -331,15 +340,43 @@ impl PiRpcProcess {
                         Some("message_update") => {
                             let ev = &rec["assistantMessageEvent"];
                             match ev["type"].as_str() {
+                                Some("thinking_delta") => {
+                                    if let Some(delta) = ev["delta"].as_str() {
+                                        if let Some(act) =
+                                            thoughts.push_delta(delta, Instant::now())
+                                        {
+                                            on_event(act);
+                                        }
+                                    }
+                                }
+                                Some("thinking_end") => {
+                                    let fallback = ev["content"]
+                                        .as_str()
+                                        .or_else(|| ev["thinking"].as_str());
+                                    if let Some(act) = thoughts.finalize_with_fallback(fallback) {
+                                        on_event(act);
+                                    }
+                                }
                                 Some("text_delta") => {
                                     if let Some(delta) = ev["delta"].as_str() {
                                         if !delta.is_empty() {
+                                            if let Some(act) = thoughts.finalize() {
+                                                on_event(act);
+                                            }
                                             assistant_text.push_str(delta);
                                             on_event(SessionEvent::Delta(delta.to_string()));
                                         }
                                     }
                                 }
+                                Some("text_start") | Some("toolcall_start") => {
+                                    if let Some(act) = thoughts.finalize() {
+                                        on_event(act);
+                                    }
+                                }
                                 Some("error") => {
+                                    if let Some(act) = thoughts.finalize() {
+                                        on_event(act);
+                                    }
                                     if let Some(msg) = ev["error"]["errorMessage"]
                                         .as_str()
                                         .or_else(|| ev["reason"].as_str())
@@ -352,6 +389,9 @@ impl PiRpcProcess {
                             }
                         }
                         Some("message_end") => {
+                            if let Some(act) = thoughts.finalize() {
+                                on_event(act);
+                            }
                             let msg = &rec["message"];
                             if msg["role"] == "assistant" {
                                 if let Some(sr) = msg["stopReason"].as_str() {
@@ -378,6 +418,9 @@ impl PiRpcProcess {
                             }
                         }
                         Some("tool_execution_start") => {
+                            if let Some(act) = thoughts.finalize() {
+                                on_event(act);
+                            }
                             let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
                             let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
                             let args = &rec["args"];
@@ -487,6 +530,9 @@ impl PiRpcProcess {
                             }
                         }
                         Some("agent_settled") => {
+                            if let Some(act) = thoughts.finalize() {
+                                on_event(act);
+                            }
                             let final_text = if assistant_text.is_empty() {
                                 fallback_text
                             } else {

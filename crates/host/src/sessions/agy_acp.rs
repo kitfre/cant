@@ -2,14 +2,14 @@
 
 use super::driver::{
     kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
-    MAX_FRAME,
+    ThoughtBurstTracker, MAX_FRAME,
 };
 use cant_protocol::daemon::{ModelOption, PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -442,6 +442,7 @@ impl AgyInteractiveProcess {
         &mut self,
         session_id: &str,
         handle: Option<&str>,
+        turn_seq: u64,
         prompt: &str,
         perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
         cancel_rx: &mut mpsc::UnboundedReceiver<()>,
@@ -470,7 +471,7 @@ impl AgyInteractiveProcess {
 
         let mut assistant_text = String::new();
         let mut cancelled_sent = false;
-        let mut thinking_emitted = false;
+        let mut thoughts = ThoughtBurstTracker::new(turn_seq);
 
         loop {
             tokio::select! {
@@ -526,7 +527,9 @@ impl AgyInteractiveProcess {
                                     if update["content"]["type"] == "text" {
                                         if let Some(delta) = update["content"]["text"].as_str() {
                                             if !delta.is_empty() {
-                                                thinking_emitted = false;
+                                                if let Some(ev) = thoughts.finalize() {
+                                                    on_event(ev);
+                                                }
                                                 assistant_text.push_str(delta);
                                                 on_event(AcpEvent::Delta(delta.to_string()));
                                             }
@@ -534,27 +537,30 @@ impl AgyInteractiveProcess {
                                     }
                                 }
                                 Some("agent_thought_chunk") => {
-                                    if !thinking_emitted {
-                                        thinking_emitted = true;
-                                        on_event(AcpEvent::Activity {
-                                            summary: "Thinking...".into(),
-                                            active: true,
-                                            call_id: Some("thought".into()),
-                                            tool_name: None,
-                                            code: None,
-                                            language: None,
-                                            output: None,
-                                        });
+                                    let is_text = update["content"]["type"].is_null()
+                                        || update["content"]["type"] == "text";
+                                    if is_text {
+                                        if let Some(delta) = update["content"]["text"].as_str() {
+                                            if let Some(ev) =
+                                                thoughts.push_delta(delta, Instant::now())
+                                            {
+                                                on_event(ev);
+                                            }
+                                        }
                                     }
                                 }
                                 Some("tool_call") | Some("tool_call_update") => {
-                                    thinking_emitted = false;
+                                    if let Some(ev) = thoughts.finalize() {
+                                        on_event(ev);
+                                    }
                                     if let Some(ev) = parse_tool_call_activity(update) {
                                         on_event(ev);
                                     }
                                 }
                                 Some("plan") => {
-                                    thinking_emitted = false;
+                                    if let Some(ev) = thoughts.finalize() {
+                                        on_event(ev);
+                                    }
                                     let summary = update["entries"]
                                         .as_array()
                                         .and_then(|arr| {
@@ -581,6 +587,9 @@ impl AgyInteractiveProcess {
                         _ => {
                             if msg["id"].as_u64() != Some(rpc_id) {
                                 continue;
+                            }
+                            if let Some(ev) = thoughts.finalize() {
+                                on_event(ev);
                             }
                             on_event(AcpEvent::Activity {
                                 summary: String::new(),

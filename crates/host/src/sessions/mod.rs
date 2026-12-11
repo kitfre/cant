@@ -10,8 +10,8 @@ mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
 use self::driver::{
-    enrich_error, DriverSessionHandle, InteractiveBackend, InteractiveLaunchConfig,
-    InteractiveSpawnEnv, SessionEvent, SetModelError,
+    enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
+    InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
 use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
 use crate::store::{SessionRow, StateStore, StoreOp};
@@ -1307,6 +1307,7 @@ impl SessionManager {
                         .run_turn(
                             &session_id,
                             handle.as_deref(),
+                            turn_seq,
                             &effective_prompt,
                             &mut perm_reply_rx,
                             &mut cancel_rx,
@@ -1337,7 +1338,23 @@ impl SessionManager {
                                         tool_name.as_deref(),
                                         active,
                                     );
-                                    if !active || output.is_some() {
+                                    let is_thought = is_thought_activity(
+                                        call_id.as_deref(),
+                                        tool_name.as_deref(),
+                                    );
+                                    let is_clear_sentinel = !active
+                                        && call_id.is_none()
+                                        && tool_name.is_none()
+                                        && summary.is_empty()
+                                        && output.is_none();
+                                    let should_persist = if is_clear_sentinel {
+                                        false
+                                    } else if is_thought {
+                                        !active
+                                    } else {
+                                        !active || output.is_some()
+                                    };
+                                    if should_persist {
                                         self.persist_activity(
                                             &session_id,
                                             turn_seq,
@@ -2478,7 +2495,10 @@ impl TurnTimingTracker {
         tool_name: Option<&str>,
         active: bool,
     ) {
-        if matches!(call_id, Some("thought") | Some("plan")) {
+        if is_thought_activity(call_id, tool_name)
+            || call_id == Some("plan")
+            || tool_name == Some("plan")
+        {
             return;
         }
         if active {

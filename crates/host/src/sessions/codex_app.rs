@@ -2,7 +2,7 @@
 
 use super::driver::{
     enrich_error, kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
-    MAX_FRAME,
+    ThoughtBurstTracker, MAX_FRAME,
 };
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -305,6 +305,7 @@ impl CodexAppProcess {
         &mut self,
         session_id: &str,
         handle: Option<&str>,
+        turn_seq: u64,
         prompt: &str,
         perm_reply_rx: &mut mpsc::UnboundedReceiver<(Value, Option<String>)>,
         cancel_rx: &mut mpsc::UnboundedReceiver<()>,
@@ -339,6 +340,7 @@ impl CodexAppProcess {
         let mut assistant_text = String::new();
         let mut final_fallback: Option<String> = None;
         let mut cancelled_sent = false;
+        let mut thoughts = ThoughtBurstTracker::new(turn_seq);
 
         loop {
             let msg = if let Some(queued) = early.pop_front() {
@@ -400,12 +402,33 @@ impl CodexAppProcess {
                 (None, Some(method)) => {
                     let params = &msg["params"];
                     match method {
+                        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                            if params["threadId"].as_str() == Some(&thread_id)
+                                && params["turnId"].as_str() == Some(&turn_id)
+                            {
+                                if let Some(delta) = params["delta"].as_str() {
+                                    if let Some(act) = thoughts.push_delta(delta, Instant::now()) {
+                                        on_event(act);
+                                    }
+                                }
+                            }
+                        }
+                        "item/reasoning/summaryPartAdded" => {
+                            if params["threadId"].as_str() == Some(&thread_id)
+                                && params["turnId"].as_str() == Some(&turn_id)
+                            {
+                                thoughts.push_separator();
+                            }
+                        }
                         "item/agentMessage/delta" => {
                             if params["threadId"].as_str() == Some(&thread_id)
                                 && params["turnId"].as_str() == Some(&turn_id)
                             {
                                 if let Some(delta) = params["delta"].as_str() {
                                     if !delta.is_empty() {
+                                        if let Some(act) = thoughts.finalize() {
+                                            on_event(act);
+                                        }
                                         assistant_text.push_str(delta);
                                         on_event(SessionEvent::Delta(delta.to_string()));
                                     }
@@ -414,27 +437,50 @@ impl CodexAppProcess {
                         }
                         "item/started" => {
                             if params["threadId"].as_str() == Some(&thread_id) {
-                                if let Some(act) = parse_codex_item_activity(&params["item"], true)
-                                {
-                                    on_event(act);
+                                let item = &params["item"];
+                                if item["type"] != "reasoning" {
+                                    if let Some(act) = thoughts.finalize() {
+                                        on_event(act);
+                                    }
+                                    if let Some(act) = parse_codex_item_activity(item, true) {
+                                        on_event(act);
+                                    }
                                 }
                             }
                         }
                         "item/completed" => {
                             if params["threadId"].as_str() == Some(&thread_id) {
                                 let item = &params["item"];
-                                if item["type"] == "agentMessage" {
+                                if item["type"] == "reasoning" {
+                                    let fallback = extract_codex_reasoning_text(item);
+                                    if let Some(act) =
+                                        thoughts.finalize_with_fallback(fallback.as_deref())
+                                    {
+                                        on_event(act);
+                                    }
+                                } else if item["type"] == "agentMessage" {
+                                    if let Some(act) = thoughts.finalize() {
+                                        on_event(act);
+                                    }
                                     if let Some(text) = item["text"].as_str() {
                                         if !text.is_empty() {
                                             final_fallback = Some(text.to_string());
                                         }
                                     }
-                                } else if let Some(act) = parse_codex_item_activity(item, false) {
-                                    on_event(act);
+                                } else {
+                                    if let Some(act) = thoughts.finalize() {
+                                        on_event(act);
+                                    }
+                                    if let Some(act) = parse_codex_item_activity(item, false) {
+                                        on_event(act);
+                                    }
                                 }
                             }
                         }
                         "error" if params["willRetry"] != true => {
+                            if let Some(act) = thoughts.finalize() {
+                                on_event(act);
+                            }
                             let err = params["error"]["message"]
                                 .as_str()
                                 .unwrap_or("Codex turn error")
@@ -452,6 +498,9 @@ impl CodexAppProcess {
                                 || turn["id"].as_str() != Some(&turn_id)
                             {
                                 continue;
+                            }
+                            if let Some(act) = thoughts.finalize() {
+                                on_event(act);
                             }
                             if let Some(items) = turn["items"].as_array() {
                                 for item in items {
@@ -578,6 +627,32 @@ fn parse_codex_approval(
             },
         ],
     }
+}
+
+fn extract_codex_reasoning_text(item: &Value) -> Option<String> {
+    fn collect_parts(val: &Value) -> Vec<&str> {
+        if let Some(s) = val.as_str() {
+            return (!s.trim().is_empty()).then_some(s).into_iter().collect();
+        }
+        let Some(arr) = val.as_array() else {
+            return Vec::new();
+        };
+        arr.iter()
+            .filter_map(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| entry["text"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .collect()
+    }
+    for key in ["summary", "content", "text"] {
+        let parts = collect_parts(&item[key]);
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
 }
 
 fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent> {
