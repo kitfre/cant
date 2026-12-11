@@ -138,6 +138,63 @@ pub struct WorkerChannelPlan {
     pub prompt_block: String,
 }
 
+/// Which peers an explicit handle must be unique among.
+///
+/// Handles are unique per open room, so `#alpha` and `#beta` can each have their own
+/// `@steward`; peers outside every room share a single unattached pool.
+#[derive(Debug, Clone, Copy)]
+pub enum HandleScope<'a> {
+    /// The peer's current open rooms, or the unattached pool when it is in none.
+    Current,
+    /// The peer's current open rooms plus the room it is bound to or about to join
+    /// (which may not exist yet).
+    Room(&'a str),
+}
+
+/// The resolved set of peers a handle claim is checked against.
+enum ConflictPool {
+    Rooms(BTreeSet<String>),
+    Unattached,
+}
+
+impl ConflictPool {
+    fn resolve(inner: &CommsInner, peer_id: &str, scope: HandleScope<'_>) -> Self {
+        let mut rooms: BTreeSet<String> = open_rooms_of(inner, peer_id)
+            .map(|ch| ch.id.clone())
+            .collect();
+        match scope {
+            HandleScope::Current if rooms.is_empty() => Self::Unattached,
+            HandleScope::Current => Self::Rooms(rooms),
+            HandleScope::Room(room) => {
+                if let Some(id) = lookup_channel_locked(inner, room)
+                    .filter(|id| inner.channels[id].is_open_room())
+                {
+                    rooms.insert(id);
+                }
+                Self::Rooms(rooms)
+            }
+        }
+    }
+
+    /// The first pooled room holding `peer_id` (`None` for the unattached pool).
+    fn room_of<'a>(&self, inner: &'a CommsInner, peer_id: &str) -> Option<&'a ChannelRecord> {
+        match self {
+            Self::Rooms(rooms) => rooms
+                .iter()
+                .filter_map(|id| inner.channels.get(id))
+                .find(|ch| ch.members.contains(peer_id)),
+            Self::Unattached => None,
+        }
+    }
+
+    fn contains(&self, inner: &CommsInner, peer_id: &str) -> bool {
+        match self {
+            Self::Rooms(_) => self.room_of(inner, peer_id).is_some(),
+            Self::Unattached => open_rooms_of(inner, peer_id).next().is_none(),
+        }
+    }
+}
+
 struct PeerRecord {
     id: String,
     handle: String,
@@ -242,6 +299,17 @@ enum ReadMode {
 }
 
 impl ChannelRecord {
+    fn is_open_room(&self) -> bool {
+        !self.closed && self.kind == ChannelKind::Room
+    }
+
+    /// `#name` for named rooms, otherwise the channel id.
+    fn room_label(&self) -> String {
+        self.name
+            .as_deref()
+            .map_or_else(|| self.id.clone(), |name| format!("#{name}"))
+    }
+
     fn display_label(&self) -> String {
         match self.name.as_deref() {
             Some(name) => format!("{} (#{name})", self.id),
@@ -611,32 +679,7 @@ impl CommsHub {
         ensure_peer_locked(&mut inner, session_id, cwd, infer_harness(session_id), now);
 
         if let Some(raw_name) = name {
-            let slug = sanitize_slug(raw_name);
-            if slug.is_empty() {
-                return Err("Peer name must contain at least one letter or digit.".into());
-            }
-            let conflict = inner.peers.values().any(|p| {
-                p.id != session_id
-                    && !p.is_stale(now, self.stale_after_ms)
-                    && p.handle.eq_ignore_ascii_case(&slug)
-            });
-            if conflict {
-                return Err(format!(
-                    "Peer handle '{slug}' is already in use by another active session."
-                ));
-            }
-            // Reclaim handle from any stale/disconnected peer that previously held it.
-            for other in inner.peers.values_mut() {
-                if other.id != session_id
-                    && other.is_stale(now, self.stale_after_ms)
-                    && other.handle.eq_ignore_ascii_case(&slug)
-                {
-                    other.handle = format!("{slug}-stale");
-                }
-            }
-            let peer = inner.peers.get_mut(session_id).unwrap();
-            peer.handle = slug;
-            peer.explicit_handle = true;
+            self.set_handle_locked(&mut inner, session_id, raw_name, HandleScope::Current, now)?;
         }
         let peer = inner.peers.get_mut(session_id).unwrap();
         if let Some(t) = topic {
@@ -656,6 +699,41 @@ impl CommsHub {
         }
         peer.last_seen_ms = now;
         Ok(peer.summary(now, self.stale_after_ms))
+    }
+
+    /// Claims an explicit handle for `session_id`, unique only within `scope`.
+    pub fn claim_handle(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        handle: &str,
+        scope: HandleScope<'_>,
+    ) -> Result<PeerSummary, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let now = now_ms();
+        ensure_peer_locked(&mut inner, session_id, cwd, infer_harness(session_id), now);
+        self.set_handle_locked(&mut inner, session_id, handle, scope, now)?;
+        Ok(inner.peers[session_id].summary(now, self.stale_after_ms))
+    }
+
+    fn set_handle_locked(
+        &self,
+        inner: &mut CommsInner,
+        session_id: &str,
+        raw_name: &str,
+        scope: HandleScope<'_>,
+        now: u64,
+    ) -> Result<(), String> {
+        let slug = sanitize_slug(raw_name);
+        if slug.is_empty() {
+            return Err("Peer name must contain at least one letter or digit.".into());
+        }
+        let pool = ConflictPool::resolve(inner, session_id, scope);
+        claim_handle_locked(inner, session_id, &slug, &pool, now, self.stale_after_ms)?;
+        let peer = inner.peers.get_mut(session_id).unwrap();
+        peer.handle = slug;
+        peer.explicit_handle = true;
+        Ok(())
     }
 
     pub fn remove_peer(&self, session_id: &str) {
@@ -819,11 +897,11 @@ impl CommsHub {
             let mut target_peer_ids = BTreeSet::new();
             target_peer_ids.insert(caller_id.to_string());
             if let Some(ref to) = opts.to {
-                let resolved = resolve_peer_locked(&inner, to)?;
+                let resolved = resolve_peer_locked(&inner, to, now, self.stale_after_ms)?;
                 target_peer_ids.insert(resolved);
             }
             for member in &opts.members {
-                let resolved = resolve_peer_locked(&inner, member)?;
+                let resolved = resolve_peer_locked(&inner, member, now, self.stale_after_ms)?;
                 target_peer_ids.insert(resolved);
             }
 
@@ -849,38 +927,36 @@ impl CommsHub {
 
             let channel_id = if let Some(ref raw_name) = opts.name {
                 let room_name = normalize_room_name(raw_name)?;
-                if let Some(existing_id) = inner.room_by_name.get(&room_name).cloned() {
-                    if let Some(ch) = inner.channels.get_mut(&existing_id) {
-                        if !ch.closed {
-                            for m in &target_peer_ids {
-                                ch.members.insert(m.clone());
-                            }
-                            if let Some(ref topic) = opts.topic {
-                                let trimmed = topic.trim();
-                                if !trimmed.is_empty() && ch.topic.is_none() {
-                                    ch.topic = Some(trimmed.to_string());
-                                }
-                            }
-                            existing_id
-                        } else {
-                            create_channel_locked(
-                                &mut inner,
-                                ChannelKind::Room,
-                                Some(room_name),
-                                opts.topic.clone(),
-                                target_peer_ids,
-                            )
+                let open_existing = inner
+                    .room_by_name
+                    .get(&room_name)
+                    .filter(|id| inner.channels.get(*id).is_some_and(|ch| !ch.closed))
+                    .cloned();
+                if let Some(existing_id) = open_existing {
+                    admit_members_locked(
+                        &mut inner,
+                        &existing_id,
+                        &target_peer_ids,
+                        now,
+                        self.stale_after_ms,
+                    )?;
+                    let ch = inner.channels.get_mut(&existing_id).unwrap();
+                    if let Some(ref topic) = opts.topic {
+                        let trimmed = topic.trim();
+                        if !trimmed.is_empty() && ch.topic.is_none() {
+                            ch.topic = Some(trimmed.to_string());
                         }
-                    } else {
-                        create_channel_locked(
-                            &mut inner,
-                            ChannelKind::Room,
-                            Some(room_name),
-                            opts.topic.clone(),
-                            target_peer_ids,
-                        )
                     }
+                    existing_id
                 } else {
+                    check_room_admission_locked(
+                        &inner,
+                        &format!("#{room_name}"),
+                        &BTreeSet::new(),
+                        &target_peer_ids,
+                        now,
+                        self.stale_after_ms,
+                    )?;
                     create_channel_locked(
                         &mut inner,
                         ChannelKind::Room,
@@ -988,7 +1064,13 @@ impl CommsHub {
         if ch.closed {
             return Err(format!("Channel '{}' is closed.", ch.display_label()));
         }
-        ch.members.insert(caller_id.to_string());
+        admit_members_locked(
+            &mut inner,
+            &ch_id,
+            &BTreeSet::from([caller_id.to_string()]),
+            now,
+            self.stale_after_ms,
+        )?;
         let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
         drop(inner);
         self.emit_channel_update(ch_id, None);
@@ -1038,7 +1120,7 @@ impl CommsHub {
                 if body.trim().is_empty() {
                     return Err("Message body cannot be empty.".into());
                 }
-                let resolved_peer = resolve_peer_locked(&inner, trimmed)?;
+                let resolved_peer = resolve_peer_locked(&inner, trimmed, now, self.stale_after_ms)?;
                 let mut members = BTreeSet::new();
                 members.insert(caller_id.to_string());
                 members.insert(resolved_peer);
@@ -1419,7 +1501,8 @@ impl CommsHub {
         };
         let mut ids = Vec::with_capacity(specs.len());
         for spec in specs {
-            let ch_id = ensure_open_channel_locked(&mut inner, parent_id, &spec)?;
+            let ch_id =
+                ensure_open_channel_locked(&mut inner, parent_id, &spec, now, self.stale_after_ms)?;
             if !ids.contains(&ch_id) {
                 ids.push(ch_id);
             }
@@ -1467,7 +1550,13 @@ impl CommsHub {
         let channel_ids: Vec<String> = if let Some(ids) = pre_opened_channels {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
-                let ch_id = ensure_open_channel_locked(&mut inner, parent_id, id)?;
+                let ch_id = ensure_open_channel_locked(
+                    &mut inner,
+                    parent_id,
+                    id,
+                    now,
+                    self.stale_after_ms,
+                )?;
                 if !out.contains(&ch_id) {
                     out.push(ch_id);
                 }
@@ -1491,7 +1580,13 @@ impl CommsHub {
                 ChannelArg::Refs(refs) => {
                     let mut out = Vec::with_capacity(refs.len());
                     for r in refs {
-                        let ch_id = ensure_open_channel_locked(&mut inner, parent_id, r)?;
+                        let ch_id = ensure_open_channel_locked(
+                            &mut inner,
+                            parent_id,
+                            r,
+                            now,
+                            self.stale_after_ms,
+                        )?;
                         if !out.contains(&ch_id) {
                             out.push(ch_id);
                         }
@@ -1873,18 +1968,51 @@ fn ensure_peer_locked<'a>(
     peer
 }
 
-fn resolve_peer_locked(inner: &CommsInner, target: &str) -> Result<String, String> {
-    let trimmed = target.trim();
+/// Resolves a peer by session id, `handle@room` (`steward@beta`, `steward@#beta`,
+/// `steward@ch-2`), or bare handle. A bare handle shared by live peers in different rooms
+/// is ambiguous and the error lists the qualified candidates.
+fn resolve_peer_locked(
+    inner: &CommsInner,
+    target: &str,
+    now: u64,
+    stale_after_ms: u64,
+) -> Result<String, String> {
+    let trimmed = target.trim().trim_start_matches('@');
     if inner.peers.contains_key(trimmed) {
         return Ok(trimmed.to_string());
+    }
+    let prefer_live = |matches: Vec<&PeerRecord>| -> Vec<String> {
+        let live: Vec<String> = matches
+            .iter()
+            .filter(|p| !p.is_stale(now, stale_after_ms))
+            .map(|p| p.id.clone())
+            .collect();
+        if live.is_empty() {
+            matches.iter().map(|p| p.id.clone()).collect()
+        } else {
+            live
+        }
+    };
+    if let Some((handle, room)) = trimmed.split_once('@') {
+        let ch = &inner.channels[&resolve_channel_locked(inner, room)?];
+        let matches = ch
+            .members
+            .iter()
+            .filter_map(|id| inner.peers.get(id))
+            .filter(|p| p.handle.eq_ignore_ascii_case(handle))
+            .collect();
+        return prefer_live(matches)
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("Unknown peer '{handle}' in {}.", ch.room_label()));
     }
     let matches: Vec<&PeerRecord> = inner
         .peers
         .values()
         .filter(|p| p.handle.eq_ignore_ascii_case(trimmed))
         .collect();
-    match matches.as_slice() {
-        [only] => Ok(only.id.clone()),
+    match prefer_live(matches).as_slice() {
+        [only] => Ok(only.clone()),
         [] => {
             let mut handles: Vec<&str> = inner.peers.values().map(|p| p.handle.as_str()).collect();
             handles.sort();
@@ -1898,26 +2026,180 @@ fn resolve_peer_locked(inner: &CommsInner, target: &str) -> Result<String, Strin
             }
         }
         many => {
-            let ids: Vec<&str> = many.iter().map(|p| p.id.as_str()).collect();
+            let mut candidates: Vec<String> = many
+                .iter()
+                .flat_map(|id| {
+                    let rooms: Vec<String> = open_rooms_of(inner, id)
+                        .map(|ch| format!("{trimmed}@{}", ch.room_label()))
+                        .collect();
+                    if rooms.is_empty() {
+                        vec![id.clone()]
+                    } else {
+                        rooms
+                    }
+                })
+                .collect();
+            candidates.sort();
+            candidates.dedup();
             Err(format!(
-                "Ambiguous peer handle '{trimmed}' matches: {}",
-                ids.join(", ")
+                "Ambiguous peer handle '{trimmed}' matches: {} (address one as handle@room or by session id).",
+                candidates.join(", ")
             ))
         }
     }
+}
+
+fn open_rooms_of<'a>(
+    inner: &'a CommsInner,
+    peer_id: &'a str,
+) -> impl Iterator<Item = &'a ChannelRecord> + 'a {
+    inner
+        .channels
+        .values()
+        .filter(move |ch| ch.is_open_room() && ch.members.contains(peer_id))
+}
+
+/// Claims `handle` for `session_id` within `pool`: rejects it while another live peer in
+/// the pool holds it, and moves any stale holder in the pool aside.
+fn claim_handle_locked(
+    inner: &mut CommsInner,
+    session_id: &str,
+    handle: &str,
+    pool: &ConflictPool,
+    now: u64,
+    stale_after_ms: u64,
+) -> Result<(), String> {
+    let holders: Vec<&PeerRecord> = inner
+        .peers
+        .values()
+        .filter(|p| {
+            p.id != session_id
+                && p.handle.eq_ignore_ascii_case(handle)
+                && pool.contains(inner, &p.id)
+        })
+        .collect();
+    if let Some(live) = holders.iter().find(|p| !p.is_stale(now, stale_after_ms)) {
+        let room = pool.room_of(inner, &live.id).map(ChannelRecord::room_label);
+        return Err(handle_in_use(handle, room.as_deref()));
+    }
+    let stale: Vec<String> = holders.iter().map(|p| p.id.clone()).collect();
+    for id in stale {
+        inner.peers.get_mut(&id).unwrap().handle = format!("{handle}-stale");
+    }
+    Ok(())
+}
+
+fn handle_in_use(handle: &str, room: Option<&str>) -> String {
+    match room {
+        Some(room) => {
+            format!("Peer handle '{handle}' is already in use by another active session in {room}.")
+        }
+        None => format!("Peer handle '{handle}' is already in use by another active session."),
+    }
+}
+
+/// Rejects admitting `newcomers` into a room whose live members (or live co-admitted
+/// peers) already hold one of their explicit handles. Auto-derived handles never conflict
+/// here: [`admit_members_locked`] renames them instead.
+fn check_room_admission_locked(
+    inner: &CommsInner,
+    room_label: &str,
+    members: &BTreeSet<String>,
+    newcomers: &BTreeSet<String>,
+    now: u64,
+    stale_after_ms: u64,
+) -> Result<(), String> {
+    let live = |id: &String| {
+        inner
+            .peers
+            .get(id)
+            .filter(|p| !p.is_stale(now, stale_after_ms))
+    };
+    let joining = newcomers
+        .iter()
+        .filter(|id| !members.contains(*id))
+        .filter_map(live)
+        .filter(|p| p.explicit_handle);
+    for peer in joining {
+        let clash = members
+            .iter()
+            .chain(newcomers)
+            .filter(|id| **id != peer.id)
+            .filter_map(live)
+            .filter(|q| members.contains(&q.id) || q.explicit_handle)
+            .any(|q| q.handle.eq_ignore_ascii_case(&peer.handle));
+        if clash {
+            return Err(handle_in_use(&peer.handle, Some(room_label)));
+        }
+    }
+    Ok(())
+}
+
+/// Adds `newcomers` to channel `ch_id`, keeping handles unique per room: explicit handle
+/// clashes are rejected before anything changes, stale holders are moved aside, and an
+/// auto-derived handle that still clashes is re-disambiguated.
+fn admit_members_locked(
+    inner: &mut CommsInner,
+    ch_id: &str,
+    newcomers: &BTreeSet<String>,
+    now: u64,
+    stale_after_ms: u64,
+) -> Result<(), String> {
+    let ch = &inner.channels[ch_id];
+    let is_room = ch.kind == ChannelKind::Room;
+    if is_room {
+        check_room_admission_locked(
+            inner,
+            &ch.room_label(),
+            &ch.members,
+            newcomers,
+            now,
+            stale_after_ms,
+        )?;
+    }
+    for id in newcomers {
+        if inner.channels[ch_id].members.contains(id) {
+            continue;
+        }
+        if let Some(handle) = is_room
+            .then(|| inner.peers.get(id).map(|p| p.handle.clone()))
+            .flatten()
+        {
+            let pool = ConflictPool::Rooms(BTreeSet::from([ch_id.to_string()]));
+            if claim_handle_locked(inner, id, &handle, &pool, now, stale_after_ms).is_err() {
+                let fresh = disambiguate_handle(&inner.peers, &handle);
+                inner.peers.get_mut(id).unwrap().handle = fresh;
+            }
+        }
+        inner
+            .channels
+            .get_mut(ch_id)
+            .unwrap()
+            .members
+            .insert(id.clone());
+    }
+    Ok(())
 }
 
 fn ensure_open_channel_locked(
     inner: &mut CommsInner,
     member_id: &str,
     spec: &str,
+    now: u64,
+    stale_after_ms: u64,
 ) -> Result<String, String> {
     let trimmed = spec.trim();
     if let Some(existing_id) = lookup_channel_locked(inner, trimmed) {
-        let ch = inner.channels.get_mut(&existing_id).unwrap();
+        let ch = &inner.channels[&existing_id];
         ch.ensure_access(Some(member_id))?;
         if !ch.closed {
-            ch.members.insert(member_id.to_string());
+            admit_members_locked(
+                inner,
+                &existing_id,
+                &BTreeSet::from([member_id.to_string()]),
+                now,
+                stale_after_ms,
+            )?;
             return Ok(existing_id);
         }
         if ch.kind == ChannelKind::Direct || trimmed == existing_id {

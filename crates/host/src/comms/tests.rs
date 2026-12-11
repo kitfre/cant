@@ -1292,3 +1292,130 @@ async fn room_watch_in_filter_matches_handoff_statuses_and_validates_args() {
         } if n == "review peer handoff"
     ));
 }
+
+#[test]
+fn handles_are_unique_per_room_and_multi_room_joins_are_guarded() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/lobby");
+    let alpha = hub
+        .open_channel(
+            "human",
+            cwd,
+            OpenChannelOpts {
+                name: Some("alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    let beta = hub
+        .open_channel(
+            "human",
+            cwd,
+            OpenChannelOpts {
+                name: Some("beta".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    // Each room gets its own @steward.
+    hub.claim_handle("s-alpha", cwd, "steward", HandleScope::Room("#alpha"))
+        .unwrap();
+    hub.join_channel("s-alpha", cwd, "#alpha").unwrap();
+    hub.claim_handle("s-beta", cwd, "steward", HandleScope::Room("#beta"))
+        .unwrap();
+    hub.join_channel("s-beta", cwd, "#beta").unwrap();
+
+    // A second live @steward in the same room is rejected, both up front and on join.
+    let err = hub
+        .claim_handle("s-dup", cwd, "steward", HandleScope::Room("#alpha"))
+        .unwrap_err();
+    assert!(err.contains("in #alpha"), "{err}");
+    hub.announce("s-dup", cwd, Some("steward"), None, None)
+        .expect("unattached pool is separate from rooms");
+    let err = hub.join_channel("s-dup", cwd, &alpha).unwrap_err();
+    assert!(err.contains("already in use"), "{err}");
+
+    // A multi-room agent joins both rooms, but not one that already has its handle.
+    hub.claim_handle("s-scout", cwd, "scout", HandleScope::Room(&alpha))
+        .unwrap();
+    hub.join_channel("s-scout", cwd, &alpha).unwrap();
+    hub.join_channel("s-scout", cwd, &beta).unwrap();
+    let err = hub
+        .announce("s-scout", cwd, Some("steward"), None, None)
+        .unwrap_err();
+    assert!(err.contains("already in use"), "{err}");
+    hub.open_channel(
+        "human",
+        cwd,
+        OpenChannelOpts {
+            name: Some("gamma".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub.claim_handle("s-scout-2", cwd, "scout", HandleScope::Room("#gamma"))
+        .unwrap();
+    hub.join_channel("s-scout-2", cwd, "#gamma").unwrap();
+    assert!(hub.join_channel("s-scout", cwd, "#gamma").is_err());
+    hub.join_channel("s-scout", cwd, &beta)
+        .expect("rejoining a room it already belongs to is a no-op");
+
+    // An auto-derived handle is renamed on join instead of rejected.
+    let auto = hub.touch_peer("s-auto", Path::new("/other/demo"), HarnessKind::Pi);
+    assert_eq!(auto.handle, "demo");
+    hub.claim_handle("s-demo", cwd, "demo", HandleScope::Room(&alpha))
+        .unwrap();
+    hub.join_channel("s-demo", cwd, &alpha).unwrap();
+    hub.join_channel("s-auto", cwd, &alpha).unwrap();
+    assert_ne!(hub.peer_me("s-auto", cwd).handle, "demo");
+}
+
+#[test]
+fn resolve_peer_supports_handle_at_room_and_reports_cross_room_ambiguity() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    for room in ["alpha", "beta"] {
+        hub.open_channel(
+            "human",
+            cwd,
+            OpenChannelOpts {
+                name: Some(room.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let beta = hub
+        .list_channels(None, false)
+        .into_iter()
+        .find(|c| c.name.as_deref() == Some("beta"))
+        .unwrap()
+        .id;
+    for (sid, room) in [("s-alpha", "#alpha"), ("s-beta", "#beta")] {
+        hub.claim_handle(sid, cwd, "steward", HandleScope::Room(room))
+            .unwrap();
+        hub.join_channel(sid, cwd, room).unwrap();
+    }
+    hub.announce("s-ui", cwd, Some("ui"), None, None).unwrap();
+
+    let inner = hub.inner.lock().unwrap();
+    let resolve = |target: &str| resolve_peer_locked(&inner, target, now_ms(), hub.stale_after_ms);
+    assert_eq!(resolve("ui").unwrap(), "s-ui");
+    assert_eq!(resolve("@ui").unwrap(), "s-ui");
+    assert_eq!(resolve("s-beta").unwrap(), "s-beta");
+    assert_eq!(resolve("steward@alpha").unwrap(), "s-alpha");
+    assert_eq!(resolve("steward@#beta").unwrap(), "s-beta");
+    assert_eq!(resolve(&format!("steward@{beta}")).unwrap(), "s-beta");
+    assert!(resolve("ui@alpha").unwrap_err().contains("#alpha"));
+    assert!(resolve("steward@nowhere").is_err());
+    let err = resolve("steward").unwrap_err();
+    assert!(
+        err.contains("steward@#alpha") && err.contains("steward@#beta"),
+        "{err}"
+    );
+}

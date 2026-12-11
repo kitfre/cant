@@ -448,12 +448,37 @@ pub struct ModelOption {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelSupport {
+    pub driver: String,
+    pub raw_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
+    #[serde(default)]
+    pub thinking: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModel {
+    pub canonical_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessModelSupport>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSwitchMode {
     InPlace,
     Resumed,
     DeferredOnWake,
+    Handoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,7 +825,13 @@ pub enum DaemonRequest {
     },
     SessionSetModel {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver: Option<String>,
         model: String,
+    },
+    ModelsList {
+        #[serde(default)]
+        refresh: bool,
     },
     SessionStop {
         session_id: String,
@@ -1121,6 +1152,9 @@ pub enum DaemonResponse {
     SessionModelSet {
         session: SessionSummary,
         mode: ModelSwitchMode,
+    },
+    ModelsList {
+        models: Vec<CatalogModel>,
     },
     Sessions {
         sessions: Vec<SessionSummary>,
