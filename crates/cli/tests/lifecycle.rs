@@ -276,7 +276,7 @@ fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes()
 
 #[test]
 fn spawned_daemon_does_not_inherit_flock_fd() {
-    use std::fs::OpenOptions;
+    use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
@@ -284,19 +284,8 @@ fn spawned_daemon_does_not_inherit_flock_fd() {
     let socket = dir.0.join("cant.sock");
     let lock_path = dir.0.join("cache.lock");
 
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
-    let lock_fd = lock_file.as_raw_fd();
-    assert_eq!(
-        unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) },
-        0,
-        "failed to acquire initial flock"
-    );
+    let probe = std::fs::File::create_new(&lock_path).unwrap();
+    let lock_path = CString::new(lock_path.as_os_str().as_encoded_bytes()).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cant"));
     cmd.env("TOKIO_WORKER_THREADS", "2")
@@ -306,9 +295,11 @@ fn spawned_daemon_does_not_inherit_flock_fd() {
         .arg(&socket)
         .arg("ping");
     unsafe {
-        // Mirror an automation runner passing a non-CLOEXEC lease FD to its child.
+        // Open the inheritable lease only in the child. A parallel test forking
+        // from this process must not briefly share the locked file description.
         cmd.pre_exec(move || {
-            if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
+            let fd = libc::open(lock_path.as_ptr(), libc::O_RDWR);
+            if fd == -1 || libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -321,14 +312,6 @@ fn spawned_daemon_does_not_inherit_flock_fd() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Drop the parent handle; if the detached daemon inherited lock_fd, flock stays held.
-    drop(lock_file);
-
-    let probe = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .unwrap();
     let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(
         rc,
