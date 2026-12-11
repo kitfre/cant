@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -77,9 +78,22 @@ test("subscribe notifies onClose when daemon drops the connection after ack, but
 	}
 });
 
-test("CantClient reverse-RPC external capabilities, Pi worker driver, and live Subscribe events", async () => {
-	const sock = join(tmpdir(), `cant-pi-test-${randomUUID().slice(0, 8)}.sock`);
-	const client = new CantClient({ socketPath: sock });
+test("CantClient reverse-RPC external capabilities, Pi worker driver, and live Subscribe events", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "cant-pi-"));
+	const sock = join(dir, "cant.sock");
+	// A private socket alone doesn't isolate the daemon's exclusive SQLite lock.
+	const env = process.env;
+	process.env = {
+		...env,
+		CANT_SOCKET: sock,
+		CANT_DATA_DIR: join(dir, "data"),
+		CANT_CONFIG: join(dir, "config.json"),
+	};
+	t.after(() => {
+		process.env = env;
+		rmSync(dir, { recursive: true, force: true });
+	});
+	const client = new CantClient();
 	const sessionId = `pi-test-${randomUUID().slice(0, 8)}`;
 	const cwd = process.cwd();
 
@@ -184,8 +198,8 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			unsub();
 		}
 	} finally {
-		await client.request({ type: "shutdown" }).catch(() => undefined);
-		rmSync(sock, { force: true });
+		// Unlike client.request, CLI shutdown waits for teardown and never auto-spawns.
+		execFileSync(client.binaryPath, ["--socket", sock, "shutdown"]);
 	}
 });
 

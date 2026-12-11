@@ -32,6 +32,7 @@ test("Pi codemode composes with Cant's refreshed description without changing ac
 			}));
 			t.mock.method(CantClient.prototype, "subscribe", async () => () => {});
 			t.mock.method(CantClient.prototype, "listJobs", async () => []);
+			t.mock.method(CantClient.prototype, "listChannels", async () => []);
 			const toolInfo = t.mock.method(CantClient.prototype, "toolInfo", async () => ({
 				name: "repl", description: await description, inputSchema: {},
 			}));
