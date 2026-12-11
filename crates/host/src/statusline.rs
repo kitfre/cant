@@ -394,6 +394,7 @@ mod tests {
                     status: "running".into(),
                     elapsed_ms: 4200,
                     summary: "running".into(),
+                    cwd: Some("/workspace/cant".into()),
                 },
                 JobSummary {
                     id: "job-2".into(),
@@ -403,6 +404,7 @@ mod tests {
                     status: "queued".into(),
                     elapsed_ms: 100,
                     summary: "queued".into(),
+                    cwd: Some("/workspace/cant".into()),
                 },
             ],
         };
@@ -442,6 +444,7 @@ mod tests {
                 status: "running".into(),
                 elapsed_ms: 500,
                 summary: "".into(),
+                cwd: None,
             }],
         };
 
@@ -468,6 +471,7 @@ mod tests {
                 status: "failed".into(),
                 elapsed_ms: 1200,
                 summary: "exit 1".into(),
+                cwd: None,
             }],
         };
 

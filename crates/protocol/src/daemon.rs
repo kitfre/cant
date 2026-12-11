@@ -918,6 +918,8 @@ pub struct JobSummary {
     pub status: String,
     pub elapsed_ms: u64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1160,7 +1162,7 @@ pub enum DaemonResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::collect_forwarded_env;
+    use super::{collect_forwarded_env, JobSummary};
 
     #[test]
     fn collect_forwarded_env_selects_cache_beaver_and_explicit_vars() {
@@ -1198,5 +1200,32 @@ mod tests {
         assert!(!env.contains_key("EMPTY_VAR"));
         assert!(!env.contains_key("TERM"));
         assert!(!env.contains_key("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn job_summary_cwd_roundtrip_and_backwards_compat() {
+        let with_cwd = JobSummary {
+            id: "bg-1".into(),
+            kind: "script".into(),
+            name: "cargo test".into(),
+            session_id: "sess-1".into(),
+            status: "running".into(),
+            elapsed_ms: 42,
+            summary: "cargo test".into(),
+            cwd: Some("/workspace/demo".into()),
+        };
+        let json_with = serde_json::to_value(&with_cwd).unwrap();
+        assert_eq!(json_with["cwd"], "/workspace/demo");
+        let parsed_with: JobSummary = serde_json::from_value(json_with).unwrap();
+        assert_eq!(parsed_with.cwd.as_deref(), Some("/workspace/demo"));
+
+        let without_cwd = JobSummary {
+            cwd: None,
+            ..with_cwd
+        };
+        let json_without = serde_json::to_value(&without_cwd).unwrap();
+        assert!(json_without.get("cwd").is_none());
+        let parsed_without: JobSummary = serde_json::from_value(json_without).unwrap();
+        assert_eq!(parsed_without.cwd, None);
     }
 }

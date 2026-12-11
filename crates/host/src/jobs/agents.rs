@@ -6,7 +6,8 @@ use crate::capability::{
 };
 use crate::jobs::driver::WorkerSpec;
 use crate::jobs::{
-    truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode, MAX_OUTPUT_REPLY_BYTES,
+    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode,
+    MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, JobSummary};
@@ -54,6 +55,7 @@ pub struct DelegateJob {
     pub session_id: String,
     pub name: String,
     pub task: String,
+    pub cwd: PathBuf,
     pub notify: NotifyMode,
     pub status: WorkerStatus,
     pub output: Option<String>,
@@ -96,6 +98,7 @@ impl DelegateJob {
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
             summary: self.task.chars().take(120).collect(),
+            cwd: non_empty_cwd(&self.cwd),
         }
     }
 }
@@ -123,6 +126,7 @@ pub struct AgentFlowJob {
     pub id: String,
     pub session_id: String,
     pub name: String,
+    pub cwd: PathBuf,
     pub notify: NotifyMode,
     pub status: WorkerStatus,
     pub completion_token: String,
@@ -180,6 +184,7 @@ impl AgentFlowJob {
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
             summary: format!("{done}/{} nodes completed", self.node_order.len()),
+            cwd: non_empty_cwd(&self.cwd),
         }
     }
 }
@@ -501,6 +506,7 @@ impl Capability for DelegateStart {
             session_id: ctx.session_id.clone(),
             name: name.clone(),
             task: task.clone(),
+            cwd: cwd.clone(),
             notify,
             status: WorkerStatus::Queued,
             output: None,
@@ -845,6 +851,7 @@ fn spawn_flow(
         id: id.clone(),
         session_id: ctx.session_id.clone(),
         name: name.clone(),
+        cwd: ctx.cwd.clone(),
         notify,
         status: WorkerStatus::Running,
         completion_token: token.clone(),

@@ -1688,6 +1688,7 @@ mod tests {
             status: status.into(),
             elapsed_ms: 10,
             summary: String::new(),
+            cwd: None,
         }
     }
 
@@ -1820,6 +1821,7 @@ mod tests {
                 id: "flow-1".into(),
                 session_id: "s1".into(),
                 name: "tracked".into(),
+                cwd: std::path::PathBuf::from("/workspace/demo"),
                 notify: crate::jobs::NotifyMode::Active,
                 status: crate::jobs::agents::WorkerStatus::Running,
                 completion_token: "tok".into(),

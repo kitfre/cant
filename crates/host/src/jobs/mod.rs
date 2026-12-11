@@ -316,6 +316,15 @@ pub fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
     text[start..].to_string()
 }
 
+pub(crate) fn non_empty_cwd(path: &std::path::Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.into_owned())
+    }
+}
+
 pub fn truncate_head_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_string(), false);
@@ -441,6 +450,7 @@ mod unified_tests {
                 session_id: "sess-a".into(),
                 name: "review".into(),
                 task: "Review PR changes".into(),
+                cwd: PathBuf::from("/workspace/demo"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
                 output: None,
@@ -482,6 +492,7 @@ mod unified_tests {
                 id: "flow-1".into(),
                 session_id: "sess-a".into(),
                 name: "pipeline".into(),
+                cwd: PathBuf::from("/workspace/demo"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Completed,
                 completion_token: "tok-1".into(),
@@ -502,6 +513,7 @@ mod unified_tests {
                 session_id: "sess-b".into(),
                 name: "other-work".into(),
                 task: "Other session task".into(),
+                cwd: PathBuf::from("/workspace/other"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
                 output: None,
@@ -634,5 +646,30 @@ mod unified_tests {
                 .status,
             WorkerStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn job_summaries_populate_non_empty_cwd() {
+        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+        seed_jobs(&jobs);
+        let by_id: HashMap<String, Option<String>> = jobs
+            .list_all_jobs(None)
+            .into_iter()
+            .map(|j| (j.id, j.cwd))
+            .collect();
+        assert_eq!(by_id.get("bg-1").and_then(Option::as_deref), Some("/repo"));
+        assert_eq!(
+            by_id.get("del-1").and_then(Option::as_deref),
+            Some("/workspace/demo")
+        );
+        assert_eq!(
+            by_id.get("flow-1").and_then(Option::as_deref),
+            Some("/workspace/demo")
+        );
+        assert_eq!(
+            by_id.get("del-other").and_then(Option::as_deref),
+            Some("/workspace/other")
+        );
+        assert_eq!(non_empty_cwd(std::path::Path::new("")), None);
     }
 }

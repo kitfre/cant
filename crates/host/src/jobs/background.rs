@@ -5,7 +5,8 @@ use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::jobs::{
-    truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode, MAX_OUTPUT_REPLY_BYTES,
+    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode,
+    MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, JobSummary};
@@ -104,6 +105,7 @@ impl ScriptJob {
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
             summary: cmd_desc.chars().take(120).collect(),
+            cwd: non_empty_cwd(&self.cwd),
         }
     }
 }
