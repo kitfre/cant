@@ -923,19 +923,19 @@ async fn agy_streams_thinking_bursts_and_persists_once_per_burst() {
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}
 read -r p1
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"**Inspecting workspace**\n"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 1\n"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"**Inspecting workspace**\n"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 1\n"}}}}}}}}'
 sleep 0.25
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 2"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"read_file","status":"in_progress"}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","title":"read_file","status":"completed"}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 1\n"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 2"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"step 2"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","title":"read_file","status":"in_progress"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","title":"read_file","status":"completed"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 1\n"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"after tool 2"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
 read -r p2
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"silent turn thought"}}}}}}}}'
-echo '{{"jsonrpc":"2.0","id":11,"result":{{"stopReason":"end_turn"}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"silent turn thought"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":11,"result":{{"stopReason":"end_turn"}}}}'
 exec sleep 30
 "#,
     ));
