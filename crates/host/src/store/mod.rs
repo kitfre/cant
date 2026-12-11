@@ -155,6 +155,7 @@ pub enum StoreOp {
         watch_id: String,
     },
     UpsertSession(SessionRow),
+    DeleteSession(String),
     InsertTurn {
         session_id: String,
         next_turn_seq: u64,
@@ -933,6 +934,10 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
+        }
+        StoreOp::DeleteSession(session_id) => {
+            conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+                .map_err(|e| format!("delete session {session_id}: {e}"))?;
         }
         StoreOp::InsertTurn {
             session_id,

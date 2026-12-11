@@ -131,6 +131,7 @@ impl JobManager {
             | DaemonEvent::RoomEnvUpdated { .. }
             | DaemonEvent::RoomWatchTriggered { .. }
             | DaemonEvent::SessionUpdated { .. }
+            | DaemonEvent::SessionRemoved { .. }
             | DaemonEvent::SessionDelta { .. }
             | DaemonEvent::SessionActivity { .. }
             | DaemonEvent::SessionPermissionRequested { .. }

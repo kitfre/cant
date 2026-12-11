@@ -1715,6 +1715,58 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
+        let (stop, resolved_perms, pi_session_file) = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut entry = inner
+                .sessions
+                .remove(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            inner.order.retain(|id| id != session_id);
+            let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
+            let stop = match &entry.runtime {
+                SessionRuntime::Live { stop, .. } => Some(stop.clone()),
+                SessionRuntime::Detached => None,
+            };
+            let pi_session_file = entry
+                .driver_handle_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<DriverSessionHandle>(s).ok())
+                .and_then(|handle| match handle {
+                    DriverSessionHandle::Pi { session_file } => Some(session_file),
+                    _ => None,
+                });
+            if let Some(ref store) = self.store {
+                store.send(StoreOp::DeleteSession(session_id.to_string()));
+            }
+            (stop, resolved, pi_session_file)
+        };
+
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+        self.comms.remove_peer(session_id);
+        for request_id in resolved_perms {
+            self.emit(
+                session_id,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: session_id.to_string(),
+                    request_id,
+                },
+            );
+        }
+        self.emit(
+            session_id,
+            DaemonEvent::SessionRemoved {
+                session_id: session_id.to_string(),
+            },
+        );
+        if let Some(path) = pi_session_file {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(())
+    }
+
     pub fn has_session(&self, session_id: &str) -> bool {
         self.inner.lock().unwrap().sessions.contains_key(session_id)
     }
@@ -1947,10 +1999,11 @@ impl SessionManager {
 
     fn claim_in_flight_turn(&self, session_id: &str, turn_seq: u64) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.sessions.get_mut(session_id) {
-            entry.in_flight_turn_seq = Some(turn_seq);
-            entry.interrupted_turn_seq = None;
-        }
+        let Some(entry) = inner.sessions.get_mut(session_id) else {
+            return;
+        };
+        entry.in_flight_turn_seq = Some(turn_seq);
+        entry.interrupted_turn_seq = None;
         if let Some(ref store) = self.store {
             store.send(StoreOp::ClaimTurn {
                 session_id: session_id.to_string(),
@@ -1962,10 +2015,11 @@ impl SessionManager {
 
     fn release_in_flight_turn(&self, session_id: &str) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.sessions.get_mut(session_id) {
-            entry.in_flight_turn_seq = None;
-            entry.interrupted_turn_seq = None;
-        }
+        let Some(entry) = inner.sessions.get_mut(session_id) else {
+            return;
+        };
+        entry.in_flight_turn_seq = None;
+        entry.interrupted_turn_seq = None;
         if let Some(ref store) = self.store {
             store.send(StoreOp::ReleaseTurnClaim {
                 session_id: session_id.to_string(),
@@ -1985,6 +2039,10 @@ impl SessionManager {
         output: Option<String>,
         is_error: bool,
     ) {
+        let inner = self.inner.lock().unwrap();
+        if !inner.sessions.contains_key(session_id) {
+            return;
+        }
         if let Some(ref store) = self.store {
             store.send(StoreOp::InsertActivity {
                 session_id: session_id.to_string(),

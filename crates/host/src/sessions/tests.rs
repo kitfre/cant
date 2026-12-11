@@ -874,6 +874,9 @@ async fn session_steel_capabilities_start_list_and_stop() {
     let stop_cap = catalog
         .get_by_api_path(&["sessions".into(), "stop".into()])
         .expect("sessions/stop registered");
+    let remove_cap = catalog
+        .get_by_api_path(&["sessions".into(), "remove".into()])
+        .expect("sessions/remove registered");
 
     let started = start_cap
         .call(
@@ -904,6 +907,14 @@ async fn session_steel_capabilities_start_list_and_stop() {
         .await
         .unwrap();
     assert_eq!(stopped["stopped"], true);
+
+    let removed = remove_cap
+        .call(&ctx, json!({ "sessionId": sid }))
+        .await
+        .unwrap();
+    assert_eq!(removed["removed"], true);
+    let after = list_cap.call(&ctx, json!({})).await.unwrap();
+    assert!(after["sessions"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1463,4 +1474,227 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     assert!(custom_peer.contains("Client peer prompt."));
     assert!(!custom_peer.contains("Client steward prompt."));
     assert!(!custom_peer.contains("Role: Peer."));
+}
+
+#[tokio::test]
+async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurrects() {
+    use crate::config::PersistenceConfig;
+    use crate::store::{SessionRow, StateStore, StoreOp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+
+    let pi_file = dir.path().join("stale-pi.jsonl");
+    fs::write(&pi_file, "{}").unwrap();
+
+    // Seed a room plus one stopped session and one errored session in durable storage.
+    let room_id = {
+        let (store, _) = StateStore::open(&cfg).expect("open store 1");
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let opened = comms
+            .open_channel(
+                "human",
+                Path::new("/workspace/demo"),
+                crate::comms::OpenChannelOpts {
+                    name: Some("cleanup".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ch_id = opened.channel.id.clone();
+        comms
+            .join_channel("sess_stopped", Path::new("/workspace/demo"), &ch_id)
+            .unwrap();
+        comms
+            .join_channel("sess_errored", Path::new("/workspace/demo"), &ch_id)
+            .unwrap();
+
+        for (sid, status, handle, driver, handle_json) in [
+            (
+                "sess_stopped",
+                SessionStatus::Stopped,
+                "old-pi",
+                "pi",
+                Some(
+                    serde_json::to_string(&DriverSessionHandle::Pi {
+                        session_file: pi_file.clone(),
+                    })
+                    .unwrap(),
+                ),
+            ),
+            (
+                "sess_errored",
+                SessionStatus::Error,
+                "broken-agy",
+                "agy",
+                None,
+            ),
+        ] {
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    channel_id: Some(ch_id.clone()),
+                    parent_session_id: None,
+                    driver: driver.into(),
+                    cwd: "/workspace/demo".into(),
+                    model: None,
+                    handle: Some(handle.into()),
+                    role: AgentRole::Peer,
+                    status,
+                    last_error: (status == SessionStatus::Error).then(|| "boom".into()),
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                },
+                daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
+                driver_handle_json: handle_json,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                next_turn_seq: 1,
+                created_at: 100,
+                updated_at: 100,
+            }));
+            store.send(StoreOp::InsertTurn {
+                session_id: sid.into(),
+                next_turn_seq: 1,
+                turn: SessionTurn {
+                    seq: 1,
+                    role: "user".into(),
+                    text: "hello".into(),
+                    timestamp_ms: 100,
+                },
+            });
+        }
+        store.flush();
+        store.shutdown();
+        ch_id
+    };
+
+    // Hydrate after restart, remove both sessions, verify events + channel membership + error on missing.
+    {
+        let (store, _) = StateStore::open(&cfg).expect("open store 2");
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = SessionManager::with_store(
+            Arc::clone(&comms),
+            InteractiveLaunchConfig::default(),
+            Arc::clone(&store),
+        );
+        let mut events = mgr.subscribe_events();
+        let (sessions, _) = mgr.list_sessions();
+        assert_eq!(sessions.len(), 2);
+
+        mgr.remove_session("sess_stopped").unwrap();
+        mgr.remove_session("sess_errored").unwrap();
+        assert!(mgr.list_sessions().0.is_empty());
+        assert!(!pi_file.exists(), "stale pi session file should be removed");
+
+        // Removing again returns a clean Unknown session error.
+        let err = mgr.remove_session("sess_stopped").unwrap_err();
+        assert!(err.contains("Unknown session"), "unexpected err: {err}");
+
+        let mut removed_ids = Vec::new();
+        while let Ok((_, ev)) = events.try_recv() {
+            if let DaemonEvent::SessionRemoved { session_id } = ev {
+                removed_ids.push(session_id);
+            }
+        }
+        assert_eq!(removed_ids, vec!["sess_stopped", "sess_errored"]);
+
+        let ch = comms.channel_summary(Some("human"), &room_id).unwrap();
+        assert!(!ch.member_ids.iter().any(|id| id == "sess_stopped"));
+        assert!(!ch.member_ids.iter().any(|id| id == "sess_errored"));
+
+        store.flush();
+        store.shutdown();
+    }
+
+    // Reopen once more and verify removed sessions never resurrect and channel stays clean.
+    {
+        let (store, _) = StateStore::open(&cfg).expect("open store 3");
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = SessionManager::with_store(
+            Arc::clone(&comms),
+            InteractiveLaunchConfig::default(),
+            Arc::clone(&store),
+        );
+        assert!(mgr.list_sessions().0.is_empty());
+        let ch = comms.channel_summary(Some("human"), &room_id).unwrap();
+        assert!(!ch.member_ids.iter().any(|id| id == "sess_stopped"));
+        assert!(!ch.member_ids.iter().any(|id| id == "sess_errored"));
+        store.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn remove_live_session_stops_process_detaches_channel_and_emits_removed() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"echo $$ > pid
+{HANDSHAKE}
+exec sleep 30"#
+    ));
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#live-remove".into()),
+            handle: Some("ephemeral".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+    let ch_id = started.channel_id.clone().unwrap();
+
+    let pid: i32 = fs::read_to_string(fixture.dir.path().join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    mgr.remove_session(&started.id).unwrap();
+    assert!(mgr.list_sessions().0.is_empty());
+
+    let ch = comms.channel_summary(None, &ch_id).unwrap();
+    assert!(!ch.member_ids.iter().any(|id| id == &started.id));
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Ok((_, DaemonEvent::SessionRemoved { session_id })) if session_id == started.id => {
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("event stream closed before SessionRemoved: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("expected SessionRemoved event");
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("child process was not reaped after remove_session");
 }

@@ -674,6 +674,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::SessionRemove { session_id } => {
+                match manager.sessions().remove_session(&session_id) {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::SessionResume {
                 session_id,
                 retry_interrupted,
@@ -1637,6 +1643,7 @@ mod tests {
                     | DaemonEvent::RoomEnvUpdated { .. }
                     | DaemonEvent::RoomWatchTriggered { .. }
                     | DaemonEvent::SessionUpdated { .. }
+                    | DaemonEvent::SessionRemoved { .. }
                     | DaemonEvent::SessionDelta { .. }
                     | DaemonEvent::SessionActivity { .. }
                     | DaemonEvent::SessionPermissionRequested { .. }
@@ -2658,5 +2665,132 @@ mod tests {
             }
             other => panic!("expected ChannelUpdatedResp on clear, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn session_remove_rpc_deletes_session_and_broadcasts_removed() {
+        use crate::config::PersistenceConfig;
+        use crate::store::{SessionRow, StateStore, StoreOp};
+        use cant_protocol::daemon::{AgentRole, SessionStatus, SessionSummary};
+
+        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+            let (server, client) = UnixStream::pair().unwrap();
+            let sd = CancellationToken::new();
+            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
+            let (r, mut w) = client.into_split();
+            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
+            w.write_all(payload.as_bytes()).await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let _ = task.await;
+            serde_json::from_str(line.trim_end()).unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: "sess_dead".into(),
+                    channel_id: None,
+                    parent_session_id: None,
+                    driver: "pi".into(),
+                    cwd: "/workspace/demo".into(),
+                    model: None,
+                    handle: Some("dead-pi".into()),
+                    role: AgentRole::Peer,
+                    status: SessionStatus::Stopped,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                },
+                daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
+                driver_handle_json: None,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                next_turn_seq: 0,
+                created_at: 100,
+                updated_at: 100,
+            }));
+            store.flush();
+            store.shutdown();
+        }
+
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let manager = Arc::new(ReplManager::with_store(
+            Arc::new(LanguageRegistry::new()),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+            Arc::clone(&store),
+        ));
+
+        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = sub_srv.into_split();
+        let shutdown = CancellationToken::new();
+        let sub_task = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: None,
+                include_channels: false,
+                include_channel_updates: false,
+                include_output: false,
+            },
+            BufReader::new(srv_r),
+            srv_w,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+        let mut sub_reader = BufReader::new(sub_cli);
+        let mut line = String::new();
+        sub_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        let resp = rpc(
+            &manager,
+            &DaemonRequest::SessionRemove {
+                session_id: "sess_dead".into(),
+            },
+        )
+        .await;
+        assert!(matches!(resp, DaemonResponse::Ok));
+
+        line.clear();
+        timeout(Duration::from_secs(2), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Event(DaemonEvent::SessionRemoved { ref session_id })
+                if session_id == "sess_dead"
+        ));
+
+        let missing = rpc(
+            &manager,
+            &DaemonRequest::SessionRemove {
+                session_id: "sess_dead".into(),
+            },
+        )
+        .await;
+        assert!(matches!(missing, DaemonResponse::Error { .. }));
+
+        shutdown.cancel();
+        let _ = sub_task.await;
+        store.flush();
+        store.shutdown();
     }
 }

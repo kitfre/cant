@@ -158,6 +158,23 @@ impl Capability for SessionsStop {
     }
 }
 
+struct SessionsRemove {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsRemove {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let session_id = req_str(&args, "sessionId", "sessions/remove")?;
+        ctx.sessions
+            .remove_session(session_id)
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({ "removed": true, "sessionId": session_id }))
+    }
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(SessionsStart {
         meta: CapabilityMeta {
@@ -252,6 +269,26 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "required": ["sessionId"],
                 "properties": {
                     "sessionId": { "type": "string", "description": "Session ID to stop." }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsRemove {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_remove".into(),
+            api_path: vec!["sessions".into(), "remove".into()],
+            description: "Stop (if live) and permanently remove an interactive protocol session."
+                .into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sessionId"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Session ID to remove." }
                 }
             }),
             result_schema: json!({ "type": "object" }),

@@ -782,6 +782,9 @@ pub enum DaemonRequest {
     SessionStop {
         session_id: String,
     },
+    SessionRemove {
+        session_id: String,
+    },
     SessionResume {
         session_id: String,
         #[serde(default)]
@@ -948,6 +951,9 @@ pub enum DaemonEvent {
     },
     SessionUpdated {
         session: SessionSummary,
+    },
+    SessionRemoved {
+        session_id: String,
     },
     SessionDelta {
         session_id: String,

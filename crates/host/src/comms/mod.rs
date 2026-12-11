@@ -659,10 +659,44 @@ impl CommsHub {
     }
 
     pub fn remove_peer(&self, session_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.peers.remove(session_id);
-        for ch in inner.channels.values_mut() {
-            ch.members.remove(session_id);
+        let (affected_channels, removed_watches) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.peers.remove(session_id);
+            let mut affected_channels = Vec::new();
+            let mut removed_watches = Vec::new();
+            for (ch_id, ch) in inner.channels.iter_mut() {
+                let removed_member = ch.members.remove(session_id);
+                let removed_read = ch.read_cursors.remove(session_id).is_some();
+                let removed_notif = ch.notified_cursors.remove(session_id).is_some();
+                if removed_member || removed_read || removed_notif {
+                    affected_channels.push(ch_id.clone());
+                }
+                let watch_ids: Vec<String> = ch
+                    .env
+                    .list_watches()
+                    .into_iter()
+                    .filter(|w| w.watcher_session_id == session_id)
+                    .map(|w| w.id)
+                    .collect();
+                if !watch_ids.is_empty() {
+                    let _ = ch.env.remove_watch(session_id, "*");
+                    for watch_id in watch_ids {
+                        removed_watches.push((ch_id.clone(), watch_id));
+                    }
+                }
+            }
+            (affected_channels, removed_watches)
+        };
+        if let Some(ref store) = self.store {
+            for (channel_id, watch_id) in removed_watches {
+                store.send(StoreOp::DeleteRoomWatch {
+                    channel_id,
+                    watch_id,
+                });
+            }
+        }
+        for ch_id in affected_channels {
+            self.emit_channel_update(ch_id, None);
         }
     }
 
