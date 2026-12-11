@@ -1011,3 +1011,370 @@ fn turn_timing_tracker_unions_overlapping_tools_and_ignores_thoughts() {
     assert_eq!(m.turn_total_ms, 800);
     assert_eq!(m.llm_ms(), 450);
 }
+
+#[tokio::test]
+async fn child_peer_finishing_without_status_wakes_parent_steward_via_fallback() {
+    // Same mock script serves both @chief and @worker; reply depends on the prompt.
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *"silent task"*)
+            reply="finished without status"
+            ;;
+        *"mention task"*)
+            reply="@chief handoff complete"
+            ;;
+        *)
+            reply="ack"
+            ;;
+    esac
+    echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"$reply\"}}}}}}}}"
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+done
+"#
+    ));
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    mgr.start_channel_router();
+    let mut events = mgr.subscribe_events();
+
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#fallback-room".into()),
+            handle: Some("chief".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let worker = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#fallback-room".into()),
+            handle: Some("worker".into()),
+            role: AgentRole::Peer,
+            parent_session_id: Some(steward.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &worker.id, SessionStatus::Idle).await;
+
+    // Turn 1: worker finishes without updating worker/status or mentioning @chief.
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#fallback-room",
+            "@worker silent task".into(),
+        )
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if mgr.session_history(&steward.id).unwrap().1.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steward should wake via fallback when child peer finishes without status");
+
+    let (_, steward_turns) = mgr.session_history(&steward.id).unwrap();
+    assert_eq!(steward_turns.len(), 2);
+    assert!(
+        steward_turns[0]
+            .text
+            .contains("[peer-turn-ended @worker (idle)]: finished without status"),
+        "unexpected steward fallback prompt: {}",
+        steward_turns[0].text
+    );
+
+    // Turn 2: worker explicitly @mentions @chief -> steward wakes once via mention, no duplicate fallback.
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#fallback-room",
+            "@worker mention task".into(),
+        )
+        .unwrap();
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if mgr.session_history(&steward.id).unwrap().1.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steward should wake on explicit @mention");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (_, steward_turns) = mgr.session_history(&steward.id).unwrap();
+    assert_eq!(
+        steward_turns.len(),
+        4,
+        "explicit @mention must not also trigger fallback wakeup"
+    );
+    assert!(
+        steward_turns[2].text.contains("@chief handoff complete"),
+        "expected mention turn, got: {}",
+        steward_turns[2].text
+    );
+    assert!(
+        !steward_turns[2].text.contains("[peer-turn-ended"),
+        "mention turn must not be a fallback notice"
+    );
+
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn child_peer_updating_status_does_not_trigger_duplicate_fallback() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *"publish status"*)
+            : > in_turn
+            while [ ! -f release ]; do sleep 0.02; done
+            reply="all green"
+            ;;
+        *)
+            reply="ack"
+            ;;
+    esac
+    echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"$reply\"}}}}}}}}"
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+done
+"#
+    ));
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    mgr.start_channel_router();
+    let mut events = mgr.subscribe_events();
+
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#status-room".into()),
+            handle: Some("chief".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let worker = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#status-room".into()),
+            handle: Some("worker".into()),
+            role: AgentRole::Peer,
+            parent_session_id: Some(steward.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &worker.id, SessionStatus::Idle).await;
+
+    let ch_id = steward.channel_id.clone().unwrap();
+    comms
+        .room_env_watch(
+            &steward.id,
+            Some(&ch_id),
+            "worker/status",
+            crate::comms::env::RoomWatchFilter::FieldEquals {
+                field: "status".into(),
+                value: json!("done"),
+            },
+            true,
+            Some("review worker".into()),
+        )
+        .unwrap();
+
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#status-room",
+            "@worker publish status".into(),
+        )
+        .unwrap();
+
+    let in_turn = fixture.dir.path().join("in_turn");
+    timeout(Duration::from_secs(5), async {
+        while !in_turn.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker should enter turn");
+
+    // Simulate worker publishing (peer/status! ...) mid-turn.
+    comms
+        .room_env_set(
+            &worker.id,
+            Some(&ch_id),
+            crate::comms::env::RoomSetOpts {
+                name: "status".into(),
+                kind: cant_protocol::daemon::RoomBindingKind::Value {
+                    value: json!({ "status": "done", "summary": "verified" }),
+                },
+                doc: Some("Peer workstream status".into()),
+                shared: false,
+                based_on: None,
+            },
+        )
+        .unwrap();
+    fs::write(fixture.dir.path().join("release"), "ok").unwrap();
+
+    // Wait for worker turn to finish and steward to process the watch wakeup.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let worker_done = mgr.session_history(&worker.id).unwrap().1.len() >= 2;
+            let steward_done = mgr.session_history(&steward.id).unwrap().1.len() >= 2;
+            if worker_done && steward_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker and steward watch wakeup should complete");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (_, steward_turns) = mgr.session_history(&steward.id).unwrap();
+    assert_eq!(
+        steward_turns.len(),
+        2,
+        "steward must wake exactly once via room-watch with zero duplicate fallback: {steward_turns:?}"
+    );
+    assert!(
+        steward_turns[0].text.contains("[room-watch"),
+        "expected room-watch prompt, got: {}",
+        steward_turns[0].text
+    );
+    assert!(
+        !steward_turns[0].text.contains("[peer-turn-ended"),
+        "must not emit fallback notice when status rev advanced"
+    );
+
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn child_peer_erroring_wakes_parent_steward() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *"crash now"*)
+            echo "boom from worker" >&2
+            exit 1
+            ;;
+        *)
+            echo "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"acp-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"ack\"}}}}}}}}"
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            ;;
+    esac
+done
+"#
+    ));
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::clone(&comms),
+        fixture.launch_config(),
+    ));
+    mgr.start_channel_router();
+    let mut events = mgr.subscribe_events();
+
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#error-room".into()),
+            handle: Some("chief".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let worker = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            channel: Some("#error-room".into()),
+            handle: Some("worker".into()),
+            role: AgentRole::Peer,
+            parent_session_id: Some(steward.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &worker.id, SessionStatus::Idle).await;
+
+    comms
+        .send_message(
+            "user-1",
+            Path::new("/workspace/demo"),
+            "#error-room",
+            "@worker crash now".into(),
+        )
+        .unwrap();
+
+    wait_for_status(&mut events, &worker.id, SessionStatus::Error).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if mgr.session_history(&steward.id).unwrap().1.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steward should wake when child peer errors");
+
+    let (_, steward_turns) = mgr.session_history(&steward.id).unwrap();
+    assert_eq!(steward_turns.len(), 2);
+    assert!(
+        steward_turns[0]
+            .text
+            .contains("[peer-turn-ended @worker (error)]:"),
+        "expected error fallback notice, got: {}",
+        steward_turns[0].text
+    );
+    assert!(
+        steward_turns[0].text.contains("boom from worker"),
+        "expected stderr excerpt in fallback notice, got: {}",
+        steward_turns[0].text
+    );
+
+    mgr.shutdown_all();
+}
