@@ -880,14 +880,40 @@ fn diff_array(old: &[Value], new: &[Value]) -> String {
     }
 }
 
+const DIFF_PRIORITY_KEYS: &[&str] = &[
+    "status",
+    "choice",
+    "decision",
+    "decisions",
+    "goal",
+    "summary",
+    "commit",
+    "lanes",
+    "shipped",
+    "files",
+];
+
+const MAX_DIFF_OBJECT_FIELDS: usize = 6;
+
+fn diff_object_key_rank(key: &str) -> (usize, &str) {
+    let rank = DIFF_PRIORITY_KEYS
+        .iter()
+        .position(|&candidate| candidate == key)
+        .unwrap_or(DIFF_PRIORITY_KEYS.len());
+    (rank, key)
+}
+
 fn diff_object(old: &Map<String, Value>, new: &Map<String, Value>) -> String {
-    let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
-    keys.sort();
+    let mut keys: Vec<&str> = old.keys().chain(new.keys()).map(String::as_str).collect();
+    keys.sort_unstable_by_key(|k| diff_object_key_rank(k));
     keys.dedup();
 
     let mut changes = Vec::new();
     for k in keys {
         match (old.get(k), new.get(k)) {
+            (Some(Value::Array(a)), Some(Value::Array(b))) if a != b => {
+                changes.push(format!("{k}: {}", diff_array(a, b)));
+            }
             (Some(a), Some(b)) if a != b => {
                 changes.push(format!("{k}: {}→{}", preview_scalar(a), preview_scalar(b)));
             }
@@ -903,17 +929,21 @@ fn diff_object(old: &Map<String, Value>, new: &Map<String, Value>) -> String {
     if changes.is_empty() {
         return "hash [unchanged]".into();
     }
-    let shown = if changes.len() <= 4 {
+    let shown = if changes.len() <= MAX_DIFF_OBJECT_FIELDS {
         changes.join(", ")
     } else {
-        format!("{}, +{} more", changes[..4].join(", "), changes.len() - 4)
+        format!(
+            "{}, +{} more",
+            changes[..MAX_DIFF_OBJECT_FIELDS].join(", "),
+            changes.len() - MAX_DIFF_OBJECT_FIELDS
+        )
     };
     format!("{{ {shown} }}")
 }
 
 fn preview_item(v: &Value) -> String {
     if let Value::Object(map) = v {
-        for field in ["name", "id", "key", "path"] {
+        for field in ["name", "id", "key", "path", "title", "peer"] {
             if let Some(Value::String(s)) = map.get(field) {
                 return format!("\"{}\"", truncate_str(s, 20));
             }
@@ -1060,6 +1090,82 @@ mod tests {
         let diff = compute_diff(&value(3, false), &value(0, true));
         assert!(diff.contains("remaining: 3→0"), "diff was: {diff}");
         assert!(diff.contains("ready: #f→#t"), "diff was: {diff}");
+    }
+
+    #[test]
+    fn object_diff_prioritizes_semantic_keys_and_caps_at_six() {
+        let before = RoomBindingKind::Value {
+            value: json!({
+                "alpha": 1,
+                "auditFindings": "none",
+                "beta": 1,
+                "choice": "draft",
+                "decisions": ["keep cache"],
+                "delta": 1,
+                "epsilon": 1,
+                "status": "proposal"
+            }),
+        };
+        let after = RoomBindingKind::Value {
+            value: json!({
+                "alpha": 2,
+                "auditFindings": "two items",
+                "beta": 2,
+                "choice": "option-a",
+                "decisions": ["keep cache", "ship option-a"],
+                "delta": 2,
+                "epsilon": 2,
+                "status": "done"
+            }),
+        };
+        let diff = compute_diff(&before, &after);
+        let status_pos = diff
+            .find("status: \"proposal\"→\"done\"")
+            .unwrap_or_else(|| panic!("expected status transition in diff: {diff}"));
+        let choice_pos = diff
+            .find("choice: \"draft\"→\"option-a\"")
+            .unwrap_or_else(|| panic!("expected choice transition in diff: {diff}"));
+        let decisions_pos = diff
+            .find("decisions: list[1→2]")
+            .unwrap_or_else(|| panic!("expected decisions delta in diff: {diff}"));
+        let audit_pos = diff
+            .find("auditFindings:")
+            .unwrap_or_else(|| panic!("expected auditFindings in top 6 fields: {diff}"));
+        assert!(status_pos < choice_pos, "diff was: {diff}");
+        assert!(choice_pos < decisions_pos, "diff was: {diff}");
+        assert!(decisions_pos < audit_pos, "diff was: {diff}");
+        assert!(
+            diff.ends_with(", +2 more }"),
+            "expected 6 shown fields + 2 overflow, diff was: {diff}"
+        );
+    }
+
+    #[test]
+    fn object_diff_emits_item_deltas_for_array_field_transitions() {
+        let before = RoomBindingKind::Value {
+            value: json!({
+                "decisions": ["Use temp dirs", "Keep flat RPC"],
+                "lanes": [{"peer": "worker-a", "status": "starting"}]
+            }),
+        };
+        let after = RoomBindingKind::Value {
+            value: json!({
+                "decisions": ["Use temp dirs", "Ship typed parser"],
+                "lanes": [
+                    {"peer": "worker-a", "status": "done"},
+                    {"peer": "worker-b", "status": "starting"}
+                ]
+            }),
+        };
+        let diff = compute_diff(&before, &after);
+        assert!(
+            diff.contains("decisions: list[2→2] (+\"Ship typed parser\"; -\"Keep flat RPC\")"),
+            "diff was: {diff}"
+        );
+        assert!(
+            diff.contains("lanes: list[1→2] (+\"worker-a\", +\"worker-b\"; -\"worker-a\")"),
+            "diff was: {diff}"
+        );
     }
 
     #[test]
