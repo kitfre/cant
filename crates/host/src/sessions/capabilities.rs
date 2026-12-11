@@ -169,9 +169,10 @@ impl Capability for SessionsSetModel {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/set-model")?;
         let model = req_str(&args, "model", "sessions/set-model")?;
+        let driver = opt_str(&args, "driver");
         let (session, mode) = ctx
             .sessions
-            .set_model(session_id, model)
+            .set_runtime(session_id, driver, model)
             .await
             .map_err(|e| CapabilityError::exec("SessionError", e))?;
         Ok(json!({
@@ -310,7 +311,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "additionalProperties": false,
                 "required": ["sessionId", "model"],
                 "properties": {
-                    "sessionId": { "type": "string", "description": "Session ID whose model to switch." },
+                    "sessionId": { "type": "string", "description": "Session ID whose model/harness to switch." },
+                    "driver": { "type": "string", "description": "Optional target harness driver (agy, pi, codex) for cross-harness handoff." },
                     "model": { "type": "string", "description": "Target model identifier." }
                 }
             }),

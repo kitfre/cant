@@ -2,6 +2,7 @@
 
 pub mod agy_acp;
 pub mod capabilities;
+pub mod catalog;
 pub mod codex_app;
 pub mod driver;
 pub mod pi_rpc;
@@ -9,6 +10,7 @@ pub mod pi_rpc;
 mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
+use self::catalog::ModelCatalogCache;
 use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
@@ -16,13 +18,14 @@ use self::driver::{
 use crate::comms::{CommsHub, OpenChannelOpts, PushGuard};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, ChannelNotice, DaemonEvent, ModelSwitchMode, PermissionRequest, ResumeMode,
-    SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
+    AgentRole, CatalogModel, ChannelNotice, DaemonEvent, ModelOption, ModelSwitchMode,
+    PermissionRequest, ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary,
+    SessionTurn, TurnMetrics,
 };
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -51,6 +54,7 @@ enum SessionCommand {
         reply_to_channel: bool,
     },
     SetModel {
+        driver: Option<String>,
         model: String,
         reply: oneshot::Sender<Result<(SessionSummary, ModelSwitchMode), String>>,
     },
@@ -124,6 +128,7 @@ pub struct SessionManager {
     router_started: AtomicBool,
     shutting_down: AtomicBool,
     on_session_boot: OnceLock<SessionBootHook>,
+    catalog: ModelCatalogCache,
     inner: Mutex<SessionsInner>,
 }
 
@@ -214,6 +219,7 @@ impl SessionManager {
             router_started: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             on_session_boot: OnceLock::new(),
+            catalog: ModelCatalogCache::new(),
             inner: Mutex::new(sessions_inner),
         }
     }
@@ -240,6 +246,30 @@ impl SessionManager {
 
     pub fn set_on_session_boot(&self, hook: SessionBootHook) {
         let _ = self.on_session_boot.set(hook);
+    }
+
+    /// Return the merged cross-harness model catalog (`agy`, `pi`, `codex`).
+    pub async fn list_models(&self, refresh: bool) -> Vec<CatalogModel> {
+        let agy_models: Vec<ModelOption> = {
+            let inner = self.inner.lock().unwrap();
+            let mut seen = HashSet::new();
+            let mut models = Vec::new();
+            for sid in inner.order.iter().rev() {
+                let Some(entry) = inner.sessions.get(sid) else {
+                    continue;
+                };
+                if !entry.summary.driver.eq_ignore_ascii_case("agy") {
+                    continue;
+                }
+                for opt in &entry.summary.available_models {
+                    if seen.insert(opt.id.to_ascii_lowercase()) {
+                        models.push(opt.clone());
+                    }
+                }
+            }
+            models
+        };
+        self.catalog.list_models(agy_models, refresh).await
     }
 
     fn fire_session_boot(&self, summary: &SessionSummary) {
@@ -393,23 +423,41 @@ impl SessionManager {
         };
 
         for sid in targets {
-            if self.wake_session(&sid, false).is_ok() {
-                let prompt = match self.comms.take_env_delta_for_channel(&sid, channel_id) {
-                    Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
-                    None => format!("[{}]: {}", msg.from_handle, msg.body),
-                };
-                let cmd_tx = {
-                    let inner = self.inner.lock().unwrap();
-                    inner.sessions.get(&sid).and_then(|e| match &e.runtime {
-                        SessionRuntime::Live { cmd_tx, .. } => Some(cmd_tx.clone()),
-                        SessionRuntime::Detached => None,
-                    })
-                };
-                if let Some(tx) = cmd_tx {
-                    let _ = tx.try_send(SessionCommand::Prompt {
-                        prompt,
-                        reply_to_channel: true,
-                    });
+            match self.wake_session(&sid, false) {
+                Ok(_) => {
+                    let prompt = match self.comms.take_env_delta_for_channel(&sid, channel_id) {
+                        Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
+                        None => format!("[{}]: {}", msg.from_handle, msg.body),
+                    };
+                    let cmd_tx = {
+                        let inner = self.inner.lock().unwrap();
+                        inner.sessions.get(&sid).and_then(|e| match &e.runtime {
+                            SessionRuntime::Live { cmd_tx, .. } => Some(cmd_tx.clone()),
+                            SessionRuntime::Detached => None,
+                        })
+                    };
+                    if let Some(tx) = cmd_tx {
+                        let _ = tx.try_send(SessionCommand::Prompt {
+                            prompt,
+                            reply_to_channel: true,
+                        });
+                    }
+                }
+                Err(err) => {
+                    let updated = {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.sessions.get_mut(&sid).map(|entry| {
+                            entry.summary.last_error = Some(err);
+                            if let Some(ref store) = self.store {
+                                let epoch = Some(store.daemon_epoch_id().to_string());
+                                store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
+                            }
+                            entry.summary.clone()
+                        })
+                    };
+                    if let Some(session) = updated {
+                        self.emit(&sid, DaemonEvent::SessionUpdated { session });
+                    }
                 }
             }
         }
@@ -956,6 +1004,31 @@ impl SessionManager {
         Ok(summary)
     }
 
+    /// Resolve an existing working directory for a waking session. If the persisted
+    /// `cwd` still exists, returns it unchanged; otherwise falls back to the first
+    /// existing mounted workspace on the session's bound channel (if any).
+    fn resolve_wake_cwd(
+        &self,
+        session_id: &str,
+        persisted_cwd: &str,
+        channel_id: Option<&str>,
+    ) -> String {
+        if Path::new(persisted_cwd).is_dir() {
+            return persisted_cwd.to_string();
+        }
+        if let Some(ws) = channel_id
+            .and_then(|ch_id| self.comms.channel_summary(Some(session_id), ch_id))
+            .and_then(|ch| {
+                ch.workspaces
+                    .into_iter()
+                    .find(|w| Path::new(&w.path).is_dir())
+            })
+        {
+            return ws.path;
+        }
+        persisted_cwd.to_string()
+    }
+
     /// Wake a `Hibernated` or `Interrupted` session lazily (native driver resume when available,
     /// falling back to compact room + turn context replay). Optionally re-enqueues an interrupted turn.
     pub fn wake_session(
@@ -1018,9 +1091,15 @@ impl SessionManager {
             )
         };
 
-        let cwd_path = PathBuf::from(&cwd);
+        let effective_cwd = self.resolve_wake_cwd(session_id, &cwd, channel_id.as_deref());
+        let cwd_path = PathBuf::from(&effective_cwd);
         let mut push_guard: Option<PushGuard> = None;
         if let Some(ref ch_id) = channel_id {
+            self.comms.touch_peer(
+                session_id,
+                &cwd_path,
+                InteractiveBackend::harness_kind(&driver),
+            );
             if let Some(ref h) = handle {
                 let _ = self
                     .comms
@@ -1071,6 +1150,7 @@ impl SessionManager {
                 .sessions
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            entry.summary.cwd = effective_cwd;
             entry.summary.status = SessionStatus::Starting;
             entry.summary.last_error = None;
             entry.summary.interrupted_turn_seq = None;
@@ -1486,8 +1566,23 @@ impl SessionManager {
                         }
                     }
                 }
-                SessionCommand::SetModel { model, reply } => {
-                    if let InteractiveBackend::Agy(ref mut agy) = proc {
+                SessionCommand::SetModel {
+                    driver: requested_driver,
+                    model,
+                    reply,
+                } => {
+                    let current_driver = match &proc {
+                        InteractiveBackend::Agy(_) => "agy",
+                        InteractiveBackend::Pi(_) => "pi",
+                        InteractiveBackend::Codex(_) => "codex",
+                    };
+                    let switched_driver = requested_driver
+                        .as_deref()
+                        .filter(|d| !d.eq_ignore_ascii_case(current_driver))
+                        .map(|d| d.to_ascii_lowercase());
+                    if let (InteractiveBackend::Agy(agy), None) =
+                        (&mut proc, switched_driver.as_deref())
+                    {
                         match agy.set_model(&model, &stop).await {
                             Ok(outcome) => {
                                 let summary = {
@@ -1548,6 +1643,13 @@ impl SessionManager {
                             };
                             entry.runtime = SessionRuntime::Detached;
                             entry.summary.status = SessionStatus::Hibernated;
+                            if let Some(ref next_driver) = switched_driver {
+                                entry.summary.driver = next_driver.clone();
+                                entry.driver_handle_json = None;
+                                entry.summary.available_models.clear();
+                                entry.summary.resume_mode = None;
+                                entry.resume_mode = None;
+                            }
                             entry.summary.model = Some(model);
                             entry.summary.last_error = None;
                             if let Some(ref store) = self.store {
@@ -1555,6 +1657,11 @@ impl SessionManager {
                                 store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
                             }
                             entry.summary.clone()
+                        };
+                        let switch_mode = if switched_driver.is_some() {
+                            ModelSwitchMode::Handoff
+                        } else {
+                            ModelSwitchMode::Resumed
                         };
                         match self.wake_session(&session_id, false) {
                             Ok(summary) => {
@@ -1575,7 +1682,7 @@ impl SessionManager {
                                         let _ = tx.try_send(pending);
                                     }
                                 }
-                                let _ = reply.send(Ok((summary, ModelSwitchMode::Resumed)));
+                                let _ = reply.send(Ok((summary, switch_mode)));
                             }
                             Err(err) => {
                                 self.emit(
@@ -1804,10 +1911,31 @@ impl SessionManager {
         session_id: &str,
         model: &str,
     ) -> Result<(SessionSummary, ModelSwitchMode), String> {
+        self.set_runtime(session_id, None, model).await
+    }
+
+    pub async fn set_runtime(
+        self: &Arc<Self>,
+        session_id: &str,
+        driver: Option<&str>,
+        model: &str,
+    ) -> Result<(SessionSummary, ModelSwitchMode), String> {
         let clean = model.trim();
         if clean.is_empty() {
             return Err("Model cannot be empty.".into());
         }
+        let requested_driver = match driver.map(str::trim).filter(|d| !d.is_empty()) {
+            Some(d) => {
+                let norm = d.to_ascii_lowercase();
+                if !matches!(norm.as_str(), "agy" | "pi" | "codex") {
+                    return Err(format!(
+                        "Unsupported interactive session driver '{norm}'. Supported drivers: agy, pi, codex."
+                    ));
+                }
+                Some(norm)
+            }
+            None => None,
+        };
 
         enum Target {
             Live(mpsc::Sender<SessionCommand>),
@@ -1842,6 +1970,15 @@ impl SessionManager {
                 SessionRuntime::Live { cmd_tx, .. } => Target::Live(cmd_tx.clone()),
                 SessionRuntime::Detached => {
                     let was_error = entry.summary.status == SessionStatus::Error;
+                    if let Some(ref next_driver) = requested_driver {
+                        if !next_driver.eq_ignore_ascii_case(&entry.summary.driver) {
+                            entry.summary.driver = next_driver.clone();
+                            entry.driver_handle_json = None;
+                            entry.summary.available_models.clear();
+                            entry.summary.resume_mode = None;
+                            entry.resume_mode = None;
+                        }
+                    }
                     entry.summary.model = Some(clean.to_string());
                     entry.summary.last_error = None;
                     if was_error {
@@ -1888,6 +2025,7 @@ impl SessionManager {
                 let (reply_tx, reply_rx) = oneshot::channel();
                 cmd_tx
                     .send(SessionCommand::SetModel {
+                        driver: requested_driver,
                         model: clean.to_string(),
                         reply: reply_tx,
                     })

@@ -2618,3 +2618,280 @@ exec sleep 30
     );
     sessions.stop_session(&started.id).unwrap();
 }
+
+#[tokio::test]
+async fn missing_cwd_reports_clear_directory_error() {
+    let fixture = MockAcpFixture::new("exec sleep 30\n");
+    let missing = fixture.dir.path().join("renamed-away-emu");
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        comms,
+        fixture.launch_config(),
+    ));
+
+    let err = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: missing.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("missing cwd must fail before spawning driver");
+    assert!(
+        err.contains("does not exist") && err.contains("renamed-away-emu"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn wake_session_self_heals_missing_cwd_from_channel_workspace() {
+    use crate::comms::OpenChannelOpts;
+    use crate::config::PersistenceConfig;
+    use crate::store::{SessionRow, StateStore, StoreOp};
+    use cant_protocol::daemon::ChannelWorkspace;
+
+    let fixture = MockAcpFixture::new(
+        r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-healed"}}'
+exec sleep 30
+"#,
+    );
+    let fallback_ws = tempfile::tempdir().unwrap();
+    let fallback_str = fallback_ws.path().to_string_lossy().into_owned();
+    let deleted_cwd = fixture
+        .dir
+        .path()
+        .join("deleted-emu")
+        .to_string_lossy()
+        .into_owned();
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let channel_id = {
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let opened = comms
+            .open_channel(
+                "human",
+                fallback_ws.path(),
+                OpenChannelOpts {
+                    name: Some("workbench".into()),
+                    workspaces: vec![ChannelWorkspace {
+                        path: fallback_str.clone(),
+                        label: Some("kea".into()),
+                        added_by: Some("steward".into()),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.send(StoreOp::UpsertSession(SessionRow {
+            summary: SessionSummary {
+                id: "sess_moved".into(),
+                driver: "agy".into(),
+                cwd: deleted_cwd.clone(),
+                model: None,
+                available_models: Vec::new(),
+                channel_id: Some(opened.channel.id.clone()),
+                handle: Some("steward".into()),
+                parent_session_id: None,
+                role: AgentRole::Steward,
+                status: SessionStatus::Interrupted,
+                last_error: Some("Interrupted by daemon restart".into()),
+                resume_mode: None,
+                interrupted_turn_seq: Some(1),
+                last_turn_metrics: None,
+            },
+            daemon_epoch_id: Some("old-epoch".into()),
+            driver_handle_json: None,
+            in_flight_turn_seq: None,
+            interrupted_turn_seq: Some(1),
+            resume_mode: None,
+            system_prompt: None,
+            next_turn_seq: 1,
+            created_at: 1000,
+            updated_at: 1000,
+        }));
+        store.flush();
+        store.shutdown();
+        opened.channel.id
+    };
+
+    let (store, _) = StateStore::open(&cfg).unwrap();
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
+        Arc::clone(&comms),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        Arc::clone(&store),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let woken = mgr
+        .wake_session("sess_moved", false)
+        .expect("wake should fall back to channel mounted workspace");
+    assert_eq!(woken.cwd, fallback_str);
+    assert_eq!(woken.channel_id.as_deref(), Some(channel_id.as_str()));
+    wait_for_status(&mut events, "sess_moved", SessionStatus::Idle).await;
+
+    mgr.shutdown_all();
+    store.flush();
+    store.shutdown();
+
+    let (store2, _) = StateStore::open(&cfg).unwrap();
+    let store2 = Arc::new(store2);
+    let comms2 = Arc::new(CommsHub::with_store(Arc::clone(&store2)));
+    let mgr2 = SessionManager::with_store(
+        comms2,
+        InteractiveLaunchConfig::default(),
+        Arc::clone(&store2),
+    );
+    let persisted = mgr2
+        .list_sessions()
+        .0
+        .into_iter()
+        .find(|s| s.id == "sess_moved")
+        .expect("session persisted");
+    assert_eq!(persisted.cwd, fallback_str);
+    store2.shutdown();
+}
+
+#[tokio::test]
+async fn cross_harness_handoff_preserves_session_and_clears_prior_driver_state() {
+    use super::pi_rpc::PiLaunchConfig;
+    use crate::config::PersistenceConfig;
+    use crate::store::StateStore;
+    use cant_protocol::daemon::{ModelSwitchMode, ResumeMode};
+
+    let agy_fixture = MockAcpFixture::new(
+        r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-origin-1","configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]}]}}'
+exec sleep 30
+"#,
+    );
+
+    let pi_dir = tempfile::tempdir().unwrap();
+    let pi_script = pi_dir.path().join("mock_pi_handoff.sh");
+    let pi_args_log = pi_dir.path().join("pi_args.log");
+    let pi_session_file = pi_dir.path().join("pi_sess.jsonl");
+    fs::write(&pi_session_file, "{\"type\":\"session\"}\n").unwrap();
+    fs::write(
+        &pi_script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s
+' "$*" >> '{}'
+read -r req
+echo '{{"type":"response","id":"init-1","success":true,"data":{{"sessionFile":"{}"}}}}'
+exec sleep 30
+"#,
+            pi_args_log.display(),
+            pi_session_file.display()
+        ),
+    )
+    .unwrap();
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(store_dir.path().to_path_buf()),
+        ..PersistenceConfig::default()
+    };
+    let (store, _) = StateStore::open(&cfg).unwrap();
+    let store = Arc::new(store);
+    let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+    let mgr = Arc::new(SessionManager::with_store(
+        comms,
+        InteractiveLaunchConfig {
+            agy: agy_fixture.launch_config(),
+            pi: PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![pi_script.as_os_str().to_os_string()],
+            },
+            ..Default::default()
+        },
+        Arc::clone(&store),
+    ));
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+            handle: Some("steward".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ready = wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+    assert_eq!(ready.driver, "agy");
+    assert!(!ready.available_models.is_empty());
+
+    let (switched, mode) = mgr
+        .set_runtime(&started.id, Some("pi"), "openai-codex/gpt-6.3-astra")
+        .await
+        .unwrap();
+    assert_eq!(mode, ModelSwitchMode::Handoff);
+    assert_eq!(switched.id, started.id);
+    assert_eq!(switched.driver, "pi");
+    assert_eq!(
+        switched.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+
+    let settled = wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+    assert_eq!(settled.driver, "pi");
+    assert_eq!(settled.handle.as_deref(), Some("steward"));
+    assert!(
+        settled.available_models.is_empty(),
+        "old agy available_models must not leak onto pi"
+    );
+    assert_eq!(settled.resume_mode, Some(ResumeMode::ContextReplay));
+    let args = fs::read_to_string(&pi_args_log).unwrap();
+    assert!(
+        args.contains("--model openai-codex/gpt-6.3-astra"),
+        "pi args={args}"
+    );
+
+    mgr.shutdown_all();
+    store.flush();
+    store.shutdown();
+
+    let (store2, _) = StateStore::open(&cfg).unwrap();
+    let store2 = Arc::new(store2);
+    let comms2 = Arc::new(CommsHub::with_store(Arc::clone(&store2)));
+    let mgr2 = SessionManager::with_store(
+        comms2,
+        InteractiveLaunchConfig::default(),
+        Arc::clone(&store2),
+    );
+    let persisted = mgr2
+        .list_sessions()
+        .0
+        .into_iter()
+        .find(|s| s.id == started.id)
+        .expect("persisted session");
+    assert_eq!(persisted.driver, "pi");
+    assert_eq!(
+        persisted.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(persisted.available_models.is_empty());
+    store2.shutdown();
+}

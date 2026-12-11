@@ -282,6 +282,18 @@ impl InteractiveBackend {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
     ) -> Result<Self, String> {
+        let abs_cwd = std::path::absolute(cwd).map_err(|e| {
+            format!(
+                "resolving session working directory '{}': {e}",
+                cwd.display()
+            )
+        })?;
+        if !abs_cwd.is_dir() {
+            return Err(format!(
+                "Session working directory '{}' does not exist or is not a directory.",
+                abs_cwd.display()
+            ));
+        }
         match driver {
             "agy" => Ok(Self::Agy(AgyInteractiveProcess::spawn(
                 &launch.agy,

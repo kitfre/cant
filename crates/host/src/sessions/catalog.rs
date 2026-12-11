@@ -1,0 +1,427 @@
+//! Unified cross-harness model catalog discovery (`agy`, `pi`, `codex`).
+//!
+//! Discovers available models from local harness sources (`pi --list-models`,
+//! `~/.codex/models_cache.json`, and `agy` ACP session metadata), normalizes
+//! overlapping model slugs into single `CatalogModel` entries, and caches
+//! external probe results with a short TTL.
+
+use cant_protocol::daemon::{CatalogModel, HarnessModelSupport, ModelOption};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+const EXTERNAL_CACHE_TTL: Duration = Duration::from_secs(300);
+const PI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredModel {
+    pub canonical_id: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub support: HarnessModelSupport,
+}
+
+#[derive(Default)]
+struct CachedExternal {
+    fetched_at: Option<Instant>,
+    entries: Vec<DiscoveredModel>,
+}
+
+/// Async cache for external harness model probes (`pi` + `codex`).
+#[derive(Default)]
+pub struct ModelCatalogCache {
+    external: Mutex<CachedExternal>,
+}
+
+impl ModelCatalogCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the merged cross-harness model catalog, merging live/persisted `agy`
+    /// models with cached (or refreshed) `pi` and `codex` probe results.
+    pub async fn list_models(
+        &self,
+        agy_models: Vec<ModelOption>,
+        refresh: bool,
+    ) -> Vec<CatalogModel> {
+        let external = {
+            let mut guard = self.external.lock().await;
+            let stale = refresh
+                || guard
+                    .fetched_at
+                    .is_none_or(|t| t.elapsed() >= EXTERNAL_CACHE_TTL);
+            if stale {
+                let (pi_entries, codex_entries) =
+                    tokio::join!(probe_pi_models(), probe_codex_models());
+                let mut combined = Vec::with_capacity(pi_entries.len() + codex_entries.len());
+                combined.extend(pi_entries);
+                combined.extend(codex_entries);
+                guard.entries = combined;
+                guard.fetched_at = Some(Instant::now());
+            }
+            guard.entries.clone()
+        };
+
+        let agy_entries = agy_models_to_discovered(agy_models);
+        let mut all = Vec::with_capacity(agy_entries.len() + external.len());
+        all.extend(agy_entries);
+        all.extend(external);
+        merge_catalog(all)
+    }
+}
+
+fn agy_models_to_discovered(models: Vec<ModelOption>) -> Vec<DiscoveredModel> {
+    let source = if models.is_empty() {
+        vec![
+            ModelOption {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                description: None,
+            },
+            ModelOption {
+                id: "gemini-4-carbon".into(),
+                label: "Gemini 4 Carbon".into(),
+                description: None,
+            },
+            ModelOption {
+                id: "gemini-4-hydrogen".into(),
+                label: "Gemini 4 Hydrogen".into(),
+                description: None,
+            },
+            ModelOption {
+                id: "claude-opus-5-5".into(),
+                label: "Claude Opus 5.5".into(),
+                description: None,
+            },
+            ModelOption {
+                id: "claude-sonnet-5-5".into(),
+                label: "Claude Sonnet 5.5".into(),
+                description: None,
+            },
+        ]
+    } else {
+        models
+    };
+
+    source
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty())
+        .map(|m| {
+            let id = m.id.trim().to_string();
+            let label = if m.label.trim().is_empty() {
+                id.clone()
+            } else {
+                m.label.trim().to_string()
+            };
+            DiscoveredModel {
+                canonical_id: canonicalize_model_slug(&id),
+                label,
+                description: m.description.filter(|d| !d.trim().is_empty()),
+                support: HarnessModelSupport {
+                    driver: "agy".into(),
+                    raw_id: id,
+                    provider: None,
+                    context_window: None,
+                    thinking: true,
+                },
+            }
+        })
+        .collect()
+}
+
+async fn probe_pi_models() -> Vec<DiscoveredModel> {
+    let program = std::env::var_os("CANT_PI_BIN").unwrap_or_else(|| "pi".into());
+    let mut cmd = Command::new(program);
+    cmd.arg("--list-models")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) = timeout(PI_PROBE_TIMEOUT, cmd.output()).await else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_pi_list_models(&String::from_utf8_lossy(&output.stdout))
+}
+
+async fn probe_codex_models() -> Vec<DiscoveredModel> {
+    let Some(path) = codex_models_cache_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = tokio::fs::read_to_string(path).await else {
+        return Vec::new();
+    };
+    parse_codex_models_cache(&raw)
+}
+
+fn codex_models_cache_path() -> Option<PathBuf> {
+    if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+        return Some(PathBuf::from(codex_home).join("models_cache.json"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex").join("models_cache.json"))
+}
+
+pub(crate) fn canonicalize_model_slug(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn format_context_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        if tokens.is_multiple_of(1_000_000) {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        }
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Parse tabular `pi --list-models` output (`provider model context max-out thinking images`).
+pub(crate) fn parse_pi_list_models(stdout: &str) -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("provider") && cols[1].eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let provider = cols[0].trim();
+        let model = cols[1].trim();
+        if provider.is_empty() || model.is_empty() {
+            continue;
+        }
+        let context_window = cols.get(2).map(|s| (*s).to_string());
+        let thinking = cols
+            .get(4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("true"));
+        out.push(DiscoveredModel {
+            canonical_id: canonicalize_model_slug(model),
+            label: model.to_string(),
+            description: None,
+            support: HarnessModelSupport {
+                driver: "pi".into(),
+                raw_id: format!("{provider}/{model}"),
+                provider: Some(provider.to_string()),
+                context_window,
+                thinking,
+            },
+        });
+    }
+    out
+}
+
+/// Parse `~/.codex/models_cache.json` (`{ "models": [{ slug, display_name, visibility, ... }] }`).
+pub(crate) fn parse_codex_models_cache(raw: &str) -> Vec<DiscoveredModel> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if item
+            .get("visibility")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+        {
+            continue;
+        }
+        let Some(slug) = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let label = item
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let context_window = item
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(format_context_tokens);
+        out.push(DiscoveredModel {
+            canonical_id: canonicalize_model_slug(slug),
+            label,
+            description,
+            support: HarnessModelSupport {
+                driver: "codex".into(),
+                raw_id: slug.to_string(),
+                provider: Some("openai-codex".into()),
+                context_window,
+                thinking: true,
+            },
+        });
+    }
+    out
+}
+
+fn driver_sort_rank(driver: &str) -> u8 {
+    match driver {
+        "agy" => 0,
+        "pi" => 1,
+        "codex" => 2,
+        _ => 3,
+    }
+}
+
+fn is_human_label(label: &str, canonical_id: &str) -> bool {
+    !label.trim().is_empty() && label != canonical_id
+}
+
+/// Merge discovered per-harness model entries into canonical `CatalogModel` rows.
+pub(crate) fn merge_catalog(entries: Vec<DiscoveredModel>) -> Vec<CatalogModel> {
+    let mut grouped: BTreeMap<String, CatalogModel> = BTreeMap::new();
+    for entry in entries {
+        let key = entry.canonical_id.clone();
+        let slot = grouped.entry(key.clone()).or_insert_with(|| CatalogModel {
+            canonical_id: key.clone(),
+            label: entry.label.clone(),
+            description: entry.description.clone(),
+            harnesses: Vec::new(),
+        });
+        if !is_human_label(&slot.label, &slot.canonical_id)
+            && is_human_label(&entry.label, &slot.canonical_id)
+        {
+            slot.label = entry.label;
+        }
+        if slot.description.is_none() && entry.description.is_some() {
+            slot.description = entry.description;
+        }
+        let already = slot.harnesses.iter().any(|h| {
+            h.driver.eq_ignore_ascii_case(&entry.support.driver)
+                && h.raw_id.eq_ignore_ascii_case(&entry.support.raw_id)
+        });
+        if !already {
+            slot.harnesses.push(entry.support);
+        }
+    }
+
+    let mut result: Vec<CatalogModel> = grouped.into_values().collect();
+    for model in &mut result {
+        model.harnesses.sort_by(|a, b| {
+            driver_sort_rank(&a.driver)
+                .cmp(&driver_sort_rank(&b.driver))
+                .then_with(|| a.raw_id.cmp(&b.raw_id))
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pi_list_models_table() {
+        let sample = "\
+provider         model                                  context  max-out  thinking  images
+anthropic        claude-opus-5-5                        1M       128K     yes       yes
+google-ai-ultra  gemini-4-neon                          1.0M     65.5K    yes       yes
+llama-cpp        unsloth/GLM-4.7-Flash-GGUF:UD-Q4_K_XL  202.8K   8.2K     no        no
+openai-codex     gpt-6.2-astra                          272K     128K     yes       yes
+";
+        let parsed = parse_pi_list_models(sample);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].canonical_id, "claude-opus-5-5");
+        assert_eq!(parsed[0].support.raw_id, "anthropic/claude-opus-5-5");
+        assert_eq!(parsed[0].support.context_window.as_deref(), Some("1M"));
+        assert!(parsed[0].support.thinking);
+        assert!(!parsed[2].support.thinking);
+        assert_eq!(parsed[3].canonical_id, "gpt-6.2-astra");
+        assert_eq!(parsed[3].support.raw_id, "openai-codex/gpt-6.2-astra");
+    }
+
+    #[test]
+    fn parses_codex_models_cache_and_skips_hidden() {
+        let sample = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6.2-astra",
+                    "display_name": "GPT-6.2-Astra",
+                    "visibility": "list",
+                    "description": "Deep reasoning model.",
+                    "context_window": 272000
+                },
+                {
+                    "slug": "gpt-reserve",
+                    "display_name": "GPT-Reserve",
+                    "visibility": "hide",
+                    "context_window": 500000
+                }
+            ]
+        }"#;
+        let parsed = parse_codex_models_cache(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].canonical_id, "gpt-6.2-astra");
+        assert_eq!(parsed[0].label, "GPT-6.2-Astra");
+        assert_eq!(parsed[0].support.driver, "codex");
+        assert_eq!(parsed[0].support.context_window.as_deref(), Some("272K"));
+    }
+
+    #[test]
+    fn merges_overlapping_models_across_agy_pi_and_codex() {
+        let mut all = agy_models_to_discovered(vec![ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            description: None,
+        }]);
+        all.extend(parse_pi_list_models(
+            "provider model context max-out thinking images\n\
+             google-ai-ultra gemini-4-neon 1.0M 65.5K yes yes\n\
+             openai-codex gpt-6.2-astra 272K 128K yes yes\n",
+        ));
+        all.extend(parse_codex_models_cache(
+            r#"{"models":[{"slug":"gpt-6.2-astra","display_name":"GPT-6.2-Astra","visibility":"list","description":"Astra coding","context_window":272000}]}"#,
+        ));
+
+        let merged = merge_catalog(all);
+        let neon = merged
+            .iter()
+            .find(|m| m.canonical_id == "gemini-4-neon")
+            .expect("neon");
+        assert_eq!(neon.label, "Gemini 4 Neon");
+        let neon_drivers: Vec<&str> = neon.harnesses.iter().map(|h| h.driver.as_str()).collect();
+        assert_eq!(neon_drivers, vec!["agy", "pi"]);
+
+        let astra = merged
+            .iter()
+            .find(|m| m.canonical_id == "gpt-6.2-astra")
+            .expect("astra");
+        assert_eq!(astra.label, "GPT-6.2-Astra");
+        assert_eq!(astra.description.as_deref(), Some("Astra coding"));
+        let astra_drivers: Vec<&str> = astra.harnesses.iter().map(|h| h.driver.as_str()).collect();
+        assert_eq!(astra_drivers, vec!["pi", "codex"]);
+        assert_eq!(astra.harnesses[0].raw_id, "openai-codex/gpt-6.2-astra");
+        assert_eq!(astra.harnesses[1].raw_id, "gpt-6.2-astra");
+    }
+}

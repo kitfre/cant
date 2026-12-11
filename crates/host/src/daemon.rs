@@ -774,11 +774,23 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
-            DaemonRequest::SessionSetModel { session_id, model } => {
-                match manager.sessions().set_model(&session_id, &model).await {
+            DaemonRequest::SessionSetModel {
+                session_id,
+                driver,
+                model,
+            } => {
+                match manager
+                    .sessions()
+                    .set_runtime(&session_id, driver.as_deref(), &model)
+                    .await
+                {
                     Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
                     Err(message) => DaemonResponse::Error { message },
                 }
+            }
+            DaemonRequest::ModelsList { refresh } => {
+                let models = manager.sessions().list_models(refresh).await;
+                DaemonResponse::ModelsList { models }
             }
             DaemonRequest::SessionStop { session_id } => {
                 match manager.sessions().stop_session(&session_id) {
@@ -2893,6 +2905,7 @@ mod tests {
             &manager,
             &DaemonRequest::SessionSetModel {
                 session_id: "sess_dead".into(),
+                driver: None,
                 model: "fixture-switched".into(),
             },
         )
