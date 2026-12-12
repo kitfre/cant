@@ -189,21 +189,18 @@ fn format_context_tokens(tokens: u64) -> String {
 /// Parse tabular `pi --list-models` output (`provider model context max-out thinking images`).
 pub(crate) fn parse_pi_list_models(stdout: &str) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
+    // With no configured models Pi exits successfully and prints login help instead of a table.
+    let mut in_table = false;
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let [provider, model, ..] = cols.as_slice() else {
+            continue;
+        };
+        if provider.eq_ignore_ascii_case("provider") && model.eq_ignore_ascii_case("model") {
+            in_table = true;
             continue;
         }
-        let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        if cols[0].eq_ignore_ascii_case("provider") && cols[1].eq_ignore_ascii_case("model") {
-            continue;
-        }
-        let provider = cols[0].trim();
-        let model = cols[1].trim();
-        if provider.is_empty() || model.is_empty() {
+        if !in_table {
             continue;
         }
         let context_window = cols.get(2).map(|s| (*s).to_string());
@@ -340,6 +337,15 @@ pub(crate) fn merge_catalog(entries: Vec<DiscoveredModel>) -> Vec<CatalogModel> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_login_guidance_is_not_a_model_listing() {
+        let sample = "\
+No models available. Use /login to configure a provider. See:
+  /workspace/demo docs/providers.md
+";
+        assert!(parse_pi_list_models(sample).is_empty());
+    }
 
     #[test]
     fn parses_pi_list_models_table() {
