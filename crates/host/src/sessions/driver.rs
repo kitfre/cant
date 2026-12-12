@@ -237,6 +237,8 @@ pub struct InteractiveSpawnEnv {
     pub system_prompt: Option<String>,
     pub pi_session_file: Option<PathBuf>,
     pub resume_handle: Option<DriverSessionHandle>,
+    /// Imported sessions must never start blank or replay prompts on a failed load.
+    pub strict_native: bool,
 }
 
 pub enum SessionEvent {
@@ -318,11 +320,17 @@ impl InteractiveBackend {
         env: &InteractiveSpawnEnv,
         stop: &CancellationToken,
     ) -> Result<InitOutcome, String> {
-        match self {
+        let outcome = match self {
             Self::Agy(p) => p.initialize(cwd, env, stop).await,
             Self::Pi(p) => p.initialize(env, stop).await,
             Self::Codex(p) => p.initialize(cwd, env, stop).await,
+        }?;
+        if env.strict_native
+            && (!outcome.resumed_natively || outcome.driver_handle != env.resume_handle)
+        {
+            return Err("Driver did not resume the confirmed native fork".into());
         }
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]

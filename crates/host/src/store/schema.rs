@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -297,6 +297,27 @@ const MIGRATION_V3: &str = r#"
 ALTER TABLE sessions ADD COLUMN available_models_json TEXT;
 "#;
 
+const MIGRATION_V4: &str = r#"
+ALTER TABLE channels ADD COLUMN private INTEGER NOT NULL DEFAULT 0 CHECK(private IN (0, 1));
+"#;
+
+const MIGRATION_V5: &str = r#"
+ALTER TABLE channel_messages ADD COLUMN history_json TEXT;
+CREATE TABLE conversation_imports (
+    request_key TEXT PRIMARY KEY,
+    intent TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    created_room INTEGER NOT NULL,
+    import_id TEXT NOT NULL UNIQUE,
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL UNIQUE,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    UNIQUE (source_key, channel_id)
+);
+CREATE UNIQUE INDEX import_new_room ON conversation_imports(source_key) WHERE created_room;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -353,10 +374,32 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("begin v3 migration", e))?;
         tx.execute_batch(MIGRATION_V3)
             .map_err(|e| classify_migration_error("apply v3 migration", e))?;
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 3u32)
             .map_err(|e| classify_migration_error("set user_version v3", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v3 migration", e))?;
+    }
+    if version < 4 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v4 migration", e))?;
+        tx.execute_batch(MIGRATION_V4)
+            .map_err(|e| classify_migration_error("apply v4 migration", e))?;
+        tx.pragma_update(None, "user_version", 4u32)
+            .map_err(|e| classify_migration_error("set user_version v4", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v4 migration", e))?;
+    }
+    if version < 5 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v5 migration", e))?;
+        tx.execute_batch(MIGRATION_V5)
+            .map_err(|e| classify_migration_error("apply v5 migration", e))?;
+        tx.pragma_update(None, "user_version", 5u32)
+            .map_err(|e| classify_migration_error("set user_version v5", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v5 migration", e))?;
     }
     Ok(())
 }

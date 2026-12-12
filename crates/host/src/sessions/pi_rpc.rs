@@ -76,6 +76,16 @@ impl PiRpcProcess {
             .as_ref()
             .is_some_and(|p| p.exists() && std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
 
+        if env.strict_native
+            && (!resumed_existing_file
+                || env.pi_session_file != session_file
+                || !matches!(env.resume_handle, Some(DriverSessionHandle::Pi { .. }))
+                || !session_file
+                    .as_ref()
+                    .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file())))
+        {
+            return Err("Missing or invalid managed Pi fork; refused fresh start".into());
+        }
         let mut cmd = Command::new(&launch.program);
         cmd.args(&launch.prefix_args).args(["--mode", "rpc"]);
         if let Some(ref sf) = session_file {
@@ -198,7 +208,7 @@ impl PiRpcProcess {
 
     pub async fn initialize(
         &mut self,
-        _env: &InteractiveSpawnEnv,
+        env: &InteractiveSpawnEnv,
         stop: &CancellationToken,
     ) -> Result<InitOutcome, String> {
         let req_id = format!("init-{}", self.next_req_id);
@@ -219,8 +229,14 @@ impl PiRpcProcess {
                 let reported_file = msg["data"]["sessionFile"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| self.session_file.clone());
+                    .map(std::path::PathBuf::from);
+                if env.strict_native
+                    && (reported_file != self.session_file
+                        || msg["data"]["messageCount"].as_u64().unwrap_or(0) == 0)
+                {
+                    return Err("Pi did not confirm the managed fork and its history".into());
+                }
+                let reported_file = reported_file.or_else(|| self.session_file.clone());
                 let driver_handle =
                     reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
                 return Ok(InitOutcome {

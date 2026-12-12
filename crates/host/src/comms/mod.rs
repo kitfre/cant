@@ -3,14 +3,18 @@
 pub mod capabilities;
 pub mod env;
 pub mod env_capabilities;
+pub(crate) mod import;
+mod privacy;
+pub(crate) use privacy::SessionAdmission;
+use privacy::{install_private_room, stage_private_room, PeerView};
 #[cfg(test)]
 mod tests;
 
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelWorkspace, DaemonEvent,
-    HarnessKind, PeerReachability, PeerSummary, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
-    RoomPrompts,
+    ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
+    ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, RoomBinding,
+    RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -249,6 +253,7 @@ impl PeerRecord {
 struct ChannelRecord {
     id: String,
     kind: ChannelKind,
+    visibility: ChannelVisibility,
     name: Option<String>,
     topic: Option<String>,
     closed: bool,
@@ -272,6 +277,7 @@ impl ChannelRecord {
         ChannelRow {
             id: self.id.clone(),
             kind: self.kind,
+            visibility: self.visibility,
             name: self.name.clone(),
             topic: self.topic.clone(),
             closed: self.closed,
@@ -319,7 +325,12 @@ impl ChannelRecord {
 
     fn can_access(&self, caller_id: Option<&str>) -> bool {
         match self.kind {
-            ChannelKind::Room => true,
+            // Unscoped daemon operations are local administration. Agent capabilities
+            // always supply Some(ctx.session_id), including the empty string.
+            ChannelKind::Room => {
+                self.visibility == ChannelVisibility::Public
+                    || caller_id.is_none_or(|id| self.members.contains(id))
+            }
             ChannelKind::Direct => caller_id.is_some_and(|cid| self.members.contains(cid)),
         }
     }
@@ -327,6 +338,8 @@ impl ChannelRecord {
     fn ensure_access(&self, caller_id: Option<&str>) -> Result<(), String> {
         if self.can_access(caller_id) {
             Ok(())
+        } else if self.visibility == ChannelVisibility::Private {
+            Err("Unknown or inaccessible channel.".into())
         } else {
             Err(format!(
                 "Channel '{}' is a direct thread; only members can access it.",
@@ -355,13 +368,14 @@ impl ChannelRecord {
                 let cursor = self.read_cursors.get(vid).copied().unwrap_or(0);
                 self.messages
                     .iter()
-                    .filter(|m| m.seq > cursor && m.from != vid)
+                    .filter(|m| m.history.is_none() && m.seq > cursor && m.from != vid)
                     .count()
             })
             .unwrap_or(0);
         ChannelSummary {
             id: self.id.clone(),
             kind: self.kind,
+            visibility: self.visibility,
             name: self.name.clone(),
             topic: self.topic.clone(),
             closed: self.closed,
@@ -369,6 +383,13 @@ impl ChannelRecord {
             members,
             member_ids,
             message_count: self.messages.len(),
+            // Historical timestamps belong to the source, not to this room’s activity.
+            last_activity_ms: self
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.history.is_none())
+                .map_or(self.created_at, |m| m.timestamp_ms),
             unread,
             workspaces: self.workspaces.clone(),
             prompts: self.prompts.clone(),
@@ -512,6 +533,7 @@ impl CommsHub {
                             ChannelRecord {
                                 id: pc.row.id,
                                 kind: pc.row.kind,
+                                visibility: pc.row.visibility,
                                 name: pc.row.name,
                                 topic: pc.row.topic,
                                 closed: pc.row.closed,
@@ -587,18 +609,13 @@ impl CommsHub {
 
     fn emit_channel_update(&self, channel_id: String, last_message: Option<ChannelMessage>) {
         if let Some(ref store) = self.store {
-            let snap = {
-                let mut inner = self.inner.lock().unwrap();
-                let next_num = inner.next_channel_num;
-                let row = inner.channels.get_mut(&channel_id).map(|ch| {
-                    ch.updated_at = now_ms();
-                    ch.to_row()
-                });
-                (next_num, row)
-            };
-            store.send(StoreOp::SetNextChannelNum(snap.0));
-            if let Some(row) = snap.1 {
-                store.send(StoreOp::UpsertChannel(row));
+            // Queue while locked: an older membership snapshot must never overwrite a
+            // subsequent invite, revocation or committed import.
+            let mut inner = self.inner.lock().unwrap();
+            store.send(StoreOp::SetNextChannelNum(inner.next_channel_num));
+            if let Some(ch) = inner.channels.get_mut(&channel_id) {
+                ch.updated_at = now_ms();
+                store.send(StoreOp::UpsertChannel(ch.to_row()));
             }
             if let Some(ref msg) = last_message {
                 store.send(StoreOp::InsertMessage {
@@ -712,6 +729,11 @@ impl CommsHub {
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
         ensure_peer_locked(&mut inner, session_id, cwd, infer_harness(session_id), now);
+        if let HandleScope::Room(room) = scope {
+            if let Some(id) = lookup_channel_locked(&inner, room) {
+                inner.channels[&id].ensure_access(Some(session_id))?;
+            }
+        }
         self.set_handle_locked(&mut inner, session_id, handle, scope, now)?;
         Ok(inner.peers[session_id].summary(now, self.stale_after_ms))
     }
@@ -736,13 +758,25 @@ impl CommsHub {
         Ok(())
     }
 
+    /// REPL close or driver shutdown must not revoke a durable room invitation.
+    pub(crate) fn detach_peer(&self, session_id: &str) {
+        self.forget_peer(session_id, false);
+    }
+
     pub fn remove_peer(&self, session_id: &str) {
+        self.forget_peer(session_id, true);
+    }
+
+    fn forget_peer(&self, session_id: &str, revoke: bool) {
         let (affected_channels, removed_watches) = {
             let mut inner = self.inner.lock().unwrap();
             inner.peers.remove(session_id);
             let mut affected_channels = Vec::new();
             let mut removed_watches = Vec::new();
             for (ch_id, ch) in inner.channels.iter_mut() {
+                if !revoke && ch.visibility == ChannelVisibility::Private {
+                    continue;
+                }
                 let removed_member = ch.members.remove(session_id);
                 let removed_read = ch.read_cursors.remove(session_id).is_some();
                 let removed_notif = ch.notified_cursors.remove(session_id).is_some();
@@ -788,6 +822,16 @@ impl CommsHub {
         tag: Option<&str>,
         include_stale: bool,
     ) -> Vec<PeerSummary> {
+        self.visible_peers(None, query, tag, include_stale)
+    }
+
+    fn visible_peers(
+        &self,
+        viewer: Option<&str>,
+        query: Option<&str>,
+        tag: Option<&str>,
+        include_stale: bool,
+    ) -> Vec<PeerSummary> {
         let inner = self.inner.lock().unwrap();
         let now = now_ms();
         let q = query
@@ -800,7 +844,20 @@ impl CommsHub {
         let mut peers: Vec<PeerSummary> = inner
             .peers
             .values()
-            .map(|p| p.summary(now, self.stale_after_ms))
+            .filter_map(|p| {
+                let view = inner.peer_view(viewer, &p.id);
+                if view == PeerView::Hidden {
+                    return None;
+                }
+                let mut summary = p.summary(now, self.stale_after_ms);
+                if view == PeerView::RoutingOnly {
+                    summary.cwd.clear();
+                    summary.topic = None;
+                    summary.tags.clear();
+                    summary.parent = None;
+                }
+                Some(summary)
+            })
             .filter(|p| include_stale || !p.stale)
             .filter(|p| {
                 tag_filter
@@ -897,11 +954,13 @@ impl CommsHub {
             let mut target_peer_ids = BTreeSet::new();
             target_peer_ids.insert(caller_id.to_string());
             if let Some(ref to) = opts.to {
-                let resolved = resolve_peer_locked(&inner, to, now, self.stale_after_ms)?;
+                let resolved =
+                    resolve_peer_locked(&inner, caller_id, to, now, self.stale_after_ms)?;
                 target_peer_ids.insert(resolved);
             }
             for member in &opts.members {
-                let resolved = resolve_peer_locked(&inner, member, now, self.stale_after_ms)?;
+                let resolved =
+                    resolve_peer_locked(&inner, caller_id, member, now, self.stale_after_ms)?;
                 target_peer_ids.insert(resolved);
             }
 
@@ -933,6 +992,9 @@ impl CommsHub {
                     .filter(|id| inner.channels.get(*id).is_some_and(|ch| !ch.closed))
                     .cloned();
                 if let Some(existing_id) = open_existing {
+                    if inner.channels[&existing_id].visibility == ChannelVisibility::Private {
+                        return Err("Room name is unavailable.".into());
+                    }
                     admit_members_locked(
                         &mut inner,
                         &existing_id,
@@ -1082,6 +1144,9 @@ impl CommsHub {
         let ch_id = resolve_channel_locked(&inner, channel)?;
         let ch = inner.channels.get_mut(&ch_id).unwrap();
         ch.ensure_access(Some(caller_id))?;
+        if ch.visibility == ChannelVisibility::Private {
+            return Err("Stop or remove the managed session to leave this room.".into());
+        }
         ch.members.remove(caller_id);
         let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
         drop(inner);
@@ -1120,7 +1185,8 @@ impl CommsHub {
                 if body.trim().is_empty() {
                     return Err("Message body cannot be empty.".into());
                 }
-                let resolved_peer = resolve_peer_locked(&inner, trimmed, now, self.stale_after_ms)?;
+                let resolved_peer =
+                    resolve_peer_locked(&inner, caller_id, trimmed, now, self.stale_after_ms)?;
                 let mut members = BTreeSet::new();
                 members.insert(caller_id.to_string());
                 members.insert(resolved_peer);
@@ -1218,7 +1284,11 @@ impl CommsHub {
                     .unwrap_or(0);
                 ch.messages
                     .iter()
-                    .filter(|m| m.seq > cursor && caller_id.is_none_or(|cid| m.from != cid))
+                    .filter(|m| {
+                        m.history.is_none()
+                            && m.seq > cursor
+                            && caller_id.is_none_or(|cid| m.from != cid)
+                    })
                     .take(limit)
                     .cloned()
                     .collect()
@@ -1499,14 +1569,7 @@ impl CommsHub {
             ChannelArg::Auto => vec![auto_room_name.to_string()],
             ChannelArg::Refs(refs) => refs.clone(),
         };
-        let mut ids = Vec::with_capacity(specs.len());
-        for spec in specs {
-            let ch_id =
-                ensure_open_channel_locked(&mut inner, parent_id, &spec, now, self.stale_after_ms)?;
-            if !ids.contains(&ch_id) {
-                ids.push(ch_id);
-            }
-        }
+        let ids = worker_channels_locked(&mut inner, parent_id, &specs, now, self.stale_after_ms)?;
         drop(inner);
         for ch_id in &ids {
             self.emit_channel_update(ch_id.clone(), None);
@@ -1547,53 +1610,20 @@ impl CommsHub {
 
         // Resolve and authorize all channels before registering the worker peer so a failure
         // leaves no orphan worker peer behind.
-        let channel_ids: Vec<String> = if let Some(ids) = pre_opened_channels {
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                let ch_id = ensure_open_channel_locked(
-                    &mut inner,
-                    parent_id,
-                    id,
-                    now,
-                    self.stale_after_ms,
-                )?;
-                if !out.contains(&ch_id) {
-                    out.push(ch_id);
-                }
+        let channel_ids = match (pre_opened_channels, arg) {
+            (Some(ids), _) => {
+                worker_channels_locked(&mut inner, parent_id, ids, now, self.stale_after_ms)?
             }
-            out
-        } else {
-            match arg {
-                ChannelArg::Auto => {
-                    let mut members = BTreeSet::new();
-                    members.insert(parent_id.to_string());
-                    members.insert(worker_id.to_string());
-                    let ch_id = create_channel_locked(
-                        &mut inner,
-                        ChannelKind::Direct,
-                        None,
-                        Some(format!("worker {peer_handle}")),
-                        members,
-                    );
-                    vec![ch_id]
-                }
-                ChannelArg::Refs(refs) => {
-                    let mut out = Vec::with_capacity(refs.len());
-                    for r in refs {
-                        let ch_id = ensure_open_channel_locked(
-                            &mut inner,
-                            parent_id,
-                            r,
-                            now,
-                            self.stale_after_ms,
-                        )?;
-                        if !out.contains(&ch_id) {
-                            out.push(ch_id);
-                        }
-                    }
-                    out
-                }
+            (None, ChannelArg::Refs(refs)) => {
+                worker_channels_locked(&mut inner, parent_id, refs, now, self.stale_after_ms)?
             }
+            (None, ChannelArg::Auto) => vec![create_channel_locked(
+                &mut inner,
+                ChannelKind::Direct,
+                None,
+                Some(format!("worker {peer_handle}")),
+                BTreeSet::from([parent_id.to_owned(), worker_id.to_owned()]),
+            )],
         };
 
         inner.peers.insert(
@@ -1705,7 +1735,11 @@ impl CommsHub {
             }
             let cursor = ch.notified_cursors.get(session_id).copied().unwrap_or(0);
             let mut max_seq = cursor;
-            for msg in ch.messages.iter().filter(|m| m.seq > cursor) {
+            for msg in ch
+                .messages
+                .iter()
+                .filter(|m| m.history.is_none() && m.seq > cursor)
+            {
                 if msg.from == session_id {
                     max_seq = max_seq.max(msg.seq);
                     continue;
@@ -1734,7 +1768,7 @@ impl CommsHub {
         let mut collected = Vec::new();
         for ch in inner.channels.values_mut() {
             if let Some(want) = target_ch_id {
-                if ch.id != want {
+                if ch.id != want || !ch.can_access(Some(caller_id)) {
                     continue;
                 }
             } else if !ch.members.contains(caller_id) {
@@ -1742,7 +1776,11 @@ impl CommsHub {
             }
             let cursor = ch.read_cursors.get(caller_id).copied().unwrap_or(0);
             let mut max_seq = cursor;
-            for msg in ch.messages.iter().filter(|m| m.seq > cursor) {
+            for msg in ch
+                .messages
+                .iter()
+                .filter(|m| m.history.is_none() && m.seq > cursor)
+            {
                 if msg.from != caller_id {
                     collected.push(msg.clone());
                 }
@@ -1786,39 +1824,52 @@ fn create_channel_locked(
     topic: Option<String>,
     members: BTreeSet<String>,
 ) -> String {
-    inner.next_channel_num += 1;
-    let id = format!("ch-{}", inner.next_channel_num);
-    if let Some(ref room) = name {
-        inner.room_by_name.insert(room.clone(), id.clone());
-    }
-    let clean_topic = topic
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let ts = now_ms();
-    inner.channels.insert(
-        id.clone(),
-        ChannelRecord {
-            id: id.clone(),
-            kind,
-            name,
-            topic: clean_topic,
-            closed: false,
-            summary: None,
-            pinned: false,
-            archived_at: None,
-            created_at: ts,
-            updated_at: ts,
-            members,
-            workspaces: Vec::new(),
-            prompts: None,
-            read_cursors: HashMap::new(),
-            notified_cursors: HashMap::new(),
-            messages: Vec::new(),
-            next_seq: 0,
-            env: env::RoomEnv::default(),
-        },
-    );
+    let channel = stage_channel(inner, kind, ChannelVisibility::Public, name, topic, members);
+    let id = channel.id.clone();
+    install_channel(inner, channel);
     id
+}
+
+fn install_channel(inner: &mut CommsInner, channel: ChannelRecord) {
+    inner.next_channel_num += 1;
+    if let Some(ref room) = channel.name {
+        inner.room_by_name.insert(room.clone(), channel.id.clone());
+    }
+    inner.channels.insert(channel.id.clone(), channel);
+}
+
+fn stage_channel(
+    inner: &CommsInner,
+    kind: ChannelKind,
+    visibility: ChannelVisibility,
+    name: Option<String>,
+    topic: Option<String>,
+    members: BTreeSet<String>,
+) -> ChannelRecord {
+    let ts = now_ms();
+    ChannelRecord {
+        id: format!("ch-{}", inner.next_channel_num + 1),
+        kind,
+        visibility,
+        name,
+        topic: topic
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        closed: false,
+        summary: None,
+        pinned: false,
+        archived_at: None,
+        created_at: ts,
+        updated_at: ts,
+        members,
+        workspaces: Vec::new(),
+        prompts: None,
+        read_cursors: HashMap::new(),
+        notified_cursors: HashMap::new(),
+        messages: Vec::new(),
+        next_seq: 0,
+        env: env::RoomEnv::default(),
+    }
 }
 
 type AppendedMessage = (
@@ -1862,6 +1913,7 @@ fn append_message_locked(
     ch.next_seq += 1;
     let seq = ch.next_seq;
     let message = ChannelMessage {
+        history: None,
         seq,
         channel_id: ch.id.clone(),
         from: caller_id.to_string(),
@@ -1973,12 +2025,14 @@ fn ensure_peer_locked<'a>(
 /// is ambiguous and the error lists the qualified candidates.
 fn resolve_peer_locked(
     inner: &CommsInner,
+    caller_id: &str,
     target: &str,
     now: u64,
     stale_after_ms: u64,
 ) -> Result<String, String> {
     let trimmed = target.trim().trim_start_matches('@');
-    if inner.peers.contains_key(trimmed) {
+    let visible = |id: &str| inner.peer_view(Some(caller_id), id) != PeerView::Hidden;
+    if inner.peers.contains_key(trimmed) && visible(trimmed) {
         return Ok(trimmed.to_string());
     }
     let prefer_live = |matches: Vec<&PeerRecord>| -> Vec<String> {
@@ -1995,11 +2049,12 @@ fn resolve_peer_locked(
     };
     if let Some((handle, room)) = trimmed.split_once('@') {
         let ch = &inner.channels[&resolve_channel_locked(inner, room)?];
+        ch.ensure_access(Some(caller_id))?;
         let matches = ch
             .members
             .iter()
             .filter_map(|id| inner.peers.get(id))
-            .filter(|p| p.handle.eq_ignore_ascii_case(handle))
+            .filter(|p| visible(&p.id) && p.handle.eq_ignore_ascii_case(handle))
             .collect();
         return prefer_live(matches)
             .into_iter()
@@ -2009,12 +2064,17 @@ fn resolve_peer_locked(
     let matches: Vec<&PeerRecord> = inner
         .peers
         .values()
-        .filter(|p| p.handle.eq_ignore_ascii_case(trimmed))
+        .filter(|p| visible(&p.id) && p.handle.eq_ignore_ascii_case(trimmed))
         .collect();
     match prefer_live(matches).as_slice() {
         [only] => Ok(only.clone()),
         [] => {
-            let mut handles: Vec<&str> = inner.peers.values().map(|p| p.handle.as_str()).collect();
+            let mut handles: Vec<&str> = inner
+                .peers
+                .values()
+                .filter(|p| visible(&p.id))
+                .map(|p| p.handle.as_str())
+                .collect();
             handles.sort();
             if handles.is_empty() {
                 Err(format!("Unknown peer '{trimmed}' (no peers registered)."))
@@ -2030,6 +2090,7 @@ fn resolve_peer_locked(
                 .iter()
                 .flat_map(|id| {
                     let rooms: Vec<String> = open_rooms_of(inner, id)
+                        .filter(|ch| ch.can_access(Some(caller_id)))
                         .map(|ch| format!("{trimmed}@{}", ch.room_label()))
                         .collect();
                     if rooms.is_empty() {
@@ -2181,6 +2242,34 @@ fn admit_members_locked(
     Ok(())
 }
 
+fn worker_channels_locked(
+    inner: &mut CommsInner,
+    parent_id: &str,
+    specs: &[String],
+    now: u64,
+    stale_after_ms: u64,
+) -> Result<Vec<String>, String> {
+    // Check the full set before creating any public rooms. A member may not
+    // delegate their own private room access, even via a pre-opened channel.
+    for spec in specs {
+        if let Some(id) = lookup_channel_locked(inner, spec) {
+            let ch = &inner.channels[&id];
+            ch.ensure_access(Some(parent_id))?;
+            if ch.visibility == ChannelVisibility::Private {
+                return Err("Workers cannot join private rooms.".into());
+            }
+        }
+    }
+    let mut ids = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let id = ensure_open_channel_locked(inner, parent_id, spec, now, stale_after_ms)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 fn ensure_open_channel_locked(
     inner: &mut CommsInner,
     member_id: &str,
@@ -2191,7 +2280,6 @@ fn ensure_open_channel_locked(
     let trimmed = spec.trim();
     if let Some(existing_id) = lookup_channel_locked(inner, trimmed) {
         let ch = &inner.channels[&existing_id];
-        ch.ensure_access(Some(member_id))?;
         if !ch.closed {
             admit_members_locked(
                 inner,

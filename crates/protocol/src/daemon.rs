@@ -215,9 +215,20 @@ pub enum ChannelKind {
     Room,
 }
 
+/// Room admission policy. Direct threads are always member-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelVisibility {
+    #[default]
+    Public,
+    Private,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<crate::conversation::HistoricalOrigin>,
     pub seq: u64,
     pub channel_id: String,
     pub from: String,
@@ -293,6 +304,10 @@ impl RoomPrompts {
 pub struct ChannelSummary {
     pub id: String,
     pub kind: ChannelKind,
+    #[serde(default)]
+    pub visibility: ChannelVisibility,
+    #[serde(default)]
+    pub last_activity_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -695,6 +710,11 @@ pub enum DaemonRequest {
         #[serde(default)]
         include_closed: bool,
     },
+    Conversation {
+        session_id: String,
+        handle: String,
+        request: crate::conversation::Request,
+    },
     ChannelRead {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -711,6 +731,15 @@ pub enum DaemonRequest {
         handle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+    },
+    /// Create only. A separate request ensures older daemons cannot silently open public rooms.
+    ChannelOpenPrivate {
+        session_id: String,
+        handle: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        prompts: RoomPrompts,
     },
     ChannelOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +911,8 @@ pub enum DaemonRequest {
     },
     /// Attach a persistent bidirectional harness adapter (e.g. Pi) for reverse-RPC capabilities & workers.
     AttachAdapter {
+        #[serde(default)]
+        private_room_aware: bool,
         adapter_id: String,
         session_id: String,
         #[serde(default)]
@@ -1105,6 +1136,9 @@ pub enum DaemonResponse {
     Channels {
         channels: Vec<ChannelSummary>,
     },
+    Conversation {
+        response: crate::conversation::Response,
+    },
     ChannelMessages {
         channel: ChannelSummary,
         messages: Vec<ChannelMessage>,
@@ -1177,6 +1211,8 @@ pub enum DaemonResponse {
         rejected_capabilities: Vec<RejectedCapability>,
     },
     InvokeCapability {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
         call_id: String,
         tool_name: String,
         args: Value,

@@ -164,6 +164,17 @@ impl AgyInteractiveProcess {
         params: Value,
         stop: &CancellationToken,
     ) -> Result<Value, SetModelError> {
+        self.control(id, method, params, stop, |_| Ok(())).await
+    }
+
+    pub(super) async fn control(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        stop: &CancellationToken,
+        mut on_notification: impl FnMut(&Value) -> Result<(), String>,
+    ) -> Result<Value, SetModelError> {
         self.send(json!({"id": id, "method": method, "params": params}))
             .await
             .map_err(SetModelError::Transport)?;
@@ -190,7 +201,7 @@ impl AgyInteractiveProcess {
                     .map_err(SetModelError::Transport)?;
                 }
                 (None, Some(_)) => {
-                    // Ignore asynchronous notifications while awaiting control reply.
+                    on_notification(&msg).map_err(SetModelError::Rejected)?;
                 }
                 _ => {
                     if msg["id"].as_u64() != Some(id) {
@@ -233,19 +244,7 @@ impl AgyInteractiveProcess {
             })
     }
 
-    pub async fn initialize(
-        &mut self,
-        cwd: &Path,
-        env: &InteractiveSpawnEnv,
-        stop: &CancellationToken,
-    ) -> Result<InitOutcome, String> {
-        let model = env.model.as_deref();
-        let abs_cwd = std::path::absolute(cwd)
-            .map_err(|e| format!("resolving agy ACP working directory: {e}"))?;
-        let cwd_str = abs_cwd
-            .to_str()
-            .ok_or_else(|| "agy ACP working directory must be UTF-8".to_string())?;
-
+    pub(super) async fn negotiate(&mut self, stop: &CancellationToken) -> Result<Value, String> {
         let init = self
             .init_request(
                 1,
@@ -264,10 +263,32 @@ impl AgyInteractiveProcess {
         if init["protocolVersion"] != 1 {
             return Err("agy ACP did not negotiate protocol v1".into());
         }
+        Ok(init)
+    }
 
+    pub async fn initialize(
+        &mut self,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<InitOutcome, String> {
+        let model = env.model.as_deref();
+        let abs_cwd = std::path::absolute(cwd)
+            .map_err(|e| format!("resolving agy ACP working directory: {e}"))?;
+        let cwd_str = abs_cwd
+            .to_str()
+            .ok_or_else(|| "agy ACP working directory must be UTF-8".to_string())?;
+
+        let init = self.negotiate(stop).await?;
         let supports_load = init["agentCapabilities"]["loadSession"]
             .as_bool()
             .unwrap_or(false);
+        if env.strict_native
+            && (!supports_load
+                || !matches!(env.resume_handle, Some(DriverSessionHandle::Agy { .. })))
+        {
+            return Err("Native load unavailable for imported Antigravity conversation".into());
+        }
         let mut resumed_natively = false;
         let (config, acp_sid) = if supports_load {
             if let Some(DriverSessionHandle::Agy { acp_session_id, .. }) = &env.resume_handle {
@@ -286,7 +307,20 @@ impl AgyInteractiveProcess {
                         .filter(|id| !id.is_empty())
                         .unwrap_or(acp_session_id.as_str())
                         .to_string();
+                    if env.strict_native
+                        && (!loaded.is_object()
+                            || loaded
+                                .get("sessionId")
+                                .is_some_and(|id| id != acp_session_id))
+                    {
+                        return Err("Antigravity loaded a different conversation".into());
+                    }
                     (loaded, sid)
+                } else if env.strict_native {
+                    return Err(
+                        "Cannot load the imported Antigravity conversation; refused fresh start"
+                            .into(),
+                    );
                 } else {
                     let cfg = self
                         .init_request(

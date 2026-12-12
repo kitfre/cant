@@ -195,7 +195,8 @@ impl DaemonSocketGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Cannot restrict daemon socket permissions: {e}"))?;
         }
 
         let bound_id = socket_id(socket_path)?;
@@ -374,6 +375,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 return;
             }
             DaemonRequest::AttachAdapter {
+                private_room_aware,
                 adapter_id,
                 session_id,
                 scope,
@@ -381,6 +383,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 worker_driver,
             } => {
                 run_adapter_connection(
+                    private_room_aware,
                     adapter_id,
                     session_id,
                     scope,
@@ -571,6 +574,19 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     .comms()
                     .list_channels(session_id.as_deref(), include_closed),
             },
+            // Trusted local control socket only. Never expose as a Steel capability.
+            DaemonRequest::Conversation {
+                session_id,
+                handle,
+                request,
+            } => match manager
+                .sessions()
+                .conversation(&session_id, &handle, request)
+                .await
+            {
+                Ok(response) => DaemonResponse::Conversation { response },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelRead {
                 channel,
                 session_id,
@@ -608,6 +624,25 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::ChannelOpenPrivate {
+                session_id,
+                handle,
+                cwd,
+                name,
+                prompts,
+            } => match manager.comms().open_private_room(
+                &session_id,
+                &handle,
+                Path::new(&cwd),
+                name.as_deref(),
+                prompts,
+            ) {
+                Ok(channel) => DaemonResponse::ChannelOpened {
+                    channel,
+                    message: None,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelOpen {
                 name,
                 topic,
@@ -1064,7 +1099,12 @@ async fn run_subscription(
             ev = async { comms_rx.as_mut().unwrap().recv().await }, if comms_rx.is_some() => {
                 match ev {
                     Ok((sid, event)) => {
-                        if session_filter.as_deref() == Some(sid.as_str())
+                        let authorized = match &event {
+                            DaemonEvent::ChannelMessage { notice } => manager.comms().can_access_channel(Some(&sid), &notice.channel_id),
+                            DaemonEvent::RoomWatchTriggered { channel_id, .. } => manager.comms().can_access_channel(Some(&sid), channel_id),
+                            _ => false,
+                        };
+                        if session_filter.as_deref() == Some(sid.as_str()) && authorized
                             && write_response(&mut write_half, &DaemonResponse::Event(event))
                                 .await
                                 .is_err()
@@ -1214,6 +1254,7 @@ async fn run_subscription(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_adapter_connection(
+    private_room_aware: bool,
     adapter_id: String,
     session_id: String,
     scope: cant_protocol::daemon::AdapterScope,
@@ -1229,6 +1270,7 @@ async fn run_adapter_connection(
         adapter_id.clone(),
         session_id,
         scope,
+        private_room_aware,
         worker_driver,
         capabilities,
         out_tx,
@@ -2417,6 +2459,7 @@ mod tests {
 
         let (r, mut w) = client.into_split();
         let req = DaemonRequest::AttachAdapter {
+            private_room_aware: true,
             adapter_id: "global-bridge".into(),
             session_id: "bridge-host".into(),
             scope: AdapterScope::Global,
@@ -2478,6 +2521,7 @@ mod tests {
 
         let (r, mut w) = client.into_split();
         let attach = DaemonRequest::AttachAdapter {
+            private_room_aware: true,
             adapter_id: "emu-ui".into(),
             session_id: "emu-user".into(),
             scope: AdapterScope::Global,
@@ -2639,6 +2683,42 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(&line).unwrap(),
             DaemonResponse::Ok
         ));
+
+        // A private room and its updates must not be visible in a scoped subscription.
+        let (server, client) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(handle_client(
+            server,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+        let req = DaemonRequest::ChannelOpenPrivate {
+            session_id: "alice".into(),
+            handle: "alice".into(),
+            cwd: "/workspace/demo".into(),
+            name: Some("design".into()),
+            prompts: Default::default(),
+        };
+        let DaemonResponse::ChannelOpened {
+            channel,
+            message: None,
+        } = exchange_on_stream(client, &req).await.unwrap()
+        else {
+            panic!("expected a new private room")
+        };
+        assert_eq!(
+            channel.visibility,
+            cant_protocol::daemon::ChannelVisibility::Private
+        );
+        task.await.unwrap();
+        manager
+            .comms()
+            .send_message("alice", cwd, &channel.id, "draft".into())
+            .unwrap();
+        assert!(manager
+            .comms()
+            .peek_channel(Some("carol"), &channel.id, 1)
+            .is_err());
+        assert!(manager.comms().can_access_channel(None, &channel.id));
 
         // Private DM between alice and bob must NOT leak to carol.
         let dm = manager

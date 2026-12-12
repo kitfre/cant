@@ -199,18 +199,7 @@ impl CodexAppProcess {
         }
     }
 
-    pub async fn initialize(
-        &mut self,
-        cwd: &Path,
-        env: &InteractiveSpawnEnv,
-        stop: &CancellationToken,
-    ) -> Result<InitOutcome, String> {
-        let abs_cwd = std::path::absolute(cwd)
-            .map_err(|e| format!("resolving codex working directory: {e}"))?;
-        let cwd_str = abs_cwd
-            .to_str()
-            .ok_or_else(|| "codex working directory must be UTF-8".to_string())?;
-
+    pub(super) async fn negotiate(&mut self, stop: &CancellationToken) -> Result<(), String> {
         let mut early = VecDeque::new();
         let client = json!({
             "name": "cant",
@@ -225,7 +214,33 @@ impl CodexAppProcess {
         )
         .await?;
         self.send(json!({"method": "initialized"})).await?;
+        Ok(())
+    }
 
+    pub(super) async fn control(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_early(
+            method,
+            params,
+            &CancellationToken::new(),
+            &mut VecDeque::new(),
+        )
+        .await
+    }
+
+    pub async fn initialize(
+        &mut self,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<InitOutcome, String> {
+        let abs_cwd = std::path::absolute(cwd)
+            .map_err(|e| format!("resolving codex working directory: {e}"))?;
+        let cwd_str = abs_cwd
+            .to_str()
+            .ok_or_else(|| "codex working directory must be UTF-8".to_string())?;
+
+        self.negotiate(stop).await?;
+        let mut early = VecDeque::new();
         let mut thread_params = json!({
             "cwd": cwd_str,
             "approvalPolicy": "on-request",
@@ -250,10 +265,18 @@ impl CodexAppProcess {
         if let Some(DriverSessionHandle::Codex { thread_id }) = &env.resume_handle {
             let mut resume_params = thread_params.clone();
             resume_params["threadId"] = json!(thread_id);
+            if env.strict_native {
+                // We already imported the paged history. Returning it again in
+                // one resume response can exceed the app-server frame limit.
+                resume_params["excludeTurns"] = json!(true);
+            }
             if let Ok(res) = self
                 .request_with_early("thread/resume", resume_params, stop, &mut early)
                 .await
             {
+                if env.strict_native && res["thread"]["id"].as_str() != Some(thread_id.as_str()) {
+                    return Err("Codex did not confirm the imported thread ID".into());
+                }
                 let tid = res["thread"]["id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -266,6 +289,9 @@ impl CodexAppProcess {
                     ..Default::default()
                 });
             }
+        }
+        if env.strict_native {
+            return Err("Cannot resume the imported Codex thread; refused fresh start".into());
         }
         let res = self
             .request_with_early("thread/start", thread_params, stop, &mut early)

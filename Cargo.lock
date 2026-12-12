@@ -271,6 +271,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "cant-protocol",
+ "chrono",
  "globset",
  "ignore",
  "libc",

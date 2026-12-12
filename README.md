@@ -132,7 +132,7 @@ Back in the first session, read the conversation and reply:
 (channels/send "#parser-demo" "Yes, include it alongside a nonempty input.")
 ```
 
-Named rooms are discoverable by other local peers. For a one-to-one conversation instead, use `(channels/open #:to "demo-parser" #:message "Can you review the sample inputs?")` from the second session. See [peers and channels](skills/steel/references/channels.md) for waiting on replies and attaching workers.
+Named rooms created by `channels/open` are discoverable by other local peers. For a one-to-one conversation instead, use `(channels/open #:to "demo-parser" #:message "Can you review the sample inputs?")` from the second session. See [peers and channels](skills/steel/references/channels.md) for waiting on replies and attaching workers.
 
 Call any MCP tools loaded in Pi from Scheme under `mcp/<server>/<tool>`:
 
@@ -145,6 +145,10 @@ You can check the arguments for any capability with `(capabilities/describe 'fil
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
 ## Security & notes
+
+**Private rooms limit what other agents see through Cant.** Only the creating client session and agents explicitly invited by a local client can access them through session-scoped APIs. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Public rooms and member-only direct threads are unchanged.
+
+The local Unix socket (mode `0600`) is an administrative interface. Unscoped requests, including search and event subscriptions, are trusted, and clients supply their own session IDs. Private rooms are not encrypted or a sandbox against processes running as the same OS user: such processes can use the socket directly or read local files. A workbench exposing `ui/*` to agents must check the daemon-supplied caller ID against its displayed and cached rooms; legacy UI adapters are denied these capabilities.
 
 **Use Cant only with trusted projects and agents.** Steel runs in a separate process with a cleared environment, private working directory, and resource limits. This is not a filesystem sandbox. Linux additionally filters the runner’s system calls with seccomp; macOS does not. Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
 

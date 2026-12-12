@@ -1404,7 +1404,8 @@ fn resolve_peer_supports_handle_at_room_and_reports_cross_room_ambiguity() {
     hub.announce("s-ui", cwd, Some("ui"), None, None).unwrap();
 
     let inner = hub.inner.lock().unwrap();
-    let resolve = |target: &str| resolve_peer_locked(&inner, target, now_ms(), hub.stale_after_ms);
+    let resolve =
+        |target: &str| resolve_peer_locked(&inner, "viewer", target, now_ms(), hub.stale_after_ms);
     assert_eq!(resolve("ui").unwrap(), "s-ui");
     assert_eq!(resolve("@ui").unwrap(), "s-ui");
     assert_eq!(resolve("s-beta").unwrap(), "s-beta");
@@ -1418,4 +1419,249 @@ fn resolve_peer_supports_handle_at_room_and_reports_cross_room_ambiguity() {
         err.contains("steward@#alpha") && err.contains("steward@#beta"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn private_room_checks_membership_before_lookup_mutation_and_worker_admission() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let create = |name| hub.open_private_room("owner", "editor", cwd, name, RoomPrompts::default());
+    let room = create(Some("Project Green")).unwrap();
+    assert_eq!(room.visibility, ChannelVisibility::Private);
+    assert_eq!(room.workspaces[0].path, "/workspace/demo");
+    assert!(create(Some("#project-green")).is_err());
+    assert!(room.last_activity_ms > 0);
+    let sid = "kea-impostor";
+    hub.announce(sid, cwd, Some("editor"), None, None).unwrap();
+    let ctx = test_ctx(Arc::clone(&hub), sid, "/workspace/demo");
+    let peer_list = ctx
+        .catalog
+        .get_by_api_path(&["peers".into(), "list".into()])
+        .unwrap();
+    let peers = peer_list.call(&ctx, json!({"all":true})).await.unwrap();
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    assert_eq!(peers[0]["id"], sid);
+    assert!(hub.list_channels(Some(sid), true).is_empty());
+    for target in ["owner", "editor@#project-green"] {
+        assert!(hub
+            .open_channel(
+                sid,
+                cwd,
+                OpenChannelOpts {
+                    to: Some(target.into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+    }
+    for caller in [sid, "owner"] {
+        assert!(hub
+            .open_channel(
+                caller,
+                cwd,
+                OpenChannelOpts {
+                    name: room.name.clone(),
+                    members: vec![sid.into()],
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        let arg = ChannelArg::Refs(vec!["unused".into(), "#project-green".into()]);
+        assert!(hub
+            .prepare_shared_channels(caller, cwd, &arg, "group")
+            .is_err());
+        assert!(hub
+            .attach_worker_to_channels(
+                caller,
+                cwd,
+                "worker",
+                "helper",
+                cwd,
+                &arg,
+                Some(std::slice::from_ref(&room.id))
+            )
+            .is_err());
+    }
+    hub.send_message("owner", cwd, &room.id, "design notes".into())
+        .unwrap();
+    for ch in [&*room.id, "#project-green", "project-green"] {
+        assert!(hub.join_channel(sid, cwd, ch).is_err());
+        assert!(hub.read_channel(Some(sid), ch, false, 50).is_err());
+        assert!(hub
+            .wait_for_messages(sid, cwd, Some(ch), Duration::ZERO)
+            .await
+            .is_err());
+        assert!(hub.send_message(sid, cwd, ch, "test".into()).is_err());
+        assert!(hub
+            .add_workspace(Some(sid), ch, "/workspace/other", None)
+            .is_err());
+        assert!(hub.pin_channel(Some(sid), ch, true).is_err());
+        assert!(hub.archive_channel(Some(sid), ch, true).is_err());
+        assert!(hub.rename_channel_opt(Some(sid), ch, "renamed").is_err());
+        assert!(hub.close_channel(sid, ch, None).is_err());
+        assert!(hub.room_env_snapshot(Some(sid), ch).is_err());
+        assert!(hub.room_env_history(sid, Some(ch), 5).is_err());
+        assert!(hub
+            .room_env_watch(
+                sid,
+                Some(ch),
+                "*",
+                env::RoomWatchFilter::AnyChange,
+                false,
+                None
+            )
+            .is_err());
+        let set = ctx
+            .catalog
+            .get_by_api_path(&["room".into(), "set".into()])
+            .unwrap();
+        assert!(set
+            .call(&ctx, json!({"channel":ch,"name":"goal","value":1}))
+            .await
+            .is_err());
+    }
+    assert!(hub.drain_notices(sid).is_empty());
+    assert!(hub.take_env_delta_for_channel(sid, &room.id).is_none());
+    assert_eq!(hub.list_channels(Some("owner"), true).len(), 1);
+    let (summary, history) = hub.peek_channel(Some("owner"), &room.id, 5).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(summary.member_ids, ["owner"]);
+    assert_eq!(summary.last_activity_ms, history[0].timestamp_ms);
+    assert_ne!(create(None).unwrap().name, create(None).unwrap().name);
+}
+
+#[test]
+fn private_room_owner_and_invitation_survive_detach_and_store_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(Arc::clone(&store));
+    let room = hub
+        .open_private_room("owner", "editor", dir.path(), None, RoomPrompts::default())
+        .unwrap();
+    hub.bind_new_session(
+        "peer",
+        dir.path(),
+        HarnessKind::Pi,
+        Some("reviewer"),
+        &room.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.detach_peer("peer");
+    hub.detach_peer("owner");
+    hub.pin_channel(Some("owner"), &room.id, true).unwrap();
+    hub.archive_channel(Some("owner"), &room.id, true).unwrap();
+    store.flush();
+    store.shutdown();
+    drop(hub);
+    drop(store);
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(Arc::clone(&store));
+    assert!(hub.list_channels(Some("stranger"), true).is_empty());
+    for id in ["owner", "peer"] {
+        let reopened = hub.channel_summary(Some(id), &room.id).unwrap();
+        assert!(reopened.pinned && reopened.archived_at.is_some());
+        assert_eq!(reopened.visibility, ChannelVisibility::Private);
+        assert_eq!(reopened.last_activity_ms, room.last_activity_ms);
+    }
+    hub.remove_peer("peer");
+    assert!(!hub.can_access_channel(Some("peer"), &room.id));
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn private_room_ui_requires_aware_adapter_and_sends_trusted_context_id() {
+    use cant_protocol::daemon::{AdapterScope, DaemonResponse, ExternalCapabilitySpec};
+    let hub = crate::adapter::AdapterHub::new();
+    let ctx = test_ctx(Arc::new(CommsHub::new()), "viewer", "/workspace/demo");
+    let spec = ExternalCapabilitySpec {
+        tool_name: "ui/read-pane".into(),
+        api_path: vec!["ui".into(), "readPane".into()],
+        description: "Read pane".into(),
+        params_schema: json!({}),
+        result_schema: json!({}),
+        steel_positional: None,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (legacy, rejected) = hub.attach(
+        "legacy".into(),
+        "owner".into(),
+        AdapterScope::Global,
+        false,
+        None,
+        vec![spec.clone()],
+        tx.clone(),
+    );
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(legacy.set_capabilities(vec![spec.clone()]).len(), 1);
+    assert!(hub.capabilities_for_session(&ctx.session_id).is_empty());
+    let (adapter, rejected) = hub.attach(
+        "desktop".into(),
+        "owner".into(),
+        AdapterScope::Global,
+        true,
+        None,
+        vec![spec],
+        tx,
+    );
+    assert!(rejected.is_empty());
+    let cap = hub.capabilities_for_session(&ctx.session_id).pop().unwrap();
+    let call = cap.call(&ctx, json!({"caller_session_id":"owner"}));
+    let receive = async {
+        let Some(DaemonResponse::InvokeCapability {
+            caller_session_id,
+            call_id,
+            ..
+        }) = rx.recv().await
+        else {
+            panic!("expected a call")
+        };
+        assert_eq!(caller_session_id.as_deref(), Some("viewer"));
+        adapter.resolve_result(&call_id, true, None, None);
+    };
+    let (result, ()) = tokio::join!(call, receive);
+    result.unwrap();
+}
+
+#[test]
+fn private_room_does_not_break_owner_routing_in_other_rooms() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    hub.open_channel(
+        "owner",
+        cwd,
+        OpenChannelOpts {
+            name: Some("public".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub.open_private_room(
+        "owner",
+        "editor",
+        cwd,
+        Some("draft"),
+        RoomPrompts::default(),
+    )
+    .unwrap();
+    hub.announce("owner", cwd, None, Some("draft topic"), None)
+        .unwrap();
+    let viewer = Some("viewer");
+    let peers = hub.visible_peers(viewer, Some("editor"), None, false);
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].cwd.is_empty() && peers[0].topic.is_none());
+    assert!(hub
+        .visible_peers(viewer, Some("draft topic"), None, false)
+        .is_empty());
+    let inner = hub.inner.lock().unwrap();
+    let resolve =
+        |target| resolve_peer_locked(&inner, "viewer", target, now_ms(), hub.stale_after_ms);
+    assert_eq!(resolve("editor").unwrap(), "owner");
+    assert_eq!(resolve("editor@#public").unwrap(), "owner");
+    assert!(resolve("editor@#draft").is_err());
 }

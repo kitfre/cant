@@ -1,6 +1,6 @@
 //! Steel capabilities for `sessions/*`.
 
-use super::StartSessionOpts;
+use super::{SessionAdmission, StartSessionOpts};
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
@@ -41,6 +41,12 @@ fn req_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str, Capabi
     })
 }
 
+fn authorize(ctx: &CallContext, id: &str) -> Result<(), CapabilityError> {
+    ctx.sessions
+        .authorize_session(&ctx.session_id, id)
+        .map_err(|e| CapabilityError::exec("SessionError", e))
+}
+
 struct SessionsStart {
     meta: CapabilityMeta,
 }
@@ -68,8 +74,7 @@ impl Capability for SessionsStart {
         };
         let summary = ctx
             .sessions
-            .start_session(opts)
-            .await
+            .start_with_admission(opts, SessionAdmission::Agent)
             .map_err(|e| CapabilityError::exec("SessionError", e))?;
         serde_json::to_value(summary)
             .map_err(|e| CapabilityError::exec("SessionError", e.to_string()))
@@ -85,7 +90,7 @@ impl Capability for SessionsList {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, _args: Value) -> Result<Value, CapabilityError> {
-        let (sessions, pending_permissions) = ctx.sessions.list_sessions();
+        let (sessions, pending_permissions) = ctx.sessions.visible_sessions(Some(&ctx.session_id));
         Ok(json!({
             "sessions": sessions,
             "pendingPermissions": pending_permissions,
@@ -105,6 +110,9 @@ impl Capability for SessionsRename {
         let handle = req_str(&args, "handle", "sessions/rename")?;
         let explicit_id = opt_str(&args, "sessionId");
         let target_id = explicit_id.unwrap_or(&ctx.session_id);
+        if explicit_id.is_some() {
+            authorize(ctx, target_id)?;
+        }
         match ctx.sessions.rename_session(target_id, handle) {
             Ok(summary) => serde_json::to_value(summary)
                 .map_err(|e| CapabilityError::exec("SessionError", e.to_string())),
@@ -132,6 +140,7 @@ impl Capability for SessionsPrompt {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/prompt")?;
+        authorize(ctx, session_id)?;
         let prompt = req_str(&args, "prompt", "sessions/prompt")?.to_string();
         ctx.sessions
             .prompt(session_id, prompt)
@@ -151,6 +160,7 @@ impl Capability for SessionsStop {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/stop")?;
+        authorize(ctx, session_id)?;
         ctx.sessions
             .stop_session(session_id)
             .map_err(|e| CapabilityError::exec("SessionError", e))?;
@@ -168,6 +178,7 @@ impl Capability for SessionsSetModel {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/set-model")?;
+        authorize(ctx, session_id)?;
         let model = req_str(&args, "model", "sessions/set-model")?;
         let driver = opt_str(&args, "driver");
         let (session, mode) = ctx
@@ -192,6 +203,7 @@ impl Capability for SessionsRemove {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/remove")?;
+        authorize(ctx, session_id)?;
         ctx.sessions
             .remove_session(session_id)
             .map_err(|e| CapabilityError::exec("SessionError", e))?;

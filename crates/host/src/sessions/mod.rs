@@ -5,7 +5,9 @@ pub mod capabilities;
 pub mod catalog;
 pub mod codex_app;
 pub mod driver;
+mod import;
 pub mod pi_rpc;
+pub(crate) mod sources;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -15,7 +17,7 @@ use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
-use crate::comms::{CommsHub, HandleScope, OpenChannelOpts, PushGuard};
+use crate::comms::{CommsHub, HandleScope, PushGuard, SessionAdmission};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelNotice, DaemonEvent, ModelOption, ModelSwitchMode,
@@ -82,6 +84,7 @@ enum SessionRuntime {
 }
 
 struct SessionEntry {
+    imported_through: Option<u64>,
     summary: SessionSummary,
     turns: Vec<SessionTurn>,
     next_turn_seq: u64,
@@ -121,6 +124,8 @@ struct SessionsInner {
 type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
 
 pub struct SessionManager {
+    imports: import::Imports,
+    wake_lock: Mutex<()>,
     comms: Arc<CommsHub>,
     store: Option<Arc<StateStore>>,
     launch: InteractiveLaunchConfig,
@@ -199,6 +204,7 @@ impl SessionManager {
                         sessions_inner.sessions.insert(
                             sid,
                             SessionEntry {
+                                imported_through: ps.imported_through,
                                 summary: ps.row.summary,
                                 turns,
                                 next_turn_seq: ps.row.next_turn_seq,
@@ -219,6 +225,8 @@ impl SessionManager {
         }
         let (event_tx, _) = broadcast::channel(512);
         Self {
+            imports: import::Imports::default(),
+            wake_lock: Mutex::new(()),
             comms,
             store,
             launch,
@@ -244,7 +252,7 @@ impl SessionManager {
             let pid = cur?;
             let parent = inner.sessions.get(pid)?;
             if let Some(ref ch) = parent.summary.channel_id {
-                return Some(ch.clone());
+                return (!self.comms.is_private_room(ch)).then(|| ch.clone());
             }
             cur = parent.summary.parent_session_id.as_deref();
         }
@@ -400,6 +408,7 @@ impl SessionManager {
                     matches!(entry.runtime, SessionRuntime::Detached)
                         && entry.summary.channel_id.as_deref() == Some(channel_id)
                         && entry.summary.id != msg.from
+                        && entry.imported_through.is_none_or(|last| msg.seq > last)
                         && matches!(
                             entry.summary.status,
                             SessionStatus::Hibernated | SessionStatus::Interrupted
@@ -430,6 +439,9 @@ impl SessionManager {
         };
 
         for sid in targets {
+            if !self.comms.can_access_channel(Some(&sid), channel_id) {
+                continue;
+            }
             match self.wake_session(&sid, false) {
                 Ok(_) => {
                     let prompt = match self.comms.take_env_delta_for_channel(&sid, channel_id) {
@@ -471,6 +483,12 @@ impl SessionManager {
     }
 
     fn route_channel_notice(&self, recipient_sid: &str, notice: ChannelNotice) {
+        if !self
+            .comms
+            .can_access_channel(Some(recipient_sid), &notice.channel_id)
+        {
+            return;
+        }
         let cmd_tx = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(recipient_sid) else {
@@ -657,6 +675,12 @@ impl SessionManager {
         change: &cant_protocol::daemon::RoomEnvChange,
         note: Option<&str>,
     ) {
+        if !self
+            .comms
+            .can_access_channel(Some(recipient_sid), channel_id)
+        {
+            return;
+        }
         let cmd_tx = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(recipient_sid) else {
@@ -807,6 +831,14 @@ impl SessionManager {
         self: &Arc<Self>,
         opts: StartSessionOpts,
     ) -> Result<SessionSummary, String> {
+        self.start_with_admission(opts, SessionAdmission::LocalAdmin)
+    }
+
+    fn start_with_admission(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        admission: SessionAdmission,
+    ) -> Result<SessionSummary, String> {
         let driver = opts.driver.trim().to_ascii_lowercase();
         if !matches!(driver.as_str(), "agy" | "pi" | "codex") {
             return Err(format!(
@@ -846,49 +878,43 @@ impl SessionManager {
         let mut resolved_handle = requested_handle.clone();
         let mut push_guard: Option<PushGuard> = None;
 
+        // Serialize private steward admission through session publication. Detached
+        // sessions (including a retryable Error) keep the slot until stopped/removed.
+        let private_invite = admission == SessionAdmission::LocalAdmin
+            && requested_channel
+                .as_deref()
+                .is_some_and(|id| self.comms.is_private_room(id));
+        let steward_slot =
+            (private_invite && role == AgentRole::Steward).then(|| self.wake_lock.lock().unwrap());
+        if steward_slot.is_some()
+            && self.inner.lock().unwrap().sessions.values().any(|e| {
+                e.summary.channel_id == requested_channel
+                    && e.summary.role == AgentRole::Steward
+                    && e.summary.status != SessionStatus::Stopped
+            })
+        {
+            return Err(
+                "Room already has a steward. Stop or remove it before starting another.".into(),
+            );
+        }
         if let Some(ch_ref) = requested_channel {
             self.ensure_channel_router();
-            self.comms.touch_peer(
+            let joined = self.comms.bind_new_session(
                 &session_id,
                 &cwd_path,
                 InteractiveBackend::harness_kind(&driver),
+                requested_handle.as_deref(),
+                &ch_ref,
+                if private_invite {
+                    SessionAdmission::LocalAdmin
+                } else {
+                    SessionAdmission::Agent
+                },
             );
-            if let Some(ref h) = requested_handle {
-                match self
-                    .comms
-                    .claim_handle(&session_id, &cwd_path, h, HandleScope::Room(&ch_ref))
-                {
-                    Ok(peer) => {
-                        resolved_handle = Some(peer.handle);
-                    }
-                    Err(e) => {
-                        self.comms.remove_peer(&session_id);
-                        return Err(e);
-                    }
-                }
-            } else {
-                let peer = self.comms.peer_me(&session_id, &cwd_path);
-                resolved_handle = Some(peer.handle);
-            }
-
-            let joined = match self.comms.join_channel(&session_id, &cwd_path, &ch_ref) {
-                Ok(ch) => Ok(ch),
-                Err(_) if ch_ref.starts_with('#') => self
-                    .comms
-                    .open_channel(
-                        &session_id,
-                        &cwd_path,
-                        OpenChannelOpts {
-                            name: Some(ch_ref.clone()),
-                            ..Default::default()
-                        },
-                    )
-                    .map(|res| res.channel),
-                Err(e) => Err(e),
-            };
             match joined {
-                Ok(ch) => {
-                    channel_id = Some(ch.id);
+                Ok((id, handle)) => {
+                    resolved_handle = Some(handle);
+                    channel_id = Some(id);
                     push_guard = Some(self.comms.acquire_push(&session_id));
                 }
                 Err(e) => {
@@ -902,6 +928,7 @@ impl SessionManager {
             parent_session_id
                 .as_deref()
                 .and_then(|pid| self.room_channel_for_session(pid))
+                .filter(|ch| !self.comms.is_private_room(ch))
         });
         let pi_session_file = (driver == "pi")
             .then(|| {
@@ -917,6 +944,7 @@ impl SessionManager {
             system_prompt: system_prompt.clone(),
             pi_session_file,
             resume_handle: None,
+            strict_native: false,
         };
         let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
             Ok(p) => p,
@@ -954,6 +982,7 @@ impl SessionManager {
         {
             let created_at = now_ms();
             let entry = SessionEntry {
+                imported_through: None,
                 summary: summary.clone(),
                 turns: Vec::new(),
                 next_turn_seq: 0,
@@ -979,6 +1008,7 @@ impl SessionManager {
             inner.order.push(session_id.clone());
             inner.sessions.insert(session_id.clone(), entry);
         }
+        drop(steward_slot);
 
         self.emit(
             &session_id,
@@ -1044,6 +1074,9 @@ impl SessionManager {
         retry_interrupted: bool,
     ) -> Result<SessionSummary, String> {
         self.ensure_channel_router();
+        // Claim the detached -> live transition across spawn. Simultaneous user
+        // resume and room wake must not open two writers on the native fork.
+        let _wake = self.wake_lock.lock().unwrap();
         let (
             driver,
             cwd,
@@ -1054,6 +1087,7 @@ impl SessionManager {
             role,
             system_prompt,
             resume_handle,
+            strict_native,
             retry_prompt,
         ) = {
             let inner = self.inner.lock().unwrap();
@@ -1094,27 +1128,38 @@ impl SessionManager {
                 entry.summary.role,
                 entry.system_prompt.clone(),
                 parsed_handle,
+                entry.imported_through.is_some(),
                 retry_prompt,
             )
         };
 
+        if strict_native && (!Path::new(&cwd).is_dir() || resume_handle.is_none()) {
+            return Err("Native fork or its original working directory is unavailable".into());
+        }
         let effective_cwd = self.resolve_wake_cwd(session_id, &cwd, channel_id.as_deref());
         let cwd_path = PathBuf::from(&effective_cwd);
         let mut push_guard: Option<PushGuard> = None;
         if let Some(ref ch_id) = channel_id {
+            let require_membership = strict_native || self.comms.is_private_room(ch_id);
             self.comms.touch_peer(
                 session_id,
                 &cwd_path,
                 InteractiveBackend::harness_kind(&driver),
             );
             if let Some(ref h) = handle {
-                let _ = self
-                    .comms
-                    .claim_handle(session_id, &cwd_path, h, HandleScope::Room(ch_id));
+                let claim =
+                    self.comms
+                        .claim_handle(session_id, &cwd_path, h, HandleScope::Room(ch_id));
+                if require_membership {
+                    claim?;
+                }
             } else {
                 let _ = self.comms.peer_me(session_id, &cwd_path);
             }
-            let _ = self.comms.join_channel(session_id, &cwd_path, ch_id);
+            let joined = self.comms.join_channel(session_id, &cwd_path, ch_id);
+            if require_membership {
+                joined?;
+            }
             push_guard = Some(self.comms.acquire_push(session_id));
         }
 
@@ -1122,6 +1167,7 @@ impl SessionManager {
             parent_session_id
                 .as_deref()
                 .and_then(|pid| self.room_channel_for_session(pid))
+                .filter(|ch| !self.comms.is_private_room(ch))
         });
         let pi_session_file = (driver == "pi")
             .then(|| {
@@ -1137,6 +1183,7 @@ impl SessionManager {
             system_prompt,
             pi_session_file,
             resume_handle,
+            strict_native,
         };
         let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
             Ok(p) => p,
@@ -1272,7 +1319,7 @@ impl SessionManager {
                 let stderr = proc.shutdown().await;
                 drop(push_guard);
                 if channel_id.is_some() {
-                    self.comms.remove_peer(&session_id);
+                    self.comms.detach_peer(&session_id);
                 }
                 if stop.is_cancelled() {
                     self.finish_stopped(&session_id);
@@ -1329,7 +1376,17 @@ impl SessionManager {
 
         let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
         self.set_status(&session_id, SessionStatus::Idle, None);
-        let mut primer_sent = is_resume && init_outcome.resumed_natively;
+        // Native context from outside Cant has no room primer. The imported
+        // block is not a turn: only a fresh prompt consumes the first primer.
+        let needs_primer = spawn_env.strict_native
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&session_id)
+                .is_some_and(|e| e.next_turn_seq == 0);
+        let mut primer_sent = is_resume && init_outcome.resumed_natively && !needs_primer;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
 
         loop {
@@ -1547,7 +1604,7 @@ impl SessionManager {
                             let stderr = proc.shutdown().await;
                             drop(push_guard);
                             if channel_id.is_some() {
-                                self.comms.remove_peer(&session_id);
+                                self.comms.detach_peer(&session_id);
                             }
                             if stop.is_cancelled() {
                                 self.finish_stopped(&session_id);
@@ -1627,7 +1684,7 @@ impl SessionManager {
                                 let stderr = proc.shutdown().await;
                                 drop(push_guard);
                                 if channel_id.is_some() {
-                                    self.comms.remove_peer(&session_id);
+                                    self.comms.detach_peer(&session_id);
                                 }
                                 let enriched = enrich_error(err, &stderr);
                                 if stop.is_cancelled() {
@@ -1710,7 +1767,7 @@ impl SessionManager {
         let _ = proc.shutdown().await;
         drop(push_guard);
         if channel_id.is_some() {
-            self.comms.remove_peer(&session_id);
+            self.comms.detach_peer(&session_id);
         }
         self.finish_stopped(&session_id);
     }
@@ -1958,6 +2015,13 @@ impl SessionManager {
                 .sessions
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if entry.imported_through.is_some()
+                && requested_driver
+                    .as_ref()
+                    .is_some_and(|d| d != &entry.summary.driver)
+            {
+                return Err("Cannot switch native drivers for an imported conversation".into());
+            }
             match entry.summary.status {
                 SessionStatus::Running | SessionStatus::WaitingPermission => {
                     return Err(
@@ -2063,6 +2127,8 @@ impl SessionManager {
     }
 
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+        // Do not let a concurrent wake republish this session after revocation.
+        let _wake = self.wake_lock.lock().unwrap();
         let (stop, had_channel, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
@@ -2111,6 +2177,8 @@ impl SessionManager {
     }
 
     pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
+        // Do not let a concurrent wake republish this session after revocation.
+        let _wake = self.wake_lock.lock().unwrap();
         let (stop, resolved_perms, pi_session_file) = {
             let mut inner = self.inner.lock().unwrap();
             let mut entry = inner
@@ -2123,14 +2191,12 @@ impl SessionManager {
                 SessionRuntime::Live { stop, .. } => Some(stop.clone()),
                 SessionRuntime::Detached => None,
             };
-            let pi_session_file = entry
-                .driver_handle_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<DriverSessionHandle>(s).ok())
-                .and_then(|handle| match handle {
-                    DriverSessionHandle::Pi { session_file } => Some(session_file),
-                    _ => None,
-                });
+            // A driver can report an arbitrary path. Only the generated private
+            // path for this session is ever ours to unlink.
+            let pi_session_file = self
+                .store
+                .as_ref()
+                .and_then(|s| s.pi_session_path(session_id));
             if let Some(ref store) = self.store {
                 store.send(StoreOp::DeleteSession(session_id.to_string()));
             }
@@ -2213,12 +2279,43 @@ impl SessionManager {
         );
     }
 
+    fn session_visible(&self, caller_id: &str, entry: &SessionEntry) -> bool {
+        entry
+            .summary
+            .channel_id
+            .as_deref()
+            .is_none_or(|ch| self.comms.can_access_channel(Some(caller_id), ch))
+    }
+
+    fn authorize_session(&self, caller_id: &str, id: &str) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        if inner
+            .sessions
+            .get(id)
+            .is_some_and(|e| self.session_visible(caller_id, e))
+        {
+            Ok(())
+        } else {
+            Err(format!("Unknown session '{id}'."))
+        }
+    }
+
     pub fn list_sessions(&self) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {
+        self.visible_sessions(None)
+    }
+
+    fn visible_sessions(
+        &self,
+        viewer: Option<&str>,
+    ) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {
         let inner = self.inner.lock().unwrap();
         let mut sessions = Vec::with_capacity(inner.order.len());
         let mut pending = Vec::new();
         for id in &inner.order {
             if let Some(entry) = inner.sessions.get(id) {
+                if viewer.is_some_and(|id| !self.session_visible(id, entry)) {
+                    continue;
+                }
                 sessions.push(entry.summary.clone());
                 let mut perms: Vec<PermissionRequest> = entry
                     .pending_permissions

@@ -67,7 +67,9 @@ impl Capability for PeersList {
         let query = opt_str(&args, "query");
         let tag = opt_str(&args, "tag");
         let include_stale = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-        let peers = ctx.comms.list_peers(query, tag, include_stale);
+        let peers = ctx
+            .comms
+            .visible_peers(Some(&ctx.session_id), query, tag, include_stale);
         serde_json::to_value(peers).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }
 }

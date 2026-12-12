@@ -6,6 +6,7 @@
 
 pub mod blobs;
 pub mod gc;
+pub(crate) mod import;
 pub mod schema;
 
 use self::blobs::BlobStore;
@@ -14,9 +15,9 @@ pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::config::PersistenceConfig;
 use cant_protocol::daemon::{
-    AgentRole, ChannelKind, ChannelMessage, ChannelWorkspace, ModelOption, ResumeMode, RoomBinding,
-    RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
-    SessionTurn,
+    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ModelOption,
+    ResumeMode, RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts,
+    SessionStatus, SessionSummary, SessionTurn,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -47,6 +48,8 @@ fn now_ms() -> u64 {
 pub struct ChannelRow {
     pub id: String,
     pub kind: ChannelKind,
+    #[serde(default)]
+    pub visibility: ChannelVisibility,
     pub name: Option<String>,
     pub topic: Option<String>,
     pub closed: bool,
@@ -109,6 +112,7 @@ pub struct SessionRow {
 
 #[derive(Debug, Clone)]
 pub struct PersistedSession {
+    pub imported_through: Option<u64>,
     pub row: SessionRow,
     pub turns: Vec<SessionTurn>,
     pub activities: Vec<PersistedActivity>,
@@ -196,6 +200,7 @@ pub enum StoreOp {
 }
 
 enum StoreCmd {
+    Import(import::Command),
     Write(Box<StoreOp>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
@@ -229,6 +234,7 @@ pub struct StateStore {
     daemon_epoch_id: String,
     data_dir: Option<PathBuf>,
     persistent: bool,
+    pub(crate) max_blob_bytes: usize,
 }
 
 impl StateStore {
@@ -300,6 +306,7 @@ impl StateStore {
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let (tx, rx) = mpsc::channel::<StoreCmd>();
+        let max_blob_bytes = cfg.max_blob_bytes;
         let handle = std::thread::Builder::new()
             .name("cant-store".into())
             .spawn(move || {
@@ -313,6 +320,7 @@ impl StateStore {
             daemon_epoch_id,
             data_dir,
             persistent,
+            max_blob_bytes,
         }
     }
 
@@ -529,6 +537,10 @@ fn handle_control(
             }
             false
         }
+        StoreCmd::Import(command) => {
+            command.execute(conn, blobs);
+            false
+        }
         StoreCmd::LoadComms(reply) => {
             let _ = reply.send(load_comms(conn, blobs));
             false
@@ -714,8 +726,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind, name=excluded.name, topic=excluded.topic,
                     closed=excluded.closed, summary=excluded.summary,
@@ -747,6 +759,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.created_at as i64,
                     row.updated_at as i64,
                     prompts_json,
+                    row.visibility == ChannelVisibility::Private,
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
@@ -769,8 +782,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             }
             conn.execute(
                 "INSERT OR REPLACE INTO channel_messages(
-                    channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms, history_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     channel_id,
                     message.seq as i64,
@@ -780,13 +793,18 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     payload.blob_hash,
                     payload.raw_bytes as i64,
                     message.timestamp_ms as i64,
+                    message.history.as_ref().map(serde_json::to_string).transpose()
+                        .map_err(|e| format!("serialize historical origin: {e}"))?,
                 ],
             )
             .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
-            let _ = conn.execute(
-                "UPDATE channels SET next_seq = MAX(next_seq, ?2), updated_at = ?3 WHERE id = ?1",
-                params![channel_id, message.seq as i64, message.timestamp_ms as i64],
-            );
+            // A bulk import already wrote its final sequence and activity time.
+            if message.history.is_none() {
+                let _ = conn.execute(
+                    "UPDATE channels SET next_seq = MAX(next_seq, ?2), updated_at = ?3 WHERE id = ?1",
+                    params![channel_id, message.seq as i64, message.timestamp_ms as i64],
+                );
+            }
             // Index intentional chat message in FTS5 (capped at 64 KiB).
             let fts_body = if message.body.len() <= MAX_FTS_BODY_BYTES {
                 &message.body
@@ -1133,7 +1151,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
@@ -1151,6 +1169,11 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             Ok(ChannelRow {
                 id: r.get(0)?,
                 kind: str_to_kind(&r.get::<_, String>(1)?),
+                visibility: if r.get::<_, bool>(18)? {
+                    ChannelVisibility::Private
+                } else {
+                    ChannelVisibility::Public
+                },
                 name: r.get(2)?,
                 topic: r.get(3)?,
                 closed: r.get::<_, i64>(4)? != 0,
@@ -1180,7 +1203,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         let messages = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms
+                    "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms, history_json
                      FROM channel_messages WHERE channel_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load messages: {e}"))?;
@@ -1190,6 +1213,18 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     let hash: Option<String> = r.get(4)?;
                     let raw_bytes = r.get::<_, i64>(5)?.max(0) as usize;
                     Ok(ChannelMessage {
+                        history: r
+                            .get::<_, Option<String>>(7)?
+                            .map(|raw| {
+                                serde_json::from_str(&raw).map_err(|e| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        7,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(e),
+                                    )
+                                })
+                            })
+                            .transpose()?,
                         seq: r.get::<_, i64>(0)?.max(0) as u64,
                         channel_id: cid.clone(),
                         from: r.get(1)?,
@@ -1199,8 +1234,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     })
                 })
                 .map_err(|e| format!("query messages: {e}"))?
-                .flatten()
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("read channel message: {e}"))?;
             out
         };
 
@@ -1362,6 +1397,16 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         .collect();
     drop(stmt);
 
+    let mut imports = conn
+        .prepare("SELECT session_id, last_seq FROM conversation_imports")
+        .map_err(|e| format!("prepare imported sessions: {e}"))?;
+    let imported = imports
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        })
+        .map_err(|e| format!("query imported sessions: {e}"))?
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(|e| format!("read imported sessions: {e}"))?;
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
         let sid = row.summary.id.clone();
@@ -1391,6 +1436,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         };
         let activities = load_activities(conn, blobs, &sid, 200)?;
         sessions.push(PersistedSession {
+            imported_through: imported.get(&sid).copied(),
             row,
             turns,
             activities,
@@ -1549,6 +1595,7 @@ mod tests {
             store.send(StoreOp::UpsertChannel(ChannelRow {
                 id: "ch-3".into(),
                 kind: ChannelKind::Room,
+                visibility: ChannelVisibility::Public,
                 name: Some("design".into()),
                 topic: Some("persistence".into()),
                 closed: false,
@@ -1569,6 +1616,7 @@ mod tests {
             store.send(StoreOp::InsertMessage {
                 channel_id: "ch-3".into(),
                 message: ChannelMessage {
+                    history: None,
                     seq: 1,
                     channel_id: "ch-3".into(),
                     from: "human".into(),
@@ -1940,6 +1988,7 @@ mod tests {
             let channels = hub.list_channels(Some("human"), true);
             assert_eq!(channels.len(), 1);
             assert_eq!(channels[0].name.as_deref(), Some("legacy"));
+            assert_eq!(channels[0].visibility, ChannelVisibility::Public);
             assert!(channels[0].prompts.is_none());
 
             let updated = hub
@@ -2033,6 +2082,7 @@ mod tests {
         store1.send(StoreOp::UpsertChannel(ChannelRow {
             id: "ch-1".into(),
             kind: ChannelKind::Room,
+            visibility: ChannelVisibility::Public,
             name: Some("demo-room".into()),
             topic: None,
             closed: false,

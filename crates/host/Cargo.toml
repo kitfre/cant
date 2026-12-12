@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 cant-protocol = { path = "../protocol" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 globset = { workspace = true }
 ignore = { workspace = true }
 libc = { workspace = true }

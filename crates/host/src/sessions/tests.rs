@@ -1,5 +1,6 @@
 use super::*;
 use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
+use crate::comms::OpenChannelOpts;
 use crate::jobs::driver::WorkerDriverRegistry;
 use crate::jobs::JobManager;
 use crate::language::{GuestLanguage, LanguageIdentity};
@@ -51,7 +52,7 @@ read -r new_line
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-1","configOptions":[{"id":"mode","currentValue":"default"}]}}'
 "#;
 
-async fn wait_for_status(
+pub(super) async fn wait_for_status(
     rx: &mut broadcast::Receiver<(String, DaemonEvent)>,
     session_id: &str,
     want: SessionStatus,
@@ -906,9 +907,7 @@ impl GuestLanguage for DummyLang {
     }
 }
 
-#[tokio::test]
-async fn session_steel_capabilities_start_list_and_stop() {
-    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+fn session_context(fixture: &MockAcpFixture) -> CallContext {
     let comms = Arc::new(CommsHub::new());
     let sessions = Arc::new(SessionManager::with_agy_launch(
         Arc::clone(&comms),
@@ -917,7 +916,7 @@ async fn session_steel_capabilities_start_list_and_stop() {
     let catalog = Arc::new(CapabilityCatalog::new());
     register_session_capabilities(&catalog);
 
-    let ctx = CallContext {
+    CallContext {
         cwd: fixture.dir.path().to_path_buf(),
         session_id: "caller-1".into(),
         language_id: "steel".into(),
@@ -931,7 +930,106 @@ async fn session_steel_capabilities_start_list_and_stop() {
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         comms,
         sessions,
+    }
+}
+
+#[tokio::test]
+async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let mut ctx = session_context(&fixture);
+    let room = ctx
+        .comms
+        .open_private_room(
+            "owner",
+            "editor",
+            &ctx.cwd,
+            Some("design"),
+            Default::default(),
+        )
+        .unwrap();
+    let opts = StartSessionOpts {
+        driver: "agy".into(),
+        cwd: ctx.cwd.to_string_lossy().into_owned(),
+        channel: Some(room.id.clone()),
+        role: AgentRole::Steward,
+        handle: Some("leader".into()),
+        ..Default::default()
     };
+    let mut events = ctx.sessions.subscribe_events();
+    let invited = ctx.sessions.start_session(opts.clone()).await.unwrap();
+    wait_for_status(&mut events, &invited.id, SessionStatus::Idle).await;
+    assert!(ctx
+        .sessions
+        .start_session(StartSessionOpts {
+            handle: Some("second".into()),
+            ..opts.clone()
+        })
+        .await
+        .is_err());
+    let cap = |op: &str| {
+        ctx.catalog
+            .get_by_api_path(&["sessions".into(), op.into()])
+            .unwrap()
+    };
+    ctx.sessions.register_permission(
+        &invited.id,
+        json!(1),
+        PermissionRequest {
+            request_id: "access".into(),
+            session_id: invited.id.clone(),
+            handle: None,
+            title: "Review changes".into(),
+            detail: None,
+            options: Vec::new(),
+        },
+    );
+    let sessions = cap("list").call(&ctx, json!({})).await.unwrap();
+    assert_eq!(sessions["sessions"], json!([]));
+    assert_eq!(sessions["pendingPermissions"], json!([]));
+    for op in ["prompt", "rename", "setModel", "stop", "remove"] {
+        let args = json!({
+            "sessionId": invited.id, "handle": "outsider", "prompt": "check", "model": "other"
+        });
+        let res = cap(op).call(&ctx, args).await;
+        assert!(res.is_err(), "{op}");
+    }
+    assert!(ctx.comms.can_access_channel(Some(&invited.id), &room.id));
+    for caller in ["caller-1", invited.id.as_str()] {
+        ctx.session_id = caller.into();
+        for channel in [&*room.id, "#design"] {
+            let res = cap("start")
+                .call(
+                    &ctx,
+                    json!({"driver":"agy","cwd":opts.cwd,"channel":channel,"handle":"another"}),
+                )
+                .await;
+            assert!(res.is_err());
+        }
+    }
+    let sessions = cap("list").call(&ctx, json!({})).await.unwrap();
+    assert_eq!(sessions["sessions"][0]["id"], invited.id);
+    assert_eq!(sessions["pendingPermissions"][0]["requestId"], "access");
+    let child = ctx
+        .sessions
+        .start_session(StartSessionOpts {
+            channel: None,
+            role: AgentRole::Peer,
+            parent_session_id: Some(invited.id.clone()),
+            ..opts
+        })
+        .await
+        .unwrap();
+    assert_eq!(ctx.sessions.room_channel_for_session(&child.id), None);
+    ctx.sessions.stop_session(&invited.id).unwrap();
+    assert!(!ctx.comms.can_access_channel(Some(&invited.id), &room.id));
+    ctx.sessions.shutdown_all();
+}
+
+#[tokio::test]
+async fn session_steel_capabilities_start_list_and_stop() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let ctx = session_context(&fixture);
+    let catalog = &ctx.catalog;
 
     let start_cap = catalog
         .get_by_api_path(&["sessions".into(), "start".into()])
@@ -1941,7 +2039,9 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
         ..PersistenceConfig::default()
     };
 
-    let pi_file = dir.path().join("stale-pi.jsonl");
+    let pi_dir = dir.path().join("driver-sessions/pi");
+    fs::create_dir_all(&pi_dir).unwrap();
+    let pi_file = pi_dir.join("sess_stopped.jsonl");
     fs::write(&pi_file, "{}").unwrap();
 
     // Seed a room plus one stopped session and one errored session in durable storage.
@@ -2716,7 +2816,6 @@ async fn missing_cwd_reports_clear_directory_error() {
 
 #[tokio::test]
 async fn wake_session_self_heals_missing_cwd_from_channel_workspace() {
-    use crate::comms::OpenChannelOpts;
     use crate::config::PersistenceConfig;
     use crate::store::{SessionRow, StateStore, StoreOp};
     use cant_protocol::daemon::ChannelWorkspace;

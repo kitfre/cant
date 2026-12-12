@@ -976,7 +976,7 @@ impl ReplManager {
         }
         let mut resp = ws.run(request).await;
         if is_close {
-            self.comms.remove_peer(&sid);
+            self.comms.detach_peer(&sid);
         } else if is_eval {
             if let Some(delta) = self.comms.take_env_delta_for_session(&sid) {
                 if !resp.text.is_empty() {

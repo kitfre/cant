@@ -27,6 +27,7 @@ pub struct AdapterSession {
     pub adapter_id: String,
     pub session_id: String,
     pub scope: AdapterScope,
+    private_room_aware: bool,
     pub driver_name: Option<String>,
     pub outbound: mpsc::Sender<DaemonResponse>,
     pub capabilities: RwLock<Vec<Arc<dyn Capability>>>,
@@ -58,6 +59,18 @@ impl AdapterSession {
                     tool_name: spec.tool_name,
                     api_path: spec.api_path,
                     reason,
+                });
+                continue;
+            }
+            // The desktop may retain panes or snapshots from a previous connection, even
+            // when the current daemon has no private rooms. Check updates as well as attach.
+            if !self.private_room_aware
+                && (spec.api_path[0] == "ui" || spec.tool_name.starts_with("ui/"))
+            {
+                rejected.push(RejectedCapability {
+                    tool_name: spec.tool_name,
+                    api_path: spec.api_path,
+                    reason: "UI adapter must support private room access checks".into(),
                 });
                 continue;
             }
@@ -174,7 +187,7 @@ impl Capability for ExternalAdapterCapability {
         &self.meta
     }
 
-    async fn call(&self, _ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let call_id = format!("extc_{}", Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
         self.adapter
@@ -187,6 +200,7 @@ impl Capability for ExternalAdapterCapability {
             .adapter
             .outbound
             .send(DaemonResponse::InvokeCapability {
+                caller_session_id: Some(ctx.session_id.clone()),
                 call_id: call_id.clone(),
                 tool_name: self.meta.tool_name.clone(),
                 args,
@@ -232,11 +246,13 @@ impl AdapterHub {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         adapter_id: String,
         session_id: String,
         scope: AdapterScope,
+        private_room_aware: bool,
         driver_name: Option<String>,
         capabilities: Vec<ExternalCapabilitySpec>,
         outbound: mpsc::Sender<DaemonResponse>,
@@ -245,6 +261,7 @@ impl AdapterHub {
             adapter_id: adapter_id.clone(),
             session_id: session_id.clone(),
             scope,
+            private_room_aware,
             driver_name: driver_name.clone(),
             outbound,
             capabilities: RwLock::new(Vec::new()),
@@ -525,6 +542,7 @@ mod tests {
             "global-1".into(),
             "global-owner".into(),
             AdapterScope::Global,
+            true,
             None,
             vec![
                 spec("ext_shared", &["ext", "shared"], "global shared"),
@@ -536,6 +554,7 @@ mod tests {
             "sess-a-adapter".into(),
             "sess-a".into(),
             AdapterScope::Session,
+            false,
             None,
             vec![
                 spec("ext_local", &["ext", "local"], "session a only"),
@@ -591,6 +610,7 @@ mod tests {
             "ui-adapter".into(),
             "emu-user".into(),
             AdapterScope::Global,
+            true,
             None,
             vec![
                 spec("ui/get-state", &["ui", "get-state"], "invalid hyphen"),
