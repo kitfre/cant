@@ -27,53 +27,10 @@ pub fn validate(bindings: &Bindings) -> Result<()> {
             return Err(json::error("Invalid or duplicate Steel binding identity"));
         }
         let spread = bindings.spread_api_paths.contains(&binding.path);
-        if spread != matches!(binding.mode, BindingMode::Spread | BindingMode::Options)
-            || (!matches!(binding.mode, BindingMode::Object | BindingMode::Options)
-                && (!binding.positional.is_empty() || !binding.keywords.is_empty()))
-            || binding.keywords.len() > 1024
-            || binding
-                .signature_args
-                .as_ref()
-                .is_some_and(|args| args.len() > 64 || args.iter().any(|arg| arg.len() > 512))
-        {
+        if spread != matches!(binding.mode, BindingMode::Spread | BindingMode::Options) {
             return Err(json::error("Invalid Steel binding call shape"));
         }
-        let mut keywords = HashSet::new();
-        let mut fields = HashSet::new();
-        for field in &binding.keywords {
-            if field.keyword.is_empty()
-                || field.keyword.len() > 256
-                || field.field.len() > 4096
-                || !field
-                    .keyword
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-$".contains(&c))
-                || !keywords.insert(field.keyword.as_str())
-                || !fields.insert(&field.field)
-            {
-                return Err(json::error("Invalid or duplicate Steel keyword"));
-            }
-            for alias in &field.aliases {
-                if alias.is_empty()
-                    || alias.len() > 256
-                    || !alias
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_-$".contains(&c))
-                    || !keywords.insert(alias.as_str())
-                {
-                    return Err(json::error("Invalid or duplicate Steel keyword alias"));
-                }
-            }
-        }
-        let mut positionals = HashSet::new();
-        for field in &binding.positional {
-            if (binding.mode != BindingMode::Options && !fields.contains(field))
-                || field.len() > 4096
-                || !positionals.insert(field)
-            {
-                return Err(json::error("Invalid or duplicate Steel positional field"));
-            }
-        }
+        binding.validate_call_shape().map_err(json::error)?;
     }
     Ok(())
 }
