@@ -161,13 +161,14 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			);
 			assert.equal(delReply.isError, false, delReply.text);
 
-			// Wait briefly for the async worker & Subscribe events to arrive.
-			for (let i = 0; i < 30 && !events.some((e) => e.event === "job_completed"); i++) {
-				await new Promise((r) => setTimeout(r, 50));
-			}
-			assert.ok(events.some((e) => e.event === "job_updated"), "expected job_updated event");
-			assert.ok(events.some((e) => e.event === "job_output"), "expected job_output event");
-			assert.ok(events.some((e) => e.event === "job_completed"), "expected job_completed event");
+			const delegate = (await client.listJobs(sessionId)).find((job) => job.name === "bg-test");
+			assert.ok(delegate, "expected the background delegate in the session's job list");
+			// Output and lifecycle events use separate queues; completion can arrive before progress.
+			await t.waitFor(() => {
+				assert.ok(events.some((e) => e.event === "job_updated" && e.job.id === delegate.id), "missing delegate update");
+				assert.ok(events.some((e) => e.event === "job_output" && e.id === delegate.id), "missing delegate output");
+				assert.ok(events.some((e) => e.event === "job_completed" && e.notice.jobId === delegate.id), "missing delegate completion");
+			}, { timeout: 1_500 });
 
 			const resReply = await client.repl(
 				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
