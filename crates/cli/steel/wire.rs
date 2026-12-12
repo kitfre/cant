@@ -51,6 +51,7 @@ pub struct Program {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReplRequest {
     pub op: ReplOp,
+    pub submission_id: Option<u64>,
     pub name: Option<String>,
     pub query: Option<String>,
     pub origin: Option<ReplOrigin>,

@@ -195,6 +195,57 @@ fn assert_eval(reply: Value, generation: u64, preview: &str) {
 }
 
 #[test]
+fn captured_rows_can_be_grouped_after_the_inline_preview_was_truncated() {
+    let dir = TestDir::new("capture");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let reply = eval(
+        &socket,
+        r#"(system/exec "printf" '("team,score\na,3\na,4\nb,0\n") #:capture #t #:max-output-bytes 3)"#,
+    );
+    assert_eq!(reply["rawValue"]["retained"], true, "{reply}");
+    let id = reply["submissionId"].as_u64().unwrap();
+    let summary = eval(
+        &socket,
+        &format!(
+            r#"
+        (define reply (result {id}))
+        (define log-id (get-in reply '(stdoutArtifact id)))
+        (define rows (csv/parse (get (output/tail log-id) 'text)))
+        (define counts (->> rows (filter (lambda (r) (> (string->number (get r 'score)) 0)))
+                                 (group-by 'team) (map-values length)))
+        (list (get reply 'stdoutTruncated) (get counts 'a) (get counts 'b 0))"#
+        ),
+    );
+    assert_eval(summary, 1, "(#t 2 0)");
+}
+
+#[test]
+fn recovery_is_explicit_and_snapshots_never_execute_source() {
+    let dir = TestDir::new("recovery");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code| eval(&socket, code);
+    let pin = run(r#"(workspace/pin "draft" (obj (rows '(3 1 2)) (source "(error 42)")))"#);
+    assert_eq!(pin["status"], "ok", "{pin}");
+    let save = r#"(workspace/save "snapshot.json" (workspace/pins))"#;
+    let reply = run(save);
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(run(save)["status"], "error");
+    let reset = exchange(&socket, json!({
+        "type":"repl", "key":{"sessionId":"session-a", "cwd":dir.0, "disabledNamespaces":["ignored"]},
+        "request":{"op":"reset"}
+    })).0;
+    assert_eq!(reset["status"], "ok");
+    assert_eval(run("(get (workspace/pins) 'draft #f)"), 2, "#f");
+    assert_eval(
+        run(r#"(get-in (workspace/load "snapshot.json") '(draft source))"#),
+        2,
+        "(error 42)",
+    );
+}
+
+#[test]
 fn unrelated_adapter_lifecycle_preserves_workspace() {
     let dir = TestDir::new("catalog-unrelated");
     let socket = dir.0.join("cant.sock");
@@ -258,6 +309,8 @@ fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes()
         );
     });
 
+    let saved = eval(&socket, r#"(workspace/pin "saved" (+ retained 1))"#);
+    assert_eq!(saved["status"], "ok", "{saved}");
     let changed = attach(
         &socket,
         "session-a",
@@ -270,7 +323,7 @@ fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes()
     assert_eq!(lost["generation"], 2);
     assert!(lost.get("submissionId").is_none());
     assert!(lost["text"].as_str().unwrap().contains("catalog_changed"));
-    assert_eval(eval(&socket, "42"), 2, "42");
+    assert_eval(eval(&socket, "(get (workspace/pins) 'saved)"), 2, "42");
     detach(changed);
 }
 

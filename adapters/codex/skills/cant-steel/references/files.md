@@ -33,7 +33,22 @@ Supply long or syntax-sensitive content through top-level `inputs`, not embedded
   (list (replace-text (input 'old) (input 'new))))
 ```
 
-`replace-text` constructs the existing exact edit record; it does not weaken matching or version checks.
+`replace-text` constructs the existing exact edit record; it does not weaken matching or version checks. It already means replace **once**. `insert-before` and `insert-after` keep their anchor; `replace-between` replaces only the interior of two ordered, unique literal anchors. All edits resolve against the same original text and apply together or fail.
+
+```scheme
+(files/edit (input 'path)
+  (list (insert-before (input 'anchor) (input 'block))
+        (replace-between "/* begin */" "/* end */" (input 'body)))
+  #:expected-sha256 (input 'sha256))
+```
+
+For hand-written blocks, Steel also supports raw multiline here strings. The first exact occurrence of the delimiter ends the literal **even mid-line**. Pick an absent, nonempty delimiter. A newline before the closing marker is retained. Prefer `inputs` for arbitrary data.
+
+```scheme
+(define literal #<<END_BLOCK
+"quoted" \s+\d
+END_BLOCK)
+```
 
 ```scheme
 (files/write (input 'path) (input 'content))

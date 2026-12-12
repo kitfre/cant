@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn compact_errors_keep_the_cause_location_and_targeted_hint() {
-        let mut engine = Engine::new_sandboxed();
+        let mut engine = crate::test_engine();
         for source in [r#""\s""#, r#""\(""#] {
             let error = engine.compile_and_run_raw_program(source).unwrap_err();
             let diagnostic = render(&engine, error, &[]);
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn multiline_and_unicode_diagnostics_are_explicitly_bounded_without_losing_hints() {
-        let engine = Engine::new_sandboxed();
+        let engine = crate::test_engine();
         for text in ["λ".repeat(10_000), "line\n".repeat(100)] {
             let error = SteelErr::new(
                 ErrorKind::Parse,
@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn host_errors_unwrap_only_exact_current_records_and_never_change_cancellation_semantics() {
-        let engine = Engine::new_sandboxed();
+        let engine = crate::test_engine();
         for name in ["NestedToolError", "AbortError"] {
             let text = format!("[run_1:call_1] {name}: files.read failed: ENOENT");
             let host_errors = vec![(
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn saved_function_errors_keep_original_locations_and_compact_caller_context() {
-        let mut engine = Engine::new_sandboxed();
+        let mut engine = crate::test_engine();
         engine.register_value(
             "inputs",
             crate::json::from_json(&serde_json::json!({})).unwrap(),

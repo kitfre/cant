@@ -229,7 +229,7 @@ export class PiBridge {
 				workerPi.registerTool({
 					name: "repl",
 					label: "Cant Worker REPL",
-					description: "Local Steel Scheme REPL for this delegated worker task.",
+					description: "Local Steel Scheme REPL for this delegated worker task. Keep data with define. Filter and group with (->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length)). Use pluck, sort-by, stats/describe, csv/parse, jsonl/parse, (results), (shape (result 42)) and page.",
 					parameters: Type.Object({
 						op: Type.Union([
 							Type.Literal("eval"),

@@ -9,15 +9,15 @@ Use `scripts/run` when source text or an existing executable script is the main 
 Pass source through top-level `inputs`, never interpolate it into Scheme or build a heredoc, `mktemp`, or cleanup `trap` merely to deliver source. The host creates a private temporary file and removes it after execution.
 
 ```scheme
-(define result
+(define reply
   (scripts/run
     (scripts/inline "python3" (input 'script)
       #:filename-extension ".py")
     '("--format" "json")
     #:timeout-seconds 60))
-(if (and (get result 'ok) (not (get result 'stdoutTruncated)))
-    (json-parse (get result 'stdout))
-    result)
+(if (and (get reply 'ok) (not (get reply 'stdoutTruncated)))
+    (json-parse (get reply 'stdout))
+    reply)
 ```
 
 `scripts/inline` and `scripts/file` are pure first-class record constructors, not host calls.

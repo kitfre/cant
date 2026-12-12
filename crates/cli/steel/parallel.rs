@@ -159,7 +159,7 @@ pub fn install(
 
 #[test]
 fn bootstrap_compiles_parallel_syntax_before_publishing_a_runner() {
-    let mut engine = Engine::new_sandboxed();
+    let mut engine = crate::test_engine();
     let bridge = Arc::new(Mutex::new(Bridge::new(
         std::fs::File::open("/dev/null").unwrap(),
         std::fs::File::open("/dev/null").unwrap(),

@@ -24,6 +24,16 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use steel::{rvals::Result as SteelResult, steel_vm::engine::Engine, SteelVal};
 
+// Steel 0.8.3 can segfault when many test threads bootstrap sandbox kernels at once.
+// Only serialize startup: each test still gets an independent engine, and the runner
+// itself creates just one per process.
+#[cfg(test)]
+fn test_engine() -> Engine {
+    static STARTUP: Mutex<()> = Mutex::new(());
+    let _guard = STARTUP.lock().unwrap();
+    Engine::new_sandboxed()
+}
+
 fn register(
     engine: &mut Engine,
     name: &str,

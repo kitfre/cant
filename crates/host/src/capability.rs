@@ -1,5 +1,6 @@
 //! Approval-free capability registry and execution context.
 
+use crate::capabilities::output::OutputStore;
 use crate::comms::CommsHub;
 use crate::jobs::JobManager;
 use crate::sessions::SessionManager;
@@ -180,6 +181,8 @@ pub struct CallContext {
     pub disabled_namespaces: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub file_coverage: Arc<FileCoverageLedger>,
+    pub outputs: Arc<OutputStore>,
+    pub pins: Arc<crate::capabilities::workspace::Pins>,
     pub catalog: Arc<CapabilityCatalog>,
     pub extra_capabilities: Vec<Arc<dyn Capability>>,
     pub language: Arc<dyn crate::language::GuestLanguage>,

@@ -411,6 +411,8 @@ mod unified_tests {
             env: Default::default(),
             extra_capabilities: vec![],
             file_coverage: Default::default(),
+            outputs: Default::default(),
+            pins: Default::default(),
             comms: Arc::new(crate::comms::CommsHub::new()),
             sessions: Arc::new(crate::sessions::SessionManager::new(Arc::new(
                 crate::comms::CommsHub::new(),

@@ -17,8 +17,7 @@ Later in the same live workspace:
 ```
 
 Submissions are sequential. Inputs refresh each time; a saved procedure using the supplied
-`input` helper sees current inputs. Retain data explicitly with `define`, not imaginary result
-handles. Results are bounded native Steel text, not JSON envelopes. Top-level strings display
+`input` helper sees current inputs. Use `define` for long-lived data; recent result snapshots are bounded. Results are bounded native Steel text, not JSON envelopes. Top-level strings display
 as multiline text; nested strings remain quoted. Return `(get (files/read "path") 'text)` for
 file contents. Use `(print value ...)` for explicit bounded output; `console-log` remains a
 JSON-only compatibility name. Ordinary port writers are still discarded. A compact header identifies
@@ -55,6 +54,38 @@ Old compiled closures can retain old bindings. Redefine dependents explicitly if
 `set!` is not a repair for closures after shadowing. Do not blindly rerun definitions that
 perform host effects, and do not assume builtin docs still describe a shadowed binding.
 
-## State loss
+## Explore a result without repeating work
 
-Read the workspace and generation in each reply. An error may leave partial changes; inspect before retrying. Reset, close, or daemon restart can discard definitions and history. Host effects are not rolled back and submissions are not automatically replayed.
+Look at the `g2/#42` header: 42 is the submission ID. `(results)` lists recent retained IDs, types and sizes newest first. `(result 42)` retrieves that value, not its preview. `(last-result)` retrieves the newest retained value, not necessarily the previous submission. Even inventory and inspection **expressions** can become new results; `define` a useful value promptly. Avoid naming variables `result`, `lines` or `table` as this shadows the helpers.
+
+```scheme
+(define rows (result 42))
+(shape rows #:depth 2)                  ; bounded, sampled; not a schema guarantee
+(page rows #:offset 20 #:limit 10)       ; list/vector, zero-based
+(sample rows 5)                         ; evenly spaced, not random
+(table rows #:columns '(id score) #:limit 8)
+(lines (input 'log) #:start 1 #:count 40) ; one-based text lines
+```
+
+Up to 16 successful non-void immutable data snapshots, 4 MiB total, FIFO. Values over 65,536 nodes or depth 64, executable/opaque or mutable values can be skipped. Missing IDs error. `page`, `sample` and `lines` accept at most 4096 items; `table` renders up to 16 columns and 100 rows. Display limits still apply. If a command's `stdoutTruncated` is true, use an existing output artifact or change the capture strategy, not `result`.
+
+## Recovery is explicit
+
+An evaluation error can leave partial state; inspect before retrying. Each submission has 120 s excluding outstanding host calls and a 62-minute absolute wall limit. The native runner also has a separate lifetime CPU limit. Prefer `background/start` for long jobs. On a runner crash or catalog change, bindings, results and output captures are lost. Bounded source history (100 submissions / 1 MiB) retains generation and status, not literal inputs or closure dependencies. Check `sourceTruncated` before using a history entry. Host effects are never rolled back or replayed.
+
+```scheme
+(workspace/pin "report" (obj (rows rows) (helperSource (input 'helper))))
+;; After accidental runner loss, inspect before restoring selected data:
+(define report (get (workspace/pins) 'report))
+(define restored (get report 'rows))
+(workspace/unpin "report")
+```
+
+Pins are workspace-local JSON data (128 keys / 96 KiB total), not closures. Pin exact source as text if needed. Review it and resubmit only definitions you trust. Reset, close and daemon shutdown discard in-memory pins and history. With file permissions, explicitly persist selected data across sessions:
+
+```scheme
+(workspace/save "snapshot.json" (workspace/pins)) ; creates a new file only
+(define saved (workspace/load "snapshot.json"))   ; JSON data, no replay
+```
+
+Use a private, untracked path, not a file in a public checkout. Do not save credentials. The standard file and JSON limits apply. Load never installs bindings. Explicitly rebind selected values.

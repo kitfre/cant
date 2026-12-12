@@ -153,9 +153,10 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			name: "repl",
 			label: "Cant Steel REPL",
 			description: "A persistent Steel Scheme REPL hosted by the local cant daemon. Call with op='eval', 'inspect', 'search', 'describe', 'history', 'reset', or 'close'.",
-			promptSnippet: "Evaluate and inspect persistent session-local Steel definitions via cant daemon",
+			promptSnippet: "Use a persistent Steel workspace for files, commands and data analysis",
 			promptGuidelines: [
-				"REPL compounds iterative work by retaining parsed data, query results, narrowed candidates, definitions, and helpers across turns.",
+				"Keep parsed data and helpers across turns with define. Explore recent results via (results), (shape (result 42)), page and table instead of repeating work.",
+				"Filter, group and summarize in Steel: (->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length)). See cant-steel for sort-by, pluck, stats/describe, CSV/JSONL and output capture.",
 				"Use background/start, delegate/start, and agents/start-flow for background work; completed jobs deliver notifications automatically — do not poll.",
 				"Use peers/list, peers/announce, and channels/* (open, send, read, wait, join, close) to discover and converse with other local agents across repos/harnesses, or pass #:channel to delegate/start and agents/start* to join workers into a shared channel.",
 				"Use (capabilities/search \"...\") or (capabilities/describe 'files/read) for unfamiliar capabilities.",

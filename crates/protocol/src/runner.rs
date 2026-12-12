@@ -17,6 +17,9 @@ pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 pub struct RunnerIdentity {
     pub id: String,
     pub program_format: String,
+    /// Opt in before the host sends the optional eval field to strict v1 runners.
+    #[serde(default)]
+    pub submission_ids: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +32,10 @@ pub enum ReplOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum RunnerReplOp {
-    Eval,
+    Eval {
+        #[serde(rename = "submissionId", skip_serializing_if = "Option::is_none")]
+        submission_id: Option<u64>,
+    },
     Describe {
         name: String,
     },
@@ -210,7 +216,9 @@ mod tests {
             program: Program {
                 format: "scheme".into(),
                 source: "(+ 1 2)".into(),
-                repl: Some(RunnerReplOp::Eval),
+                repl: Some(RunnerReplOp::Eval {
+                    submission_id: Some(9),
+                }),
             },
             inputs: BTreeMap::new(),
             bindings: Bindings {
@@ -220,8 +228,13 @@ mod tests {
             },
         };
         let line = encode_frame(&exec, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+        assert!(line.contains(r#""submissionId":9"#));
         let parsed: ParentMessage = serde_json::from_str(line.trim_end()).unwrap();
         assert!(matches!(parsed, ParentMessage::Execute { run_id, .. } if run_id == "run-1"));
+
+        let legacy = serde_json::json!({"op":"eval"});
+        let op: RunnerReplOp = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(op).unwrap(), legacy);
 
         let ready_json = r#"{"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme"}}"#;
         let ready: ChildMessage = serde_json::from_str(ready_json).unwrap();
@@ -229,7 +242,10 @@ mod tests {
             ready,
             ChildMessage::Ready {
                 protocol_version: 1,
-                ..
+                runner: RunnerIdentity {
+                    submission_ids: false,
+                    ..
+                }
             }
         ));
     }

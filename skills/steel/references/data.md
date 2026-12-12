@@ -39,51 +39,63 @@ Input `payload`: `{"build":{"maxOutputBytes":4096,"odd.key":"λ"},"items":[2,3],
      (note (get data 'note)))
 ```
 
-## JSONL, including blank lines and CRLF
+## Filter, group and summarize
 
-Input `jsonl`: one JSON object per line, each with `name` and boolean `ok`. For example, `{"name":"a","ok":true}` followed by a newline. Trim before filtering blanks so CRLF and whitespace-only lines work. Parse each nonblank line independently; malformed lines fail rather than silently disappearing. This is not a parser for pretty-printed, multiline JSON objects.
-
-```scheme
-;; recipe: jsonl
-(define lines
-  (filter (lambda (line) (not (equal? line "")))
-          (map trim (split-many (input 'jsonl) "\n"))))
-(define rows (map json-parse lines))
-(obj (count (length rows))
-     (names (map (lambda (row) (get row 'name))
-                 (filter (lambda (row) (get row 'ok)) rows))))
-```
-
-## Filter, sort, group, deduplicate, aggregate
-
-Input `payload`: a JSON array of `{ "team": string, "name": string, "score": number }` records. Rank positive scores descending; preserve input order within teams and keep the first occurrence of each name. Hash iteration order is unspecified, so ordered output is a list. The local deduplication loop uses an immutable seen-key hash, not repeated linear membership scans. Grouping uses a right fold to preserve row order.
+Input `rows`: a JSON array of records with a string `team`, boolean `ok` and numeric `score`. Run this directly in Steel. Only the small result needs to cross the display boundary.
 
 ```scheme
 ;; recipe: collections
-(define rows (json-parse (input 'payload)))
-(define (name row) (get row 'name))
-(define ranked
-  (sort (filter (lambda (row) (> (get row 'score) 0)) rows)
-        (lambda (a b) (> (get a 'score) (get b 'score)))))
-(define groups
-  (foldr (lambda (row groups)
-           (let ([team (get row 'team)])
-             (hash-insert groups team (cons (name row) (get groups team '())))))
-         (obj) rows))
-(define unique
-  (let loop ([remaining (map name rows)] [seen (obj)] [out '()])
-    (if (null? remaining)
-        (reverse out)
-        (let ([item (car remaining)])
-          (if (hash-contains? seen item)
-              (loop (cdr remaining) seen out)
-              (loop (cdr remaining) (hash-insert seen item #t) (cons item out)))))))
-(obj (ranked (map name ranked))
-     (unique unique)
-     (groups groups)
-     (total (foldl (lambda (row total) (+ (get row 'score) total)) 0 rows))
-     (count (length rows)))
+(define rows (json-parse (input 'rows)))
+(define valid (filter (lambda (row) (get row 'ok)) rows))
+(define by-team (group-by 'team valid))
+(map-values (lambda (xs) (stats/describe (pluck 'score xs))) by-team)
 ```
+
+Use `->>` to pass the last argument through a pipeline. Use a function to rank descending, or a field name to rank ascending. Ties keep their input order.
+
+```scheme
+(define best (->> valid (sort-by (lambda (row) (- (get row 'score))))
+                        (distinct-by 'team)))
+(table best #:columns '(team score))
+```
+
+For keyed joins, `(define owners (index-by 'id people))` then `(get owners (get row 'ownerId) #f)` for string IDs. Group/index keys keep their types; use `hash-ref` for numeric keys. Use string keys to serialize as JSON. Do not assume hash iteration order.
+
+| Operation | Semantics |
+| --- | --- |
+| `(pluck key xs)`, `(flat-map key xs)` | Map a field or function, optionally concatenating lists. |
+| `(group-by key xs)`, `(partition-by key xs)` | Hash of lists in input order vs **consecutive** runs as lists. |
+| `(frequencies xs)`, `(map-values f record)` | Counts by value; transform each hash value. |
+| `(distinct xs)`, `(distinct-by key xs)`, `(index-by key xs)` | First occurrences in order; last row wins in the index. |
+| `(sort-by key xs)`, `(min-by key xs)`, `(max-by key xs)` | Numeric or string projection; extrema return the first tied row. |
+| `(zip xs ys)`, `(enumerate xs)`, `(chunks xs n)` | Pairs to shortest length, zero-based index pairs, positive-size batches. |
+| `(take xs n)`, `(drop xs n)`, `(flatten xs)` | Native list helpers. Keep n within bounds, or use `page` for short or unknown inputs. |
+| `(select-keys row '(id name))`, `(omit-keys row '(raw))` | Select or exclude fields, ignoring absent keys. |
+| `(get-in row '(meta id) #f)`, `(update-in row '(meta id) f)` | Exact nested keys, optional read fallback; updates require an existing path. |
+| `(merge-records a b ...)` | Later records win. |
+| `(stats/describe xs)` | Count, sum, mean, min, median, max and population stddev. Also `sum`, `mean`, `median`, `stddev`. Use nonempty finite numeric lists. |
+| `(percentile xs 90)` | Linear interpolation at zero-based rank `(n−1) × p / 100`, p in 0..100; median is p50. |
+
+## CSV, JSONL and literal templates
+
+`csv/parse` requires a header with unique nonempty names. Quoted commas, quotes and embedded newlines are handled by the CSV reader. Fields are strings: keep IDs intact and convert only numeric columns.
+
+```scheme
+(define measurements
+  (map (lambda (row) (update-in row '(score) string->number))
+       (csv/parse (input 'csv))))
+(csv/write measurements '(team score))
+```
+
+`csv/write` takes an optional column list; otherwise uses the first row's sorted keys. `json/stringify` encodes data, unlike `value->string`. `jsonl/parse` skips blank lines and rejects malformed JSON; this is not a parser for multiline objects.
+
+```scheme
+;; recipe: jsonl
+(define events (jsonl/parse (input 'jsonl)))
+(pluck 'name (filter (lambda (event) (get event 'ok)) events))
+```
+
+`(template "{{name}}: {{count}}" (obj (name "queue") (count 3)))` inserts scalar fields literally once. Missing fields error. `{{{{` and `}}}}` emit literal double braces. No expression evaluation or shell/JSON escaping. Use argv for commands and `json/stringify` for JSON.
 
 ## Missing is not false, null, or empty
 
@@ -162,4 +174,4 @@ Supported call shapes exercised above (not a full stdlib catalog). No imports or
 | `(equal? a b)`, `(not value)`, `(void? value)` | Equality, boolean negation, void predicate; `json-null` is a dedicated value. |
 | `(-> value (procedure args ...) ...)` | Thread value into each call's first argument; used for string normalization. |
 
-Use small local procedures/loops to compose grouping and deduplication rather than inventing host tools or assuming APIs from another Scheme implementation. Pure processing does not add filesystem, process, network, or import authority.
+Pure processing does not add filesystem, process, network, or import authority.

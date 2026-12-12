@@ -1,4 +1,6 @@
 //! The bundled, effect-free interface layer. Install after registering `inputs`.
+mod data;
+
 use crate::{bindings, json};
 use cant_lang_steel::{
     bindings::{BindingMode, SteelBinding},
@@ -99,6 +101,23 @@ const SOURCE: &str = r#"
 
 (define (input key) (get inputs key))
 (define (replace-text old new) (object "oldText" old "newText" new))
+(define (insert-before anchor text) (replace-text anchor (string-append text anchor)))
+(define (insert-after anchor text) (replace-text anchor (string-append anchor text)))
+(define (replace-between left right text)
+  (object "startText" left "endText" right "newText" text))
+
+;; Named snapshots are ordinary, create-only JSON files. These forms expand
+;; to the caller's authorized bindings, never a new route to the filesystem.
+(define-syntax workspace/save
+  (syntax-rules ()
+    ((_ path value) (files/write path (json/stringify value)))))
+(define-syntax workspace/load
+  (syntax-rules ()
+    ((_ path)
+     (let ([reply (files/read path)])
+       (if (get reply 'complete)
+           (json-parse (get reply 'text))
+           (error "workspace/load requires a complete snapshot"))))))
 
 (define-syntax let-fields
   (syntax-rules ()
@@ -241,7 +260,7 @@ pub fn install(engine: &mut Engine) -> SteelResult<()> {
     // A separate compilation gets its own SourceId without shifting user lines.
     // The with_path API canonicalizes a real file in Steel 0.8.3, so do not use it.
     engine.compile_and_run_raw_program(SOURCE)?;
-    Ok(())
+    data::install(engine)
 }
 
 #[cfg(test)]
@@ -249,7 +268,7 @@ mod tests {
     use super::*;
 
     fn engine() -> Engine {
-        let mut engine = Engine::new_sandboxed();
+        let mut engine = crate::test_engine();
         engine.register_value(
             "inputs",
             json::from_json(&serde_json::json!({"source": "literal"})).unwrap(),
@@ -262,6 +281,22 @@ mod tests {
             .compile_and_run_raw_program(source.to_owned())
             .unwrap();
         json::to_json(values.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn raw_here_strings_and_edits_preserve_literal_text() {
+        assert_eq!(
+            eval(
+                r#"(list (insert-before "a" "b") (insert-after "a" "b")
+            (replace-between "left" "right" #<<END_TEXT
+"x" \s+\d
+END_TEXT))"#
+            ),
+            serde_json::json!([
+                {"oldText":"a","newText":"ba"}, {"oldText":"a","newText":"ab"},
+                {"startText":"left","endText":"right","newText":"\"x\" \\s+\\d\n"}
+            ])
+        );
     }
 
     #[test]

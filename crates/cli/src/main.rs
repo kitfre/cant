@@ -796,7 +796,9 @@ async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), St
             println!(":vars [name]    Inspect user bindings or one binding");
             println!(":history [id]   List recent submissions or show source");
             println!(":jobs           List background/delegate jobs for this session");
-            println!(":reset          Discard workspace bindings and history");
+            println!(
+                ":reset          Discard bindings, results, captured output, history and pins"
+            );
             println!(":quit           Exit REPL (workspace stays alive)\n");
             continue;
         }

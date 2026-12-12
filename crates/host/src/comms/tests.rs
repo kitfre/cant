@@ -75,6 +75,8 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         disabled_namespaces: Vec::new(),
         env: std::collections::BTreeMap::new(),
         file_coverage: Arc::new(FileCoverageLedger::default()),
+        outputs: Default::default(),
+        pins: Default::default(),
         catalog,
         extra_capabilities: Vec::new(),
         language: Arc::new(TestLang),

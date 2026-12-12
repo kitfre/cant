@@ -469,6 +469,68 @@ impl Capability for FilesReplace {
     }
 }
 
+/// Resolve every anchor against the original text before changing a byte.
+fn apply_edits(mut text: String, path: &str, edits: &[Value]) -> Result<String, CapabilityError> {
+    let mut spans = Vec::with_capacity(edits.len());
+    for (i, edit) in edits.iter().enumerate() {
+        let invalid = |reason: &str| {
+            CapabilityError::invalid_args("files.edit", format!("edits[{i}] {reason}"))
+        };
+        let unique = |field: &str| -> Result<std::ops::Range<usize>, CapabilityError> {
+            let anchor = edit[field]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid(&format!("{field} must be a non-empty string.")))?;
+            let start = text.find(anchor).ok_or_else(|| {
+                CapabilityError::exec(
+                    "FileEditError",
+                    format!("edits[{i}].{field} was not found exactly in {path}"),
+                )
+            })?;
+            // Include overlapping matches while staying on a UTF-8 boundary.
+            if text[start + anchor.chars().next().unwrap().len_utf8()..].contains(anchor) {
+                return Err(CapabilityError::exec(
+                    "FileEditError",
+                    format!("edits[{i}].{field} is not unique in {path}"),
+                ));
+            }
+            Ok(start..start + anchor.len())
+        };
+        let replacement = edit["newText"]
+            .as_str()
+            .ok_or_else(|| invalid("newText must be a string."))?;
+        let range = if edit.get("oldText").is_some() {
+            if edit.get("startText").is_some() || edit.get("endText").is_some() {
+                return Err(invalid("cannot mix oldText with boundary anchors."));
+            }
+            unique("oldText")?
+        } else {
+            let start = unique("startText")?.end;
+            let end = unique("endText")?.start;
+            if start > end {
+                return Err(invalid("boundary anchors overlap or are out of order."));
+            }
+            start..end
+        };
+        spans.push((i, range, replacement));
+    }
+    spans.sort_by_key(|(_, range, _)| range.start);
+    for pair in spans.windows(2) {
+        let (_, left, _) = &pair[0];
+        let (i, right, _) = &pair[1];
+        if right.start < left.end || left.start == right.start {
+            return Err(CapabilityError::exec(
+                "FileEditError",
+                format!("edits[{i}] overlaps another exact replacement"),
+            ));
+        }
+    }
+    for (_, range, replacement) in spans.into_iter().rev() {
+        text.replace_range(range, replacement);
+    }
+    Ok(text)
+}
+
 struct FilesEdit(CapabilityMeta);
 #[async_trait]
 impl Capability for FilesEdit {
@@ -495,32 +557,7 @@ impl Capability for FilesEdit {
                 "edits must contain at least one replacement.",
             ));
         }
-        let mut edits = Vec::with_capacity(edits_val.len());
-        for (i, item) in edits_val.iter().enumerate() {
-            let old_text = item
-                .get("oldText")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CapabilityError::invalid_args(
-                        "files.edit",
-                        format!("edits[{i}].oldText must be a non-empty string."),
-                    )
-                })?
-                .to_string();
-            let new_text = item
-                .get("newText")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    CapabilityError::invalid_args(
-                        "files.edit",
-                        format!("edits[{i}].newText must be a string."),
-                    )
-                })?
-                .to_string();
-            edits.push((i, old_text, new_text));
-        }
-
+        let edits = edits_val.clone();
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let target = resolve_path(&ctx.cwd, &path)?;
@@ -538,40 +575,8 @@ impl Capability for FilesEdit {
             let text = String::from_utf8(before)
                 .map_err(|_| CapabilityError::exec("FileReadError", "File is not valid UTF-8."))?;
 
-            let mut spans = Vec::with_capacity(edits.len());
-            for (i, old_text, new_text) in edits {
-                let start = text.find(&old_text).ok_or_else(|| {
-                    CapabilityError::exec(
-                        "FileEditError",
-                        format!("edits[{i}].oldText was not found exactly in {path}"),
-                    )
-                })?;
-                if text[start + 1..].contains(&old_text) {
-                    return Err(CapabilityError::exec(
-                        "FileEditError",
-                        format!("edits[{i}].oldText is not unique in {path}"),
-                    ));
-                }
-                spans.push((i, start, start + old_text.len(), new_text));
-            }
-            spans.sort_by_key(|s| s.1);
-            for w in spans.windows(2) {
-                if w[1].1 < w[0].2 {
-                    return Err(CapabilityError::exec(
-                        "FileEditError",
-                        format!(
-                            "edits[{}].oldText overlaps another exact replacement",
-                            w[1].0
-                        ),
-                    ));
-                }
-            }
-
-            let replacements = spans.len();
-            let mut content = text;
-            for (_, start, end, new_text) in spans.into_iter().rev() {
-                content.replace_range(start..end, &new_text);
-            }
+            let replacements = edits.len();
+            let content = apply_edits(text, &path, &edits)?;
             let digest = sha256_hex(content.as_bytes());
             let canonical = canonical_or_lexical(&target);
             let was_complete = ctx.file_coverage.has_complete(&canonical, &before_sha);
@@ -1240,7 +1245,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesEdit(CapabilityMeta {
         tool_name: "edit".into(),
         api_path: vec!["files".into(), "edit".into()],
-        description: "Edit a text file by replacing unique, non-overlapping exact oldText regions (use replace-text in Steel).".into(),
+        description: "Apply non-overlapping edits to unique literal anchors. Use replace-text, insert-before, insert-after or replace-between in Steel.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -1253,9 +1258,12 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["oldText", "newText"],
+                        "required": ["newText"],
+                        "oneOf": [{"required":["oldText"]}, {"required":["startText","endText"]}],
                         "properties": {
                             "oldText": { "type": "string" },
+                            "startText": { "type": "string" },
+                            "endText": { "type": "string" },
                             "newText": { "type": "string" }
                         }
                     }
@@ -1286,4 +1294,29 @@ pub fn register(catalog: &CapabilityCatalog) {
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path", "content"]),
     })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_edits_keep_anchors_and_reject_ambiguity_before_writing() {
+        let between = json!({"startText":"α", "endText":"β", "newText":"x"});
+        let exact = json!({"oldText":"é", "newText":"α"});
+        assert_eq!(
+            apply_edits("α\nold\nβ é".into(), "demo", &[between.clone(), exact]).unwrap(),
+            "αxβ α"
+        );
+        for text in ["αββ", "βα", "α"] {
+            assert!(apply_edits(text.into(), "demo", std::slice::from_ref(&between)).is_err());
+        }
+        assert!(apply_edits("αβ".into(), "demo", &[between.clone(), between]).is_err());
+        assert!(apply_edits(
+            "ééé".into(),
+            "demo",
+            &[json!({"oldText":"éé", "newText":""})]
+        )
+        .is_err());
+    }
 }

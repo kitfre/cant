@@ -10,7 +10,7 @@ fn fixture() -> Workspace {
         .unwrap();
     let bridge = Arc::new(Mutex::new(Bridge::new(input, output)));
     Workspace::new(
-        Engine::new_sandboxed(),
+        crate::test_engine(),
         bridge,
         json!({"text":"first"}),
         serde_json::from_value::<Bindings>(json!({"apiPaths":[]})).unwrap(),
@@ -241,7 +241,7 @@ fn saved_host_callbacks_route_current_submission_and_error_table_is_fresh() {
     let bridge = Arc::new(Mutex::new(Bridge::new(input, output)));
     bridge.lock().unwrap().begin_submission("first".into());
     let mut w = Workspace::new(
-        Engine::new_sandboxed(),
+        crate::test_engine(),
         bridge.clone(),
         json!({}),
         serde_json::from_value(json!({"apiPaths":[["probe","call"]]})).unwrap(),
@@ -393,4 +393,203 @@ fn top_level_text_is_displayed_but_nested_and_inspected_strings_stay_quoted() {
     assert!(large.truncated && large.text.len() <= 32768);
     assert!(!large.text.starts_with('"'));
     assert_eq!(eval(&mut w, "\"\"").unwrap()["preview"], "");
+}
+
+#[test]
+fn result_helpers_do_not_override_steel_builtins() {
+    let engine = crate::test_engine();
+    for name in [
+        "result",
+        "last-result",
+        "results",
+        "shape",
+        "table",
+        "page",
+        "lines",
+        "sample",
+    ] {
+        assert!(!engine.global_exists(name), "{name}");
+    }
+}
+
+fn numbered(w: &mut Workspace, id: u64, source: &str) -> SteelResult<Value> {
+    submit(
+        w,
+        json!({"op":"eval", "submissionId":id}),
+        source,
+        json!({}),
+    )
+}
+
+#[test]
+fn retained_results_are_per_workspace_passive_snapshots_by_host_id() {
+    let mut w = fixture();
+    assert!(numbered(&mut w, 40, "(last-result)").is_err());
+    let first = numbered(
+        &mut w,
+        42,
+        r#"
+        (define saved-result result)
+        (define (value->string x) (error "printer ran"))
+        (list 'symbol (immutable-vector #f (cons 1 2)) (obj (a json-null)) void #\x 1.5)"#,
+    )
+    .unwrap();
+    assert_eq!(first["retained"], true);
+    assert_eq!(
+        numbered(&mut w, 43, "(define result #f)").unwrap()["retained"],
+        false
+    );
+    assert!(numbered(&mut w, 44, "(error \"stop\")").is_err());
+    for (id, source) in [
+        (45, "(lambda (x) x)"),
+        (
+            46,
+            "(define loop-box (box #f)) (set-box! loop-box loop-box) (list loop-box)",
+        ),
+        (
+            47,
+            "(let loop ([n 70] [xs '()]) (if (= n 0) xs (loop (- n 1) (list xs))))",
+        ),
+        (48, "(range 65536)"),
+    ] {
+        let skipped = numbered(&mut w, id, source).unwrap();
+        assert_eq!(skipped["retained"], false, "{source}");
+        assert!(skipped["resultHint"]
+            .as_str()
+            .unwrap()
+            .contains("not retained"));
+    }
+    for (id, source) in [(49, "(last-result)"), (50, "(saved-result 42)")] {
+        assert_eq!(
+            numbered(&mut w, id, source).unwrap()["preview"],
+            first["preview"]
+        );
+    }
+    assert_eq!(
+        numbered(&mut w, 51, "(map (lambda (r) (get r 'id)) (results))").unwrap()["preview"],
+        "(50 49 42)"
+    );
+    let missing = numbered(&mut fixture(), 52, "(result 42)").unwrap_err();
+    assert!(missing
+        .to_string()
+        .contains("not retained in this workspace"));
+}
+
+#[test]
+fn documented_grouping_preserves_null_keys_through_retrieval() {
+    let mut w = fixture();
+    let info = submit(
+        &mut w,
+        json!({"op":"describe","name":"group-by"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert!(info["documentation"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("(group-by key rows)"));
+    numbered(
+        &mut w,
+        1,
+        r#"(frequencies (json-parse "[null,false,null]"))"#,
+    )
+    .unwrap();
+    let counts = numbered(
+        &mut w,
+        2,
+        "(list (hash-ref (result 1) json-null) (hash-ref (result 1) #f))",
+    )
+    .unwrap();
+    assert_eq!(counts["preview"], "(2 1)");
+}
+
+#[test]
+fn truncation_is_independent_of_retention_and_eviction() {
+    let mut w = fixture();
+    for id in 1..=16 {
+        numbered(&mut w, id, "99").unwrap();
+    }
+    let large = numbered(&mut w, 17, "(make-string 1100000 #\\λ)").unwrap();
+    assert_eq!(large["truncated"], true);
+    assert_eq!(large["evicted"], json!([1]));
+    assert!(large["resultHint"]
+        .as_str()
+        .unwrap()
+        .contains("(result 17)"));
+    let skipped = numbered(&mut w, 18, "(make-string 2200000 #\\λ)").unwrap();
+    assert_eq!(skipped["truncated"], true);
+    assert_eq!(skipped["retained"], false);
+    assert!(skipped["resultHint"].as_str().unwrap().contains("4 MiB"));
+    let length = numbered(&mut w, 19, "(string-length (last-result))").unwrap();
+    assert_eq!(length["preview"], "1100000");
+    let next = numbered(&mut w, 20, "(make-string 2200000 #\\x)").unwrap();
+    assert_eq!(next["evicted"], json!((3..=17).collect::<Vec<_>>()));
+    assert!(numbered(&mut w, 21, "(result 17)")
+        .unwrap_err()
+        .to_string()
+        .contains("evicted"));
+    assert_eq!(
+        numbered(&mut w, 22, "(result 19)").unwrap()["preview"],
+        "1100000"
+    );
+}
+
+#[test]
+fn exploration_is_bounded_composable_and_deterministic() {
+    let mut w = fixture();
+    let rows = numbered(
+        &mut w,
+        42,
+        r#"
+        (define rows (list (obj (id 1) (name "α")) (obj (id 2)) (obj (id 3)) (obj (id 4))))
+        rows"#,
+    )
+    .unwrap();
+    assert_eq!(rows["retained"], true);
+    for (source, expected) in [
+        (
+            r#"(define s (shape (result 42) #:depth 2))
+            (define fields (get (car (get s 'sample)) 'fields))
+            (list (get s 'truncated) (length (get s 'sample)) (get (get fields 'name) 'type))"#,
+            "(#t 3 \"string\")",
+        ),
+        (
+            "(table rows #:columns '(id name) #:limit 2)",
+            "id | name\n1 | \"α\"\n2 | —\n… 2 more rows",
+        ),
+        ("(table (page rows #:limit 1))", "id | name\n1 | \"α\""),
+        (
+            "(page (immutable-vector 1 2 3 4) #:limit 2 #:offset 1)",
+            "(2 3)",
+        ),
+        ("(page '(1) #:offset 2)", "()"),
+        (r#"(lines "x\r\nλ\n\nz" #:start 2 #:count 2)"#, "λ\n"),
+        ("(sample (range 10) 4)", "(0 3 6 9)"),
+        (
+            "(list (sample '(a b) 0) (sample '(a b) 1) (sample '(a b) 5))",
+            "(() (a) (a b))",
+        ),
+        (
+            "(list (get (shape (box 1)) 'type) (get (shape json-null) 'type))",
+            "(\"box\" \"null\")",
+        ),
+    ] {
+        assert_eq!(
+            eval(&mut w, source).unwrap()["preview"],
+            expected,
+            "{source}"
+        );
+    }
+    for source in [
+        "(shape rows #:depth 9)",
+        "(page rows #:offset -1)",
+        "(lines \"x\" #:start 0)",
+        "(sample rows 4097)",
+        "(page rows #:limit 1 #:limit 2)",
+        "(table rows #:bad 1)",
+        "(table '(1))",
+    ] {
+        assert!(eval(&mut w, source).is_err(), "{source}");
+    }
 }

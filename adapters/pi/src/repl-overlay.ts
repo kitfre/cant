@@ -243,7 +243,7 @@ export function registerReplOverlayCommand(
 									overlayHandle?.setHidden(true);
 									let confirmed = false;
 									try {
-										confirmed = await ctx.ui.confirm("Reset Cant REPL?", "Discard all retained bindings and history in this workspace?");
+										confirmed = await ctx.ui.confirm("Reset Cant REPL?", "Discard bindings, history, pins, results and captured output in this workspace?");
 									} finally {
 										overlayHandle?.setHidden(false);
 									}

@@ -145,6 +145,9 @@ impl GuestLanguage for SteelLanguage {
         }
         if has_path(&["system", "exec"]) {
             examples.push("`(system/exec \"git\" '(\"status\" \"--short\"))`");
+            if has_path(&["output", "lines"]) && has_path(&["output", "search"]) {
+                examples.push("`#:capture #t` for large output; `(output/search (get-in reply '(stdoutArtifact id)) literal)`");
+            }
         }
         if has_path(&["background", "start"]) {
             examples.push("`(background/start \"cargo\" '(\"test\"))`");
@@ -165,6 +168,9 @@ impl GuestLanguage for SteelLanguage {
         if has_path(&["capabilities", "describe"]) {
             examples.push("`(capabilities/describe 'files/edit)`");
         }
+        if has_path(&["workspace", "pin"]) && has_path(&["workspace", "pins"]) {
+            examples.push("`(workspace/pin \"rows\" rows)` survives runner loss via `(workspace/pins)`; no replay");
+        }
         let examples_clause = if examples.is_empty() {
             String::new()
         } else {
@@ -174,6 +180,11 @@ impl GuestLanguage for SteelLanguage {
         let mut constructors = vec!["`(obj (k v) ...)`", "`(get rec 'k)`"];
         if has_path(&["files", "edit"]) {
             constructors.push("`(replace-text old new)`");
+            constructors.push("`(insert-before anchor text)`/`(insert-after anchor text)`");
+            constructors.push("`(replace-between left right text)`");
+        }
+        if has_path(&["files", "write"]) && has_path(&["files", "read"]) {
+            constructors.push("`(workspace/save path data)` (create-only JSON), `(workspace/load path)` (data only)");
         }
         if has_ns("scripts") || has_ns("background") || has_path(&["system", "pipeline"]) {
             constructors.push("`(scripts/inline interp src)`");
@@ -211,9 +222,10 @@ impl GuestLanguage for SteelLanguage {
         format!(
             "A persistent local Steel Scheme REPL workspace for {}. Retain parsed files, query results, narrowed candidates, definitions, and helper functions across evaluations.\n\n\
             Operations (`op`): `eval` (execute Scheme expressions in `code`, with optional literal string map `inputs` accessed via `(input 'key)`), `inspect`, `search`, `describe`, `history`, `reset`, `close`.\n\n\
-            The last expression is your result. To show a command’s stdout, end with `(get result 'stdout)`. Use `print` only for intermediate output.\n\n\
+            The last expression is your result. End with `(get reply 'stdout)` for command text. Use `print` for intermediates. Recent bounded immutable results: `(result 42)` by submission ID, `(last-result)`, `(results)` inventory. Prefer `define` for long-lived work. On truncation use `(shape rows)`, `(page rows #:offset 0 #:limit 20)`, `(sample rows 5)`, `(lines text #:start 1 #:count 40)` or `(table rows #:columns '(name score))`; preview limits differ from process capture.\n\n\
             Prefer native slash/kebab-case procedures with positional primary arguments and `#:kebab-case` keyword options.{examples_clause} Use `(parallel-calls #:limit 4 ...)` for concurrent independent calls.\n\n\
-            Pure constructors: {}. Use `(let-fields ([text sha256] file) ...)`, `json-parse`, `(split-many text sep)`, and `map`/`filter`/`->`/`->>`.\n\n\
+            Use `op=describe` for pure Steel help (e.g. `name=group-by`). Work in Steel before scripting: `json-parse`, `jsonl/parse`, `csv/parse` (string fields), `json/stringify`, `template`, `(get-in row '(a b))`. Filter and group: `(->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length))`. Project with `pluck`, `sort-by`, `distinct-by`, `index-by` (key or function first); `(stats/describe (pluck 'score rows))`, `frequencies`, `median`, `(percentile xs 90)`. Use literal `inputs` for regex/scripts.\n\n\
+            Constructors and forms: {}. Use `(let-fields ([text sha256] file) ...)`, `(split-many text sep)`, `map`/`filter`/`->`/`->>`.\n\n\
             Available capabilities:\n{}{mcp_section}",
             join_prose(&purposes),
             constructors.join(", "),
@@ -372,6 +384,10 @@ mod tests {
         assert!(desc.contains("background jobs"));
         assert!(desc.contains("(background/start \"cargo\" '(\"test\"))"));
         assert!(desc.contains("(replace-text old new)"));
+        assert!(desc.contains("(group-by 'team)"));
+        assert!(desc.contains("(stats/describe"));
+        assert!(!desc.contains("output/search"));
+        assert!(!desc.contains("workspace/pin"));
         assert!(desc.contains("(scripts/inline interp src)"));
         assert!(desc.contains("(system/exec-step cmd args)"));
     }

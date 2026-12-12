@@ -19,6 +19,9 @@ use steel::{
     SteelVal,
 };
 
+mod explore;
+mod results;
+
 const MAX_EVALUATIONS: usize = 1000;
 const MAX_SOURCES: usize = 8 * 1024 * 1024;
 const MAX_TEXT: usize = 8192;
@@ -30,6 +33,7 @@ type CurrentInputs = Arc<Mutex<BTreeMap<String, String>>>;
 struct Workspace {
     engine: Engine,
     inputs: CurrentInputs,
+    results: results::Results,
     baseline: BTreeMap<String, SteelVal>,
     baseline_slots: BTreeMap<String, usize>,
     baseline_macros: BTreeMap<String, String>,
@@ -70,6 +74,8 @@ impl Workspace {
                     ))
                 })
         });
+        let results = results::Results::install(&mut engine);
+        explore::install(&mut engine);
         let baseline_slots = engine
             .globals()
             .iter()
@@ -95,6 +101,7 @@ impl Workspace {
         Ok(Self {
             engine,
             inputs: slot,
+            results,
             baseline,
             baseline_slots,
             baseline_macros,
@@ -147,7 +154,14 @@ impl Workspace {
                     }
                 }
                 let values = self.engine.compile_and_run_raw_program(source.to_owned())?;
-                Ok(eval_result(values.last().unwrap_or(&SteelVal::Void)))
+                let value = values.last().unwrap_or(&SteelVal::Void);
+                let mut reply = eval_result(value);
+                // Legacy hosts send no submission IDs. Never invent IDs from the
+                // local eval count: host IDs can span resets and runner failures.
+                if let Some(id) = request.submission_id {
+                    self.results.remember(id, value, &mut reply)?;
+                }
+                Ok(reply)
             })();
             if self.engine.report_engine_stats().sources_size > MAX_SOURCES {
                 return Err(io::Error::other(
@@ -448,7 +462,7 @@ pub fn run(input: File, output: File) -> io::Result<()> {
     crate::linux_seccomp::install()?;
     wire::write(
         &mut bridge.output,
-        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme"}}),
+        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true}}),
     )?;
     let bridge = Arc::new(Mutex::new(bridge));
     let mut workspace: Option<Workspace> = None;

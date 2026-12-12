@@ -18,9 +18,14 @@ impl Custom for JsonNull {
     }
 }
 pub fn null() -> SteelVal {
-    SteelVal::Custom(Gc::new_mut(Box::new(JsonNull)))
+    // Steel hashes opaque objects by identity. Decode and restore the same
+    // sentinel on the engine thread, including when null is a grouping key.
+    thread_local! {
+        static NULL: SteelVal = SteelVal::Custom(Gc::new_mut(Box::new(JsonNull)));
+    }
+    NULL.with(Clone::clone)
 }
-fn is_null(value: &SteelVal) -> bool {
+pub(crate) fn is_null(value: &SteelVal) -> bool {
     matches!(value, SteelVal::Custom(value) if value.try_read().ok().is_some_and(|value| value.as_any_ref().is::<JsonNull>()))
 }
 pub fn error(message: impl Into<String>) -> SteelErr {

@@ -35,8 +35,8 @@ const MAX_REPLY_LINES: usize = 2_000;
 #[derive(Debug, Clone)]
 struct Submission {
     id: u64,
+    generation: u64,
     source: String,
-    source_bytes: usize,
     status: &'static str,
     duration_ms: u64,
 }
@@ -99,6 +99,8 @@ pub struct ReplWorkspace {
     sessions: Arc<SessionManager>,
     meta: Arc<WorkspaceMeta>,
     file_coverage: Arc<FileCoverageLedger>,
+    outputs: Arc<crate::capabilities::output::OutputStore>,
+    pins: Arc<crate::capabilities::workspace::Pins>,
     executor: Option<RunnerExecutor>,
     installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
@@ -148,6 +150,8 @@ impl ReplWorkspace {
             sessions,
             meta,
             file_coverage: Arc::new(FileCoverageLedger::default()),
+            outputs: Default::default(),
+            pins: Default::default(),
             executor: None,
             installed_catalog: None,
             generation: 1,
@@ -167,13 +171,20 @@ impl ReplWorkspace {
     }
 
     fn remember(&mut self, sub: Submission) {
-        self.retained_bytes += sub.source_bytes;
+        self.retained_bytes += sub.source.len();
         self.history.push_back(sub);
         while self.history.len() > MAX_HISTORY_ENTRIES || self.retained_bytes > MAX_HISTORY_BYTES {
             if let Some(evicted) = self.history.pop_front() {
-                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.source_bytes);
+                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.source.len());
             }
         }
+    }
+
+    async fn clear_workspace(&mut self) -> (u64, u64) {
+        self.history.clear();
+        self.pins = Default::default();
+        self.retained_bytes = 0;
+        self.drop_executor().await
     }
 
     async fn drop_executor(&mut self) -> (u64, u64) {
@@ -182,8 +193,7 @@ impl ReplWorkspace {
             exec.dispose().await;
         }
         self.installed_catalog = None;
-        self.history.clear();
-        self.retained_bytes = 0;
+        self.outputs = Default::default();
         self.generation += 1;
         self.sync_meta();
         (from, self.generation)
@@ -201,7 +211,8 @@ impl ReplWorkspace {
                     truncate_utf8(&entry.source, MAX_HISTORY_SOURCE_REPLY_BYTES);
                 let meta = json!({
                     "id": entry.id,
-                    "sourceBytes": entry.source_bytes,
+                    "generation": entry.generation,
+                    "sourceBytes": entry.source.len(),
                     "status": entry.status,
                     "durationMs": entry.duration_ms,
                     "sourceTruncated": truncated,
@@ -224,7 +235,7 @@ impl ReplWorkspace {
                 };
             } else {
                 let text = format!(
-                    "repl · {} · g{} · error\n\nReplHistoryError: Submission #{target_id} is not retained in this workspace generation.",
+                    "repl · {} · g{} · error\n\nReplHistoryError: Submission #{target_id} is not retained in this workspace.",
                     self.workspace_id, self.generation
                 );
                 return ReplToolResponse {
@@ -251,7 +262,8 @@ impl ReplWorkspace {
             .map(|e| {
                 json!({
                     "id": e.id,
-                    "sourceBytes": e.source_bytes,
+                    "generation": e.generation,
+                    "sourceBytes": e.source.len(),
                     "status": e.status,
                     "durationMs": e.duration_ms,
                 })
@@ -286,7 +298,8 @@ impl ReplWorkspace {
     /// Safe to race with external adapter attachment: `installed_catalog` stays `None` until the
     /// first real `run()` executes.
     pub async fn warm(&mut self) -> Result<(), String> {
-        if self.executor.as_ref().is_some_and(|e| e.is_alive()) {
+        if self.installed_catalog.is_some() || self.executor.as_ref().is_some_and(|e| e.is_alive())
+        {
             return Ok(());
         }
         if self.executor.is_none() {
@@ -305,10 +318,10 @@ impl ReplWorkspace {
     pub async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
         match request {
             ReplRequest::Reset => {
-                let (from, to) = self.drop_executor().await;
+                let (from, to) = self.clear_workspace().await;
                 let value = json!({ "workspace": "empty" });
                 let text = format!(
-                    "repl · {} · g{} · ok\n\nWorkspace restarted: g{} → g{} (reset). Retained bindings and history were discarded.\n\n{}",
+                    "repl · {} · g{} · ok\n\nWorkspace restarted: g{} → g{} (reset). Bindings, results, captured output, history and pins were discarded.\n\n{}",
                     self.workspace_id,
                     to,
                     from,
@@ -326,10 +339,10 @@ impl ReplWorkspace {
                 };
             }
             ReplRequest::Close => {
-                let (from, to) = self.drop_executor().await;
+                let (from, to) = self.clear_workspace().await;
                 let value = json!({ "workspace": "closed" });
                 let text = format!(
-                    "repl · {} · g{} · ok\n\nWorkspace closed: g{} → g{} (closed). Retained bindings and history were discarded.\n\n{}",
+                    "repl · {} · g{} · ok\n\nWorkspace closed: g{} → g{} (closed). Bindings, results, captured output, history and pins were discarded.\n\n{}",
                     self.workspace_id,
                     to,
                     from,
@@ -360,12 +373,22 @@ impl ReplWorkspace {
         let builtin_count = builtins.len();
         let metas = merge_visible_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
         let external = &metas[builtin_count..];
-        if self.installed_catalog.as_ref().is_some_and(|prev| {
-            prev.builtin_version != builtin_version || prev.external.as_slice() != external
-        }) {
+        // Cancellation drops the in-flight executor. Do not silently warm a new
+        // runner or submit more work as though the previous bindings survived.
+        let cancelled = self.installed_catalog.is_some() && self.executor.is_none();
+        if cancelled
+            || self.installed_catalog.as_ref().is_some_and(|prev| {
+                prev.builtin_version != builtin_version || prev.external.as_slice() != external
+            })
+        {
+            let reason = if cancelled {
+                "cancelled"
+            } else {
+                "catalog_changed"
+            };
             let (from, to) = self.drop_executor().await;
             let text = format!(
-                "repl · {} · g{} · lost\n\nWorkspace restarted: g{} → g{} (catalog_changed). Retained bindings and history were discarded.\n\nThis request wasn't executed. Continue explicitly in the new workspace.",
+                "repl · {} · g{} · lost\n\nWorkspace restarted: g{} → g{} ({reason}). Bindings, results and captured output were discarded. History and pins were retained. Nothing was replayed.\n\nThis request wasn't executed. Continue explicitly in the new workspace.",
                 self.workspace_id, to, from, to
             );
             return ReplToolResponse {
@@ -379,7 +402,7 @@ impl ReplWorkspace {
             };
         }
 
-        let (source, inputs, runner_op, eval_source, describe_name) = match request {
+        let (source, inputs, runner_op, describe_name) = match request {
             ReplRequest::Eval { code, inputs } => {
                 if code.len() > MAX_SOURCE_BYTES {
                     return self.error_reply(
@@ -400,7 +423,15 @@ impl ReplWorkspace {
                         false,
                     );
                 }
-                (code.clone(), inputs, RunnerReplOp::Eval, Some(code), None)
+                self.next_submission += 1;
+                (
+                    code,
+                    inputs,
+                    RunnerReplOp::Eval {
+                        submission_id: Some(self.next_submission),
+                    },
+                    None,
+                )
             }
             ReplRequest::Inspect {
                 name,
@@ -416,7 +447,6 @@ impl ReplWorkspace {
                     offset,
                     limit: limit.map(|l| l.clamp(1, 50)),
                 },
-                None,
                 None,
             ),
             ReplRequest::Search {
@@ -434,23 +464,19 @@ impl ReplWorkspace {
                     limit: limit.map(|l| l.clamp(1, 50)),
                 },
                 None,
-                None,
             ),
             ReplRequest::Describe { name } => (
                 String::new(),
                 BTreeMap::new(),
                 RunnerReplOp::Describe { name: name.clone() },
-                None,
                 Some(name),
             ),
             ReplRequest::History { .. } | ReplRequest::Reset | ReplRequest::Close => unreachable!(),
         };
 
-        let submission_id = if eval_source.is_some() {
-            self.next_submission += 1;
-            Some(self.next_submission)
-        } else {
-            None
+        let submission_id = match &runner_op {
+            RunnerReplOp::Eval { submission_id } => *submission_id,
+            _ => None,
         };
 
         let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
@@ -500,6 +526,8 @@ impl ReplWorkspace {
             disabled_namespaces: self.disabled_namespaces.clone(),
             env: self.env.clone(),
             file_coverage: Arc::clone(&self.file_coverage),
+            outputs: Arc::clone(&self.outputs),
+            pins: Arc::clone(&self.pins),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities,
             language: Arc::clone(&self.language),
@@ -508,28 +536,37 @@ impl ReplWorkspace {
             sessions: Arc::clone(&self.sessions),
         };
 
+        // Record only source, never the separate literal inputs. If this future is
+        // cancelled, the runner is killed on drop and the attempt stays marked lost.
+        if let Some(id) = submission_id {
+            self.remember(Submission {
+                id,
+                generation: self.generation,
+                source: execution.program.source.clone(),
+                status: "lost",
+                duration_ms: 0,
+            });
+        }
         let started = Instant::now();
-        let exec_res = self
-            .executor
-            .as_mut()
-            .unwrap()
-            .execute(execution, ctx)
-            .await;
+        let mut executor = self.executor.take().unwrap();
+        let exec_res = executor.execute(execution, ctx).await;
+        self.executor = Some(executor);
         self.sync_meta();
-        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Some(entry) = self
+            .history
+            .back_mut()
+            .filter(|s| Some(s.id) == submission_id)
+        {
+            entry.duration_ms = started.elapsed().as_millis() as u64;
+            entry.status = match &exec_res {
+                Ok(_) => "ok",
+                Err(ExecutorError::Guest { .. }) => "error",
+                Err(ExecutorError::Runtime { .. }) => "lost",
+            };
+        }
 
         match exec_res {
             Ok(output) => {
-                if let Some(code) = eval_source {
-                    let bytes = code.len();
-                    self.remember(Submission {
-                        id: submission_id.unwrap(),
-                        source: code,
-                        source_bytes: bytes,
-                        status: "ok",
-                        duration_ms,
-                    });
-                }
                 let value = if let Some(name) = describe_name {
                     self.language.post_describe(&name, output.value, &metas)
                 } else {
@@ -542,19 +579,8 @@ impl ReplWorkspace {
                 message,
                 console,
             }) => {
-                let is_eval = eval_source.is_some();
-                if let Some(code) = eval_source {
-                    let bytes = code.len();
-                    self.remember(Submission {
-                        id: submission_id.unwrap(),
-                        source: code,
-                        source_bytes: bytes,
-                        status: "error",
-                        duration_ms,
-                    });
-                }
                 let mut leading = vec![self.header(submission_id, "error")];
-                if is_eval {
+                if submission_id.is_some() {
                     leading.push(
                         "Workspace retained; partial state and external effects may remain. Inspect before retrying.".into(),
                     );
@@ -588,7 +614,7 @@ impl ReplWorkspace {
                         submission_id.map(|id| format!("/#{id}")).unwrap_or_default()
                     ),
                     format!(
-                        "Workspace restarted: g{from} → g{to} (runtime_failure). Retained bindings and history were discarded."
+                        "Workspace restarted: g{from} → g{to} (runtime_failure). Bindings, results and captured output were discarded. History and pins were retained. Nothing was replayed. External effects may remain."
                     ),
                     format!("{name}: {message}"),
                 ];
@@ -658,7 +684,9 @@ impl ReplWorkspace {
             && value.get("kind").and_then(Value::as_str) == Some(result_kind)
             && value.get("preview").and_then(Value::as_str).is_some()
         {
-            if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+            if let Some(hint) = value.get("resultHint").and_then(Value::as_str) {
+                parts.push(hint.to_string());
+            } else if value.get("truncated").and_then(Value::as_bool) == Some(true) {
                 leading.push(
                     "Value preview truncated; retain the value in a definition and inspect smaller parts.".into(),
                 );
@@ -1102,7 +1130,7 @@ impl ReplManager {
         };
         for ws in list {
             let mut guard = ws.lock().await;
-            let _ = guard.drop_executor().await;
+            let _ = guard.clear_workspace().await;
         }
         self.store.shutdown();
     }
@@ -1177,6 +1205,227 @@ mod tests {
         let catalog = Arc::new(CapabilityCatalog::new());
         let adapters = Arc::new(AdapterHub::new());
         ReplManager::new(Arc::new(langs), catalog, adapters, jobs)
+    }
+
+    fn fixture() -> ReplWorkspace {
+        let mgr = make_manager();
+        ReplWorkspace::new(
+            WorkspaceKey {
+                session_id: "demo".into(),
+                cwd: "/workspace/demo".into(),
+                language: "steel".into(),
+                disabled_namespaces: vec![],
+                worker_driver: "demo".into(),
+                env: BTreeMap::new(),
+            },
+            Arc::new(StubLang),
+            mgr.catalog,
+            mgr.adapters,
+            mgr.jobs,
+            mgr.comms,
+            mgr.sessions,
+        )
+    }
+
+    fn runner(script: &str) -> RunnerExecutor {
+        let setup = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"scheme","submissionIds":true}}'
+            IFS= read -r frame || exit 1"#;
+        RunnerExecutor::new(RunnerCommand {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("{setup}\n{script}").into()],
+        })
+        .with_timeouts(Duration::from_millis(250), Duration::from_secs(3))
+    }
+
+    fn eval(code: &str) -> ReplRequest {
+        ReplRequest::Eval {
+            code: code.into(),
+            inputs: BTreeMap::from([("text".into(), "orchid".into())]),
+        }
+    }
+
+    #[tokio::test]
+    async fn loss_preserves_only_source_and_generation_until_explicit_clear() {
+        let mut ws = fixture();
+        ws.executor = Some(runner(
+            r#"
+            case "$frame" in *'"submissionId":1'*) ;; *) exit 1;; esac
+            echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"value","preview":"abc","truncated":true,"resultHint":"Try (result 1)"}}'
+            read -r frame
+            exit 1"#,
+        ));
+        let ok = ws.run(eval("(define bloom (input 'text))")).await;
+        assert!(ok.text.contains("Try (result 1)"), "{}", ok.text);
+        assert!(!ok.text.contains("retain the value in a definition"));
+        let lost = ws.run(eval("bloom")).await;
+        assert_eq!(lost.status, "lost");
+        assert_eq!(lost.generation, 2);
+        let list = ws.read_history(None, None, None).raw_value.unwrap();
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["items"][0]["status"], "lost");
+        assert_eq!(list["items"][1]["status"], "ok");
+        assert_eq!(list["items"][0]["generation"], 1);
+        let detail = ws.read_history(Some(1), None, None);
+        assert!(detail.text.contains("(define bloom (input 'text))"));
+        assert!(!detail.text.contains("orchid"));
+        assert_eq!(detail.raw_value.unwrap()["generation"], 1);
+
+        ws.executor = Some(runner(
+            r#"
+            case "$frame" in *'"submissionId":3'*) ;; *) exit 1;; esac
+            echo '{"type":"complete","runId":"r1","ok":true}'"#,
+        ));
+        assert_eq!(ws.run(eval("3")).await.status, "ok");
+        crate::capabilities::process::register(&ws.catalog);
+        let changed = ws.run(eval("4")).await;
+        assert!(changed.text.contains("catalog_changed"));
+        assert_eq!(changed.submission_id, None);
+        assert_eq!(ws.history.len(), 3);
+        assert_eq!(
+            ws.read_history(Some(3), None, None).raw_value.unwrap()["generation"],
+            2
+        );
+        ws.run(ReplRequest::Reset).await;
+        assert!(ws.history.is_empty());
+        assert_eq!(ws.retained_bytes, 0);
+        ws.executor = Some(runner("exit 1"));
+        assert_eq!(ws.run(eval("5")).await.submission_id, Some(4));
+        ws.run(ReplRequest::Close).await;
+        assert!(ws.history.is_empty());
+        assert_eq!(ws.retained_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn history_limits_apply_across_generations() {
+        let mut ws = fixture();
+        for id in 1..=MAX_HISTORY_ENTRIES + 1 {
+            ws.remember(Submission {
+                id: id as u64,
+                generation: ws.generation,
+                source: "1".into(),
+                status: "ok",
+                duration_ms: 1,
+            });
+        }
+        assert_eq!(ws.history.front().unwrap().id, 2);
+        ws.drop_executor().await;
+        for n in 1..=MAX_HISTORY_BYTES / MAX_SOURCE_BYTES {
+            ws.remember(Submission {
+                id: (MAX_HISTORY_ENTRIES + 1 + n) as u64,
+                generation: ws.generation,
+                source: "a".repeat(MAX_SOURCE_BYTES),
+                status: "ok",
+                duration_ms: 1,
+            });
+        }
+        assert_eq!(ws.retained_bytes, MAX_HISTORY_BYTES);
+        assert_eq!(ws.history.front().unwrap().generation, 2);
+        assert!(ws.read_history(Some(2), None, None).is_error);
+    }
+
+    struct WaitCall {
+        meta: CapabilityMeta,
+        dropped: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::capability::Capability for WaitCall {
+        fn meta(&self) -> &CapabilityMeta {
+            &self.meta
+        }
+        async fn call(
+            &self,
+            _: &CallContext,
+            arg: Value,
+        ) -> Result<Value, crate::capability::CapabilityError> {
+            let _guard = self.dropped.clone().drop_guard();
+            match arg.as_u64() {
+                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                None => std::future::pending().await,
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    fn register_wait(ws: &ReplWorkspace) -> tokio_util::sync::CancellationToken {
+        let dropped = tokio_util::sync::CancellationToken::new();
+        ws.catalog.register(Arc::new(WaitCall {
+            meta: CapabilityMeta {
+                tool_name: "wait".into(),
+                api_path: vec!["wait".into()],
+                description: String::new(),
+                params_schema: json!({}),
+                result_schema: json!({}),
+                argument_mode: ArgumentMode::Single,
+                language_hints: serde_json::Map::new(),
+            },
+            dropped: dropped.clone(),
+        }));
+        dropped
+    }
+
+    #[tokio::test]
+    async fn parallel_host_wait_outlives_guest_budget_then_guest_timer_resumes() {
+        let mut ws = fixture();
+        register_wait(&ws);
+        ws.executor = Some(runner(
+            r#"
+            echo '{"type":"tool_call","runId":"r1","callId":"a","request":{"kind":"tool","name":"wait","args":20}}'
+            echo '{"type":"tool_call","runId":"r1","callId":"b","request":{"kind":"tool","name":"wait","args":500}}'
+            read -r first && read -r second || exit 1
+            echo '{"type":"complete","runId":"r1","ok":true}'
+            read -r frame || exit 1
+            echo '{"type":"tool_call","runId":"r2","callId":"c","request":{"kind":"tool","name":"wait","args":10}}'
+            read -r third || exit 1
+            while :; do echo '{"type":"console","runId":"r2","level":"log","values":["tick"]}'; done"#,
+        ));
+        let ok = ws.run(eval("(parallel-calls (wait 20) (wait 500))")).await;
+        assert_eq!(ok.status, "ok", "{}", ok.text);
+        let lost = ws.run(eval("(wait 10) (loop)")).await;
+        assert_eq!(lost.status, "lost");
+        assert!(lost.text.contains("tick"), "{}", lost.text);
+        assert!(
+            lost.text.contains("guest execution time limit"),
+            "{}",
+            lost.text
+        );
+    }
+
+    #[tokio::test]
+    async fn absolute_deadline_cancels_outstanding_host_calls() {
+        let mut ws = fixture();
+        let dropped = register_wait(&ws);
+        ws.executor = Some(runner(r#"
+            echo '{"type":"tool_call","runId":"r1","callId":"a","request":{"kind":"tool","name":"wait","args":null}}'
+            read -r frame"#).with_timeouts(Duration::from_millis(150), Duration::from_millis(300)));
+        let lost = ws.run(eval("(wait)")).await;
+        assert!(
+            lost.text.contains("absolute wall-time limit"),
+            "{}",
+            lost.text
+        );
+        tokio::time::timeout(Duration::from_secs(1), dropped.cancelled())
+            .await
+            .expect("host work outlived the invocation");
+        assert!(ws.executor.is_none());
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_does_not_reuse_a_busy_runner() {
+        let mut ws = fixture();
+        ws.executor = Some(runner("read -r more"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ws.run(eval("(loop)")))
+                .await
+                .is_err()
+        );
+        assert!(ws.executor.is_none());
+        let notice = ws.run(eval("2")).await;
+        assert!(notice.text.contains("cancelled"));
+        assert!(notice.submission_id.is_none());
+        assert_eq!(notice.generation, 2);
+        assert_eq!(ws.history.len(), 1);
+        assert_eq!(ws.history[0].status, "lost");
     }
 
     #[tokio::test]

@@ -30,7 +30,8 @@ def main():
         cant = install / "bin/cant"
         runner = install / "bin/cant-steel-runner"
         assert cant.is_file() and runner.is_file(), "Cargo must install both binaries"
-        env = dict(os.environ, CANT_SOCKET=str(stage / "cant.sock"), CANT_CONFIG=str(stage / "config.json"))
+        env = dict(os.environ, CANT_SOCKET=str(stage / "cant.sock"),
+                   CANT_CONFIG=str(stage / "config.json"), CANT_DATA_DIR=str(stage / "data"))
         env.pop("CANT_STEEL_RUNNER", None)
 
         def call(*args, expect=0):
@@ -49,7 +50,10 @@ def main():
             assert "⇒ 5" in call("repl", "(+ 2 3)")
             (stage / "sentinel").write_text("host-callback-ok")
             assert "host-callback-ok" in call("repl", '(get (files/read "sentinel") (quote text))')
+            call("repl", '(workspace/pin "count" 12)')
             assert "lost" in call("repl", "(let loop () (loop))", expect=1)
+            assert "lost" in call("repl", "--op", "history")
+            assert "⇒ 12" in call("repl", '(get (workspace/pins) "count")')
             assert "⇒ 7" in call("repl", "(+ 3 4)")
         finally:
             call("shutdown")

@@ -3,19 +3,21 @@
 use crate::capability::{CallContext, CapabilityCatalog, CapabilityError};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
-    ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution, SerializedError,
-    DEFAULT_MAX_PROTOCOL_BYTES, RUNNER_PROTOCOL_VERSION,
+    ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution, RunnerReplOp,
+    SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, RUNNER_PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{timeout, timeout_at, Instant};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(120);
+const GUEST_TIMEOUT: Duration = Duration::from_secs(120);
+// Leave room for a maximum-duration system/exec, but bound even endless host-call loops.
+const WALL_TIMEOUT: Duration = Duration::from_secs(3600 + GUEST_TIMEOUT.as_secs());
 const MAX_CONSOLE_BYTES: usize = 64 * 1024;
 const MAX_CONSOLE_EVENTS: usize = 512;
 
@@ -51,12 +53,15 @@ struct RunningChild {
     process: RunnerProcess,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    submission_ids: bool,
 }
 
 pub struct RunnerExecutor {
     command: RunnerCommand,
     child: Option<RunningChild>,
     next_run_id: u64,
+    guest_timeout: Duration,
+    wall_timeout: Duration,
 }
 
 impl RunnerExecutor {
@@ -65,7 +70,16 @@ impl RunnerExecutor {
             command,
             child: None,
             next_run_id: 0,
+            guest_timeout: GUEST_TIMEOUT,
+            wall_timeout: WALL_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, guest: Duration, wall: Duration) -> Self {
+        self.guest_timeout = guest;
+        self.wall_timeout = wall;
+        self
     }
 
     pub fn is_alive(&self) -> bool {
@@ -172,10 +186,11 @@ impl RunnerExecutor {
                     });
                 }
             };
-            match ready {
+            let submission_ids = match ready {
                 ChildMessage::Ready {
-                    protocol_version, ..
-                } if protocol_version == RUNNER_PROTOCOL_VERSION => {}
+                    protocol_version,
+                    runner,
+                } if protocol_version == RUNNER_PROTOCOL_VERSION => runner.submission_ids,
                 ChildMessage::Fatal { error } => {
                     process.terminate().await;
                     return Err(ExecutorError::Runtime {
@@ -192,9 +207,10 @@ impl RunnerExecutor {
                         console: vec![],
                     });
                 }
-            }
+            };
 
             self.child = Some(RunningChild {
+                submission_ids,
                 process,
                 stdin,
                 stdout: reader,
@@ -205,12 +221,19 @@ impl RunnerExecutor {
 
     pub async fn execute(
         &mut self,
-        execution: RunnerExecution,
+        mut execution: RunnerExecution,
         ctx: CallContext,
     ) -> Result<ExecutionOutput, ExecutorError> {
         self.next_run_id += 1;
         let run_id = format!("r{}", self.next_run_id);
 
+        let (guest, wall) = (self.guest_timeout, self.wall_timeout);
+        let child = self.ensure_started().await?;
+        if !child.submission_ids {
+            if let Some(RunnerReplOp::Eval { submission_id }) = &mut execution.program.repl {
+                *submission_id = None;
+            }
+        }
         let frame = cant_protocol::runner::encode_frame(
             &ParentMessage::Execute {
                 run_id: run_id.clone(),
@@ -226,48 +249,51 @@ impl RunnerExecutor {
             console: vec![],
         })?;
 
-        let result = self.run_frame(&run_id, &frame, ctx).await;
+        let result =
+            Self::run_frame(child, &run_id, &frame, ctx, RunBudget::new(guest, wall)).await;
         if matches!(result, Err(ExecutorError::Runtime { .. })) {
-            self.dispose().await;
+            // The runner may have stopped consuming stdin. Never block trying to
+            // send a shutdown frame after a timeout or protocol failure.
+            if let Some(mut child) = self.child.take() {
+                child.process.terminate().await;
+            }
         }
         result
     }
 
     async fn run_frame(
-        &mut self,
+        child: &mut RunningChild,
         run_id: &str,
         frame: &str,
         ctx: CallContext,
+        mut budget: RunBudget,
     ) -> Result<ExecutionOutput, ExecutorError> {
-        let child = self.ensure_started().await?;
-        child
-            .stdin
-            .write_all(frame.as_bytes())
-            .await
-            .map_err(|e| ExecutorError::Runtime {
-                name: "ProtocolError".into(),
-                message: format!("Failed to write execute frame: {e}"),
-                console: vec![],
-            })?;
-        child
-            .stdin
-            .flush()
-            .await
-            .map_err(|e| ExecutorError::Runtime {
-                name: "ProtocolError".into(),
-                message: format!("Failed to flush execute frame: {e}"),
-                console: vec![],
-            })?;
-
         let mut console = Vec::new();
         let mut console_bytes = 0usize;
-        let (tx, mut rx) = mpsc::channel::<ParentMessage>(64);
-        let mut line = String::new();
-        let deadline = tokio::time::Instant::now() + DEFAULT_RUN_TIMEOUT;
+        // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
+        let mut calls = JoinSet::<ParentMessage>::new();
+        let mut line = Vec::new();
+        budget
+            .write_frame(&mut child.stdin, frame, &console)
+            .await?;
 
         loop {
+            // read_until is cancellation-safe: a partial frame survives a racing tool result.
+            let remaining = DEFAULT_MAX_PROTOCOL_BYTES + 1 - line.len();
+            let mut reader = (&mut child.stdout).take(remaining as u64);
+            let deadline = budget.deadline();
             tokio::select! {
-                Some(reply_msg) = rx.recv() => {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err(budget.expired(console)),
+                Some(result) = calls.join_next(), if !calls.is_empty() => {
+                    if calls.is_empty() {
+                        budget.resume(Instant::now());
+                    }
+                    let reply_msg = result.map_err(|_| ExecutorError::Runtime {
+                        name: "HostCallError".into(),
+                        message: "Host capability task aborted unexpectedly.".into(),
+                        console: console.clone(),
+                    })?;
                     let encoded = cant_protocol::runner::encode_frame(&reply_msg, DEFAULT_MAX_PROTOCOL_BYTES)
                         .unwrap_or_else(|e| {
                             let fallback = match reply_msg {
@@ -286,35 +312,18 @@ impl RunnerExecutor {
                             };
                             cant_protocol::runner::encode_frame(&fallback, DEFAULT_MAX_PROTOCOL_BYTES).unwrap()
                         });
-                    child.stdin.write_all(encoded.as_bytes()).await.map_err(|e| ExecutorError::Runtime {
-                        name: "ProtocolError".into(),
-                        message: format!("Failed writing tool_result: {e}"),
-                        console: console.clone(),
-                    })?;
-                    child.stdin.flush().await.map_err(|e| ExecutorError::Runtime {
-                        name: "ProtocolError".into(),
-                        message: format!("Failed flushing tool_result: {e}"),
-                        console: console.clone(),
-                    })?;
+                    budget.write_frame(&mut child.stdin, &encoded, &console).await?;
                 }
-                read_res = tokio::time::timeout_at(deadline, child.stdout.read_line(&mut line)) => {
-                    let n = match read_res {
-                        Ok(Ok(n)) => n,
-                        Ok(Err(e)) => {
-                            return Err(ExecutorError::Runtime {
-                                name: "ProtocolError".into(),
-                                message: format!("Error reading runner stdout: {e}"),
-                                console,
-                            });
-                        }
-                        Err(_) => {
-                            return Err(ExecutorError::Runtime {
-                                name: "TimeoutError".into(),
-                                message: "Runner execution timed out.".into(),
-                                console,
-                            });
-                        }
-                    };
+                read_res = reader.read_until(b'\n', &mut line) => {
+                    // A continuously readable stream must not outrun the timer driver.
+                    if Instant::now() >= deadline {
+                        return Err(budget.expired(console));
+                    }
+                    let n = read_res.map_err(|e| ExecutorError::Runtime {
+                        name: "ProtocolError".into(),
+                        message: format!("Error reading runner stdout: {e}"),
+                        console: console.clone(),
+                    })?;
                     if n == 0 {
                         return Err(ExecutorError::Runtime {
                             name: "RunnerExitError".into(),
@@ -329,7 +338,7 @@ impl RunnerExecutor {
                             console,
                         });
                     }
-                    let msg: ChildMessage = serde_json::from_str(line.trim_end()).map_err(|e| {
+                    let msg: ChildMessage = serde_json::from_slice(&line).map_err(|e| {
                         ExecutorError::Runtime {
                             name: "ProtocolError".into(),
                             message: format!("Malformed runner message: {e}"),
@@ -349,21 +358,20 @@ impl RunnerExecutor {
                             }
                         }
                         ChildMessage::ToolCall { run_id: rid, call_id, request } if rid == run_id => {
-                            let tx_clone = tx.clone();
+                            budget.pause(Instant::now());
                             let ctx_clone = ctx.clone();
-                            let rid_clone = rid.clone();
-                            tokio::spawn(async move {
+                            calls.spawn(async move {
                                 let reply = dispatch_host_call(&ctx_clone, request).await;
-                                let msg = match reply {
+                                match reply {
                                     Ok(value) => ParentMessage::ToolResult {
-                                        run_id: rid_clone,
+                                        run_id: rid,
                                         call_id,
                                         ok: true,
                                         value: Some(value),
                                         error: None,
                                     },
                                     Err(err) => ParentMessage::ToolResult {
-                                        run_id: rid_clone,
+                                        run_id: rid,
                                         call_id,
                                         ok: false,
                                         value: None,
@@ -373,11 +381,10 @@ impl RunnerExecutor {
                                             stack: None,
                                         }),
                                     },
-                                };
-                                let _ = tx_clone.send(msg).await;
+                                }
                             });
                         }
-                        ChildMessage::Complete { run_id: rid, ok, value, error } if rid == run_id => {
+                        ChildMessage::Complete { run_id: rid, ok, value, error } if rid == run_id && calls.is_empty() => {
                             if ok {
                                 return Ok(ExecutionOutput { value, console });
                             } else {
@@ -419,13 +426,85 @@ impl RunnerExecutor {
                 &ParentMessage::Shutdown,
                 DEFAULT_MAX_PROTOCOL_BYTES,
             ) {
-                let _ = running.stdin.write_all(shutdown.as_bytes()).await;
-                let _ = running.stdin.flush().await;
+                let _ = timeout(Duration::from_millis(250), async {
+                    running.stdin.write_all(shutdown.as_bytes()).await?;
+                    running.stdin.flush().await
+                })
+                .await;
             }
             drop(running.stdin);
             let _ = timeout(Duration::from_millis(250), running.process.child.wait()).await;
             running.process.terminate().await;
         }
+    }
+}
+
+// Steel's bridge runs no guest code while any host call is pending. Credit the
+// union of those intervals once, never a fresh budget for each call or frame.
+struct RunBudget {
+    guest: Instant,
+    wall: Instant,
+    waiting_since: Option<Instant>,
+}
+
+impl RunBudget {
+    fn new(guest: Duration, wall: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            guest: now + guest,
+            wall: now + wall,
+            waiting_since: None,
+        }
+    }
+
+    fn pause(&mut self, now: Instant) {
+        self.waiting_since.get_or_insert(now);
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Some(start) = self.waiting_since.take() {
+            self.guest += now - start;
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        if self.waiting_since.is_some() {
+            self.wall
+        } else {
+            self.guest.min(self.wall)
+        }
+    }
+
+    fn expired(&self, console: Vec<ConsoleEntry>) -> ExecutorError {
+        let message = if self.deadline() == self.wall {
+            "Runner exceeded the absolute wall-time limit, including host calls."
+        } else {
+            "Runner exceeded the guest execution time limit."
+        };
+        ExecutorError::Runtime {
+            name: "TimeoutError".into(),
+            message: message.into(),
+            console,
+        }
+    }
+
+    async fn write_frame(
+        &self,
+        stdin: &mut ChildStdin,
+        frame: &str,
+        console: &[ConsoleEntry],
+    ) -> Result<(), ExecutorError> {
+        timeout_at(self.deadline(), async {
+            stdin.write_all(frame.as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| self.expired(console.to_vec()))?
+        .map_err(|e| ExecutorError::Runtime {
+            name: "ProtocolError".into(),
+            message: format!("Failed writing runner frame: {e}"),
+            console: console.to_vec(),
+        })
     }
 }
 
@@ -501,4 +580,24 @@ fn resolve_by_name(
         return Ok(Arc::clone(cap));
     }
     Err(CapabilityError::NotFound(name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_budget_credits_only_the_union_of_pending_calls() {
+        let ms = Duration::from_millis;
+        let mut budget = RunBudget::new(ms(100), ms(500));
+        let start = budget.deadline() - ms(100);
+        budget.pause(start + ms(40));
+        budget.pause(start + ms(70));
+        assert_eq!(budget.deadline(), start + ms(500));
+        budget.resume(start + ms(200));
+        assert_eq!(budget.deadline(), start + ms(260));
+        budget.pause(start + ms(250));
+        budget.resume(start + ms(400));
+        assert_eq!(budget.deadline(), start + ms(410));
+    }
 }

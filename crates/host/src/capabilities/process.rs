@@ -2,14 +2,16 @@
 //! `system/exec`, `system/pipeline`, `scripts/run`.
 //!
 //! Runs commands directly with literal argv (no shell interpretation), bounded inline output
-//! with optional temp-file spill, and process-group termination on timeout.
+//! with optional workspace capture instead of temp-file spill, and process-group termination on timeout.
 
+use super::output::{OutputStore, MAX_STREAM_BYTES};
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    is_path_disabled, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,18 +29,56 @@ const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_SPILL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PIPELINE_STEPS: usize = 16;
 
+struct OutputOptions<'a> {
+    max_inline: usize,
+    store: Option<&'a OutputStore>,
+}
+
+impl<'a> OutputOptions<'a> {
+    fn parse(ctx: &'a CallContext, args: &Value, tool: &str) -> Result<Self, CapabilityError> {
+        let store = match args.get("capture") {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => {
+                if is_path_disabled(&["output".into()], &ctx.disabled_namespaces) {
+                    return Err(CapabilityError::Disabled("output".into()));
+                }
+                Some(ctx.outputs.as_ref())
+            }
+            _ => {
+                return Err(CapabilityError::invalid_args(
+                    tool,
+                    "capture must be a boolean.",
+                ))
+            }
+        };
+        let max_inline = args
+            .get("maxOutputBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES as u64)
+            .clamp(1, MAX_OUTPUT_BYTES as u64) as usize;
+        Ok(Self { max_inline, store })
+    }
+}
+
 struct StreamCapture {
     text: String,
     total_bytes: usize,
     truncated: bool,
     full_output_path: Option<String>,
+    data: Vec<u8>,
 }
 
 async fn capture_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     max_inline: usize,
+    capture: bool,
 ) -> Result<StreamCapture, std::io::Error> {
-    let mut ring = Vec::<u8>::new();
+    let capacity = if capture {
+        MAX_STREAM_BYTES
+    } else {
+        max_inline
+    };
+    let mut ring = VecDeque::<u8>::new();
     let mut total_bytes = 0usize;
     let mut spill_file: Option<(PathBuf, fs::File)> = None;
     let mut spill_bytes = 0usize;
@@ -52,9 +92,7 @@ async fn capture_stream<R: AsyncRead + Unpin>(
         let chunk = &buf[..n];
         total_bytes += n;
 
-        if total_bytes <= max_inline {
-            ring.extend_from_slice(chunk);
-        } else {
+        if !capture && total_bytes > max_inline {
             if spill_file.is_none() {
                 let spill_path = std::env::temp_dir().join(format!(
                     "cant-output-{}-{}.log",
@@ -66,7 +104,7 @@ async fn capture_stream<R: AsyncRead + Unpin>(
                     .create_new(true)
                     .open(&spill_path)
                 {
-                    let _ = f.write_all(&ring);
+                    let _ = f.write_all(ring.make_contiguous());
                     spill_bytes = ring.len();
                     spill_file = Some((spill_path, f));
                 }
@@ -79,23 +117,19 @@ async fn capture_stream<R: AsyncRead + Unpin>(
                     spill_bytes += take;
                 }
             }
-            // Keep bounded tail inline
-            if chunk.len() >= max_inline {
-                ring.clear();
-                ring.extend_from_slice(&chunk[chunk.len() - max_inline..]);
-            } else {
-                let overflow = (ring.len() + chunk.len()).saturating_sub(max_inline);
-                if overflow > 0 {
-                    ring.drain(..overflow);
-                }
-                ring.extend_from_slice(chunk);
-            }
         }
+        // The inline preview is always a suffix of the same bounded stream.
+        let chunk = &chunk[chunk.len().saturating_sub(capacity)..];
+        ring.drain(..(ring.len() + chunk.len()).saturating_sub(capacity));
+        ring.extend(chunk);
     }
 
+    let data = Vec::from(ring);
+    let preview = &data[data.len().saturating_sub(max_inline)..];
     let full_output_path = spill_file.map(|(p, _)| p.to_string_lossy().into_owned());
     Ok(StreamCapture {
-        text: String::from_utf8_lossy(&ring).into_owned(),
+        text: String::from_utf8_lossy(preview).into_owned(),
+        data: if capture { data } else { Vec::new() },
         total_bytes,
         truncated: total_bytes > max_inline,
         full_output_path,
@@ -250,7 +284,7 @@ async fn run_single_command(
     env: &BTreeMap<String, String>,
     stdin_data: Option<&str>,
     timeout_secs: f64,
-    max_output: usize,
+    output: OutputOptions<'_>,
 ) -> Result<Value, CapabilityError> {
     let mut cmd = Command::new(command);
     cmd.args(args)
@@ -282,8 +316,9 @@ async fn run_single_command(
 
     let stdout_pipe = child.stdout.take().unwrap();
     let stderr_pipe = child.stderr.take().unwrap();
-    let stdout_task = tokio::spawn(capture_stream(stdout_pipe, max_output));
-    let stderr_task = tokio::spawn(capture_stream(stderr_pipe, max_output));
+    let capture = output.store.is_some();
+    let stdout_task = tokio::spawn(capture_stream(stdout_pipe, output.max_inline, capture));
+    let stderr_task = tokio::spawn(capture_stream(stderr_pipe, output.max_inline, capture));
 
     let duration = Duration::from_secs_f64(timeout_secs.clamp(0.01, MAX_TIMEOUT_SECS));
     let (status_opt, timed_out) = match tokio::time::timeout(duration, child.wait()).await {
@@ -333,6 +368,10 @@ async fn run_single_command(
         "stdoutTruncated": stdout_cap.truncated,
         "stderrTruncated": stderr_cap.truncated,
     });
+    if let Some(store) = output.store {
+        out["stdoutArtifact"] = store.retain(stdout_cap.data, stdout_cap.total_bytes);
+        out["stderrArtifact"] = store.retain(stderr_cap.data, stderr_cap.total_bytes);
+    }
     if let Some(p) = stdout_cap.full_output_path {
         out.as_object_mut()
             .unwrap()
@@ -367,12 +406,8 @@ impl Capability for SystemExec {
             .get("timeoutSeconds")
             .and_then(Value::as_f64)
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
-        let max_out = args
-            .get("maxOutputBytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES as u64)
-            .clamp(1, MAX_OUTPUT_BYTES as u64) as usize;
-        run_single_command(command, &argv, &cwd, &env, stdin, timeout, max_out).await
+        let output = OutputOptions::parse(ctx, &args, "system.exec")?;
+        run_single_command(command, &argv, &cwd, &env, stdin, timeout, output).await
     }
 }
 
@@ -394,11 +429,7 @@ impl Capability for ScriptsRun {
             .get("timeoutSeconds")
             .and_then(Value::as_f64)
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
-        let max_out = args
-            .get("maxOutputBytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES as u64)
-            .clamp(1, MAX_OUTPUT_BYTES as u64) as usize;
+        let output = OutputOptions::parse(ctx, &args, "scripts.run")?;
 
         let prepared = prepare_script(&cwd, script, extra_args)?;
         run_single_command(
@@ -408,7 +439,7 @@ impl Capability for ScriptsRun {
             &env,
             stdin,
             timeout,
-            max_out,
+            output,
         )
         .await
     }
@@ -513,7 +544,7 @@ impl Capability for SystemPipeline {
                 }
             }
             let stderr_pipe = child.stderr.take().unwrap();
-            stderr_tasks.push(tokio::spawn(capture_stream(stderr_pipe, max_out)));
+            stderr_tasks.push(tokio::spawn(capture_stream(stderr_pipe, max_out, false)));
 
             if idx + 1 < step_specs.len() {
                 let stdout_pipe = child.stdout.take().unwrap();
@@ -526,7 +557,7 @@ impl Capability for SystemPipeline {
         }
 
         let last_stdout = children.last_mut().unwrap().stdout.take().unwrap();
-        let stdout_task = tokio::spawn(capture_stream(last_stdout, max_out));
+        let stdout_task = tokio::spawn(capture_stream(last_stdout, max_out, false));
 
         let pids: Vec<Option<u32>> = children.iter().map(|c| c.id()).collect();
         let deadline = tokio::time::Instant::now()
@@ -613,7 +644,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(SystemExec(CapabilityMeta {
         tool_name: "__cant_system_exec".into(),
         api_path: vec!["system".into(), "exec".into()],
-        description: "Execute a command directly with literal argv (no shell). Returns structured stdout/stderr, exitCode, timedOut, and optional spill file paths.".into(),
+        description: "Execute a command directly with literal argv (no shell). Returns structured stdout/stderr, exitCode, timedOut, and optional spill file paths. Set capture to true for workspace stdoutArtifact and stderrArtifact IDs instead.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -623,6 +654,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "args": { "type": "array", "items": { "type": "string" } },
                 "cwd": { "type": "string" },
                 "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "capture": { "type": "boolean", "description": "Retain the last 4 MiB of each stream for output/tail, output/lines and output/search." },
                 "stdin": { "type": "string" },
                 "timeoutSeconds": { "type": "number", "minimum": 0.01, "maximum": 3600 },
                 "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
@@ -657,7 +689,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(ScriptsRun(CapabilityMeta {
         tool_name: "__cant_scripts_run".into(),
         api_path: vec!["scripts".into(), "run".into()],
-        description: "Run an executable script file or inline script via an interpreter (use scripts/inline or scripts/file in Steel).".into(),
+        description: "Run an executable script file or inline script via an interpreter (use scripts/inline or scripts/file in Steel). Set capture to true for workspace stdoutArtifact and stderrArtifact IDs instead of spill files.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -667,6 +699,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "args": { "type": "array", "items": { "type": "string" } },
                 "cwd": { "type": "string" },
                 "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "capture": { "type": "boolean", "description": "Retain the last 4 MiB of each stream for output/tail, output/lines and output/search." },
                 "stdin": { "type": "string" },
                 "timeoutSeconds": { "type": "number", "minimum": 0.01, "maximum": 3600 },
                 "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
@@ -676,4 +709,68 @@ pub fn register(catalog: &CapabilityCatalog) {
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["script", "args"]),
     })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_drains_to_eof_but_keeps_only_the_bounded_tail() {
+        let mut data = vec![b'a'; MAX_STREAM_BYTES];
+        data.extend_from_slice(b"checkpoint\nend");
+        let stream = capture_stream(data.as_slice(), 3, true).await.unwrap();
+        assert_eq!(stream.text, "end");
+        assert!(stream.truncated);
+        assert!(stream.full_output_path.is_none());
+        assert_eq!(stream.data, data[data.len() - MAX_STREAM_BYTES..]);
+        let artifact = OutputStore::default().retain(stream.data, stream.total_bytes);
+        assert_eq!(artifact["bytes"], data.len());
+        assert_eq!(artifact["retainedBytes"], MAX_STREAM_BYTES);
+        assert_eq!(artifact["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn capture_is_opt_in_and_preserves_both_streams_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OutputStore::default();
+        for capture in [false, true] {
+            let result = run_single_command(
+                "sh",
+                &[
+                    "-c".into(),
+                    "printf 'orchid\\nend'; printf 'warning' >&2; exit 7".into(),
+                ],
+                dir.path(),
+                &BTreeMap::new(),
+                None,
+                10.0,
+                OutputOptions {
+                    max_inline: if capture { 3 } else { 32 },
+                    store: capture.then_some(&store),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["exitCode"], 7);
+            assert_eq!(result["stdoutTruncated"], capture);
+            assert!(result.get("stdoutFile").is_none() && result.get("stderrFile").is_none());
+            if capture {
+                assert_eq!(result["stdout"], "end");
+                assert_eq!(result["stderr"], "ing");
+                assert_eq!(result["stdoutArtifact"]["retainedBytes"], 10);
+                assert_eq!(result["stderrArtifact"]["retainedBytes"], 7);
+                assert_ne!(
+                    result["stdoutArtifact"]["id"],
+                    result["stderrArtifact"]["id"]
+                );
+            } else {
+                assert_eq!(result["stdout"], "orchid\nend");
+                assert!(
+                    result.get("stdoutArtifact").is_none()
+                        && result.get("stderrArtifact").is_none()
+                );
+            }
+        }
+    }
 }

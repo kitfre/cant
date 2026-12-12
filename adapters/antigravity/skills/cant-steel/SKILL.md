@@ -1,6 +1,6 @@
 ---
 name: cant-steel
-description: "Steel Scheme REPL recipes and references for Cant: language idioms, text/JSON data processing, files, processes, pipelines, scripts, REPL state, and inter-agent peers/channels."
+description: "Use Cant’s Steel REPL to filter, group, join and summarize records or CSV/JSONL, explore large results and logs, recover work, edit files, run processes and coordinate agents."
 ---
 
 # Cant Steel Scheme REPL
@@ -17,6 +17,21 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Jobs](references/jobs.md) — background processes and delegated work.
 - [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms, waiting for replies, and attaching spawned workers.
 - [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), delta envelopes, stale-read tracking, and reactive `room/watch` wakeups.
+
+## Start with the data
+
+Prefer a small Steel pipeline over a script for routine analysis. `->>` threads the list last. Projectors such as `group-by`, `pluck` and `sort-by` accept a field name or a function **first**. Use `op: "describe", name: "group-by"` for pure library help and `capabilities/describe` for host calls.
+
+```scheme
+(define rows (json-parse (input 'rows)))
+(define valid (filter (lambda (row) (get row 'ok)) rows))
+(->> valid (group-by 'team)
+     (map-values (lambda (xs) (stats/describe (pluck 'score xs)))))
+```
+
+- **Count or rank:** `(frequencies (pluck 'team rows))`, `(page (sort-by 'score rows) #:limit 5)`, `(distinct-by 'id rows)`, `(get-in row '(meta id))`. See [data](references/data.md) for CSV, JSONL, joins, stats and templates.
+- **Inspect, don't rerun:** `(results)` lists recent data; use `(shape (result 42))`, `(page rows #:offset 20)`, `(table rows #:columns '(team score))`, `(lines text #:start 50)`. Use `define` to keep important values. See [recovery](references/repl.md).
+- **Large logs:** opt into `#:capture #t` on `system/exec` or `scripts/run` and use `output/search` on the artifact ID. A retained preview cannot undo process truncation. See [output](references/shell-and-output.md).
 
 ## Quick Rules
 

@@ -244,7 +244,7 @@ pub fn arguments(
 #[test]
 fn pinned_reservations_cover_all_shadowable_runtime_globals() {
     let reserved = cant_lang_steel::catalog::native_reservations();
-    let engine = steel::steel_vm::engine::Engine::new_sandboxed();
+    let engine = crate::test_engine();
     for name in engine
         .globals()
         .iter()

@@ -28,7 +28,7 @@ impl Runner {
             runner.receive(),
             json!({
                 "type": "ready", "protocolVersion": 1,
-                "runner": {"id": "steel-repl", "programFormat": "scheme"}
+                "runner": {"id": "steel-repl", "programFormat": "scheme", "submissionIds": true}
             })
         );
         runner

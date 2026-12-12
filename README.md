@@ -66,6 +66,24 @@ cant restart   # start a fresh daemon using this binary
 
 Both lifecycle commands discard the old daemon’s in-memory REPL bindings and jobs. After updating Cant, run `cant restart` in a terminal, then `/reload` in Pi to reconnect. If you only built from a checkout, use `target/release/cant` in place of `cant`. Use `--socket PATH` to target a separate daemon for testing.
 
+## Working with data
+
+The same [Steel library](skills/steel/references/data.md) is available in the CLI and agent workspaces. Filter and group records without writing a temporary script:
+
+```scheme
+(define rows (jsonl/parse (get (files/read "scores.jsonl") 'text)))
+(->> rows
+     (filter (lambda (row) (get row 'ok)))
+     (group-by 'team)
+     (map-values (lambda (team) (stats/describe (pluck 'score team)))))
+```
+
+Use `csv/parse` for CSV (fields stay strings), `sort-by` for stable ordering and `index-by` for keyed lookups. `repl` search finds pure procedures; `capabilities/describe` documents host operations.
+
+- **Truncated preview?** Check `(results)` and `(shape (result 42))` using the submission number from the header. Narrow with `page`, `lines`, `sample` or `table`. Recent immutable results are bounded; use `define` for work you want to keep.
+- **Long process log?** Use `#:capture #t` on `system/exec` or `scripts/run`, then [search or page the captured streams](skills/steel/references/shell-and-output.md). Preview limits and process capture are separate.
+- **Runner restarted?** Inspect [history and pinned data](skills/steel/references/repl.md) before retrying. Nothing replays automatically. `cant repl --session demo` selects a named live session in the current directory. For data that must survive a daemon restart, explicitly `workspace/save` to a new JSON file and `workspace/load` it later. This never restores executable state.
+
 ## Using it in Pi
 
 In Pi, Cant defaults to strict mode, which replaces the built-in file, bash, and `mcp__*` tools with the `repl` tool.
