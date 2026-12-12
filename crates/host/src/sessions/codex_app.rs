@@ -630,6 +630,7 @@ fn parse_codex_approval(
                 .filter(|s| s.len() <= 600)
         });
     PermissionRequest {
+        requested_at_ms: None,
         request_id: format!("perm_{}", &Uuid::new_v4().simple().to_string()[..12]),
         session_id: session_id.to_string(),
         handle: handle.map(ToString::to_string),

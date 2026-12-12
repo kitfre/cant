@@ -114,6 +114,19 @@ async fn invalid_batch_never_starts_earlier_workers() {
 }
 
 #[tokio::test]
+async fn channel_setup_failure_does_not_publish_an_unfinishable_job() {
+    let (ctx, _) = context();
+    let mut events = ctx.jobs.subscribe_events();
+    for tool in ["__cant_delegate_start", "__cant_agents_start"] {
+        let cap = ctx.catalog.get_by_tool_name(tool).unwrap();
+        let args = json!({"task":"test", "channel":"#"});
+        assert!(cap.call(&ctx, args).await.is_err());
+        assert!(ctx.jobs.list_all_jobs(None).is_empty());
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn flow_registration_publishes_running_summary_before_worker_runs() {
     let (ctx, _) = context();
     let mut events = ctx.jobs.subscribe_events();

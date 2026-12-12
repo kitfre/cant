@@ -5,7 +5,7 @@ use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::jobs::{
-    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode,
+    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming, NotifyMode,
     MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -45,8 +44,7 @@ pub struct ScriptJob {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub pid: Option<u32>,
-    pub started_at: Instant,
-    pub finished_ms: Option<u64>,
+    pub timing: JobTiming,
     pub buffer: String,
     /// Total bytes ever appended (monotonic offset for cursor tracking).
     pub total_written: usize,
@@ -69,8 +67,7 @@ impl ScriptJob {
     }
 
     pub fn elapsed_ms(&self) -> u64 {
-        self.finished_ms
-            .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64)
+        self.timing.elapsed_ms()
     }
 
     pub fn append(&mut self, chunk: &str) {
@@ -104,6 +101,8 @@ impl ScriptJob {
             session_id: self.session_id.clone(),
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
+            started_at_ms: Some(self.timing.started_at_ms),
+            finished_at_ms: self.timing.finished_at_ms(),
             summary: cmd_desc.chars().take(120).collect(),
             cwd: non_empty_cwd(&self.cwd),
         }
@@ -124,6 +123,7 @@ pub fn cancel_script_job(job: &Arc<Mutex<ScriptJob>>) {
     g.cancelled_explicitly = true;
     if !g.settled {
         g.status = ScriptStatus::Cancelled;
+        g.timing.finish();
         if let Some(pid) = g.pid {
             kill_pg(pid);
         }
@@ -208,8 +208,7 @@ pub fn start_script_job(
         exit_code: None,
         signal: None,
         pid,
-        started_at: Instant::now(),
-        finished_ms: None,
+        timing: JobTiming::start(),
         buffer: String::new(),
         total_written: 0,
         dropped_bytes: 0,
@@ -306,7 +305,6 @@ pub fn start_script_job(
 
             g.exit_code = code;
             g.signal = sig;
-            g.finished_ms = Some(g.started_at.elapsed().as_millis() as u64);
             g.settled = true;
             if g.cancelled_explicitly {
                 g.status = ScriptStatus::Cancelled;
@@ -315,6 +313,7 @@ pub fn start_script_job(
             } else {
                 g.status = ScriptStatus::Failed;
             }
+            g.timing.finish();
 
             let notice = if g.cancelled_explicitly || g.notify == NotifyMode::Off {
                 None

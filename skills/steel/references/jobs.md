@@ -26,4 +26,6 @@ Use the unified `jobs/*` capabilities to inspect or cancel across background scr
 (jobs/cancel (get review 'id))    ;; cancel any job kind owned by this session
 ```
 
+`jobs/list` and `jobs/tail` include `startedAtMs` and, once a job ends, `finishedAtMs` (Unix milliseconds). Use `elapsedMs` for duration: it follows a monotonic clock even when the wall clock changes. Older daemons may omit both timestamps.
+
 Starting a job returns a receipt, not the result. Use completion notifications where supported instead of polling. For structured agent tasks and flows, discover the available calls with `(capabilities/list #:namespace "agents")`.

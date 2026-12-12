@@ -1744,6 +1744,8 @@ mod tests {
             session_id: session_id.into(),
             status: status.into(),
             elapsed_ms: 10,
+            started_at_ms: None,
+            finished_at_ms: None,
             summary: String::new(),
             cwd: None,
         }
@@ -1886,8 +1888,7 @@ mod tests {
                 node_order: vec![],
                 output_value: None,
                 error: None,
-                started_at: std::time::Instant::now(),
-                finished_ms: None,
+                timing: crate::jobs::JobTiming::start(),
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),

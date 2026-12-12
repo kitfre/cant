@@ -12,11 +12,60 @@ use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
 use driver::WorkerDriverRegistry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, Semaphore};
 
 pub const WORKER_POOL_SIZE: usize = 4;
 pub const MAX_RETAINED_FINISHED_JOBS: usize = 40;
 pub const MAX_OUTPUT_REPLY_BYTES: usize = 50 * 1024;
+
+/// Wall-clock timestamps are for display only. Durations always use the monotonic clock.
+pub struct JobTiming {
+    started: Instant,
+    started_at_ms: u64,
+    finished: Option<JobFinish>,
+}
+
+struct JobFinish {
+    at_ms: u64,
+    elapsed: Duration,
+}
+
+impl JobTiming {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            started_at_ms: unix_ms(),
+            finished: None,
+        }
+    }
+
+    // Cancellation can publish a terminal summary before the worker settles.
+    fn finish(&mut self) {
+        self.finished.get_or_insert_with(|| JobFinish {
+            at_ms: unix_ms(),
+            elapsed: self.started.elapsed(),
+        });
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.finished
+            .as_ref()
+            .map_or_else(|| self.started.elapsed(), |end| end.elapsed)
+            .as_millis() as u64
+    }
+
+    fn finished_at_ms(&self) -> Option<u64> {
+        self.finished.as_ref().map(|end| end.at_ms)
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifyMode {
@@ -346,7 +395,6 @@ mod unified_tests {
     use crate::runner_process::RunnerCommand;
     use serde_json::{json, Value};
     use std::path::PathBuf;
-    use std::time::Instant;
     use tokio_util::sync::CancellationToken;
 
     struct DummyLanguage;
@@ -434,9 +482,8 @@ mod unified_tests {
                 settled: false,
                 exit_code: None,
                 signal: None,
-                pid: Some(4242),
-                started_at: Instant::now(),
-                finished_ms: None,
+                pid: None,
+                timing: JobTiming::start(),
                 buffer: "running 10 tests\n".into(),
                 total_written: 17,
                 dropped_bytes: 0,
@@ -459,8 +506,7 @@ mod unified_tests {
                 error: None,
                 usage: None,
                 monitor: "checking crates/host/src/mcp.rs...\n".into(),
-                started_at: Instant::now(),
-                finished_ms: None,
+                timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),
@@ -502,8 +548,14 @@ mod unified_tests {
                 node_order: vec!["plan".into(), "build".into()],
                 output_value: Some(json!({"done": true})),
                 error: None,
-                started_at: Instant::now(),
-                finished_ms: Some(1200),
+                timing: JobTiming {
+                    started: Instant::now(),
+                    started_at_ms: 1_700_000_000_000,
+                    finished: Some(JobFinish {
+                        at_ms: 1_700_000_001_200,
+                        elapsed: Duration::from_millis(1200),
+                    }),
+                },
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),
@@ -522,12 +574,92 @@ mod unified_tests {
                 error: None,
                 usage: None,
                 monitor: "secret output\n".into(),
-                started_at: Instant::now(),
-                finished_ms: None,
+                timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),
         );
+    }
+
+    #[tokio::test]
+    async fn job_events_keep_start_and_freeze_finish_on_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+        let mut ctx = make_ctx(Arc::clone(&jobs), "sess-a");
+        ctx.cwd = dir.path().to_owned();
+        // An empty worker registry fails delegates and flows without launching a driver.
+        for (tool, args, status) in [
+            ("__cant_delegate_start", json!({"task":"demo"}), "failed"),
+            ("__cant_agents_start", json!({"task":"demo"}), "failed"),
+            #[cfg(unix)]
+            (
+                "__cant_background_start",
+                json!({"script":"/bin/sh", "args":["-c", "exit 0"]}),
+                "succeeded",
+            ),
+            #[cfg(unix)]
+            (
+                "__cant_background_start",
+                json!({"script":"/bin/sh", "args":["-c", "exit 1"]}),
+                "failed",
+            ),
+        ] {
+            let mut events = jobs.subscribe_events();
+            let before = unix_ms();
+            let cap = ctx.catalog.get_by_tool_name(tool).unwrap();
+            cap.call(&ctx, args).await.unwrap();
+            let (_, DaemonEvent::JobUpdated { job: start }) = events.try_recv().unwrap() else {
+                panic!("missing initial job event")
+            };
+            assert!(start.started_at_ms.unwrap() >= before);
+            assert_eq!(start.finished_at_ms, None);
+
+            let (_, DaemonEvent::JobUpdated { job: end }) =
+                tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("missing terminal job event")
+            };
+            assert_eq!(end.id, start.id);
+            assert_eq!(end.status, status);
+            assert_eq!(end.started_at_ms, start.started_at_ms);
+            assert!((before..=unix_ms()).contains(&end.finished_at_ms.unwrap()));
+            let tail = jobs.tail_job(&end.id, 256, None).unwrap().summary;
+            assert_eq!(tail.finished_at_ms, end.finished_at_ms);
+            assert_eq!(tail.elapsed_ms, end.elapsed_ms);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_finishes_all_job_kinds_before_worker_cleanup() {
+        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+        seed_jobs(&jobs);
+        let ctx = make_ctx(Arc::clone(&jobs), "sess-a");
+        let cap = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+        let flow = cap.call(&ctx, json!({"task":"demo"})).await.unwrap();
+        for id in ["bg-1", "del-1", flow["id"].as_str().unwrap()] {
+            let initial = jobs.tail_job(id, 256, None).unwrap().summary;
+            assert_eq!(initial.finished_at_ms, None);
+            jobs.cancel_any_job(id, None).unwrap();
+            let cancelled = jobs.tail_job(id, 256, None).unwrap().summary;
+            assert_eq!(cancelled.status, "cancelled");
+            assert_eq!(cancelled.started_at_ms, initial.started_at_ms);
+            assert!(cancelled.finished_at_ms.is_some());
+        }
+    }
+
+    #[test]
+    fn repeated_finish_preserves_both_clocks() {
+        let mut timing = JobTiming::start();
+        timing.started -= Duration::from_secs(10);
+        timing.finish();
+        let frozen = (timing.elapsed_ms(), timing.finished_at_ms());
+        assert!(frozen.0 >= 10_000);
+        timing.started -= Duration::from_secs(10);
+        timing.finish();
+        assert_eq!((timing.elapsed_ms(), timing.finished_at_ms()), frozen);
     }
 
     #[tokio::test]
@@ -553,6 +685,10 @@ mod unified_tests {
         assert!(ids.contains(&"bg-1") && ids.contains(&"del-1") && ids.contains(&"flow-1"));
         // Active jobs come before terminal jobs.
         assert_eq!(ids[2], "flow-1");
+        assert!(all["jobs"][0]["startedAtMs"].is_u64());
+        assert!(all["jobs"][0]["finishedAtMs"].is_null());
+        assert_eq!(all["jobs"][2]["startedAtMs"], 1_700_000_000_000_u64);
+        assert_eq!(all["jobs"][2]["finishedAtMs"], 1_700_000_001_200_u64);
 
         let only_active = list_cap
             .call(&ctx, json!({ "activeOnly": true }))
@@ -605,6 +741,9 @@ mod unified_tests {
             .await
             .unwrap();
         assert_eq!(flow_tail["kind"], "flow");
+        assert_eq!(flow_tail["startedAtMs"], 1_700_000_000_000_u64);
+        assert_eq!(flow_tail["finishedAtMs"], 1_700_000_001_200_u64);
+        assert_eq!(flow_tail["elapsedMs"], 1200);
         assert!(flow_tail["output"]
             .as_str()
             .unwrap()

@@ -6,7 +6,7 @@ use crate::capability::{
 };
 use crate::jobs::driver::WorkerSpec;
 use crate::jobs::{
-    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, NotifyMode,
+    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming, NotifyMode,
     MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
@@ -15,7 +15,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -62,8 +61,7 @@ pub struct DelegateJob {
     pub error: Option<String>,
     pub usage: Option<Value>,
     pub monitor: String,
-    pub started_at: Instant,
-    pub finished_ms: Option<u64>,
+    pub timing: JobTiming,
     pub cancel_token: CancellationToken,
     pub cancelled_explicitly: bool,
 }
@@ -73,8 +71,7 @@ impl DelegateJob {
         self.status.as_str()
     }
     pub fn elapsed_ms(&self) -> u64 {
-        self.finished_ms
-            .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64)
+        self.timing.elapsed_ms()
     }
     pub fn push_monitor(&mut self, chunk: &str) {
         self.monitor.push_str(chunk);
@@ -97,6 +94,8 @@ impl DelegateJob {
             session_id: self.session_id.clone(),
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
+            started_at_ms: Some(self.timing.started_at_ms),
+            finished_at_ms: self.timing.finished_at_ms(),
             summary: self.task.chars().take(120).collect(),
             cwd: non_empty_cwd(&self.cwd),
         }
@@ -108,6 +107,7 @@ pub fn cancel_delegate_job(job: &Arc<Mutex<DelegateJob>>) {
     g.cancelled_explicitly = true;
     if !g.status.is_terminal() {
         g.status = WorkerStatus::Cancelled;
+        g.timing.finish();
         g.cancel_token.cancel();
     }
 }
@@ -134,8 +134,7 @@ pub struct AgentFlowJob {
     pub node_order: Vec<String>,
     pub output_value: Option<Value>,
     pub error: Option<String>,
-    pub started_at: Instant,
-    pub finished_ms: Option<u64>,
+    pub timing: JobTiming,
     pub cancel_token: CancellationToken,
     pub cancelled_explicitly: bool,
 }
@@ -145,8 +144,7 @@ impl AgentFlowJob {
         self.status.as_str()
     }
     pub fn elapsed_ms(&self) -> u64 {
-        self.finished_ms
-            .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64)
+        self.timing.elapsed_ms()
     }
     pub fn tail(&self, max_bytes: usize) -> String {
         let mut out = String::new();
@@ -183,6 +181,8 @@ impl AgentFlowJob {
             session_id: self.session_id.clone(),
             status: self.status_str().into(),
             elapsed_ms: self.elapsed_ms(),
+            started_at_ms: Some(self.timing.started_at_ms),
+            finished_at_ms: self.timing.finished_at_ms(),
             summary: format!("{done}/{} nodes completed", self.node_order.len()),
             cwd: non_empty_cwd(&self.cwd),
         }
@@ -194,6 +194,7 @@ pub fn cancel_flow_job(job: &Arc<Mutex<AgentFlowJob>>) {
     g.cancelled_explicitly = true;
     if !g.status.is_terminal() {
         g.status = WorkerStatus::Cancelled;
+        g.timing.finish();
         g.cancel_token.cancel();
     }
 }
@@ -513,17 +514,10 @@ impl Capability for DelegateStart {
             error: None,
             usage: None,
             monitor: String::new(),
-            started_at: Instant::now(),
-            finished_ms: None,
+            timing: JobTiming::start(),
             cancel_token: cancel_token.clone(),
             cancelled_explicitly: false,
         }));
-
-        ctx.jobs
-            .delegates
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::clone(&job));
 
         let jobs = Arc::clone(&ctx.jobs);
         let session_id = ctx.session_id.clone();
@@ -566,6 +560,12 @@ impl Capability for DelegateStart {
             channels: worker_channels,
         };
 
+        ctx.jobs
+            .delegates
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::clone(&job));
+
         ctx.jobs.emit_event(
             &ctx.session_id,
             cant_protocol::daemon::DaemonEvent::JobUpdated {
@@ -605,7 +605,6 @@ impl Capability for DelegateStart {
 
             let notice_opt = {
                 let mut g = job.lock().unwrap();
-                g.finished_ms = Some(g.started_at.elapsed().as_millis() as u64);
                 match res {
                     Ok(outcome) if !g.cancelled_explicitly => {
                         g.status = WorkerStatus::Completed;
@@ -620,6 +619,7 @@ impl Capability for DelegateStart {
                         g.status = WorkerStatus::Cancelled;
                     }
                 }
+                g.timing.finish();
                 if g.cancelled_explicitly || g.notify == NotifyMode::Off {
                     None
                 } else {
@@ -847,6 +847,18 @@ fn spawn_flow(
         );
     }
 
+    let shared_channels: Option<Vec<String>> = match channel_arg {
+        Some(ref arg) => {
+            let auto_room = format!("{name}-{}", &id[5..11]);
+            let ids = ctx
+                .comms
+                .prepare_shared_channels(&ctx.session_id, &ctx.cwd, arg, &auto_room)
+                .map_err(|e| CapabilityError::exec("CommsError", e))?;
+            Some(ids)
+        }
+        None => None,
+    };
+
     let flow = Arc::new(Mutex::new(AgentFlowJob {
         id: id.clone(),
         session_id: ctx.session_id.clone(),
@@ -859,8 +871,7 @@ fn spawn_flow(
         node_order: node_order.clone(),
         output_value: None,
         error: None,
-        started_at: Instant::now(),
-        finished_ms: None,
+        timing: JobTiming::start(),
         cancel_token: cancel_token.clone(),
         cancelled_explicitly: false,
     }));
@@ -876,17 +887,6 @@ fn spawn_flow(
         cant_protocol::daemon::DaemonEvent::JobUpdated { job: summary },
     );
 
-    let shared_channels: Option<Vec<String>> = match channel_arg {
-        Some(ref arg) => {
-            let auto_room = format!("{name}-{}", &id[5..11]);
-            let ids = ctx
-                .comms
-                .prepare_shared_channels(&ctx.session_id, &ctx.cwd, arg, &auto_room)
-                .map_err(|e| CapabilityError::exec("CommsError", e))?;
-            Some(ids)
-        }
-        None => None,
-    };
     let primary_channel = shared_channels.as_ref().and_then(|v| v.first().cloned());
     let all_channels_ret = shared_channels.clone();
     let jobs = Arc::clone(&ctx.jobs);
@@ -1043,7 +1043,6 @@ fn spawn_flow(
 
         let notice_opt = {
             let mut g = flow.lock().unwrap();
-            g.finished_ms = Some(g.started_at.elapsed().as_millis() as u64);
             if g.cancelled_explicitly {
                 g.status = WorkerStatus::Cancelled;
             } else if let Some(err) = flow_error {
@@ -1072,6 +1071,7 @@ fn spawn_flow(
                     g.output_value = Some(output_val);
                 }
             }
+            g.timing.finish();
 
             if g.cancelled_explicitly || g.notify == NotifyMode::Off {
                 None

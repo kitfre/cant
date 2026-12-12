@@ -43,6 +43,8 @@ export interface JobSummary {
 	sessionId: string;
 	status: string;
 	elapsedMs: number;
+	startedAtMs?: number;
+	finishedAtMs?: number;
 	summary: string;
 }
 

@@ -2447,7 +2447,9 @@ impl SessionManager {
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
     }
 
-    fn register_permission(&self, session_id: &str, rpc_id: Value, request: PermissionRequest) {
+    fn register_permission(&self, session_id: &str, rpc_id: Value, mut request: PermissionRequest) {
+        // Stamp once, before the event and pending snapshot take separate copies.
+        request.requested_at_ms = Some(now_ms());
         let summary = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {

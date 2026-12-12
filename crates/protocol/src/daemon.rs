@@ -624,6 +624,9 @@ pub struct PermissionOption {
 #[serde(rename_all = "camelCase")]
 pub struct PermissionRequest {
     pub request_id: String,
+    /// Unix milliseconds when Cant registered the pending request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at_ms: Option<u64>,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
@@ -979,6 +982,12 @@ pub struct JobSummary {
     pub session_id: String,
     pub status: String,
     pub elapsed_ms: u64,
+    /// Wall-clock Unix milliseconds; `elapsed_ms` remains monotonic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// Captured on the terminal transition, absent while running or on legacy hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -1232,7 +1241,7 @@ pub enum DaemonResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_forwarded_env, JobSummary};
+    use super::{collect_forwarded_env, JobSummary, PermissionRequest};
 
     #[test]
     fn collect_forwarded_env_selects_cache_beaver_and_explicit_vars() {
@@ -1281,11 +1290,15 @@ mod tests {
             session_id: "sess-1".into(),
             status: "running".into(),
             elapsed_ms: 42,
+            started_at_ms: Some(1_700_000_000_000),
+            finished_at_ms: None,
             summary: "cargo test".into(),
             cwd: Some("/workspace/demo".into()),
         };
         let json_with = serde_json::to_value(&with_cwd).unwrap();
         assert_eq!(json_with["cwd"], "/workspace/demo");
+        assert_eq!(json_with["startedAtMs"], 1_700_000_000_000_u64);
+        assert!(json_with.get("finishedAtMs").is_none());
         let parsed_with: JobSummary = serde_json::from_value(json_with).unwrap();
         assert_eq!(parsed_with.cwd.as_deref(), Some("/workspace/demo"));
 
@@ -1297,5 +1310,24 @@ mod tests {
         assert!(json_without.get("cwd").is_none());
         let parsed_without: JobSummary = serde_json::from_value(json_without).unwrap();
         assert_eq!(parsed_without.cwd, None);
+    }
+
+    #[test]
+    fn legacy_inbox_payloads_have_no_invented_wall_time() {
+        let job: JobSummary = serde_json::from_value(serde_json::json!({
+            "id":"job", "kind":"script", "name":"Check", "sessionId":"worker",
+            "status":"failed", "elapsedMs":123, "summary":"Check docs"
+        }))
+        .unwrap();
+        assert_eq!((job.started_at_ms, job.finished_at_ms), (None, None));
+        let request: PermissionRequest = serde_json::from_value(serde_json::json!({
+            "requestId":"permission", "sessionId":"worker", "title":"Review"
+        }))
+        .unwrap();
+        assert_eq!(request.requested_at_ms, None);
+        assert!(serde_json::to_value(request)
+            .unwrap()
+            .get("requestedAtMs")
+            .is_none());
     }
 }

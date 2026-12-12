@@ -1203,13 +1203,12 @@ mod tests {
         use crate::daemon::run_daemon;
         use crate::jobs::agents::{AgentFlowJob, DelegateJob, FlowNodeState, WorkerStatus};
         use crate::jobs::driver::WorkerDriverRegistry;
-        use crate::jobs::{JobManager, NotifyMode};
+        use crate::jobs::{JobManager, JobTiming, NotifyMode};
         use crate::language::{GuestLanguage, LanguageIdentity, LanguageRegistry};
         use crate::repl::ReplManager;
         use crate::runner_process::RunnerCommand;
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
-        use std::time::Instant;
         use tokio_util::sync::CancellationToken;
 
         struct StubLang;
@@ -1305,8 +1304,7 @@ mod tests {
                 node_order: vec!["step1".into()],
                 output_value: None,
                 error: None,
-                started_at: Instant::now(),
-                finished_ms: None,
+                timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),
@@ -1325,8 +1323,7 @@ mod tests {
                 error: None,
                 usage: None,
                 monitor: "other session log\n".into(),
-                started_at: Instant::now(),
-                finished_ms: None,
+                timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
                 cancelled_explicitly: false,
             })),

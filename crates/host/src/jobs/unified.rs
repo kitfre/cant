@@ -479,6 +479,19 @@ fn steel_hints(positional: &[&str], keywords: &[(&str, &str)]) -> Map<String, Va
     m
 }
 
+fn steel_job(job: &JobSummary) -> Value {
+    json!({
+        "id": job.id,
+        "kind": job.kind,
+        "name": job.name,
+        "status": job.status,
+        "elapsedMs": job.elapsed_ms,
+        "startedAtMs": job.started_at_ms,
+        "finishedAtMs": job.finished_at_ms,
+        "summary": job.summary,
+    })
+}
+
 struct JobsList(CapabilityMeta);
 #[async_trait]
 impl Capability for JobsList {
@@ -510,21 +523,7 @@ impl Capability for JobsList {
         );
         let total = all.len();
         let active_count = all.iter().filter(|j| is_active_status(&j.status)).count();
-        let page: Vec<Value> = all
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|j| {
-                json!({
-                    "id": j.id,
-                    "kind": j.kind,
-                    "name": j.name,
-                    "status": j.status,
-                    "elapsedMs": j.elapsed_ms,
-                    "summary": j.summary,
-                })
-            })
-            .collect();
+        let page: Vec<Value> = all.iter().skip(offset).take(limit).map(steel_job).collect();
         let returned = page.len();
         Ok(json!({
             "jobs": page,
@@ -561,15 +560,9 @@ impl Capability for JobsTail {
             .tail_job(id, max_bytes, Some(&ctx.session_id))
             .map_err(|e| CapabilityError::exec("JobError", e.to_string()))?;
 
-        Ok(json!({
-            "id": tail.summary.id,
-            "kind": tail.summary.kind,
-            "name": tail.summary.name,
-            "status": tail.summary.status,
-            "elapsedMs": tail.summary.elapsed_ms,
-            "summary": tail.summary.summary,
-            "output": tail.output,
-        }))
+        let mut result = steel_job(&tail.summary);
+        result["output"] = Value::String(tail.output);
+        Ok(result)
     }
 }
 

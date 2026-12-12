@@ -519,6 +519,7 @@ impl PiRpcProcess {
                                     on_event(SessionEvent::PermissionRequested {
                                         rpc_id: json!({"id": ui_id, "method": method}),
                                         request: PermissionRequest {
+                                            requested_at_ms: None,
                                             request_id: format!(
                                                 "perm_{}",
                                                 &Uuid::new_v4().simple().to_string()[..12]

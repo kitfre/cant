@@ -255,7 +255,8 @@ exec sleep 30
     let (sessions, pending) = mgr.list_sessions();
     assert_eq!(sessions[0].status, SessionStatus::WaitingPermission);
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].request_id, req1.request_id);
+    assert!(req1.requested_at_ms.is_some_and(|ms| ms > 0));
+    assert_eq!(pending[0], req1);
 
     mgr.respond_permission(&started.id, &req1.request_id, Some("allow_once".into()))
         .unwrap();
@@ -977,6 +978,7 @@ async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
         &invited.id,
         json!(1),
         PermissionRequest {
+            requested_at_ms: None,
             request_id: "access".into(),
             session_id: invited.id.clone(),
             handle: None,
@@ -1011,6 +1013,7 @@ async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
     let sessions = cap("list").call(&ctx, json!({})).await.unwrap();
     assert_eq!(sessions["sessions"][0]["id"], invited.id);
     assert_eq!(sessions["pendingPermissions"][0]["requestId"], "access");
+    assert!(sessions["pendingPermissions"][0]["requestedAtMs"].is_u64());
     let child = ctx
         .sessions
         .start_session(StartSessionOpts {
