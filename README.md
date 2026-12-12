@@ -113,11 +113,13 @@ Bind search results and keep working with them on later turns:
 Run a few independent calls at the same time:
 
 ```scheme
-(parallel-calls #:limit 4
-  (files/grep "TODO" #:glob "*.rs")
-  (system/exec "git" '("status" "--short"))
-  (system/exec "cargo" '("check" "--quiet")))
+(parallel-calls
+  (grep "TODO|FIXME" "crates" #:glob "*.rs" #:context 2 #:limit 30)
+  (excerpt "README.md" 1 20)
+  (ls "crates"))
 ```
+
+These [source views](skills/steel/references/files.md) display numbered code and compact listings but retain structured values. `grep` uses ripgrep libraries (no `rg` executable needed) and returns a list of hits. `excerpt` reads 1-based inclusive lines. For example, `(pluck 'path (car (last-result)))` reuses the first result above without another search.
 
 Kick off background work or hand something to a Pi subagent (both show up live in `/jobs` and notify when they finish):
 

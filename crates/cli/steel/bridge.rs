@@ -19,6 +19,32 @@ pub fn request_size(request: &Value) -> Result<usize> {
     Ok(size)
 }
 
+/// Local presentation travels with the call, never with its wire request. This
+/// keeps standalone and parallel results identical even on out-of-order replies.
+#[derive(Debug)]
+pub struct Call {
+    pub request: Value,
+    pub view: Option<cant_lang_steel::bindings::SourceView>,
+}
+
+impl From<Value> for Call {
+    fn from(request: Value) -> Self {
+        Self {
+            request,
+            view: None,
+        }
+    }
+}
+
+impl Call {
+    fn decode(&self, payload: Value) -> Result<SteelVal> {
+        match self.view {
+            Some(view) => crate::source::decode(view, &self.request["args"], payload),
+            None => json::from_json(&payload),
+        }
+    }
+}
+
 pub struct Bridge {
     pub input: BufReader<File>,
     pub output: File,
@@ -57,11 +83,11 @@ impl Bridge {
         std::process::exit(1);
     }
 
-    pub fn host_call(&mut self, request: Value) -> Result<SteelVal> {
+    pub fn host_call(&mut self, request: Call) -> Result<SteelVal> {
         Ok(self.calls(&[request], 1, None)?.remove(0))
     }
 
-    pub fn parallel_calls(&mut self, requests: &[Value], limit: usize) -> Result<SteelVal> {
+    pub fn parallel_calls(&mut self, requests: &[Call], limit: usize) -> Result<SteelVal> {
         Ok(SteelVal::ListV(
             self.calls(requests, limit, Some(MAX_PARALLEL_BYTES))?
                 .into_iter()
@@ -86,7 +112,7 @@ impl Bridge {
     // Cancellation and protocol faults are terminal instead: the parent aborts active host work.
     fn calls(
         &mut self,
-        requests: &[Value],
+        requests: &[Call],
         limit: usize,
         budget: Option<usize>,
     ) -> Result<Vec<SteelVal>> {
@@ -97,7 +123,7 @@ impl Bridge {
         }
         let mut request_bytes = 0;
         for request in requests {
-            request_bytes += request_size(request)?;
+            request_bytes += request_size(&request.request)?;
         }
         if budget.is_some_and(|max| request_bytes > max) {
             return Err(json::error(
@@ -111,7 +137,7 @@ impl Bridge {
         let mut result_bytes = 0;
         while next < requests.len() || !pending.is_empty() {
             while next < requests.len() && pending.len() < limit {
-                pending.insert(self.send(&requests[next]), next);
+                pending.insert(self.send(&requests[next].request), next);
                 next += 1;
             }
             match wire::read(&mut self.input) {
@@ -142,7 +168,7 @@ impl Bridge {
                             ));
                         }
                         if ok {
-                            json::from_json(&payload)
+                            requests[index].decode(payload)
                         } else {
                             // A retained caught error must not alias a same-numbered,
                             // identical failure in a later REPL submission.

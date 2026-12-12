@@ -2,13 +2,14 @@
 //! `files/read`, `files/read-many`, `files/write`, `files/edit`, `files/replace`,
 //! `files/list`, `files/grep`, `files/find`, `files/find-many`.
 
+mod grep;
+
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
-use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -952,141 +953,10 @@ impl Capability for FilesGrep {
         &self.0
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let pattern = args
-            .get("pattern")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CapabilityError::invalid_args("files.grep", "Missing 'pattern'."))?
-            .to_string();
-        let rel_path = args
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or(".")
-            .to_string();
-        let glob = args
-            .get("glob")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let ignore_case = args
-            .get("ignoreCase")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let literal = args
-            .get("literal")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(200)
-            .clamp(1, MAX_SEARCH_RESULTS as u64) as usize;
-
-        let regex_pat = if literal {
-            regex::escape(&pattern)
-        } else {
-            pattern
-        };
-        let re = RegexBuilder::new(&regex_pat)
-            .case_insensitive(ignore_case)
-            .build()
-            .map_err(|e| {
-                CapabilityError::invalid_args("files.grep", format!("Invalid regex: {e}"))
-            })?;
-
         let cwd = ctx.cwd.clone();
-        tokio::task::spawn_blocking(move || {
-            let root = resolve_path(&cwd, &rel_path)?;
-            let glob_matcher = match glob {
-                Some(ref g) => Some(build_globset(std::slice::from_ref(g))?),
-                None => None,
-            };
-
-            let mut matches = Vec::new();
-            let mut limit_reached = false;
-
-            let mut search_file = |file_path: &Path, display_path: String| -> bool {
-                let Ok(meta) = fs::metadata(file_path) else {
-                    return false;
-                };
-                if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
-                    return false;
-                }
-                let Ok(bytes) = fs::read(file_path) else {
-                    return false;
-                };
-                if bytes.contains(&0) {
-                    return false;
-                }
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    return false;
-                };
-                for (idx, line) in text.split('\n').enumerate() {
-                    if let Some(m) = re.find(line) {
-                        if matches.len() >= limit {
-                            return true;
-                        }
-                        let col = line[..m.start()].chars().count() + 1;
-                        let truncated_line = if line.len() > 2000 {
-                            let mut end = 2000;
-                            while end > 0 && !line.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            &line[..end]
-                        } else {
-                            line
-                        };
-                        matches.push(json!({
-                            "path": display_path,
-                            "line": idx + 1,
-                            "column": col,
-                            "text": truncated_line,
-                        }));
-                    }
-                }
-                false
-            };
-
-            if root.is_file() {
-                let disp = to_posix(root.strip_prefix(&cwd).unwrap_or(&root));
-                limit_reached = search_file(&root, disp);
-            } else {
-                let mut builder = WalkBuilder::new(&root);
-                builder
-                    .hidden(false)
-                    .git_ignore(true)
-                    .git_global(true)
-                    .git_exclude(true)
-                    .sort_by_file_path(|a, b| a.cmp(b));
-                for res in builder.build() {
-                    let Ok(entry) = res else { continue };
-                    if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                        continue;
-                    }
-                    let abs = entry.path();
-                    let rel_root = abs.strip_prefix(&root).unwrap_or(abs);
-                    if rel_root
-                        .components()
-                        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
-                    {
-                        continue;
-                    }
-                    let rel_posix = to_posix(rel_root);
-                    if let Some(ref gm) = glob_matcher {
-                        if !gm.is_match(&rel_posix) {
-                            continue;
-                        }
-                    }
-                    let disp = to_posix(abs.strip_prefix(&cwd).unwrap_or(abs));
-                    if search_file(abs, disp) {
-                        limit_reached = true;
-                        break;
-                    }
-                }
-            }
-
-            Ok(json!({ "matches": matches, "limitReached": limit_reached }))
-        })
-        .await
-        .map_err(|e| CapabilityError::exec("TaskError", e.to_string()))?
+        tokio::task::spawn_blocking(move || grep::search(&cwd, &args))
+            .await
+            .map_err(|e| CapabilityError::exec("TaskError", e.to_string()))?
     }
 }
 
@@ -1136,7 +1006,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesGrep(CapabilityMeta {
         tool_name: "grep".into(),
         api_path: vec!["files".into(), "grep".into()],
-        description: "Search file contents for a regex or literal pattern, respecting .gitignore. Returns structured matches {path, line, column, text}.".into(),
+        description: "Search with ripgrep under path or ordered paths, respecting .gitignore. Returns {matches, limitReached}; matches have path, line, column, text and optional before/after context lines.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -1147,6 +1017,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "glob": { "type": "string" },
                 "ignoreCase": { "type": "boolean" },
                 "literal": { "type": "boolean" },
+                "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_BATCH_ITEMS },
+                "context": { "type": "integer", "minimum": 0, "maximum": 20 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10000 }
             }
         }),

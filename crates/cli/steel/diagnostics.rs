@@ -8,7 +8,7 @@ use steel::{
 };
 
 const TRUNCATED: &str = "… [diagnostic truncated]";
-const STRING_ESCAPE_HINT: &str = "\nHint: pass regex/shell text via literal inputs instead of Scheme string escapes, e.g. (system/exec \"rg\" (list \"-n\" (input 'pattern) \"src\")).";
+const STRING_ESCAPE_HINT: &str = "\nHint: pass regex/shell text via literal inputs instead of Scheme string escapes, e.g. (grep (input 'pattern) \"src\").";
 
 #[derive(Serialize)]
 pub struct Diagnostic {

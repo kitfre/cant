@@ -270,12 +270,51 @@ fn render(value: &SteelVal, max_bytes: usize, max_nodes: usize, pretty: bool) ->
         fn full(&self) -> bool {
             self.truncated || self.nodes == 0
         }
+        fn push_text(&mut self, text: &str, multiline: bool) {
+            for ch in text.chars() {
+                if self.truncated {
+                    break;
+                }
+                if ch.is_control() && ch != '\t' && !(multiline && ch == '\n') {
+                    self.push(&format!("\\u{{{:x}}}", ch as u32));
+                } else {
+                    self.push(ch.encode_utf8(&mut [0; 4]));
+                }
+            }
+        }
         fn value(&mut self, value: &SteelVal, depth: usize) {
             if self.full() || depth > 16 {
                 self.truncated = true;
                 return;
             }
             self.nodes -= 1;
+            if self.pretty
+                && depth <= 1
+                && matches!(value, SteelVal::HashMapV(_) | SteelVal::ListV(_))
+            {
+                let saved = (self.text.len(), self.nodes);
+                let rendered = crate::source::preview::render(value, |label, body| {
+                    if self.full() {
+                        self.truncated = true;
+                        return false;
+                    }
+                    self.nodes -= 1;
+                    if !self.text.is_empty() {
+                        self.push("\n");
+                    }
+                    self.push(label);
+                    self.push_text(body.strip_suffix('\r').unwrap_or(body), false);
+                    !self.truncated
+                });
+                if rendered.is_some() {
+                    if depth > 0 {
+                        self.push("\n");
+                    }
+                    return;
+                }
+                self.text.truncate(saved.0);
+                self.nodes = saved.1;
+            }
             match value {
                 value if is_null(value) => self.push("json-null"),
                 SteelVal::Void => self.push("#<void>"),
@@ -289,17 +328,7 @@ fn render(value: &SteelVal, max_bytes: usize, max_nodes: usize, pretty: bool) ->
                 SteelVal::SymbolV(value) => self.push(value),
                 SteelVal::StringV(value) if self.pretty && depth == 0 => {
                     // Display returned text directly; nested strings still use write notation.
-                    for ch in value.chars() {
-                        if self.truncated {
-                            break;
-                        }
-                        match ch {
-                            ch if ch.is_control() && !matches!(ch, '\n' | '\t') => {
-                                self.push(&format!("\\u{{{:x}}}", ch as u32))
-                            }
-                            ch => self.push(ch.encode_utf8(&mut [0; 4])),
-                        }
-                    }
+                    self.push_text(value, true);
                 }
                 SteelVal::StringV(value) => {
                     self.push("\"");
@@ -457,6 +486,23 @@ mod tests {
         *boxed.write() = value.clone();
         assert_eq!(inspect(&value), "#<box>");
         *boxed.write() = SteelVal::Void;
+    }
+
+    #[test]
+    fn source_displays_are_bounded_and_do_not_hide_added_data() {
+        let mut hits = serde_json::json!([{"path":"src/demo", "line":1, "column":1, "text":"a\u{1b}b", "limitReached":false}]);
+        let value = from_json(&hits).unwrap();
+        let preview = repl_display(&value);
+        assert_eq!(preview.text, "src/demo\n    1 │ a\\u{1b}b");
+        assert_eq!(to_json(&value).unwrap(), hits);
+        assert!(inspect(&value).contains("column"));
+        hits[0]["extra"] = serde_json::json!(true);
+        assert!(repl_display(&from_json(&hits).unwrap())
+            .text
+            .contains("extra"));
+        let big = from_json(&serde_json::json!({"path":"demo", "startLine":1, "endLine":1, "requestedEnd":1, "sha256":"demo", "text":"λ".repeat(20000)})).unwrap();
+        let preview = repl_display(&big);
+        assert!(preview.truncated && preview.text.len() <= 32 * 1024);
     }
 
     #[test]

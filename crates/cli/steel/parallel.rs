@@ -1,9 +1,8 @@
 //! Explicit direct-call groups, not arbitrary concurrent Scheme branches or guest threads.
 use crate::{
-    bridge::{self, Bridge},
+    bridge::{self, Bridge, Call},
     json,
 };
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use steel::{
     gc::{Gc, ShareableMut},
@@ -13,7 +12,7 @@ use steel::{
 };
 
 type HostFunction = dyn Fn(&[SteelVal]) -> Result<SteelVal> + Send + Sync;
-type RequestFunction = dyn Fn(&[SteelVal]) -> Result<Value> + Send + Sync;
+type RequestFunction = dyn Fn(&[SteelVal]) -> Result<Call> + Send + Sync;
 
 pub struct Capability {
     // Retain the original Arc: pointer identity cannot be recycled after a guest rebinds a name.
@@ -26,7 +25,7 @@ pub fn register_capability(
     bridge: &Arc<Mutex<Bridge>>,
     registry: &mut Vec<Capability>,
     name: &str,
-    request: impl Fn(&[SteelVal]) -> Result<Value> + Send + Sync + 'static,
+    request: impl Fn(&[SteelVal]) -> Result<Call> + Send + Sync + 'static,
 ) {
     let request: Arc<RequestFunction> = Arc::new(request);
     let normalize = request.clone();
@@ -49,7 +48,7 @@ struct PreparedGroup {
     limit: usize,
     expected: usize,
     bytes: usize,
-    requests: Option<Vec<Value>>,
+    requests: Option<Vec<Call>>,
 }
 impl Custom for PreparedGroup {}
 
@@ -108,7 +107,7 @@ pub fn install(
                 return Err(json::error("parallel-calls has too many prepared calls"));
             }
             let request = (capability.request)(&args[2..])?;
-            let size = bridge::request_size(&request)?;
+            let size = bridge::request_size(&request.request)?;
             if group.bytes + size > bridge::MAX_PARALLEL_BYTES {
                 return Err(json::error(
                     "parallel-calls arguments exceed the 1 MiB group byte limit",

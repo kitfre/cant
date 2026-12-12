@@ -1,6 +1,6 @@
 ---
 name: cant-steel
-description: "Use Cant’s Steel REPL to filter, group, join and summarize records or CSV/JSONL, explore large results and logs, recover work, edit files, run processes and coordinate agents."
+description: "Use Cant’s Steel REPL to search and browse source (grep, excerpt, ls), filter, group, join and summarize records or CSV/JSONL, explore large results and logs, recover work, edit files, run processes and coordinate agents."
 ---
 
 # Cant Steel Scheme REPL
@@ -16,6 +16,19 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Network](references/http.md) — HTTP requests and optional web search/fetch.
 - [Jobs](references/jobs.md) — background processes and delegated work.
 - [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, waiting for replies, and attaching spawned workers.
+
+## Browse source first
+
+Prefer these views over shelling out to `rg`, `sed -n`, `cat` or `ls`. They print compactly and keep structured results. Use them alone or together:
+
+```scheme
+(parallel-calls
+  (grep "TODO|FIXME" "src" "tests" #:context 2 #:limit 30)
+  (excerpt "README.md" 1 20)
+  (ls "src"))
+```
+
+`grep` uses ripgrep and returns a list of hits. `excerpt` reads **1-based, inclusive** lines; `slice` is for lists. `ls` returns a record with `entries`. Use `op=describe` on each name or see [file recipes](references/files.md).
 
 ## Start with the data
 

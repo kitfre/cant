@@ -208,12 +208,12 @@ fn is_allowed_internal_or_media_path(tool_name: &str, path: &str) -> bool {
 
 fn strict_redirect_reason(tool_name: &str) -> &'static str {
     match tool_name {
-        "read_file" | "view_file" => "Strict Cant mode: use cant repl with (files/read path) or (files/read-many paths) instead.",
+        "read_file" | "view_file" => "Strict Cant mode: use cant repl with (excerpt path start end), (files/read path) or (files/read-many paths) instead.",
         "write_file" | "write_to_file" => "Strict Cant mode: use cant repl with (files/write path content) or (files/replace path content #:expected-sha256 sha) instead.",
         "edit_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" => "Strict Cant mode: use cant repl with (files/edit path (list (replace-text old new))) or (files/write ...) instead.",
-        "grep_search" => "Strict Cant mode: use cant repl with (files/grep pattern ...) instead.",
+        "grep_search" => "Strict Cant mode: use cant repl with (grep pattern path #:context 2) instead.",
         "find_by_name" => "Strict Cant mode: use cant repl with (files/find pattern ...) instead.",
-        "list_dir" => "Strict Cant mode: use cant repl with (files/list path ...) instead.",
+        "list_dir" => "Strict Cant mode: use cant repl with (ls path) instead.",
         "run_command" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), or (scripts/run ...), or the cant background tool for long-running background commands.",
         "Bash" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), (scripts/run ...), or (background/start ...) instead.",
         _ => "Strict Cant mode: use the cant repl tool instead.",

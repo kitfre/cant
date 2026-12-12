@@ -155,6 +155,9 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			description: "A persistent Steel Scheme REPL hosted by the local cant daemon. Call with op='eval', 'inspect', 'search', 'describe', 'history', 'reset', or 'close'.",
 			promptSnippet: "Use a persistent Steel workspace for files, commands and data analysis",
 			promptGuidelines: [
+				...(disabledNamespaces.some((ns) => /^files(?:[./](?:grep|read|list))?$/.test(ns.trim())) ? [] : [
+					"Prefer (grep pattern path #:context 2 #:limit 30), (excerpt path start end) and (ls path) over rg, sed and ls shell pipelines. Batch with parallel-calls; grep returns a list of hits, excerpt uses inclusive line numbers.",
+				]),
 				"Keep parsed data and helpers across turns with define. Explore recent results via (results), (shape (result 42)), page and table instead of repeating work.",
 				"Filter, group and summarize in Steel: (->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length)). See cant-steel for sort-by, pluck, stats/describe, CSV/JSONL and output capture.",
 				"Use background/start, delegate/start, and agents/start-flow for background work; completed jobs deliver notifications automatically — do not poll.",

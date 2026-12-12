@@ -195,6 +195,87 @@ fn assert_eval(reply: Value, generation: u64, preview: &str) {
 }
 
 #[test]
+fn source_views_are_compact_parallel_and_retain_records() {
+    let dir = TestDir::new("source-views");
+    let socket = dir.0.join("cant.sock");
+    std::fs::create_dir(dir.0.join("src")).unwrap();
+    std::fs::write(dir.0.join("src/demo.rs"), "first\nα hit\nnext hit\nlast\n").unwrap();
+    cli(&socket, "ping");
+    let reply = eval(
+        &socket,
+        r#"(parallel-calls
+        (grep "hit" "src" "src/demo.rs" #:context 1)
+        (excerpt "src/demo.rs" 2 3)
+        (ls "src"))"#,
+    );
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let preview = reply["rawValue"]["preview"].as_str().unwrap();
+    assert!(
+        preview.contains("1 · first\n    2 │ α hit\n    3 │ next hit\n    4 · last"),
+        "{preview}"
+    );
+    assert_eq!(preview.matches("α hit").count(), 2);
+    assert!(!preview.contains("(hash"));
+    assert!(preview.contains("ls src"));
+    assert_eval(
+        eval(
+            &socket,
+            r#"(define batch (last-result))
+        (list (pluck 'column (car batch)) (get (cadr batch) 'text)
+              (pluck 'name (get (caddr batch) 'entries)))"#,
+        ),
+        1,
+        r#"((3 6) "α hit\nnext hit" ("demo.rs"))"#,
+    );
+    let capped = eval(&socket, r#"(grep "hit" "src" #:limit 1)"#);
+    assert!(capped["rawValue"]["preview"]
+        .as_str()
+        .unwrap()
+        .contains("limit reached"));
+    assert_eval(
+        eval(&socket, r#"(get (car (last-result)) 'limitReached)"#),
+        1,
+        "#t",
+    );
+    assert_eq!(
+        eval(&socket, r#"(excerpt "src/demo.rs" 3 2)"#)["status"],
+        "error"
+    );
+    assert_eval(eval(&socket, r#"(grep "absent" "src")"#), 1, "()");
+    // Searching the whole file must not grant replacement coverage. The
+    // excerpt and direct file API share the same versioned read ledger.
+    assert_eval(
+        eval(&socket, r#"(get (cadr batch) 'coverageComplete)"#),
+        1,
+        "#f",
+    );
+    assert_eval(
+        eval(
+            &socket,
+            r#"(get (excerpt "src/demo.rs" 1 1) 'coverageComplete)"#,
+        ),
+        1,
+        "#f",
+    );
+    assert_eval(
+        eval(
+            &socket,
+            r#"(get (files/read "src/demo.rs" #:offset 4) 'coverageComplete)"#,
+        ),
+        1,
+        "#t",
+    );
+    assert_eval(
+        eval(
+            &socket,
+            r#"(get (files/grep "hit" #:path "src" #:limit 1) 'limitReached)"#,
+        ),
+        1,
+        "#t",
+    );
+}
+
+#[test]
 fn captured_rows_can_be_grouped_after_the_inline_preview_was_truncated() {
     let dir = TestDir::new("capture");
     let socket = dir.0.join("cant.sock");

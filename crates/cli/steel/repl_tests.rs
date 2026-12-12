@@ -44,7 +44,7 @@ fn repl_string_escape_hint_preserves_errors_and_literal_input_recovery() {
     let error = eval(&mut w, r#""\s""#).unwrap_err();
     let message = crate::diagnostics::render(&w.engine, error, &[]).message;
     assert!(message.contains("invalid escape 's'"));
-    assert!(message.contains("(system/exec \"rg\" (list \"-n\" (input 'pattern) \"src\"))"));
+    assert!(message.contains("(grep (input 'pattern) \"src\")"));
     let recovered = submit(
         &mut w,
         json!({"op":"eval"}),

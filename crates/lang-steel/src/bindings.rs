@@ -44,7 +44,37 @@ pub struct SteelBinding {
     pub signature_args: Option<Vec<String>>,
 }
 
+/// Short source views are projections of a native file binding, not extra
+/// capabilities. Registration and discovery must agree even with a filtered catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceView {
+    Grep,
+    Excerpt,
+    List,
+}
+
+impl SourceView {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grep => "grep",
+            Self::Excerpt => "excerpt",
+            Self::List => "ls",
+        }
+    }
+}
+
 impl SteelBinding {
+    pub fn source_view(&self) -> Option<SourceView> {
+        if self.mode != BindingMode::Object {
+            return None;
+        }
+        match self.name.as_str() {
+            "files/grep" if self.path == ["files", "grep"] => Some(SourceView::Grep),
+            "files/read" if self.path == ["files", "read"] => Some(SourceView::Excerpt),
+            "files/list" if self.path == ["files", "list"] => Some(SourceView::List),
+            _ => None,
+        }
+    }
     /// Projection can fall back to a dotted call; the runner must reject malformed wire data.
     pub fn validate_call_shape(&self) -> Result<(), &'static str> {
         if (!matches!(self.mode, BindingMode::Object | BindingMode::Options)

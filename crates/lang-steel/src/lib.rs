@@ -4,6 +4,7 @@ pub mod bindings;
 pub mod catalog;
 pub mod presentation;
 
+use bindings::SourceView;
 use cant_host::capability::CapabilityMeta;
 use cant_host::language::{GuestLanguage, LanguageIdentity};
 use cant_host::runner_process::RunnerCommand;
@@ -140,9 +141,16 @@ impl GuestLanguage for SteelLanguage {
         if has_path(&["files", "read"]) {
             examples.push("`(files/read \"README.md\" #:limit 80)`");
         }
-        if has_path(&["files", "grep"]) {
-            examples.push("`(files/grep \"TODO\" #:glob \"*.rs\")`");
-        }
+        let views: Vec<_> = resolved.iter().filter_map(|b| b.source_view()).map(|view| match view {
+            SourceView::Grep => "`(grep \"TODO|FIXME\" \"src\" #:context 2 #:limit 30)` (ripgrep; list of hits, optional multiple paths)",
+            SourceView::Excerpt => "`(excerpt \"README.md\" 5 20)` (inclusive numbered lines)",
+            SourceView::List => "`(ls \"src\")` (directory entries)",
+        }).collect();
+        let source_hint = if views.is_empty() {
+            String::new()
+        } else {
+            format!("Prefer native source views over shell pipelines: {}. Compact display, structured values; batch with `parallel-calls`.\n\n", join_prose(&views))
+        };
         if has_path(&["system", "exec"]) {
             examples.push("`(system/exec \"git\" '(\"status\" \"--short\"))`");
             if has_path(&["output", "lines"]) && has_path(&["output", "search"]) {
@@ -223,7 +231,7 @@ impl GuestLanguage for SteelLanguage {
             "A persistent local Steel Scheme REPL workspace for {}. Retain parsed files, query results, narrowed candidates, definitions, and helper functions across evaluations.\n\n\
             Operations (`op`): `eval` (execute Scheme expressions in `code`, with optional literal string map `inputs` accessed via `(input 'key)`), `inspect`, `search`, `describe`, `history`, `reset`, `close`.\n\n\
             The last expression is your result. End with `(get reply 'stdout)` for command text. Use `print` for intermediates. Recent bounded immutable results: `(result 42)` by submission ID, `(last-result)`, `(results)` inventory. Prefer `define` for long-lived work. On truncation use `(shape rows)`, `(page rows #:offset 0 #:limit 20)`, `(sample rows 5)`, `(lines text #:start 1 #:count 40)` or `(table rows #:columns '(name score))`; preview limits differ from process capture.\n\n\
-            Prefer native slash/kebab-case procedures with positional primary arguments and `#:kebab-case` keyword options.{examples_clause} Use `(parallel-calls #:limit 4 ...)` for concurrent independent calls.\n\n\
+            {source_hint}Prefer native slash/kebab-case procedures with positional primary arguments and `#:kebab-case` keyword options.{examples_clause} Use `(parallel-calls #:limit 4 ...)` for concurrent independent calls.\n\n\
             Use `op=describe` for pure Steel help (e.g. `name=group-by`). Work in Steel before scripting: `json-parse`, `jsonl/parse`, `csv/parse` (string fields), `json/stringify`, `template`, `(get-in row '(a b))`. Filter and group: `(->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length))`. Project with `pluck`, `sort-by`, `distinct-by`, `index-by` (key or function first); `(stats/describe (pluck 'score rows))`, `frequencies`, `median`, `(percentile xs 90)`. Use literal `inputs` for regex/scripts.\n\n\
             Constructors and forms: {}. Use `(let-fields ([text sha256] file) ...)`, `(split-many text sep)`, `map`/`filter`/`->`/`->>`.\n\n\
             Available capabilities:\n{}{mcp_section}",
@@ -256,16 +264,23 @@ impl GuestLanguage for SteelLanguage {
             return value;
         }
         let bindings = bindings::resolve_steel_bindings(metas);
-        let Some(binding) = bindings
-            .iter()
-            .find(|b| b.name == name || format!("tools.{}", b.path.join(".")) == name)
-        else {
+        let Some(binding) = bindings.iter().find(|b| {
+            b.name == name
+                || format!("tools.{}", b.path.join(".")) == name
+                || b.source_view().is_some_and(|view| view.name() == name)
+        }) else {
             return value;
         };
         let Some(meta) = metas.iter().find(|m| m.api_path == binding.path) else {
             return value;
         };
-        let sig = presentation::signature(Some(binding), meta);
+        let (sig, description) = match binding.source_view().filter(|v| v.name() == name) {
+            Some(SourceView::Grep) => ("(grep pattern [path ...] [#:context n] [#:glob glob] [#:ignore-case bool] [#:literal bool] [#:limit n])".into(),
+                "Ripgrep search. Returns a list of {path, line, column, text, limitReached} hits with optional before/after lines. Use files/grep for the full envelope."),
+            Some(SourceView::Excerpt) => ("(excerpt path start end)".into(), "Read 1-based inclusive lines (up to 2000). Returns a files/read record with path and requestedEnd, displayed with line numbers."),
+            Some(SourceView::List) => (presentation::signature(Some(binding), meta).replacen("files/list", "ls", 1), "Compact directory listing. Returns {path, entries, limitReached} with files/list options."),
+            None => (presentation::signature(Some(binding), meta), meta.description.as_str()),
+        };
         if let Some(obj) = value.as_object_mut() {
             obj.insert(
                 "capability".into(),
@@ -273,7 +288,7 @@ impl GuestLanguage for SteelLanguage {
                     "apiPath": meta.public_name(),
                     "binding": name,
                     "signature": sig,
-                    "description": meta.description,
+                    "description": description,
                     "provenance": "capability-catalog",
                 }),
             );
@@ -365,6 +380,29 @@ mod tests {
             assert_eq!(binding["name"], name, "{path}");
             assert_eq!(binding["mode"], mode, "{path}");
         }
+    }
+
+    #[test]
+    fn source_view_hints_follow_the_catalog_and_respect_shadowing() {
+        let lang = SteelLanguage::new();
+        let metas = [meta(&["files", "grep"]), meta(&["files", "list"])];
+        let desc = lang.tool_description(&metas);
+        assert!(desc.contains("(grep ") && desc.contains("(ls "));
+        assert!(!desc.contains("(excerpt "));
+        let builtin = json!({"origin":"builtin", "kind":"binding", "initialized":true});
+        let help = lang.post_describe("grep", builtin.clone(), &metas);
+        assert_eq!(help["capability"]["apiPath"], "files.grep");
+        assert!(help["capability"]["signature"]
+            .as_str()
+            .unwrap()
+            .contains("#:context"));
+        assert_eq!(
+            lang.post_describe("excerpt", builtin.clone(), &metas),
+            builtin
+        );
+        let mut user = builtin;
+        user["origin"] = json!("user");
+        assert_eq!(lang.post_describe("grep", user.clone(), &metas), user);
     }
 
     #[test]

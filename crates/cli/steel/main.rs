@@ -17,6 +17,7 @@ mod parallel;
 mod prelude;
 mod process_setup;
 mod repl;
+mod source;
 mod wire;
 
 use bridge::Bridge;
@@ -107,6 +108,7 @@ fn install(
         if binding.name == format!("tools.{}", binding.path.join(".")) {
             continue;
         }
+        source::install(engine, bridge, &mut registry, &binding)?;
         let identities = identities.clone();
         let name = binding.name.clone();
         if engine.global_exists(&name) {
@@ -114,7 +116,7 @@ fn install(
         }
         parallel::register_capability(engine, bridge, &mut registry, &name, move |args| {
             let args = bindings::arguments(&binding, args, &identities)?;
-            Ok(json!({"kind":"path","path":binding.path,"args":args}))
+            Ok(json!({"kind":"path","path":binding.path,"args":args}).into())
         });
     }
     {
@@ -162,7 +164,7 @@ fn install(
                 }
                 json::to_json_at(&args[0], &format!("{diagnostic_name} argument 1"))?
             };
-            Ok(json!({"kind":"path","path":path,"args":args}))
+            Ok(json!({"kind":"path","path":path,"args":args}).into())
         });
     }
     parallel::install(engine, bridge, registry)?;
@@ -178,7 +180,7 @@ fn install(
             bridge
                 .lock()
                 .map_err(|_| json::error("Protocol lock failed"))?
-                .host_call(json!({"kind":kind,"name":target,"args":json::to_json_at(&args[1], &format!("{name} argument 2"))?}))
+                .host_call(json!({"kind":kind,"name":target,"args":json::to_json_at(&args[1], &format!("{name} argument 2"))?}).into())
         });
     }
     for name in ["console-log", "inspect", "print"] {

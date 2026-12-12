@@ -9,6 +9,9 @@ async-trait = { workspace = true }
 cant-protocol = { path = "../protocol" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 globset = { workspace = true }
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 ignore = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }

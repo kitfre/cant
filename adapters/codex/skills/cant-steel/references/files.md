@@ -2,9 +2,23 @@
 
 Prefer structured file capabilities to shell commands for reading, searching, and editing text. Discover unfamiliar signatures with `(capabilities/describe 'files/read)`; native option keywords are kebab-case while result fields retain exact schema keys.
 
+## Browse without shell pipelines
+
+Use the short views when their corresponding `files/*` capabilities are enabled. They work directly in `parallel-calls`, keep input order, and display compactly both as results and with `print`. `op=describe` accepts `grep`, `excerpt` and `ls`.
+
+```scheme
+(define hits (grep "struct|enum" "src" "tests" #:glob "*.rs" #:context 2 #:limit 40))
+(print hits)
+(frequencies (pluck 'path hits))
+```
+
+- **`grep` instead of `rg -n … | head`** — ripgrep regex search with optional paths (default `.`; up to 16), `#:literal #t`, `#:ignore-case #t`, `#:glob`, and one global `#:limit` (default 200). Pass tricky regexes via `(grep (input 'pattern) "src")`. Each matching line yields one record: `path`, `line`, `column` (1-based characters), `text`, `limitReached`. No hits is `()`. `#:context` (0–20) adds `before`/`after` lists without counting them as hits; the preview merges overlaps (`│` hit, `·` context). Search skips binary, non-UTF-8 and >2 MiB files, clips long lines to 2,000 bytes and honors ignore files on directory walks. A limit notice means refine the query; paging cannot recover omitted hits. For the raw `{matches, limitReached}` record use `(files/grep pattern #:paths '("src" "tests"))`.
+- **`excerpt` instead of `sed -n '20,60p'`** — `(excerpt "src/lib.rs" 20 60)` returns a `files/read` chunk with `path` and `requestedEnd`. Line numbers are 1-based and inclusive (up to 2,000 lines); numbering is display only. Use `get` with `'text` for exact content. Check `endLine` and `nextOffset` if the byte cap cuts the range short. Steel's `slice` operates on lists.
+- **`ls` instead of a directory command** — `(ls)` or `(ls "src" #:depth 2 #:kind "files")` accepts `files/list` options and returns `path`, `entries`, `limitReached`. Use `(pluck 'path (get (ls "src") 'entries))` for paths.
+
 ## Search, batch, and read
 
-Use `files/grep`, `files/find`, and `files/list` when available. Check `limitReached` before treating search results as exhaustive. Use `files/find-many` for several patterns sharing a root and `files/read-many` for bounded sets of small files; describe their live limits first. `map` does not make separate reads concurrent.
+Use `files/grep` and `files/list` for raw records and `files/find` to discover paths by glob. Check `limitReached` before treating search results as exhaustive. Use `files/find-many` for several patterns sharing a root and `files/read-many` for bounded sets of small files; describe their live limits first. `map` does not make separate reads concurrent.
 
 ```scheme
 (define files (files/read-many '("adapters/pi/package.json" "adapters/antigravity/plugin.json")))
