@@ -44,6 +44,56 @@ pub struct SteelBinding {
     pub signature_args: Option<Vec<String>>,
 }
 
+impl SteelBinding {
+    /// Projection can fall back to a dotted call; the runner must reject malformed wire data.
+    pub fn validate_call_shape(&self) -> Result<(), &'static str> {
+        if (!matches!(self.mode, BindingMode::Object | BindingMode::Options)
+            && (!self.positional.is_empty() || !self.keywords.is_empty()))
+            || self.keywords.len() > 1024
+            || self
+                .signature_args
+                .as_ref()
+                .is_some_and(|args| args.len() > 64 || args.iter().any(|arg| arg.len() > 512))
+        {
+            return Err("Invalid Steel binding call shape");
+        }
+        let mut keywords = HashSet::new();
+        let mut fields = HashSet::new();
+        for entry in &self.keywords {
+            if entry.field.len() > 4096
+                || !fields.insert(&entry.field)
+                || !is_wire_keyword(&entry.keyword)
+                || !keywords.insert(&entry.keyword)
+            {
+                return Err("Invalid or duplicate Steel keyword");
+            }
+            for alias in &entry.aliases {
+                if !is_wire_keyword(alias) || !keywords.insert(alias) {
+                    return Err("Invalid or duplicate Steel keyword alias");
+                }
+            }
+        }
+        let mut positionals = HashSet::new();
+        for field in &self.positional {
+            if (self.mode != BindingMode::Options && !fields.contains(field))
+                || field.len() > 4096
+                || !positionals.insert(field)
+            {
+                return Err("Invalid or duplicate Steel positional field");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_wire_keyword(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-$".contains(&c))
+}
+
 struct ObjectShape {
     fields: Vec<String>,
     required: HashSet<String>,
@@ -164,16 +214,8 @@ fn object_shape(schema: &Value, depth: usize) -> Option<ObjectShape> {
 
 pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
     let reserved = reserved_names();
-    struct Candidate {
-        path: Vec<String>,
-        native_name: String,
-        mode: BindingMode,
-        positional: Vec<String>,
-        keywords: Vec<SteelKeyword>,
-        safe: bool,
-    }
-
     let mut candidates = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for meta in metas {
         let spread = meta.argument_mode == ArgumentMode::Spread;
         let shape = if spread {
@@ -236,61 +278,40 @@ pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
         };
 
         let segments: Vec<String> = meta.api_path.iter().map(|s| kebab(s)).collect();
-        let native_name = segments.join("/");
-        let kw_valid = {
-            let mut seen = HashSet::new();
-            keywords.iter().all(|k| {
-                is_identifier(&k.keyword)
-                    && seen.insert(k.keyword.clone())
-                    && k.aliases
-                        .iter()
-                        .all(|a| is_identifier(a) && seen.insert(a.clone()))
-            })
-        };
-        let safe = meta.api_path.len() > 1
-            && native_name.len() <= 1024
-            && segments.iter().all(|s| is_identifier(s))
-            && !reserved.contains(&native_name)
-            && kw_valid
-            && (spread || shape.is_some());
-
-        candidates.push(Candidate {
+        let binding = SteelBinding {
             path: meta.api_path.clone(),
-            native_name,
+            name: segments.join("/"),
             mode,
             positional: hint_positional,
             keywords,
-            safe,
-        });
-    }
-
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for c in &candidates {
-        *counts.entry(c.native_name.clone()).or_insert(0) += 1;
+            signature_args: None,
+        };
+        let safe = segments.len() > 1
+            && binding.name.len() <= 1024
+            && segments.iter().all(|s| is_identifier(s))
+            && !reserved.contains(&binding.name)
+            && (spread || shape.is_some())
+            && binding
+                .keywords
+                .iter()
+                .all(|k| is_identifier(&k.keyword) && k.aliases.iter().all(|a| is_identifier(a)))
+            && binding.validate_call_shape().is_ok();
+        *counts.entry(binding.name.clone()).or_default() += 1;
+        candidates.push((binding, safe));
     }
 
     candidates
         .into_iter()
-        .map(|c| {
-            let native = c.safe && counts.get(&c.native_name).copied().unwrap_or(0) == 1;
-            SteelBinding {
-                name: if native {
-                    c.native_name
-                } else {
-                    format!("tools.{}", c.path.join("."))
-                },
-                mode: if native {
-                    c.mode
-                } else if c.mode == BindingMode::Spread {
-                    BindingMode::Spread
-                } else {
-                    BindingMode::Single
-                },
-                positional: if native { c.positional } else { vec![] },
-                keywords: if native { c.keywords } else { vec![] },
-                path: c.path,
-                signature_args: None,
+        .map(|(mut binding, safe)| {
+            if !safe || counts.get(&binding.name) != Some(&1) {
+                binding.name = format!("tools.{}", binding.path.join("."));
+                if binding.mode != BindingMode::Spread {
+                    binding.mode = BindingMode::Single;
+                }
+                binding.positional.clear();
+                binding.keywords.clear();
             }
+            binding
         })
         .collect()
 }

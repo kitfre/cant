@@ -326,6 +326,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_call_shapes_fall_back_without_affecting_other_bindings() {
+        for hints in [
+            json!({"positional": ["missing"]}),
+            json!({"positional": ["message", "message"]}),
+            json!({"keywords": {"message": "a".repeat(257)}}),
+        ] {
+            let mut echo = meta(&["demo", "echo"]);
+            echo.params_schema =
+                json!({"type": "object", "properties": {"message": {"type": "string"}}});
+            echo.language_hints.insert("steel".into(), hints);
+            let projected = SteelLanguage::new().project_bindings(&[echo, meta(&["demo", "read"])]);
+            assert_eq!(
+                projected[0],
+                json!({
+                    "name": "tools.demo.echo", "path": ["demo", "echo"],
+                    "mode": "single", "positional": [], "keywords": []
+                })
+            );
+            assert_eq!(projected[1]["name"], "demo/read");
+        }
+    }
+
+    #[test]
     fn colliding_native_names_keep_both_dotted_paths_and_their_call_modes() {
         // Both paths would be `demo/read-many` in native Steel syntax.
         let object = meta(&["demo", "readMany"]);
