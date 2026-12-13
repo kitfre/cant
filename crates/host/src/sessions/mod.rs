@@ -56,10 +56,38 @@ pub struct StartSessionOpts {
     pub role: AgentRole,
 }
 
+/// Only room turns may stream or automatically post into the bound room.
+/// Coordination still runs tools, asks for permission and records history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnAudience {
+    Room,
+    Coordination,
+}
+
+impl TurnAudience {
+    fn from_sender(sessions: &SessionsInner, sender: &str) -> Self {
+        if sessions.sessions.contains_key(sender) {
+            Self::Coordination
+        } else {
+            Self::Room
+        }
+    }
+
+    fn instruction(self, room: &str) -> String {
+        match self {
+            Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
+            Self::Coordination => format!(
+                "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
+                 If the human needs a result, decision, material disagreement or failure, deliberately send a concise message with (channels/send \"{room}\" \"...\")."
+            ),
+        }
+    }
+}
+
 enum SessionCommand {
     Prompt {
         prompt: String,
-        reply_to_channel: bool,
+        audience: TurnAudience,
     },
     SetModel {
         driver: Option<String>,
@@ -97,7 +125,7 @@ struct SessionEntry {
     system_prompt: Option<String>,
     driver_handle_json: Option<String>,
     in_flight_turn_seq: Option<u64>,
-    interrupted_turn_seq: Option<u64>,
+    interrupted: Option<(u64, TurnAudience)>,
     resume_mode: Option<String>,
     created_at: u64,
     runtime: SessionRuntime,
@@ -111,7 +139,7 @@ impl SessionEntry {
             daemon_epoch_id,
             driver_handle_json: self.driver_handle_json.clone(),
             in_flight_turn_seq: self.in_flight_turn_seq,
-            interrupted_turn_seq: self.interrupted_turn_seq,
+            interrupted_turn_seq: self.interrupted.map(|(seq, _)| seq),
             resume_mode: self.resume_mode.clone(),
             system_prompt: self.system_prompt.clone(),
             next_turn_seq: self.next_turn_seq,
@@ -218,7 +246,10 @@ impl SessionManager {
                                 system_prompt: ps.row.system_prompt,
                                 driver_handle_json: ps.row.driver_handle_json,
                                 in_flight_turn_seq: ps.row.in_flight_turn_seq,
-                                interrupted_turn_seq: ps.row.interrupted_turn_seq,
+                                interrupted: ps
+                                    .row
+                                    .interrupted_turn_seq
+                                    .map(|seq| (seq, ps.interrupted_audience)),
                                 resume_mode: ps.row.resume_mode,
                                 created_at: ps.row.created_at,
                                 runtime: SessionRuntime::Detached,
@@ -382,7 +413,7 @@ impl SessionManager {
         channel_id: &str,
         msg: &cant_protocol::daemon::ChannelMessage,
     ) {
-        let targets: Vec<String> = {
+        let (targets, audience) = {
             let inner = self.inner.lock().unwrap();
             let bound_active_count = inner
                 .sessions
@@ -406,9 +437,10 @@ impl SessionManager {
                         .as_deref()
                         .is_some_and(|h| mentions_handle(&msg.body, h))
             });
-            let from_is_session = inner.sessions.contains_key(&msg.from);
+            let audience = TurnAudience::from_sender(&inner, &msg.from);
+            let from_is_session = audience == TurnAudience::Coordination;
 
-            inner
+            let targets = inner
                 .sessions
                 .values()
                 .filter(|entry| {
@@ -442,7 +474,8 @@ impl SessionManager {
                     }
                 })
                 .map(|entry| entry.summary.id.clone())
-                .collect()
+                .collect::<Vec<_>>();
+            (targets, audience)
         };
 
         for sid in targets {
@@ -463,10 +496,7 @@ impl SessionManager {
                         })
                     };
                     if let Some(tx) = cmd_tx {
-                        let _ = tx.try_send(SessionCommand::Prompt {
-                            prompt,
-                            reply_to_channel: true,
-                        });
+                        let _ = tx.try_send(SessionCommand::Prompt { prompt, audience });
                     }
                 }
                 Err(err) => {
@@ -496,7 +526,7 @@ impl SessionManager {
         {
             return;
         }
-        let cmd_tx = {
+        let (cmd_tx, audience) = {
             let inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get(recipient_sid) else {
                 return;
@@ -525,6 +555,7 @@ impl SessionManager {
                 })
                 .count();
 
+            let audience = TurnAudience::from_sender(&inner, &notice.from);
             let addressed = if bound_active_count <= 1 {
                 true
             } else {
@@ -546,7 +577,7 @@ impl SessionManager {
                         .handle
                         .as_deref()
                         .is_some_and(|h| mentions_handle(&notice.body, h))
-                } else if !inner.sessions.contains_key(&notice.from) {
+                } else if audience == TurnAudience::Room {
                     // Unaddressed human/external message in a multi-agent room routes to the Steward.
                     entry.summary.role == AgentRole::Steward
                 } else {
@@ -558,7 +589,7 @@ impl SessionManager {
                 return;
             }
             match &entry.runtime {
-                SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+                SessionRuntime::Live { cmd_tx, .. } => (cmd_tx.clone(), audience),
                 SessionRuntime::Detached => return,
             }
         };
@@ -570,10 +601,7 @@ impl SessionManager {
             Some(delta) => format!("{delta}\n\n[{}]: {}", notice.from_handle, notice.body),
             None => format!("[{}]: {}", notice.from_handle, notice.body),
         };
-        let _ = cmd_tx.try_send(SessionCommand::Prompt {
-            prompt,
-            reply_to_channel: true,
-        });
+        let _ = cmd_tx.try_send(SessionCommand::Prompt { prompt, audience });
     }
 
     fn build_room_primer(
@@ -614,7 +642,7 @@ impl SessionManager {
         }
         header.push(
             "Room mechanics:\n\
-             - Replies auto-post to this room — do not call `channels/send` to reply (use it only for mid-turn updates or other rooms).\n\
+             - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
              - Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
              - Workbench UI (`ui/*`, when attached): inspect `(capabilities/list #:namespace \"ui\")` to reconfigure panes, splits, layouts, sidebar, Brief drawer, tabs, and views.\n\
@@ -715,7 +743,7 @@ impl SessionManager {
         );
         let _ = cmd_tx.try_send(SessionCommand::Prompt {
             prompt,
-            reply_to_channel: true,
+            audience: TurnAudience::Coordination,
         });
     }
 
@@ -789,7 +817,7 @@ impl SessionManager {
         session_id: &str,
         channel_id: &str,
         status_rev_before: Option<u64>,
-        reply_to_channel: bool,
+        posted: bool,
         assistant_text: &str,
         turn_error: Option<&str>,
     ) {
@@ -801,7 +829,7 @@ impl SessionManager {
             let after_rev =
                 self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle);
             let status_updated = after_rev > status_rev_before;
-            let mentioned_parent = reply_to_channel
+            let mentioned_parent = posted
                 && !assistant_text.is_empty()
                 && parent
                     .parent_handle
@@ -830,7 +858,7 @@ impl SessionManager {
         };
         let _ = parent.cmd_tx.try_send(SessionCommand::Prompt {
             prompt,
-            reply_to_channel: true,
+            audience: TurnAudience::Coordination,
         });
     }
 
@@ -1021,7 +1049,7 @@ impl SessionManager {
                 system_prompt: spawn_env.system_prompt.clone(),
                 driver_handle_json: None,
                 in_flight_turn_seq: None,
-                interrupted_turn_seq: None,
+                interrupted: None,
                 resume_mode: None,
                 created_at,
                 runtime: SessionRuntime::Live {
@@ -1138,15 +1166,21 @@ impl SessionManager {
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<DriverSessionHandle>(s).ok());
             let retry_prompt = if retry_interrupted {
-                entry.interrupted_turn_seq.and_then(|seq| {
-                    entry
-                        .turns
-                        .iter()
-                        .rev()
-                        .find(|t| t.seq == seq && t.role == "user")
-                        .or_else(|| entry.turns.iter().rev().find(|t| t.role == "user"))
-                        .map(|t| t.text.clone())
-                })
+                entry
+                    .interrupted
+                    .map(|(seq, audience)| {
+                        // Never substitute another prompt or infer consent from room membership.
+                        let turn = entry
+                            .turns
+                            .iter()
+                            .find(|t| t.seq == seq && t.role == "user")
+                            .ok_or("Interrupted prompt unavailable; resume without retrying.")?;
+                        Ok::<_, &str>(SessionCommand::Prompt {
+                            prompt: turn.text.clone(),
+                            audience,
+                        })
+                    })
+                    .transpose()?
             } else {
                 None
             };
@@ -1246,7 +1280,7 @@ impl SessionManager {
             entry.summary.status = SessionStatus::Starting;
             entry.summary.last_error = None;
             entry.summary.interrupted_turn_seq = None;
-            entry.interrupted_turn_seq = None;
+            entry.interrupted = None;
             entry.runtime = SessionRuntime::Live {
                 cmd_tx: cmd_tx.clone(),
                 perm_reply_tx,
@@ -1268,12 +1302,8 @@ impl SessionManager {
         );
         self.fire_session_boot(&summary);
 
-        if let Some(prompt) = retry_prompt {
-            let reply_to_channel = channel_id.is_some();
-            let _ = cmd_tx.try_send(SessionCommand::Prompt {
-                prompt,
-                reply_to_channel,
-            });
+        if let Some(command) = retry_prompt {
+            let _ = cmd_tx.try_send(command);
         }
 
         let mgr = Arc::clone(self);
@@ -1439,23 +1469,22 @@ impl SessionManager {
             };
 
             match cmd {
-                SessionCommand::Prompt {
-                    prompt,
-                    reply_to_channel,
-                } => {
+                SessionCommand::Prompt { prompt, audience } => {
                     while cancel_rx.try_recv().is_ok() {}
-                    let turn_seq = self.record_turn(&session_id, "user", prompt.clone());
+                    let replay = replay_pending
+                        .then(|| self.build_resume_replay_preamble(&session_id))
+                        .flatten();
+                    replay_pending = false;
+                    let turn_seq = self.record_turn(&session_id, "user", prompt.clone(), audience);
                     self.claim_in_flight_turn(&session_id, turn_seq);
                     self.set_status(&session_id, SessionStatus::Running, None);
 
+                    let prompt = match channel_id.as_deref() {
+                        Some(room) => format!("{}\n{prompt}", audience.instruction(room)),
+                        None => prompt,
+                    };
                     let effective_prompt = if !primer_sent {
                         primer_sent = true;
-                        let replay = if replay_pending {
-                            replay_pending = false;
-                            self.build_resume_replay_preamble(&session_id)
-                        } else {
-                            None
-                        };
                         let base = if let Some(ref ch_id) = channel_id {
                             match self.build_room_primer(
                                 &session_id,
@@ -1489,7 +1518,9 @@ impl SessionManager {
                         .as_deref()
                         .and_then(|ch_id| self.snapshot_child_status_rev(&session_id, ch_id));
 
-                    let reply_channel = channel_id.as_deref().filter(|_| reply_to_channel);
+                    let reply_channel = channel_id
+                        .as_deref()
+                        .filter(|_| audience == TurnAudience::Room);
                     let mut pending_anchor = reply_channel;
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
@@ -1506,6 +1537,11 @@ impl SessionManager {
                             |ev| match ev {
                                 SessionEvent::Delta(text) => {
                                     timing.on_delta(Instant::now());
+                                    // A room client treats every delta as a chat bubble, even
+                                    // without a reply position. Keep unbound driver streams intact.
+                                    if channel_id.is_some() && reply_channel.is_none() {
+                                        return;
+                                    }
                                     if let Some(ch_id) =
                                         pending_anchor.take_if(|_| !text.is_empty())
                                     {
@@ -1611,6 +1647,7 @@ impl SessionManager {
                                     metrics,
                                 },
                             );
+                            let mut posted = false;
                             let (assistant_text, turn_error) =
                                 if let Some((assistant_text, _stop_reason, error)) = turn_outcome {
                                     if !assistant_text.is_empty() {
@@ -1618,15 +1655,19 @@ impl SessionManager {
                                             &session_id,
                                             "assistant",
                                             assistant_text.clone(),
+                                            audience,
                                         );
                                         if let Some(ch_id) = reply_channel {
-                                            let _ = self.comms.send_message_with_position(
-                                                &session_id,
-                                                &cwd_path,
-                                                ch_id,
-                                                assistant_text.clone(),
-                                                reply_position,
-                                            );
+                                            posted = self
+                                                .comms
+                                                .send_message_with_position(
+                                                    &session_id,
+                                                    &cwd_path,
+                                                    ch_id,
+                                                    assistant_text.clone(),
+                                                    reply_position,
+                                                )
+                                                .is_ok();
                                         }
                                     }
                                     self.set_status(
@@ -1646,7 +1687,7 @@ impl SessionManager {
                                     &session_id,
                                     ch_id,
                                     before_rev,
-                                    reply_to_channel,
+                                    posted,
                                     &assistant_text,
                                     turn_error.as_deref(),
                                 );
@@ -1861,7 +1902,7 @@ impl SessionManager {
         cmd_tx
             .send(SessionCommand::Prompt {
                 prompt,
-                reply_to_channel: false,
+                audience: TurnAudience::Coordination,
             })
             .await
             .map_err(|_| format!("Session '{session_id}' is no longer running."))
@@ -2552,7 +2593,7 @@ impl SessionManager {
             return;
         };
         entry.in_flight_turn_seq = Some(turn_seq);
-        entry.interrupted_turn_seq = None;
+        entry.interrupted = None;
         if let Some(ref store) = self.store {
             store.send(StoreOp::ClaimTurn {
                 session_id: session_id.to_string(),
@@ -2568,7 +2609,7 @@ impl SessionManager {
             return;
         };
         entry.in_flight_turn_seq = None;
-        entry.interrupted_turn_seq = None;
+        entry.interrupted = None;
         if let Some(ref store) = self.store {
             store.send(StoreOp::ReleaseTurnClaim {
                 session_id: session_id.to_string(),
@@ -2607,7 +2648,13 @@ impl SessionManager {
         }
     }
 
-    fn record_turn(&self, session_id: &str, role: &str, text: String) -> u64 {
+    fn record_turn(
+        &self,
+        session_id: &str,
+        role: &str,
+        text: String,
+        audience: TurnAudience,
+    ) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         let Some(entry) = inner.sessions.get_mut(session_id) else {
             return 0;
@@ -2627,6 +2674,7 @@ impl SessionManager {
         }
         if let Some(ref store) = self.store {
             store.send(StoreOp::InsertTurn {
+                audience,
                 session_id: session_id.to_string(),
                 next_turn_seq: entry.next_turn_seq,
                 turn,

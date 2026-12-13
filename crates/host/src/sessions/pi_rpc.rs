@@ -136,7 +136,8 @@ impl PiRpcProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(ref ch) = env.room_channel {
-            cmd.env("CANT_ROOM_CHANNEL", ch);
+            cmd.env("CANT_ROOM_CHANNEL", ch)
+                .env("CANT_WORKER_TURNS", "managed");
         }
         if let Some(m) = env
             .model

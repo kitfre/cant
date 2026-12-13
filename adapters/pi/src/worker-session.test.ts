@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type {
 	BeforeAgentStartEvent,
 	ExtensionAPI,
@@ -8,7 +9,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { CantClient, type DaemonEvent, type SubscribeOptions } from "./client.ts";
 import { collectForwardedEnv, createCantPiExtension, resolveSessionIdentity } from "./index.ts";
-import { registerJobsUi } from "./jobs-overlay.ts";
 
 test("resolveSessionIdentity honors CANT_WORKER_SESSION_ID only when CANT_WORKER=1", () => {
 	const worker = resolveSessionIdentity({ CANT_WORKER: "1", CANT_WORKER_SESSION_ID: "sess_abc123" });
@@ -115,69 +115,104 @@ test("before_agent_start awaits initial repl description refresh before Turn 1",
 	assert.equal((subscribeOpts[0] as SubscribeOptions | undefined)?.includeChannelUpdates, false);
 });
 
-test("registerJobsUi workerMode ignores channel_message but delivers job_completed without polling", async () => {
-	let capturedOnEvent: ((ev: DaemonEvent) => void) | undefined;
-	let listJobsCalls = 0;
-	let listChannelsCalls = 0;
-	const sentMessages: unknown[] = [];
+const workerEnv = { CANT_WORKER: "1", CANT_WORKER_SESSION_ID: "sess_demo" };
+const managedEnv = { ...workerEnv, CANT_WORKER_TURNS: "managed" };
 
-	const fakeClient = {
-		async subscribe(_sid: string, onEvent: (ev: DaemonEvent) => void, opts?: SubscribeOptions) {
-			assert.equal(opts?.includeChannelUpdates, false);
-			capturedOnEvent = onEvent;
-			return () => {};
-		},
-		async listJobs() {
-			listJobsCalls += 1;
-			return [];
-		},
-		async listChannels() {
-			listChannelsCalls += 1;
-			return [];
-		},
-	} as unknown as CantClient;
-
-	const pi = {
+async function jobSession(t: TestContext, env: NodeJS.ProcessEnv) {
+	t.mock.method(CantClient.prototype, "attachAdapter", async () => ({
+		adapterId: "demo", updateCapabilities() {}, close() {},
+	}));
+	t.mock.method(CantClient.prototype, "toolInfo", async () => ({ name: "repl", description: "Demo", inputSchema: {} }));
+	const subscribe = t.mock.method(CantClient.prototype, "subscribe", async () => () => {});
+	const listJobs = t.mock.method(CantClient.prototype, "listJobs", async () => []);
+	const listChannels = t.mock.method(CantClient.prototype, "listChannels", async () => []);
+	const request = t.mock.method(CantClient.prototype, "request", async () => ({ type: "ok" }));
+	const sendMessage = t.mock.fn();
+	let start!: (event: unknown, ctx: ExtensionContext) => void;
+	createCantPiExtension({ env })({
 		registerCommand() {},
-		sendMessage(msg: unknown) {
-			sentMessages.push(msg);
+		registerTool() {},
+		getActiveTools: () => ["repl"],
+		setActiveTools() {},
+		sendMessage,
+		on(name: string, handler: typeof start) {
+			if (name === "session_start") start = handler;
 		},
-	} as unknown as ExtensionAPI;
+	} as unknown as ExtensionAPI);
+	start({}, { cwd: "/workspace/demo", hasUI: false, mode: "rpc" } as ExtensionContext);
+	await setImmediate();
+	const [, emit, options] = subscribe.mock.calls[0]!.arguments;
+	assert.ok(emit);
+	if (env.CANT_WORKER === "1") {
+		assert.equal((options as SubscribeOptions).includeChannelUpdates, false);
+		assert.equal(listJobs.mock.callCount(), 0);
+		assert.equal(listChannels.mock.callCount(), 0);
+	}
+	const complete = (notify: string) => emit({
+		event: "job_completed",
+		notice: { jobId: "bg-1", kind: "background", name: "check", status: "completed", summary: "Checks passed", notify },
+	});
+	return { emit, complete, request, sendMessage };
+}
 
-	const jobsUi = registerJobsUi(pi, fakeClient, "sess_w1", { workerMode: true });
-	await jobsUi.startSubscription({ cwd: process.cwd(), hasUI: false } as unknown as ExtensionContext);
-
-	assert.equal(listJobsCalls, 0);
-	assert.equal(listChannelsCalls, 0);
-
-	capturedOnEvent?.({
+test("ordinary workers ignore channel messages but still deliver Pi follow-ups without polling", async (t) => {
+	const { emit, complete, sendMessage, request } = await jobSession(t, workerEnv);
+	emit({
 		event: "channel_message",
 		notice: {
 			channelId: "ch-1",
 			channelName: "workbench",
 			seq: 1,
 			from: "human",
-			fromHandle: "kitfre",
+			fromHandle: "river",
 			fromHarness: "emu",
 			body: "hello",
 			truncated: false,
 			timestampMs: 1,
 		},
-	} as unknown as DaemonEvent);
-	assert.equal(sentMessages.length, 0, "workerMode must not double-deliver channel_message");
+	});
+	assert.equal(sendMessage.mock.callCount(), 0);
+	complete("active");
+	assert.equal(request.mock.callCount(), 0);
+	assert.equal(sendMessage.mock.callCount(), 1);
+	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
+});
 
-	capturedOnEvent?.({
-		event: "job_completed",
-		notice: {
-			jobId: "bg-1",
-			kind: "background",
-			name: "cargo test",
-			status: "completed",
-			summary: "ok",
-			notify: "active",
-			elapsedMs: 100,
-		},
-	} as unknown as DaemonEvent);
-	assert.equal(sentMessages.length, 1, "workerMode must still deliver job_completed");
-	jobsUi.dispose();
+test("managed workers queue active completions through cantd and defer passive ones until the next turn", async (t) => {
+	const { complete, request, sendMessage } = await jobSession(t, managedEnv);
+	const content = "Cant background job completed:\n- [background bg-1] Checks passed";
+	complete("off");
+	assert.equal(request.mock.callCount(), 0);
+	assert.equal(sendMessage.mock.callCount(), 0);
+	complete("active");
+	assert.equal(sendMessage.mock.callCount(), 0);
+	assert.deepEqual(request.mock.calls[0]!.arguments, [
+		{ type: "session_prompt", session_id: "sess_demo", prompt: content },
+	]);
+	complete("passive");
+	assert.equal(request.mock.callCount(), 1);
+	assert.equal(sendMessage.mock.callCount(), 1);
+	assert.deepEqual(sendMessage.mock.calls[0]!.arguments, [
+		{ customType: "cant-job-completion", content, display: true },
+		{ triggerTurn: false, deliverAs: "nextTurn" },
+	]);
+});
+
+test("a rejected managed completion never falls back to a Pi message", async (t) => {
+	const { complete, request, sendMessage } = await jobSession(t, managedEnv);
+	const error = t.mock.method(console, "error", () => {});
+	request.mock.mockImplementation(async () => {
+		throw new Error("Session stopped");
+	});
+	complete("active");
+	await setImmediate();
+	assert.equal(error.mock.callCount(), 1);
+	assert.equal(sendMessage.mock.callCount(), 0);
+});
+
+test("standalone Pi ignores an inherited managed-turn flag", async (t) => {
+	const { complete, request, sendMessage } = await jobSession(t, { CANT_WORKER_TURNS: "managed" });
+	complete("active");
+	assert.equal(request.mock.callCount(), 0);
+	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
 });

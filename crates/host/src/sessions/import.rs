@@ -237,7 +237,7 @@ impl SessionManager {
                             serde_json::to_string(&native).map_err(|e| e.to_string())?,
                         ),
                         in_flight_turn_seq: None,
-                        interrupted_turn_seq: None,
+                        interrupted: None,
                         resume_mode: None,
                         created_at: now_ms(),
                         runtime: SessionRuntime::Detached,

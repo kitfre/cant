@@ -485,7 +485,7 @@ fn mentions_handle_enforces_token_boundaries() {
 }
 
 #[tokio::test]
-async fn pi_rpc_session_streams_deltas_tools_permissions_and_waits_for_agent_settled() {
+async fn pi_coordination_keeps_permissions_but_only_human_replies_stream_and_post() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("mock_pi.sh");
     fs::write(
@@ -505,7 +505,13 @@ printf '%s' "$ui_reply" > ui_reply.json
 echo '{"type":"tool_execution_end","toolCallId":"tc-1","toolName":"cant_repl","result":"ok","isError":false}'
 echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Done "}}'
 echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"via pi"}}'
+[ "$CANT_WORKER_TURNS" = managed ]
+case "$prompt_line" in *"[coordination · "*) ;; *) exit 3;; esac
 echo '{"type":"agent_end"}'
+echo '{"type":"agent_settled"}'
+read -r question
+case "$question" in *"[room reply · "*) ;; *) exit 4;; esac
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Answer"}}'
 echo '{"type":"agent_settled"}'
 exec sleep 30
 "#,
@@ -531,11 +537,14 @@ exec sleep 30
             driver: "pi".into(),
             cwd: dir.path().to_string_lossy().into_owned(),
             handle: Some("chief".into()),
+            channel: Some("#reviews".into()),
             ..Default::default()
         })
         .await
         .unwrap();
     wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+    let mut stream = mgr.subscribe_events();
+    let channel = summary.channel_id.as_deref().unwrap();
 
     mgr.prompt(&summary.id, "inspect workspace".into())
         .await
@@ -558,13 +567,40 @@ exec sleep 30
     .await
     .expect("expected pi extension_ui_request permission");
 
+    // The human's question is queued while the private task awaits approval.
+    comms
+        .send_message("human", dir.path(), channel, "@chief what changed?".into())
+        .unwrap();
     mgr.respond_permission(&summary.id, &perm_id, Some("allow".into()))
         .unwrap();
     wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
+    wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
 
     let (_, turns) = mgr.session_history(&summary.id).unwrap();
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 4);
     assert_eq!(turns[1].text, "Done via pi");
+    assert_eq!(turns[3].text, "Answer");
+    let mut streamed = String::new();
+    let mut tools = 0;
+    while let Ok((_, event)) = stream.try_recv() {
+        match event {
+            DaemonEvent::SessionDelta {
+                text,
+                reply_position,
+                ..
+            } => {
+                assert!(reply_position.is_some());
+                streamed.push_str(&text);
+            }
+            DaemonEvent::SessionActivity { .. } => tools += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(tools, 2);
+    assert_eq!(streamed, "Answer");
+    let (_, messages) = comms.peek_channel(Some("human"), channel, 10).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].body, "Answer");
     let reply_json: Value =
         serde_json::from_slice(&fs::read(dir.path().join("ui_reply.json")).unwrap()).unwrap();
     assert_eq!(reply_json["type"], "extension_ui_response");
@@ -1857,6 +1893,18 @@ done
         "mention turn must not be a fallback notice"
     );
 
+    // The worker's two human-directed answers post, but neither fallback nor
+    // the peer mention turns the steward's internal acknowledgment into chat.
+    let (_, messages) = comms
+        .peek_channel(Some("user-1"), "#fallback-room", 10)
+        .unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1].body, "finished without status");
+    assert_eq!(messages[3].body, "@chief handoff complete");
+    while let Ok((sid, event)) = events.try_recv() {
+        assert!(!(sid == steward.id && matches!(event, DaemonEvent::SessionDelta { .. })));
+    }
+
     mgr.shutdown_all();
 }
 
@@ -1998,6 +2046,13 @@ done
         !steward_turns[0].text.contains("[peer-turn-ended"),
         "must not emit fallback notice when status rev advanced"
     );
+
+    let (_, messages) = comms.peek_channel(Some("user-1"), &ch_id, 10).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].body, "all green");
+    while let Ok((sid, event)) = events.try_recv() {
+        assert!(!(sid == steward.id && matches!(event, DaemonEvent::SessionDelta { .. })));
+    }
 
     mgr.shutdown_all();
 }
@@ -2271,6 +2326,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                 updated_at: 100,
             }));
             store.send(StoreOp::InsertTurn {
+                audience: TurnAudience::Coordination,
                 session_id: sid.into(),
                 next_turn_seq: 1,
                 turn: SessionTurn {
@@ -3065,6 +3121,10 @@ exec sleep 30
     ));
     let mut events = mgr.subscribe_events();
 
+    assert!(mgr
+        .wake_session("sess_moved", true)
+        .unwrap_err()
+        .contains("Interrupted prompt unavailable"));
     let woken = mgr
         .wake_session("sess_moved", false)
         .expect("wake should fall back to channel mounted workspace");

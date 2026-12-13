@@ -458,8 +458,8 @@ class JobsPanelComponent implements Component {
 }
 
 export interface JobsUiOptions {
-	/** Headless Cant worker (`CANT_WORKER=1`): skip TUI footer/channel polling and avoid double-delivering channel messages already routed by cantd's SessionManager. */
-	workerMode?: boolean;
+	/** Headless workers skip polling and receive channel messages through cantd. In managed mode it also schedules job turns. */
+	workerMode?: boolean | "managed";
 }
 
 export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: string, options: JobsUiOptions = {}) {
@@ -597,13 +597,18 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 
 	const deliverCompletion = (notice: CompletionNotice) => {
 		if (notice.notify === "off") return;
+		const content = `Cant background job completed:\n- [${notice.kind} ${notice.jobId}] ${notice.summary}`;
+		const active = notice.notify === "active";
+		if (workerMode === "managed" && active) {
+			// A Pi follow-up could settle as part of a public room reply. Let cantd own the turn instead.
+			void client.request({ type: "session_prompt", session_id: sessionId, prompt: content }).catch((err) => {
+				console.error(`[cant-pi] Failed to queue completion for ${notice.jobId}:`, err);
+			});
+			return;
+		}
 		pi.sendMessage(
-			{
-				customType: "cant-job-completion",
-				content: `Cant background job completed:\n- [${notice.kind} ${notice.jobId}] ${notice.summary}`,
-				display: true,
-			},
-			{ triggerTurn: notice.notify === "active", deliverAs: "followUp" },
+			{ customType: "cant-job-completion", content, display: true },
+			{ triggerTurn: active, deliverAs: workerMode === "managed" ? "nextTurn" : "followUp" },
 		);
 	};
 

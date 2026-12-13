@@ -111,7 +111,9 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		const bridge = new PiBridge(client, sessionId, () => {
 			void refreshDescription();
 		});
-		const jobsUi = registerJobsUi(pi, client, sessionId, { workerMode: isWorker });
+		const jobsUi = registerJobsUi(pi, client, sessionId, {
+			workerMode: isWorker && envSource.CANT_WORKER_TURNS === "managed" ? "managed" : isWorker,
+		});
 
 		const forwardedEnv = collectForwardedEnv(envSource);
 		const workspaceKey = (cwd: string) => ({

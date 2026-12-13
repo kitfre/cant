@@ -16,6 +16,7 @@ use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::config::PersistenceConfig;
+use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ModelOption,
     ResumeMode, RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts,
@@ -116,6 +117,7 @@ pub struct SessionRow {
 #[derive(Debug, Clone)]
 pub struct PersistedSession {
     pub imported_through: Option<u64>,
+    pub interrupted_audience: TurnAudience,
     pub row: SessionRow,
     pub turns: Vec<SessionTurn>,
     pub activities: Vec<PersistedActivity>,
@@ -172,6 +174,7 @@ pub enum StoreOp {
         session_id: String,
         next_turn_seq: u64,
         turn: SessionTurn,
+        audience: TurnAudience,
     },
     InsertActivity {
         session_id: String,
@@ -1022,6 +1025,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             session_id,
             next_turn_seq,
             turn,
+            audience,
         } => {
             let payload = blobs.put_text(&turn.text)?;
             if let Some(ref h) = payload.blob_hash {
@@ -1029,8 +1033,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             }
             conn.execute(
                 "INSERT OR REPLACE INTO session_turns(
-                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     session_id,
                     turn.seq as i64,
@@ -1039,6 +1043,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     payload.blob_hash,
                     payload.raw_bytes as i64,
                     turn.timestamp_ms as i64,
+                    *audience == TurnAudience::Room,
                 ],
             )
             .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
@@ -1461,10 +1466,11 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
         let sid = row.summary.id.clone();
+        let mut interrupted_audience = TurnAudience::Coordination;
         let turns = {
             let mut tstmt = conn
                 .prepare(
-                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms
+                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply
                      FROM session_turns WHERE session_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load turns: {e}"))?;
@@ -1473,12 +1479,19 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     let inline: String = r.get(2)?;
                     let hash: Option<String> = r.get(3)?;
                     let raw_bytes = r.get::<_, i64>(4)?.max(0) as usize;
-                    Ok(SessionTurn {
-                        seq: r.get::<_, i64>(0)?.max(0) as u64,
+                    let turn = SessionTurn {
+                        seq: r.get(0)?,
                         role: r.get(1)?,
                         text: blobs.get_text(&inline, hash.as_deref(), raw_bytes),
                         timestamp_ms: r.get::<_, i64>(5)?.max(0) as u64,
-                    })
+                    };
+                    if Some(turn.seq) == row.interrupted_turn_seq
+                        && turn.role == "user"
+                        && r.get::<_, i64>(6)? == 1
+                    {
+                        interrupted_audience = TurnAudience::Room;
+                    }
+                    Ok(turn)
                 })
                 .map_err(|e| format!("query turns: {e}"))?
                 .flatten()
@@ -1488,6 +1501,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         let activities = load_activities(conn, blobs, &sid, 200)?;
         sessions.push(PersistedSession {
             imported_through: imported.get(&sid).copied(),
+            interrupted_audience,
             row,
             turns,
             activities,
