@@ -1,6 +1,6 @@
 //! Process-local agent views. No room publication, activity payload or durable state.
 
-use super::{SessionEntry, SessionManager, SessionRuntime, SessionStatus};
+use super::{SessionEntry, SessionManager, SessionRuntime, SessionStatus, SessionsInner};
 use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, SessionPreview};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -80,6 +80,11 @@ pub(super) fn local_kea_id() -> String {
 }
 
 impl SessionEntry {
+    pub(super) fn live_in(&self, room: &ChannelSummary) -> bool {
+        matches!(&self.runtime, SessionRuntime::Live { stop, .. } if !stop.is_cancelled())
+            && self.bound_to(room)
+    }
+
     fn bound_to(&self, room: &ChannelSummary) -> bool {
         self.summary.status != SessionStatus::Stopped
             && self.summary.channel_id.as_ref() == Some(&room.id)
@@ -88,13 +93,27 @@ impl SessionEntry {
 }
 
 impl SessionManager {
-    fn preview_room(&self, viewer: &str, channel_id: &str) -> Option<ChannelSummary> {
+    pub(super) fn open_room(&self, viewer: &str, channel_id: &str) -> Option<ChannelSummary> {
         // channel_summary checks access by exact ID; never resolve aliases.
         self.comms
             .channel_summary(Some(viewer), channel_id)
             .filter(|room| {
                 room.kind == ChannelKind::Room && !room.closed && room.archived_at.is_none()
             })
+    }
+
+    pub(super) fn local_kea_room(
+        &self,
+        inner: &SessionsInner,
+        viewer: &str,
+        channel_id: &str,
+    ) -> Result<ChannelSummary, String> {
+        const DENIED: &str = "Unknown or inaccessible room.";
+        if viewer != local_kea_id() || inner.sessions.contains_key(viewer) {
+            return Err(DENIED.into());
+        }
+        self.open_room(viewer, channel_id)
+            .ok_or_else(|| DENIED.into())
     }
 
     pub(crate) fn capture_repl_preview(
@@ -114,10 +133,10 @@ impl SessionManager {
         let Some(channel_id) = agent.summary.channel_id.as_deref() else {
             return;
         };
-        let Some(room) = self.preview_room(session_id, channel_id) else {
+        let Some(room) = self.open_room(session_id, channel_id) else {
             return;
         };
-        if !matches!(agent.runtime, SessionRuntime::Live { .. }) || !agent.bound_to(&room) {
+        if !agent.live_in(&room) {
             return;
         }
         let last = inner
@@ -143,12 +162,8 @@ impl SessionManager {
         viewer: &str,
         channel_id: &str,
     ) -> Result<Vec<SessionPreview>, String> {
-        const DENIED: &str = "Unknown or inaccessible room.";
         let inner = self.inner.lock().unwrap();
-        if viewer != local_kea_id() || inner.sessions.contains_key(viewer) {
-            return Err(DENIED.into());
-        }
-        let room = self.preview_room(viewer, channel_id).ok_or(DENIED)?;
+        let room = self.local_kea_room(&inner, viewer, channel_id)?;
         let entries: Vec<_> = inner
             .previews
             .recent

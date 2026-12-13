@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 9;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -338,6 +338,19 @@ CREATE TABLE scoped_skills (
 );
 "#;
 
+const MIGRATION_V9: &str = r#"
+CREATE TABLE room_documents (
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    title TEXT NOT NULL,
+    author TEXT,
+    restored_from INTEGER,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (channel_id, id, revision)
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -453,6 +466,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v8", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v8 migration", e))?;
+    }
+    if version < 9 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v9 migration", e))?;
+        tx.execute_batch(MIGRATION_V9)
+            .map_err(|e| classify_migration_error("apply v9 migration", e))?;
+        tx.pragma_update(None, "user_version", 9u32)
+            .map_err(|e| classify_migration_error("set user_version v9", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v9 migration", e))?;
     }
     Ok(())
 }

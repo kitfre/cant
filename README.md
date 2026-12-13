@@ -176,6 +176,22 @@ When a live, directly room-bound session returns a successful top-level Steel `k
 
 Snapshots are in memory only: up to 256 KiB each, six per room across sessions, 64 overall. Ordinary REPL text and activity history retain their existing behavior. Clients must validate the document before rendering it and never execute text to reconstruct it.
 
+## Published room documents
+
+A preview stays private until someone explicitly publishes it in Kea. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can [list metadata and read a saved value from Steel](skills/steel/references/room-env.md#reading-published-room-documents). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
+
+The trusted local Kea client uses the same identity and exact room ID checks as previews. For example:
+
+```json
+{"type":"room_document","session_id":"kea-demo","channel_id":"ch-1","request":{"action":"create","id":"map","title":"Map","author":null,"value":{"kind":"kea.view/v1","type":"text","text":"North"}}}
+```
+
+The response echoes `channel_id` with a `reply` tagged by `result`. `list` and `history` (by `id`) return metadata `entries`; `get` (by `id`, optional `revision`) returns `document` with `meta` and `value`.
+
+Writes require persistence. `create` starts at revision 1. `update` sends `id`, `expected` head revision, `author` and `value`; `restore` sends `id`, `expected` and an older retained `from` revision. Both append a revision without changing the title. Writes return `saved` with `meta` or `conflict` with `current`; other failures use the ordinary error response. `author` is the live, directly room-bound source session ID, not the publisher; use null for direct edits. Restore preserves the source credit.
+
+Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of compact JSON per value). IDs use the variant ID syntax above. Titles must be trimmed, nonblank and at most 80 characters, without controls or bidi marks.
+
 ## Workbench skills
 
 A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.

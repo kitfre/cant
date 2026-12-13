@@ -4,6 +4,7 @@ pub mod agy_acp;
 pub mod capabilities;
 pub mod catalog;
 pub mod codex_app;
+mod documents;
 pub mod driver;
 mod import;
 pub mod pi_rpc;
@@ -15,6 +16,7 @@ mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
 use self::catalog::ModelCatalogCache;
+pub(crate) use self::documents::DocumentCaller;
 use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,

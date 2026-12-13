@@ -3,6 +3,7 @@
 
 use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
+use crate::sessions::DocumentCaller;
 use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse};
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -905,6 +906,22 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     channel_id,
                     entries,
                 },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::RoomDocument {
+                session_id,
+                channel_id,
+                request,
+            } => match manager
+                .sessions()
+                .room_document(
+                    DocumentCaller::LocalKea(session_id),
+                    channel_id.clone(),
+                    request,
+                )
+                .await
+            {
+                Ok(reply) => DaemonResponse::RoomDocument { channel_id, reply },
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::ChannelPin {

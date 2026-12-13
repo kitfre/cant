@@ -5,6 +5,7 @@
 //! batched transactions, startup hydration, epoch-based crash reconciliation, and bounded GC.
 
 pub mod blobs;
+mod documents;
 pub mod gc;
 pub(crate) mod import;
 pub mod schema;
@@ -206,6 +207,7 @@ pub enum StoreOp {
 }
 
 enum StoreCmd {
+    Document(documents::Command),
     Import(import::Command),
     Skills(skills::Command),
     Write(Box<StoreOp>),
@@ -542,6 +544,10 @@ fn handle_control(
             if let Err(e) = apply_batch(conn, blobs, &[*op]) {
                 eprintln!("cant-store write error: {e}");
             }
+            false
+        }
+        StoreCmd::Document(command) => {
+            command.execute(conn);
             false
         }
         StoreCmd::Import(command) => {

@@ -1,11 +1,13 @@
 //! Steel capabilities for shared room environments (`room/*`).
 
 use super::env::{RoomSetOpts, RoomWatchFilter};
+use super::CommsHub;
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
+use crate::sessions::DocumentCaller;
 use async_trait::async_trait;
-use cant_protocol::daemon::{RoomBindingKind, RoomChangeOp};
+use cant_protocol::daemon::{DocumentReply, DocumentRequest, RoomBindingKind, RoomChangeOp};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -245,6 +247,63 @@ impl Capability for RoomList {
             "rev": rev,
             "bindings": bindings,
         }))
+    }
+}
+
+enum RoomDocument {
+    List(CapabilityMeta),
+    Get(CapabilityMeta),
+}
+
+#[async_trait]
+impl Capability for RoomDocument {
+    fn meta(&self) -> &CapabilityMeta {
+        match self {
+            Self::List(meta) | Self::Get(meta) => meta,
+        }
+    }
+
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let request = match self {
+            Self::List(_) => DocumentRequest::List,
+            Self::Get(_) => {
+                let id = args.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    CapabilityError::invalid_args("room/document", "Expected a document ID string.")
+                })?;
+                let revision = opt_u64(&args, "revision", "room/document")?;
+                if revision == Some(0) {
+                    return Err(CapabilityError::invalid_args(
+                        "room/document",
+                        "Revisions start at 1.",
+                    ));
+                }
+                DocumentRequest::Get {
+                    id: id.into(),
+                    revision,
+                }
+            }
+        };
+        let channel = resolve_channel(ctx, &args);
+        let error = |message: String| CapabilityError::exec("RoomDocumentError", message);
+        let channel_id = CommsHub::resolve_env_channel_locked(
+            &ctx.comms.inner.lock().unwrap(),
+            &ctx.session_id,
+            channel.as_deref(),
+        )
+        .map_err(error)?;
+        let caller = DocumentCaller::Member(ctx.session_id.clone());
+        match ctx
+            .sessions
+            .room_document(caller, channel_id, request)
+            .await
+            .map_err(error)?
+        {
+            DocumentReply::List { entries } => {
+                serde_json::to_value(entries).map_err(|e| error(e.to_string()))
+            }
+            DocumentReply::Document { value, .. } => Ok(value),
+            _ => Err(error("Unexpected room document reply.".into())),
+        }
     }
 }
 
@@ -527,6 +586,39 @@ pub fn register(catalog: &CapabilityCatalog) {
             language_hints: positional_hints(&[]),
         },
     }));
+
+    catalog.register(Arc::new(RoomDocument::List(CapabilityMeta {
+        tool_name: "__cant_room_documents".into(),
+        api_path: vec!["room".into(), "documents".into()],
+        description: "List the latest metadata for documents explicitly published to a room you belong to. No document contents.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "channel": { "type": "string" } }
+        }),
+        result_schema: json!({ "type": "array", "items": { "type": "object" } }),
+        argument_mode: ArgumentMode::Single,
+        language_hints: positional_hints(&[]),
+    })));
+
+    catalog.register(Arc::new(RoomDocument::Get(CapabilityMeta {
+        tool_name: "__cant_room_document".into(),
+        api_path: vec!["room".into(), "document".into()],
+        description: "Read the original value of a published document in a room you belong to. Defaults to the latest revision.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {
+                "id": { "type": "string" },
+                "revision": { "type": "integer", "minimum": 1 },
+                "channel": { "type": "string" }
+            }
+        }),
+        result_schema: json!({}),
+        argument_mode: ArgumentMode::Single,
+        language_hints: positional_hints(&["id"]),
+    })));
 
     catalog.register(Arc::new(RoomDel {
         meta: CapabilityMeta {

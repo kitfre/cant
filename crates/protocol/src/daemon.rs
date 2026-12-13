@@ -408,6 +408,57 @@ pub struct RoomEnvSnapshot {
     pub recent_changes: Vec<RoomEnvChange>,
 }
 
+/// Metadata for a single retained revision of a room document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentMeta {
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+    /// Source agent session, not the publisher. None for a direct edit.
+    pub author: Option<String>,
+    pub restored_from: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DocumentRequest {
+    List,
+    History {
+        id: String,
+    },
+    Get {
+        id: String,
+        revision: Option<u64>,
+    },
+    Create {
+        id: String,
+        title: String,
+        author: Option<String>,
+        value: Value,
+    },
+    Update {
+        id: String,
+        expected: u64,
+        author: Option<String>,
+        value: Value,
+    },
+    Restore {
+        id: String,
+        expected: u64,
+        from: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum DocumentReply {
+    List { entries: Vec<DocumentMeta> },
+    History { entries: Vec<DocumentMeta> },
+    Document { meta: DocumentMeta, value: Value },
+    Saved { meta: DocumentMeta },
+    Conflict { current: u64 },
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AdapterScope {
@@ -945,6 +996,11 @@ pub enum DaemonRequest {
         session_id: String,
         channel_id: String,
     },
+    RoomDocument {
+        channel_id: String,
+        session_id: String,
+        request: DocumentRequest,
+    },
     RoomEnvSnapshot {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1229,6 +1285,10 @@ pub enum DaemonResponse {
     ChannelUpdatedResp {
         channel: ChannelSummary,
     },
+    RoomDocument {
+        channel_id: String,
+        reply: DocumentReply,
+    },
     RoomEnv {
         snapshot: RoomEnvSnapshot,
     },
@@ -1311,6 +1371,23 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn room_document_wire_uses_nested_action_and_result() {
+        use super::{DaemonRequest, DaemonResponse};
+        use serde_json::json;
+
+        let request = json!({"type":"room_document", "channel_id":"ch-1", "session_id":"kea-demo",
+            "request":{"action":"restore", "id":"map", "expected":3, "from":1}});
+        let parsed: DaemonRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), request);
+
+        let reply = json!({"type":"room_document", "channel_id":"ch-1",
+            "reply":{"result":"saved", "meta":{"id":"map", "title":"Map", "revision":4,
+                "author":"agent", "restored_from":1}}});
+        let parsed: DaemonResponse = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), reply);
+    }
 
     #[test]
     fn session_previews_wire_is_snake_case_and_view_only() {

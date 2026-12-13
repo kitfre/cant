@@ -50,6 +50,24 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 
 All `room/*` calls take an optional `#:channel` (defaulting to `CANT_ROOM_CHANNEL` when set by a workbench, or your single joined room).
 
+## Reading published room documents
+
+A private preview is not a room document. After someone explicitly publishes in Kea, **members** of that open, unarchived room can fetch the saved value on demand. A public room or inherited `CANT_ROOM_CHANNEL` hint alone does not grant access.
+
+```scheme
+(room/documents)                       ;; latest metadata per document, sorted by ID
+(define saved (room/document "map"))    ;; latest value, not a metadata envelope
+(room/document "map" #:revision 1)     ;; a specific retained revision
+(room/documents #:channel "#demo")     ;; both reads accept #:channel
+;; For a saved text view, either key spelling works:
+(get saved 'text)
+(get saved "text")
+```
+
+Metadata fields are `id`, `title`, `revision`, `author` (source session ID or null) and `restored_from` (revision or null). Revisions start at 1; only the latest 20 are retained. Pass the listed revision to read exactly that snapshot. A saved `kea.view/v1` record can be returned directly as a view or reused as data without evaluating source text.
+
+These reads are separate from Room Env: no deltas, watches or stale-read tracking. Steel cannot write or restore a published document; `room/set` and `room/share` only update bindings.
+
 ## Ambient Deltas & Stale-Read Tracking
 
 You do **not** need to poll `(room/list)` or announce writes in chat:
