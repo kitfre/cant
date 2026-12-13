@@ -582,6 +582,18 @@ impl PiRpcProcess {
                                 }
                             }
                         }
+                        Some("auto_retry_end") => {
+                            // Pi reports retry success for any non-error assistant stop,
+                            // including an abort. Only settle the turn at agent_settled.
+                            if rec["success"] == true && stop_reason != "aborted" {
+                                turn_error = None;
+                            } else if let Some(err) = rec["finalError"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                turn_error = Some(err.to_string());
+                            }
+                        }
                         Some("agent_settled") => {
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
