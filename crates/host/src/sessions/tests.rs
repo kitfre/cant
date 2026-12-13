@@ -485,6 +485,71 @@ fn mentions_handle_enforces_token_boundaries() {
 }
 
 #[tokio::test]
+async fn pi_retry_reports_only_the_final_attempt_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+set -eu
+read -r init
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+for outcome in recovered exhausted cancelled aborted; do
+    read -r prompt
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"temporarily busy"}}'
+    echo '{"type":"agent_end","willRetry":true}'
+    echo '{"type":"auto_retry_start","attempt":1,"maxAttempts":1,"delayMs":0,"errorMessage":"temporarily busy"}'
+    if [ "$outcome" = recovered ]; then
+        echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Ready"}]}}'
+        echo '{"type":"auto_retry_end","success":true,"attempt":1}'
+    elif [ "$outcome" = aborted ]; then
+        echo '{"type":"message_end","message":{"role":"assistant","stopReason":"aborted","errorMessage":"Stopped"}}'
+        echo '{"type":"auto_retry_end","success":true,"attempt":1}'
+    elif [ "$outcome" = cancelled ]; then
+        echo '{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Retry cancelled"}'
+    else
+        echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"still busy"}}'
+        echo '{"type":"auto_retry_end","success":false,"attempt":1,"finalError":"still busy"}'
+    fi
+    echo '{"type":"agent_settled"}'
+done
+"#;
+    let launch = InteractiveLaunchConfig {
+        pi: super::pi_rpc::PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec!["-c".into(), script.into(), "pi".into()],
+        },
+        ..Default::default()
+    };
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        Arc::new(CommsHub::new()),
+        launch,
+    ));
+    let mut events = mgr.subscribe_events();
+    let session = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+    for expected in [
+        None,
+        Some("still busy"),
+        Some("Retry cancelled"),
+        Some("Stopped"),
+    ] {
+        mgr.prompt(&session.id, "Check availability".into())
+            .await
+            .unwrap();
+        let idle = wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+        assert_eq!(idle.last_error.as_deref(), expected);
+    }
+    let (_, turns) = mgr.session_history(&session.id).unwrap();
+    assert_eq!(turns[1].text, "Ready");
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
 async fn pi_coordination_keeps_permissions_but_only_human_replies_stream_and_post() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("mock_pi.sh");
