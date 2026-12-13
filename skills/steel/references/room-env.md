@@ -50,6 +50,31 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 
 All `room/*` calls take an optional `#:channel` (defaulting to `CANT_ROOM_CHANNEL` when set by a workbench, or your single joined room).
 
+## Pinning a Kea compute button
+
+Use `#:compute` when a button needs to generate a new screen rather than adjust a meter or switch variants. Share a self-contained, one-argument function **only when authorized**. This example writes `room/brew`:
+
+```scheme
+(room/share (brew state)
+  (let ([cups (get (get state 'meters) 'cups)])
+    (view/column
+      (view/progress "Cups" (min 8 (+ cups 1)) 8 #:id "cups")
+      (view/button "Brew" #:id "brew" #:compute (get state 'binding)))))
+```
+
+To use an existing function, skip the write. Read `(define meta (room/get "room/brew" #:meta #t))` and inspect `meta` to confirm `kind` is `"fn"` and the source is the intended version. Pin that same record's `key` and `rev` (also returned by a successful share), **not** the current room revision or a document revision:
+
+```scheme
+(define pin (view/binding (get meta 'key) (get meta 'rev)))
+(view/column
+  (view/progress "Cups" 0 8 #:id "cups")
+  (view/button "Brew" #:id "brew" #:compute pin))
+```
+
+- `view/binding` returns just `{key, revision}`, not a view. Use a literal `room/` prefix plus 1–64 ASCII letters, digits, `_` or `-`, and an exact integer revision from 1 to 9007199254740991. Never embed source or pass the metadata envelope. A compute button needs an ID and cannot also ask, adjust or navigate.
+- Only explicit activation runs the pinned function. If it changes or disappears, review and repin deliberately. Unlike `room/use`, computation runs in a fresh Linux sandbox without host tools, Room Env reads, or REPL bindings. It fails closed on unsupported hosts and does not publish the result.
+- Kea passes one active-screen record (≤64 KiB): `screen` (variant ID or null), `control` (button ID), `meters` and `toggles` (current named values, including defaults), `selected` (dataset IDs to row keys), and `binding`. Return one complete view (≤256 KiB) with the next values. Reuse `(get state 'binding)` directly to keep the same pin.
+
 ## Reading published room documents
 
 A private preview is not a room document. After someone explicitly publishes in Kea, **members** of that open, unarchived room can fetch the saved value on demand. A public room or inherited `CANT_ROOM_CHANNEL` hint alone does not grant access.

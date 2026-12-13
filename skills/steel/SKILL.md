@@ -16,7 +16,7 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Network](references/http.md) — HTTP requests and optional web search/fetch.
 - [Jobs](references/jobs.md) — background processes and delegated work.
 - [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms, waiting for replies, and attaching spawned workers.
-- [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), delta envelopes, stale-read tracking, and reactive `room/watch` wakeups.
+- [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), pinning Kea `#:compute` buttons with `view/binding`, deltas, stale reads, and `room/watch` wakeups.
 
 ## Browse source first
 

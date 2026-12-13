@@ -108,12 +108,16 @@ impl SessionManager {
         viewer: &str,
         channel_id: &str,
     ) -> Result<ChannelSummary, String> {
-        const DENIED: &str = "Unknown or inaccessible room.";
-        if viewer != local_kea_id() || inner.sessions.contains_key(viewer) {
-            return Err(DENIED.into());
-        }
+        Self::check_local_kea(inner, viewer)?;
         self.open_room(viewer, channel_id)
-            .ok_or_else(|| DENIED.into())
+            .ok_or_else(|| "Unknown or inaccessible room.".into())
+    }
+
+    pub(super) fn check_local_kea(inner: &SessionsInner, viewer: &str) -> Result<(), String> {
+        if viewer != local_kea_id() || inner.sessions.contains_key(viewer) {
+            return Err("Unknown or inaccessible room.".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn capture_repl_preview(

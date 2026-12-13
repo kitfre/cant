@@ -1001,6 +1001,14 @@ pub enum DaemonRequest {
         session_id: String,
         request: DocumentRequest,
     },
+    /// Local Kea only: invoke a pinned shared function, never client-supplied source.
+    RoomCompute {
+        channel_id: String,
+        session_id: String,
+        key: String,
+        revision: u64,
+        state: Value,
+    },
     RoomEnvSnapshot {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1288,6 +1296,12 @@ pub enum DaemonResponse {
     RoomDocument {
         channel_id: String,
         reply: DocumentReply,
+    },
+    RoomCompute {
+        channel_id: String,
+        key: String,
+        revision: u64,
+        value: Value,
     },
     RoomEnv {
         snapshot: RoomEnvSnapshot,

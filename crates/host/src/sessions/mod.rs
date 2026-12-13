@@ -4,6 +4,7 @@ pub mod agy_acp;
 pub mod capabilities;
 pub mod catalog;
 pub mod codex_app;
+mod compute;
 mod documents;
 pub mod driver;
 mod import;

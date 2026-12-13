@@ -172,6 +172,128 @@ fn eval(socket: &Path, code: &str) -> Value {
     })).0
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
+    let dir = TestDir::new("room-compute");
+    let scratch = dir.0.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let socket = dir.0.join("cant.sock");
+    assert!(Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env("USER", "demo")
+        .env("TMPDIR", &scratch)
+        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_CONFIG", dir.0.join("config.toml"))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let setup = eval(
+        &socket,
+        r##"
+        (channels/open #:name "#garden")
+        (define private-value 42)
+        (room/share (grow state)
+          (view/button (get state 'label) #:id "grow" #:compute (get state 'binding)))
+        (room/share seed 7)
+        (room/def (personal state) state)
+        (room/share (leak state) private-value)
+        (room/share (history-read state) (result 1))
+        (room/share (room-read state) (room/get "room/seed"))
+        (room/share (spin state) (let loop () (loop)))
+    "##,
+    );
+    assert_eq!(setup["status"], "ok", "{setup}");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let snapshot =
+        || rpc(json!({"type":"room_env_snapshot", "channel":"#garden"}))["snapshot"].clone();
+    let before = snapshot();
+    let id = &before["channelId"];
+    let pin = json!({"key":"room/grow", "revision":1});
+    let label = "Seed \"(error)\"";
+    let request = json!({"type":"room_compute", "channel_id":id, "session_id":"kea-demo",
+        "key":"room/grow", "revision":1, "state":{"label":label, "binding":pin}});
+    let expected = json!({"type":"room_compute", "channel_id":id, "key":"room/grow", "revision":1,
+        "value":{"kind":"kea.view/v1", "type":"button", "label":label, "id":"grow", "compute":pin}});
+    assert_eq!(rpc(request.clone()), expected);
+    for patch in [
+        json!({"session_id":"session-a"}),
+        json!({"channel_id":"#garden"}),
+        json!({"key":"grow"}),
+        json!({"key":"room/seed", "revision":2}),
+        json!({"key":"session-a/personal", "revision":3}),
+        json!({"revision":2}),
+        json!({"state":[]}),
+        json!({"state":{"label":"x".repeat(65536)}}),
+        json!({"key":"room/leak", "revision":4}),
+        json!({"key":"room/history-read", "revision":5}),
+        json!({"key":"room/room-read", "revision":6}),
+    ] {
+        let mut invalid = request.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert_eq!(rpc(invalid)["type"], "error");
+    }
+    let mut spin = request.clone();
+    spin["key"] = json!("room/spin");
+    spin["revision"] = json!(7);
+    let send = |frames: &str| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(stream, "{frames}").unwrap();
+        BufReader::new(stream)
+    };
+    // Wait for both runners' private scratch dirs before probing admission:
+    // a third concurrent request must not race to grab one of the two slots.
+    let runners = || std::fs::read_dir(&scratch).unwrap().count();
+    let baseline = runners();
+    let saturate = || {
+        let clients = [send(&spin.to_string()), send(&spin.to_string())];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while runners() != baseline + 2 {
+            assert!(std::time::Instant::now() < deadline, "slots never filled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rpc(spin.clone())["message"], "Room computation busy.");
+        clients
+    };
+    let [mut cancelled, mut spinning] = saturate();
+    cancelled.get_mut().shutdown(Shutdown::Write).unwrap();
+    assert_eq!(cancelled.read_line(&mut String::new()).unwrap(), 0);
+    assert_eq!(runners(), baseline + 1);
+    // The slot is already reusable. Lookahead must not eat the next frame.
+    let mut pipeline = send(&format!("{request}\n{{\"type\":\"ping\"}}"));
+    for client in [&mut pipeline, &mut spinning] {
+        client
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+    }
+    assert_eq!(read_frame(&mut pipeline), expected);
+    assert_eq!(read_frame(&mut pipeline)["type"], "pong");
+    assert_eq!(
+        read_frame(&mut spinning)["message"],
+        "Room computation timed out."
+    );
+    assert_eq!(snapshot(), before);
+    assert_eq!(eval(&socket, "(room/share (grow state) 9)")["status"], "ok");
+    assert_eq!(rpc(request.clone())["type"], "error");
+    let pending = saturate();
+    assert_eq!(rpc(json!({"type":"shutdown"}))["type"], "ok");
+    for mut client in pending {
+        assert_eq!(client.read_line(&mut String::new()).unwrap(), 0);
+    }
+}
+
 fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufReader<UnixStream> {
     let (ack, adapter) = exchange(
         socket,

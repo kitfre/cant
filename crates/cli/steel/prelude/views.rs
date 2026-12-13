@@ -48,9 +48,10 @@ const CONSTRUCTORS: &[(&str, &str)] = &[
     ("grid", "columns child ..."),
     ("spacer", "lines"),
     ("progress", "label value max [#:id id]"),
+    ("binding", "key revision"),
     (
         "button",
-        "label [#:id id (#:target variant | #:ask #t | #:adjust deltas)]",
+        "label [#:id id (#:target variant | #:ask #t | #:adjust deltas | #:compute binding)]",
     ),
     ("toggle", "label #:id id #:checked bool"),
     (
@@ -166,6 +167,7 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
         fields.insert(string(key), value);
     };
     match name {
+        "binding" => (), // Plain state data, not a tagged view.
         "data" => set("kind", string(DATA)),
         "variant" => set("kind", string(VARIANT)),
         _ => {
@@ -174,6 +176,10 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
         }
     }
     match (name, args) {
+        ("binding", [key, revision]) => {
+            set("key", key.clone());
+            set("revision", revision.clone());
+        }
         ("column" | "row", values) => set("children", children(name, values)?),
         ("grid", [columns, values @ ..]) => {
             set("columns", columns.clone());
@@ -235,7 +241,7 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
                 let key = keyword.strip_prefix("#:").ok_or_else(invalid)?;
                 let value = match (name, key) {
                     ("style", "bold")
-                    | ("button", "id" | "target" | "ask" | "adjust")
+                    | ("button", "id" | "target" | "ask" | "adjust" | "compute")
                     | ("toggle", "id" | "checked")
                     | ("data", "id") => value.clone(),
                     ("style", key) if STYLE_ENUMS.iter().any(|&(name, _)| name == key) => {
@@ -286,6 +292,7 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
     let value = SteelVal::HashMapV(Gc::new(fields).into());
     let mut check = Check::default();
     match name {
+        "binding" => check.binding(&value)?,
         "data" => check.data(&value, &[])?,
         "variant" => {
             check.variant(&value, 1)?;
@@ -491,23 +498,52 @@ impl Check {
         Ok(())
     }
 
+    fn binding(&mut self, value: &SteelVal) -> Result<()> {
+        let SteelVal::HashMapV(map) = value else {
+            return Err(json::type_error(
+                "view/button #:compute",
+                "a binding record",
+                value,
+            ));
+        };
+        if map.len() != 2 {
+            return Err(json::argument_error(
+                "view/binding requires only key and revision",
+            ));
+        }
+        self.container(map.len(), map.len())?;
+        for key in map.keys() {
+            self.name(key)?;
+        }
+        let key = self.text("view/binding key", field(map, "key")?)?;
+        if !key.strip_prefix("room/").is_some_and(valid_id) {
+            return Err(json::argument_error(
+                "view/binding key must be room/ followed by a valid ID",
+            ));
+        }
+        self.integer(map, "revision", 1, 9_007_199_254_740_991)?;
+        Ok(())
+    }
+
     fn button(&mut self, map: &SteelHashMap) -> Result<usize> {
         self.nonblank(map, "label")?;
         let actions = (
             map.get(&string("target")),
             map.get(&string("ask")),
             map.get(&string("adjust")),
+            map.get(&string("compute")),
         );
         match actions {
-            (None, None, None) if !map.contains_key(&string("id")) => return Ok(3),
-            (Some(target), None, None) => {
+            (None, None, None, None) if !map.contains_key(&string("id")) => return Ok(3),
+            (Some(target), None, None, None) => {
                 self.id("view/button target", target)?;
             }
-            (None, Some(SteelVal::BoolV(true)), None) => self.encoded(true)?,
-            (None, None, Some(deltas)) => self.adjust(deltas)?,
+            (None, Some(SteelVal::BoolV(true)), None, None) => self.encoded(true)?,
+            (None, None, Some(deltas), None) => self.adjust(deltas)?,
+            (None, None, None, Some(binding)) => self.binding(binding)?,
             _ => {
                 return Err(json::argument_error(
-                    "view/button requires #:id and exactly one of #:target, #:ask #t or #:adjust",
+                    "view/button requires #:id and exactly one of #:target, #:ask #t, #:adjust or #:compute",
                 ))
             }
         }
@@ -882,6 +918,77 @@ mod tests {
     }
 
     #[test]
+    fn compute_binding_is_plain_data_reusable_from_state() {
+        let mut engine = engine();
+        let values = engine
+            .compile_and_run_raw_program(r#"(view/binding "room/brew" 12)"#)
+            .unwrap();
+        let binding = values.last().unwrap();
+        assert!(view_payload(binding).is_none());
+        let pin = json::to_json(binding).unwrap();
+        assert_eq!(pin, json!({"key":"room/brew", "revision":12}));
+
+        engine.register_value("state", json::from_json(&json!({"binding":pin})).unwrap());
+        for source in [
+            r#"(view/button "Brew" #:id "brew" #:compute (view/binding "room/brew" 12))"#,
+            r#"(view/button "Brew" #:compute (get state 'binding) #:id "brew")"#,
+        ] {
+            let values = engine.compile_and_run_raw_program(source).unwrap();
+            assert_eq!(
+                view_payload(values.last().unwrap()).unwrap(),
+                json!({"kind":VIEW,"type":"button","id":"brew","label":"Brew","compute":pin})
+            );
+        }
+    }
+
+    #[test]
+    fn compute_requires_one_strict_shared_function_pin() {
+        let mut engine = engine();
+        engine
+            .compile_and_run_raw_program(
+                r#"
+            (define pin (view/binding "room/A_0-z" 1))
+            (define (run b) (view/button "Run" #:id "go" #:compute b))
+            (run (view/binding (string-append "room/" (make-string 64 #\a)) 9007199254740991))
+        "#,
+            )
+            .unwrap();
+        for source in [
+            r#"(view/binding "room/a")"#,
+            r#"(view/binding 'room/a 1)"#,
+            r#"(view/binding "a" 1)"#,
+            r#"(view/binding "peer/a" 1)"#,
+            r#"(view/binding "Room/a" 1)"#,
+            r#"(view/binding "room/" 1)"#,
+            r#"(view/binding "room/a/b" 1)"#,
+            r#"(view/binding "room/é" 1)"#,
+            r#"(view/binding (string-append "room/" (make-string 65 #\a)) 1)"#,
+            r#"(view/binding "room/a" 0)"#,
+            r#"(view/binding "room/a" -1)"#,
+            r#"(view/binding "room/a" 1.0)"#,
+            r#"(view/binding "room/a" 9007199254740992)"#,
+            r#"(view/button "Run" #:compute pin)"#,
+            r#"(view/button "Run" #:id "go" #:compute pin #:compute pin)"#,
+            r#"(view/button "Run" #:id "go" #:compute pin #:ask #t)"#,
+            r#"(view/button "Run" #:id "go" #:compute pin #:target "next")"#,
+            r#"(view/button "Run" #:id "go" #:adjust (obj (hp 1)) #:compute pin)"#,
+            "(run json-null)",
+            "(run (lambda (state) state))",
+            r#"(run (obj (key "room/a") (rev 1)))"#,
+            r#"(run (hash-insert pin "revision" "1"))"#,
+            r#"(run (hash-insert pin "key" "room/a.b"))"#,
+            r#"(run (hash-insert pin "source" "ignored"))"#,
+            r#"(view/row (hash-insert (run pin) "compute" (hash-insert pin "revision" 0)))"#,
+            r#"(view/row (hash-insert (run pin) "source" "ignored"))"#,
+        ] {
+            assert!(
+                engine.compile_and_run_raw_program(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_payload_resolves_links_and_screen_local_ids() {
         let mut engine = engine();
         engine.compile_and_run_raw_program(r#"
@@ -1240,6 +1347,7 @@ mod tests {
                            (view/frame "Results\n"
                              (view/style (view/grid 1 (view/progress "Done" 10 12 #:id "n")
                                                      (view/button "Undo" #:adjust (obj (n -1)) #:id "undo")
+                                                     (view/button "Run" #:id "run" #:compute (view/binding "room/run" 42))
                                                      (view/button "Ask" #:ask #t #:id "ask")
                                                      (view/toggle "Show" #:checked #f #:id "show")
                                                      (view/button "OK") (view/spacer 1)

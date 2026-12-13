@@ -66,6 +66,44 @@ impl Drop for Runner {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
+    let compute = |source: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cant-steel-runner"))
+            .arg("--room-compute")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(
+            child.stdin.take().unwrap(),
+            &json!({"source":source,"state":{}}),
+        )
+        .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let ok = compute(r#"(lambda (state) (display "not wire data") (obj (value json-null)))"#);
+    assert!(ok.status.success());
+    assert_eq!(ok.stdout, br#"{"value":null}"#);
+    for source in [
+        "(lambda (s) (procedure? tool-call))",
+        "(lambda (s) (procedure? tool-raw))",
+        "(lambda (s) (procedure? tools.files.read))",
+        "(lambda (s) (procedure? system/exec))",
+        "(lambda (s) (lambda () 1))",
+        "(lambda (s) (make-string 262143 #\\x))",
+        "(lambda (s extra) s)",
+    ] {
+        let result = compute(source);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn no_flags_runs_a_persistent_workspace() {
     let mut runner = Runner::start();

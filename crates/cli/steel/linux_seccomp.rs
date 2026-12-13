@@ -3,6 +3,10 @@ use crate::process_setup::checked;
 use std::io;
 
 pub fn install() -> io::Result<()> {
+    install_filter(true)
+}
+
+pub fn install_filter(allow_path_metadata: bool) -> io::Result<()> {
     #[cfg(target_arch = "x86_64")]
     const ARCH: u32 = 0xc000003e;
     #[cfg(target_arch = "aarch64")]
@@ -24,8 +28,6 @@ pub fn install() -> io::Result<()> {
         libc::SYS_writev,
         libc::SYS_close,
         libc::SYS_fstat,
-        libc::SYS_newfstatat,
-        libc::SYS_statx,
         libc::SYS_lseek,
         libc::SYS_brk,
         libc::SYS_mmap,
@@ -48,7 +50,13 @@ pub fn install() -> io::Result<()> {
         libc::SYS_exit,
         libc::SYS_exit_group,
         libc::SYS_restart_syscall,
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        [libc::SYS_newfstatat, libc::SYS_statx]
+            .into_iter()
+            .filter(|_| allow_path_metadata),
+    ) {
         filter.push(instruction(0x15, 0, 1, syscall as u32));
         filter.push(instruction(0x06, 0, 0, 0x7fff0000));
     }
@@ -82,7 +90,12 @@ pub fn install() -> io::Result<()> {
 mod tests {
     #[test]
     fn seccomp_covers_every_thread() {
+        probe("repl");
+        probe("compute");
+    }
+    fn probe(mode: &str) {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("PROBE_MODE", mode)
             .args([
                 "--exact",
                 "linux_seccomp::tests::kernel_probe",
@@ -114,7 +127,8 @@ mod tests {
         // TSYNC must cover an initialized worker, not race glibc's thread-start rseq setup.
         started.recv().unwrap();
         crate::process_setup::resource_limits().unwrap();
-        super::install().unwrap();
+        let repl = std::env::var("PROBE_MODE").unwrap() == "repl";
+        super::install_filter(repl).unwrap();
         send.send(()).unwrap();
         assert_eq!(
             std::fs::read("/dev/null").unwrap_err().raw_os_error(),
@@ -134,6 +148,8 @@ mod tests {
                 .raw_os_error(),
             Some(libc::EPERM)
         );
+        // The one-shot runner must not even probe paths via stat.
+        assert_eq!(std::fs::metadata("/dev/null").is_ok(), repl);
         worker.join().unwrap();
         std::process::exit(0);
     }

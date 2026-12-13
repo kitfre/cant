@@ -12,6 +12,24 @@ pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 
+/// One-shot Steel process: one JSON request to EOF, one JSON value back on success.
+/// This is deliberately separate from the interactive capability protocol.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomComputation {
+    pub source: String,
+    pub state: Value,
+}
+
+impl RoomComputation {
+    pub const FLAG: &'static str = "--room-compute";
+    pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+
+    pub fn valid_state(state: &Value) -> bool {
+        state.is_object() && serde_json::to_vec(state).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerIdentity {

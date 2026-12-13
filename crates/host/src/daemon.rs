@@ -908,6 +908,34 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::RoomCompute {
+                session_id,
+                channel_id,
+                key,
+                revision,
+                state,
+            } => {
+                // Kea keeps its write half open until cancellation. EOF or shutdown
+                // drops the runner and slot; nonempty lookahead stays buffered for
+                // the next request and disables only the EOF arm of this select.
+                let result = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return,
+                    Ok([]) | Err(_) = reader.fill_buf() => return,
+                    result = manager.sessions().room_compute(
+                        manager.languages(), &session_id, &channel_id, &key, revision, state,
+                    ) => result,
+                };
+                match result {
+                    Ok(value) => DaemonResponse::RoomCompute {
+                        channel_id,
+                        key,
+                        revision,
+                        value,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::RoomDocument {
                 session_id,
                 channel_id,

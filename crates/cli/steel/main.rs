@@ -9,6 +9,8 @@
 compile_error!("Cant Steel runner requires Linux x86_64/aarch64 or Apple-silicon macOS");
 mod bindings;
 mod bridge;
+#[cfg(target_os = "linux")]
+mod compute;
 mod diagnostics;
 mod json;
 #[cfg(target_os = "linux")]
@@ -227,6 +229,17 @@ fn main() {
     let Ok((input, output)) = process_setup::private_protocol() else {
         std::process::exit(1)
     };
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == cant_protocol::runner::RoomComputation::FLAG)
+    {
+        #[cfg(target_os = "linux")]
+        if compute::run(input, output).is_ok() {
+            std::process::exit(0);
+        }
+        // No fallback to the REPL and no guest-controlled diagnostics on this wire.
+        std::process::exit(1);
+    }
     let Ok(mut report) = output.try_clone() else {
         std::process::exit(1)
     };

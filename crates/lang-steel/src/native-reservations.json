@@ -29,6 +29,7 @@
 	"view/grid",
 	"view/spacer",
 	"view/progress",
+	"view/binding",
 	"view/button",
 	"view/toggle",
 	"view/style",

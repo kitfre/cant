@@ -281,6 +281,49 @@ pub struct RoomEnv {
     next_watch_seq: u64,
 }
 
+impl super::CommsHub {
+    /// Snapshot only the pinned function under the room access lock. No aliases,
+    /// namespace fallback, read cursors, or copies of unrelated room state.
+    pub(crate) fn room_function(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+        key: &str,
+        revision: u64,
+    ) -> Result<String, String> {
+        if !key.strip_prefix("room/").is_some_and(|name| {
+            (1..=MAX_KEY_SEGMENT_LEN).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) || !(1..=9_007_199_254_740_991).contains(&revision)
+        {
+            return Err("Invalid shared function reference.".into());
+        }
+        let inner = self.inner.lock().unwrap();
+        let room = inner
+            .channels
+            .get(channel_id)
+            .filter(|ch| {
+                ch.kind == super::ChannelKind::Room
+                    && !ch.closed
+                    && ch.archived_at.is_none()
+                    && ch.can_access(Some(viewer))
+            })
+            .ok_or("Unknown or inaccessible room.")?;
+        match room.env.bindings.get(key) {
+            Some(RoomBinding {
+                rev,
+                kind: RoomBindingKind::Fn { source, .. },
+                ..
+            }) if *rev == revision && source.len() <= cant_protocol::runner::MAX_SOURCE_BYTES => {
+                Ok(source.clone())
+            }
+            _ => Err("Shared function unavailable or revision changed.".into()),
+        }
+    }
+}
+
 impl RoomEnv {
     pub fn from_persisted(
         rev: u64,
@@ -979,6 +1022,53 @@ fn truncate_str(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn room_function_requires_an_open_accessible_room_and_leaves_no_read_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::comms::CommsHub::new();
+        let room = hub
+            .open_private_room("owner", "editor", dir.path(), None, Default::default())
+            .unwrap();
+        let id = &room.id;
+        let source = "(lambda (state) state)";
+        let publish = |name: &str| {
+            hub.room_env_set(
+                "owner",
+                Some(id),
+                RoomSetOpts {
+                    name: name.into(),
+                    kind: RoomBindingKind::Fn {
+                        source: source.into(),
+                        params: vec![],
+                    },
+                    doc: None,
+                    shared: true,
+                    based_on: None,
+                },
+            )
+            .unwrap()
+            .1
+            .rev
+        };
+        let pin = publish("run_1");
+        let invalid = publish("run!"); // Legitimate Room Env name, not a computation key.
+        let lookup = |who| hub.room_function(who, id, "room/run_1", pin);
+        assert_eq!(lookup("owner").unwrap(), source);
+        assert!(hub.inner.lock().unwrap().channels[id]
+            .env
+            .read_sets
+            .is_empty());
+        assert!(lookup("outsider").is_err());
+        assert!(hub
+            .room_function("owner", id, "room/run!", invalid)
+            .is_err());
+        hub.archive_channel(Some("owner"), id, true).unwrap();
+        assert!(lookup("owner").is_err());
+        hub.archive_channel(Some("owner"), id, false).unwrap();
+        hub.close_channel("owner", id, None).unwrap();
+        assert!(lookup("owner").is_err());
+    }
 
     #[test]
     fn namespace_ownership_and_read_fallback() {
