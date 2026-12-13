@@ -990,6 +990,103 @@ fn session_context(fixture: &MockAcpFixture) -> CallContext {
 }
 
 #[tokio::test]
+async fn session_previews_require_local_viewer_and_current_direct_binding() {
+    use cant_protocol::daemon::{DaemonResponse, ReplToolResponse};
+    use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
+
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let ctx = session_context(&fixture);
+    let mgr = &ctx.sessions;
+    let viewer = previews::local_kea_id();
+    let start = |handle: &str, room: Option<&str>, parent: Option<&str>| StartSessionOpts {
+        driver: "agy".into(),
+        cwd: ctx.cwd.to_string_lossy().into_owned(),
+        channel: room.map(String::from),
+        parent_session_id: parent.map(String::from),
+        handle: Some(handle.into()),
+        ..Default::default()
+    };
+    let a = mgr
+        .start_session(start("a", Some("#demo"), None))
+        .await
+        .unwrap();
+    let id = a.channel_id.as_deref().unwrap();
+    let b = mgr.start_session(start("b", Some(id), None)).await.unwrap();
+    let child = mgr
+        .start_session(start("child", None, Some(&a.id)))
+        .await
+        .unwrap();
+    assert_eq!(mgr.room_channel_for_session(&child.id).as_deref(), Some(id));
+    let view = json!({"kind":"kea.view/v1","type":"text","text":"x".repeat(256 * 1024 - 64)});
+    let reply = ReplToolResponse {
+        text: "truncated".into(),
+        is_error: false,
+        workspace_id: "demo".into(),
+        generation: 1,
+        submission_id: Some(1),
+        status: "ok".into(),
+        raw_value: Some(json!({"kind":"scheme","view":view})),
+    };
+    let read = || mgr.session_previews(&viewer, id).unwrap();
+    for sid in [&child.id, &viewer, "cli-demo"] {
+        mgr.capture_repl_preview(sid, "repl-skip", &reply);
+    }
+    assert!(read().is_empty());
+    mgr.capture_repl_preview(&a.id, "repl-old", &reply);
+    for i in 1..=6 {
+        mgr.capture_repl_preview(&b.id, &format!("repl-{i}"), &reply);
+    }
+    mgr.capture_repl_preview(&a.id, "repl-new", &reply);
+    let entries = read();
+    assert_eq!(entries.len(), 6);
+    assert_eq!(entries[0].session_id, a.id);
+    assert_eq!(entries[0].call_id, "repl-new");
+    assert_eq!(entries[0].revision, 2);
+    assert_eq!(entries[0].view, view);
+    assert_eq!(entries[1].revision, 6);
+    assert_eq!(entries[5].call_id, "repl-2");
+    let frame = DaemonResponse::SessionPreviews {
+        channel_id: id.into(),
+        entries,
+    };
+    encode_frame(&frame, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+
+    assert!(mgr.session_previews(&a.id, id).is_err());
+    assert!(mgr
+        .session_previews(&format!("{viewer}-other"), id)
+        .is_err());
+    assert!(mgr.session_previews(&viewer, "#demo").is_err());
+    let private = ctx
+        .comms
+        .open_private_room(
+            "owner",
+            "editor",
+            &ctx.cwd,
+            Some("other"),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(mgr.session_previews(&viewer, &private.id).is_err());
+    let other = ctx
+        .comms
+        .open_private_room(&viewer, "local", &ctx.cwd, Some("mine"), Default::default())
+        .unwrap();
+    assert!(mgr.session_previews(&viewer, &other.id).unwrap().is_empty());
+
+    // Losing the actual binding or the room membership invalidates even cached views.
+    {
+        let mut inner = mgr.inner.lock().unwrap();
+        inner.sessions.get_mut(&a.id).unwrap().summary.channel_id = None;
+    }
+    assert_eq!(read().len(), 5);
+    ctx.comms.leave_channel(&b.id, id).unwrap();
+    assert!(read().is_empty());
+    ctx.comms.close_channel(&viewer, id, None).unwrap();
+    assert!(mgr.session_previews(&viewer, id).is_err());
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
 async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
     let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
     let mut ctx = session_context(&fixture);

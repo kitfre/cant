@@ -164,6 +164,18 @@ You can check the arguments for any capability with `(capabilities/describe 'fil
 
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
+## Agent view snapshots
+
+Steel `view/*` constructors return immutable data, not UI commands. For example, `(view/frame "Pack" (view/grid 2 (view/progress "Space" 3 8) (view/button "Sort")))` describes a responsive mockup. `view/spacer` adds blank rows and `view/style` wraps a view with presentation options, e.g. `(view/style (view/text "Ready") #:tone 'mint #:border 'round)`. Return one complete view as the final expression to present it.
+
+Kea's terminal can interpret a small set of declarative actions. `(view/button "Map" #:id "go" #:target "map")` selects a variant. `(view/toggle "Lantern" #:id "lamp" #:checked #f)` keeps local state. Pair `(view/progress "HP" 50 100 #:id "hp")` with `(view/button "Rest" #:id "rest" #:adjust (obj (hp 5)))` for bounded adjustments. `#:ask #t` instead prepares an editable room draft from an agent preview. Add `#:id` to keyed `view/data` to link a table and chart; named row keys must be ID strings or safe integers. IDs use the variant syntax and are unique per screen except for this identical dataset pair. Final preview validation resolves targets and meter references. These are data, not callbacks or permissions.
+
+For terminal mockups, `(view/viewport child #:width 36 #:height 8)` requests a size in cells (8–240 columns, 2–100 rows). Pass `(view/variant "day" "Daylight" child)` records to a single top-level `(view/variants ...)` to compare 1–8 alternatives. IDs are unique case-sensitive strings of 1–64 ASCII letters, digits, hyphens or underscores. Preserve IDs across edits. Variant records are not standalone views and count toward the shared document limits. Themes and components can be ordinary Steel records and functions.
+
+When a live, directly room-bound session returns a successful top-level Steel `kea.view/v1` value, Cant caches its structured document before emitting the normal REPL completion activity. The trusted local Kea client can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. No agent-facing capability, room post or Room Env binding is created. The same-user management socket is the trust boundary, not authentication by session ID.
+
+Snapshots are in memory only: up to 256 KiB each, six per room across sessions, 64 overall. Ordinary REPL text and activity history retain their existing behavior. Clients must validate the document before rendering it and never execute text to reconstruct it.
+
 ## Workbench skills
 
 A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.

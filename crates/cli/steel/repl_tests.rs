@@ -39,6 +39,29 @@ fn metadata(w: &mut Workspace, name: &str) -> Value {
 }
 
 #[test]
+fn view_payload_survives_truncation_but_never_promotes_text_or_nested_results() {
+    let mut w = fixture();
+    let result = eval(
+        &mut w,
+        "(define label (make-string 40000 #\\x)) (view/text label)",
+    )
+    .unwrap();
+    assert_eq!(result["truncated"], true);
+    assert_eq!(
+        result["view"],
+        json!({"kind":"kea.view/v1", "type":"text", "text":"x".repeat(40000)})
+    );
+    for code in [
+        r#""kea.view/v1""#,
+        "(list (view/text label))",
+        "(obj (kind \"kea.view/v1\") (callback (lambda () 1)))",
+        "(obj (kind \"kea.view/v1\") (text (make-string 270000 #\\a)))",
+    ] {
+        assert!(eval(&mut w, code).unwrap().get("view").is_none(), "{code}");
+    }
+}
+
+#[test]
 fn repl_string_escape_hint_preserves_errors_and_literal_input_recovery() {
     let mut w = fixture();
     let error = eval(&mut w, r#""\s""#).unwrap_err();

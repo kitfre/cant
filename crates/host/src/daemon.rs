@@ -409,6 +409,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 drivers: manager.jobs().drivers.ids(),
             },
             DaemonRequest::Repl { key, request } => {
+                let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
                 let track_sid = manager
                     .sessions()
                     .has_session(&key.session_id)
@@ -433,6 +434,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 match manager.run(key, request).await {
                     Ok(reply) => {
                         if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
+                            // The existing completion event signals Kea to refresh its previews.
+                            if is_eval {
+                                manager
+                                    .sessions()
+                                    .capture_repl_preview(&sid, &call_id, &reply);
+                            }
                             let status_label = if reply.is_error { "error" } else { "ok" };
                             let out = truncate_repl_event_output(&reply.text, 16 * 1024);
                             manager.sessions().emit_repl_activity(
@@ -887,6 +894,19 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::SessionPreviews {
+                session_id,
+                channel_id,
+            } => match manager
+                .sessions()
+                .session_previews(&session_id, &channel_id)
+            {
+                Ok(entries) => DaemonResponse::SessionPreviews {
+                    channel_id,
+                    entries,
+                },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelPin {
                 channel,
                 pinned,

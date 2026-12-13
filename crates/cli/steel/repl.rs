@@ -451,7 +451,13 @@ fn size(value: &SteelVal) -> Option<Value> {
 
 fn eval_result(value: &SteelVal) -> Value {
     let display = json::repl_display(value);
-    json!({"kind":"scheme","preview":display.text,"truncated":display.truncated,"type":json::type_name(value)})
+    let mut reply = json!({"kind":"scheme","preview":display.text,"truncated":display.truncated,"type":json::type_name(value)});
+    // Clients must never reconstruct a view from the lossy Scheme preview.
+    // Only a top-level tagged return opts in; prints and ordinary results stay text-only.
+    if let Some(view) = crate::prelude::view_payload(value) {
+        reply["view"] = view;
+    }
+    reply
 }
 
 pub fn run(input: File, output: File) -> io::Result<()> {

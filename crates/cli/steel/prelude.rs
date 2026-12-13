@@ -1,5 +1,8 @@
 //! The bundled, effect-free interface layer. Install after registering `inputs`.
 mod data;
+mod views;
+
+pub(crate) use views::view_payload;
 
 use crate::{bindings, json};
 use cant_lang_steel::{
@@ -260,6 +263,7 @@ pub fn install(engine: &mut Engine) -> SteelResult<()> {
     // A separate compilation gets its own SourceId without shifting user lines.
     // The with_path API canonicalizes a real file in Steel 0.8.3, so do not use it.
     engine.compile_and_run_raw_program(SOURCE)?;
+    views::install(engine);
     data::install(engine)
 }
 
@@ -267,7 +271,7 @@ pub fn install(engine: &mut Engine) -> SteelResult<()> {
 mod tests {
     use super::*;
 
-    fn engine() -> Engine {
+    pub(super) fn engine() -> Engine {
         let mut engine = crate::test_engine();
         engine.register_value(
             "inputs",
@@ -276,7 +280,7 @@ mod tests {
         install(&mut engine).unwrap();
         engine
     }
-    fn eval(source: &str) -> serde_json::Value {
+    pub(super) fn eval(source: &str) -> serde_json::Value {
         let values = engine()
             .compile_and_run_raw_program(source.to_owned())
             .unwrap();

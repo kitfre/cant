@@ -7,6 +7,7 @@ pub mod codex_app;
 pub mod driver;
 mod import;
 pub mod pi_rpc;
+mod previews;
 pub mod skills;
 pub(crate) mod sources;
 #[cfg(all(test, unix))]
@@ -120,6 +121,7 @@ impl SessionEntry {
 #[derive(Default)]
 struct SessionsInner {
     sessions: HashMap<String, SessionEntry>,
+    previews: previews::Previews,
     order: Vec<String>,
 }
 
@@ -2178,6 +2180,7 @@ impl SessionManager {
         let _wake = self.wake_lock.lock().unwrap();
         let (stop, had_channel, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
+            inner.previews.remove_session(session_id);
             let entry = inner
                 .sessions
                 .get_mut(session_id)
@@ -2233,6 +2236,7 @@ impl SessionManager {
                 .remove(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             inner.order.retain(|id| id != session_id);
+            inner.previews.remove_session(session_id);
             let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
             let stop = match &entry.runtime {
                 SessionRuntime::Live { stop, .. } => Some(stop.clone()),
@@ -2448,6 +2452,7 @@ impl SessionManager {
         self.clear_pending_permissions(session_id);
         let summary = {
             let mut inner = self.inner.lock().unwrap();
+            inner.previews.remove_session(session_id);
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };

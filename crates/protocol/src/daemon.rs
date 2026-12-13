@@ -562,6 +562,15 @@ impl TurnMetrics {
     }
 }
 
+/// Transient local preview of an agent's REPL result, not a room message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPreview {
+    pub session_id: String,
+    pub call_id: String,
+    pub revision: u64,
+    pub view: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionActivityRecord {
@@ -931,6 +940,11 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Local Kea client identity and exact open room ID (not a room alias).
+    SessionPreviews {
+        session_id: String,
+        channel_id: String,
+    },
     RoomEnvSnapshot {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1225,6 +1239,10 @@ pub enum DaemonResponse {
         session_id: String,
         activities: Vec<SessionActivityRecord>,
     },
+    SessionPreviews {
+        channel_id: String,
+        entries: Vec<SessionPreview>,
+    },
     SearchResults {
         hits: Vec<SearchMessageHit>,
     },
@@ -1293,6 +1311,37 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn session_previews_wire_is_snake_case_and_view_only() {
+        use super::{DaemonRequest, DaemonResponse, SessionPreview};
+        use serde_json::json;
+
+        let request = DaemonRequest::SessionPreviews {
+            session_id: "kea-demo".into(),
+            channel_id: "ch-1".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"})
+        );
+        let view = json!({"kind":"kea.view/v1","type":"text","text":"Hello"});
+        let response = DaemonResponse::SessionPreviews {
+            channel_id: "ch-1".into(),
+            entries: vec![SessionPreview {
+                session_id: "agent".into(),
+                call_id: "repl-1".into(),
+                revision: 1,
+                view: view.clone(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({"type":"session_previews","channel_id":"ch-1","entries":[{
+                "session_id":"agent","call_id":"repl-1","revision":1,"view":view
+            }]})
+        );
+    }
 
     #[test]
     fn collect_forwarded_env_selects_cache_beaver_and_explicit_vars() {

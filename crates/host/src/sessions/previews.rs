@@ -1,0 +1,235 @@
+//! Process-local agent views. No room publication, activity payload or durable state.
+
+use super::{SessionEntry, SessionManager, SessionRuntime, SessionStatus};
+use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, SessionPreview};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+const MAX_VIEW_BYTES: usize = 256 * 1024;
+const PER_ROOM: usize = 6;
+const GLOBAL: usize = 64;
+
+// Store compact JSON, not expanded Value trees: at most 16 MiB of documents
+// globally and 1.5 MiB in a reply, leaving space for IDs in the 2 MiB frame.
+struct Snapshot {
+    channel_id: String,
+    session_id: String,
+    call_id: String,
+    revision: u64,
+    view: Box<[u8]>,
+}
+
+#[derive(Default)]
+pub(super) struct Previews {
+    recent: VecDeque<Arc<Snapshot>>,
+    // At most one counter per managed session, removed with the session.
+    revisions: HashMap<String, u64>,
+}
+
+impl Previews {
+    fn push(&mut self, snapshot: Snapshot) {
+        // Keep the newest PER_ROOM - 1 existing views of this room.
+        let mut count = 0;
+        self.recent.retain(|entry| {
+            if entry.channel_id != snapshot.channel_id {
+                return true;
+            }
+            count += 1;
+            count < PER_ROOM
+        });
+        self.recent.push_front(Arc::new(snapshot));
+        self.recent.truncate(GLOBAL);
+    }
+
+    pub(super) fn remove_session(&mut self, session_id: &str) {
+        self.revisions.remove(session_id);
+        self.recent.retain(|entry| entry.session_id != session_id);
+    }
+}
+
+fn encoded_view(reply: &ReplToolResponse) -> Option<Box<[u8]>> {
+    if reply.is_error || reply.status != "ok" {
+        return None;
+    }
+    let raw = reply.raw_value.as_ref()?;
+    let view = raw.get("view")?;
+    if raw.get("kind")? != "scheme" || view.get("kind")? != "kea.view/v1" {
+        return None;
+    }
+    // Kea owns the full schema and rendering checks.
+    let bytes = serde_json::to_vec(view).ok()?;
+    (bytes.len() <= MAX_VIEW_BYTES).then(|| bytes.into_boxed_slice())
+}
+
+// Match Kea's stable local client ID. The same-user Unix socket is the trust
+// boundary; a self-reported ID is not authentication between local processes.
+pub(super) fn local_kea_id() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let slug: String = user
+        .trim()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => c.to_ascii_lowercase(),
+            _ => '-',
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    format!("kea-{}", if slug.is_empty() { "human" } else { slug })
+}
+
+impl SessionEntry {
+    fn bound_to(&self, room: &ChannelSummary) -> bool {
+        self.summary.status != SessionStatus::Stopped
+            && self.summary.channel_id.as_ref() == Some(&room.id)
+            && room.member_ids.contains(&self.summary.id)
+    }
+}
+
+impl SessionManager {
+    fn preview_room(&self, viewer: &str, channel_id: &str) -> Option<ChannelSummary> {
+        // channel_summary checks access by exact ID; never resolve aliases.
+        self.comms
+            .channel_summary(Some(viewer), channel_id)
+            .filter(|room| {
+                room.kind == ChannelKind::Room && !room.closed && room.archived_at.is_none()
+            })
+    }
+
+    pub(crate) fn capture_repl_preview(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        reply: &ReplToolResponse,
+    ) {
+        let Some(view) = encoded_view(reply) else {
+            return;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let Some(agent) = inner.sessions.get(session_id) else {
+            return;
+        };
+        // Never follow parent_session_id or trust a workspace's room hint.
+        let Some(channel_id) = agent.summary.channel_id.as_deref() else {
+            return;
+        };
+        let Some(room) = self.preview_room(session_id, channel_id) else {
+            return;
+        };
+        if !matches!(agent.runtime, SessionRuntime::Live { .. }) || !agent.bound_to(&room) {
+            return;
+        }
+        let last = inner
+            .previews
+            .revisions
+            .entry(session_id.into())
+            .or_default();
+        let Some(revision) = last.checked_add(1) else {
+            return;
+        };
+        *last = revision;
+        inner.previews.push(Snapshot {
+            channel_id: room.id,
+            session_id: session_id.into(),
+            call_id: call_id.into(),
+            revision,
+            view,
+        });
+    }
+
+    pub(crate) fn session_previews(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+    ) -> Result<Vec<SessionPreview>, String> {
+        const DENIED: &str = "Unknown or inaccessible room.";
+        let inner = self.inner.lock().unwrap();
+        if viewer != local_kea_id() || inner.sessions.contains_key(viewer) {
+            return Err(DENIED.into());
+        }
+        let room = self.preview_room(viewer, channel_id).ok_or(DENIED)?;
+        let entries: Vec<_> = inner
+            .previews
+            .recent
+            .iter()
+            .filter(|snapshot| {
+                snapshot.channel_id == channel_id
+                    && inner
+                        .sessions
+                        .get(&snapshot.session_id)
+                        .is_some_and(|agent| agent.bound_to(&room))
+            })
+            .cloned()
+            .collect();
+        drop(inner);
+
+        // Decode outside the sessions lock.
+        entries
+            .into_iter()
+            .map(|snapshot| {
+                Ok(SessionPreview {
+                    session_id: snapshot.session_id.clone(),
+                    call_id: snapshot.call_id.clone(),
+                    revision: snapshot.revision,
+                    view: serde_json::from_slice(&snapshot.view).map_err(|e| e.to_string())?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_successful_structured_views_within_the_encoded_limit() {
+        let view = json!({"kind":"kea.view/v1","type":"text","text":""});
+        let mut reply = ReplToolResponse {
+            text: view.to_string(),
+            is_error: false,
+            workspace_id: "demo".into(),
+            generation: 1,
+            submission_id: Some(1),
+            status: "ok".into(),
+            raw_value: None,
+        };
+        assert!(encoded_view(&reply).is_none());
+        for invalid in [
+            json!({"kind":"other","view":view}),
+            json!({"kind":"scheme","preview":view.to_string()}),
+            json!({"kind":"scheme","view":{"kind":"kea.data/v1"}}),
+        ] {
+            reply.raw_value = Some(invalid);
+            assert!(encoded_view(&reply).is_none());
+        }
+        let mut exact = view.clone();
+        exact["text"] = json!("x".repeat(MAX_VIEW_BYTES - view.to_string().len()));
+        reply.raw_value = Some(json!({"kind":"scheme","view":exact}));
+        reply.is_error = true;
+        assert!(encoded_view(&reply).is_none());
+        reply.is_error = false;
+        assert_eq!(encoded_view(&reply).unwrap().len(), MAX_VIEW_BYTES);
+        reply.raw_value.as_mut().unwrap()["view"]["text"] =
+            json!(format!("{}!", exact["text"].as_str().unwrap()));
+        assert!(encoded_view(&reply).is_none());
+    }
+
+    #[test]
+    fn snapshots_evict_oldest_across_rooms_too() {
+        let mut cache = Previews::default();
+        for i in 0..=GLOBAL {
+            cache.push(Snapshot {
+                channel_id: format!("ch-{i}"),
+                session_id: format!("agent-{i}"),
+                call_id: "repl-1".into(),
+                revision: 1,
+                view: Box::default(),
+            });
+        }
+        assert_eq!(cache.recent.len(), GLOBAL);
+        assert_eq!(cache.recent.back().unwrap().channel_id, "ch-1");
+    }
+}
