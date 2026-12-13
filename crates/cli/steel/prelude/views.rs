@@ -31,40 +31,12 @@ const STYLE_ENUMS: &[(&str, &[&str])] = &[
 ];
 
 pub(super) fn install(engine: &mut Engine) {
-    for &(name, signature) in CONSTRUCTORS {
+    for &(name, signature) in cant_lang_steel::catalog::VIEW_CONSTRUCTORS {
         crate::register(engine, &format!("view/{name}"), move |args| {
             construct(name, args, signature)
         });
     }
 }
-
-const CONSTRUCTORS: &[(&str, &str)] = &[
-    ("column", "child ..."),
-    ("row", "child ..."),
-    ("frame", "title child"),
-    ("viewport", "child #:width width #:height height"),
-    ("variant", "id label child"),
-    ("variants", "variant ..."),
-    ("grid", "columns child ..."),
-    ("spacer", "lines"),
-    ("progress", "label value max [#:id id]"),
-    ("binding", "key revision"),
-    (
-        "button",
-        "label [#:id id (#:target variant | #:ask #t | #:adjust deltas | #:compute binding [#:data key])]",
-    ),
-    ("toggle", "label #:id id #:checked bool"),
-    (
-        "style",
-        "child [#:tone tone] [#:align align] [#:bold bool] [#:border border]",
-    ),
-    ("heading", "text"),
-    ("text", "text"),
-    ("metric", "label value"),
-    ("data", "rows #:key field [#:id id]"),
-    ("table", "data [#:columns fields]"),
-    ("bar-chart", "data #:x field #:y field"),
-];
 
 pub(crate) fn view_payload(value: &SteelVal) -> Option<Value> {
     tagged(value, VIEW)?;
@@ -819,14 +791,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn view_reservations_match_installed_globals() {
+        let installed: HashSet<_> = engine()
+            .globals()
+            .iter()
+            .map(|v| v.resolve().to_string())
+            .filter(|name| name.starts_with("view/"))
+            .collect();
+        let mut reserved = cant_lang_steel::catalog::native_reservations();
+        reserved.retain(|name| name.starts_with("view/"));
+        assert_eq!(installed, reserved);
+    }
+
+    #[test]
     fn views_compose_as_ordinary_functions_and_records() {
-        let reserved = cant_lang_steel::catalog::native_reservations();
-        for (name, _) in CONSTRUCTORS {
-            assert!(
-                reserved.contains(&format!("view/{name}")),
-                "unreserved: {name}"
-            );
-        }
         let data = json!({"kind":"kea.data/v1", "key":"id", "rows":[
             {"id":1,"name":"North","score":1.25,"ok":true},
             {"id":"1","name":"South","score":3,"ok":null}
