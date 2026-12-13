@@ -29,6 +29,8 @@ pub struct SteelKeyword {
     pub required: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +244,20 @@ fn object_shape(schema: &Value, depth: usize) -> Option<ObjectShape> {
     Some(ObjectShape { fields, required })
 }
 
+fn enum_symbols(property: &Value) -> Vec<String> {
+    if property["type"] != "string" || property["x-steel-symbols"] != true {
+        return vec![];
+    }
+    let Some(values) = property["enum"].as_array() else {
+        return vec![];
+    };
+    values
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
 pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
     let reserved = reserved_names();
     let mut candidates = Vec::new();
@@ -301,6 +317,7 @@ pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
                         field: field.clone(),
                         required: s.required.contains(field),
                         aliases,
+                        symbols: enum_symbols(&meta.params_schema["properties"][field]),
                     }
                 })
                 .collect(),

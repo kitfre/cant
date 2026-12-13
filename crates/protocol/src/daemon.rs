@@ -838,6 +838,9 @@ pub enum DaemonRequest {
     },
     ChannelSend {
         target: String,
+        /// Keep this send socket open for one turn-scoped InvokeCapability after ChannelSent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reply_capabilities: Vec<ExternalCapabilitySpec>,
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,

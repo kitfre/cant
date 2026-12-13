@@ -16,6 +16,27 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+impl From<ExternalCapabilitySpec> for CapabilityMeta {
+    fn from(spec: ExternalCapabilitySpec) -> Self {
+        let mut hints = Map::new();
+        if let Some(steel_pos) = spec.steel_positional {
+            hints.insert(
+                "steel".into(),
+                serde_json::json!({ "positional": steel_pos }),
+            );
+        }
+        CapabilityMeta {
+            tool_name: spec.tool_name,
+            api_path: spec.api_path,
+            description: spec.description,
+            params_schema: spec.params_schema,
+            result_schema: spec.result_schema,
+            argument_mode: ArgumentMode::Single,
+            language_hints: hints,
+        }
+    }
+}
+
 pub struct PendingWorker {
     pub tx: oneshot::Sender<Result<Value, String>>,
     pub on_progress: ProgressCallback,
@@ -106,22 +127,7 @@ impl AdapterSession {
                 });
                 continue;
             }
-            let mut hints = Map::new();
-            if let Some(steel_pos) = spec.steel_positional {
-                hints.insert(
-                    "steel".into(),
-                    serde_json::json!({ "positional": steel_pos }),
-                );
-            }
-            let meta = CapabilityMeta {
-                tool_name: spec.tool_name,
-                api_path: spec.api_path,
-                description: spec.description,
-                params_schema: spec.params_schema,
-                result_schema: spec.result_schema,
-                argument_mode: ArgumentMode::Single,
-                language_hints: hints,
-            };
+            let meta = CapabilityMeta::from(spec);
             caps.push(Arc::new(ExternalAdapterCapability {
                 meta,
                 adapter: Arc::clone(self),

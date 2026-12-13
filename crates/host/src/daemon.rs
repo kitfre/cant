@@ -407,6 +407,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => None,
         };
         let mut stop_after = false;
+        let mut reply_socket = None;
         let resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -620,16 +621,28 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 handle,
                 cwd,
+                reply_capabilities,
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                match manager.comms().send_to_target(
-                    &sid,
-                    cwd_path,
-                    handle.as_deref(),
-                    &target,
-                    body,
-                ) {
+                let send = || {
+                    manager
+                        .comms()
+                        .send_to_target(&sid, cwd_path, handle.as_deref(), &target, body)
+                };
+                let sent = if !reply_capabilities.is_empty() {
+                    manager
+                        .sessions()
+                        .reply_routes
+                        .send(reply_capabilities, send)
+                        .map(|(result, socket)| {
+                            reply_socket = Some(socket);
+                            result
+                        })
+                } else {
+                    send()
+                };
+                match sent {
                     Ok(res) => DaemonResponse::ChannelSent {
                         channel_id: res.channel_id,
                         message: res.message,
@@ -1080,12 +1093,68 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         };
 
         let result = write_response(&mut write_half, &resp).await;
+        if let Some(mut socket) = reply_socket {
+            if result.is_ok() {
+                tokio::select! {
+                    _ = shutdown.cancelled() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => (),
+                    _ = reader.fill_buf() => (), // EOF or unsolicited input
+                    Ok(call) = &mut socket.call => {
+                        let cancelled = call.cancel.clone();
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.cancelled() => (),
+                            _ = shutdown.cancelled() => (),
+                            _ = tokio::time::timeout(Duration::from_secs(20), reply_call(call, reader, write_half)) => (),
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if stop_after {
             shutdown.cancel();
             break;
         }
         if result.is_err() {
             break;
+        }
+    }
+}
+
+async fn reply_call(
+    call: crate::sessions::reply_routes::Call,
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+) {
+    use tokio::io::AsyncReadExt;
+    let call_id = uuid::Uuid::new_v4().to_string();
+    let request = DaemonResponse::InvokeCapability {
+        caller_session_id: Some(call.caller),
+        call_id: call_id.clone(),
+        tool_name: call.tool,
+        args: call.args,
+    };
+    if call.reply.is_closed() || write_response(&mut writer, &request).await.is_err() {
+        return;
+    }
+    let mut line = String::new();
+    if reader.take(8192).read_line(&mut line).await.is_err() || !line.ends_with('\n') {
+        return;
+    }
+    if let Ok(DaemonRequest::AdapterResult {
+        call_id: id,
+        ok,
+        value,
+        error,
+    }) = serde_json::from_str(&line)
+    {
+        if id == call_id {
+            let _ = call.reply.send(if ok {
+                Ok(value.unwrap_or_default())
+            } else {
+                Err(error.unwrap_or_else(|| "Client request failed".into()))
+            });
         }
     }
 }

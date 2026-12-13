@@ -316,6 +316,15 @@ impl ReplWorkspace {
     }
 
     pub async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
+        let reply = self.sessions.reply_routes.snapshot(&self.session_id);
+        self.run_scoped(request, reply).await
+    }
+
+    async fn run_scoped(
+        &mut self,
+        request: ReplRequest,
+        reply: crate::sessions::reply_routes::Snapshot,
+    ) -> ReplToolResponse {
         match request {
             ReplRequest::Reset => {
                 let (from, to) = self.clear_workspace().await;
@@ -367,7 +376,8 @@ impl ReplWorkspace {
 
         // The runner freezes its bindings, but calls dispatch through this submission's
         // snapshot, so replacing a connection with identical metadata needn't drop state.
-        let extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
+        let mut extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
+        reply.extend(&self.catalog, &mut extra_capabilities);
         let builtin_version = self.catalog.version();
         let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
         let builtin_count = builtins.len();
@@ -961,6 +971,8 @@ impl ReplManager {
             .get(&key.language)
             .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
         let sid = key.session_id.clone();
+        // Capture before waiting behind another submission, never borrow a later turn.
+        let reply = self.sessions.reply_routes.snapshot(&sid);
         let cwd_path = PathBuf::from(&key.cwd);
         let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
         let map_key = (
@@ -1002,7 +1014,7 @@ impl ReplManager {
         if !incoming_env.is_empty() {
             ws.env = incoming_env;
         }
-        let mut resp = ws.run(request).await;
+        let mut resp = ws.run_scoped(request, reply).await;
         if is_close {
             self.comms.detach_peer(&sid);
         } else if is_eval {
@@ -1048,7 +1060,13 @@ impl ReplManager {
             .languages
             .get(language_id)
             .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
-        let extras = self.adapters.capabilities_for_optional_session(session_id);
+        let mut extras = self.adapters.capabilities_for_optional_session(session_id);
+        if let Some(id) = session_id {
+            self.sessions
+                .reply_routes
+                .snapshot(id)
+                .extend(&self.catalog, &mut extras);
+        }
         let metas = merge_visible_metas(
             self.catalog.metas_filtered(disabled_namespaces),
             &extras,

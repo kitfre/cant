@@ -10,6 +10,7 @@ pub mod driver;
 mod import;
 pub mod pi_rpc;
 mod previews;
+pub(crate) mod reply_routes;
 pub mod skills;
 pub(crate) mod sources;
 #[cfg(all(test, unix))]
@@ -86,6 +87,7 @@ impl TurnAudience {
 
 enum SessionCommand {
     Prompt {
+        source_seq: Option<u64>,
         prompt: String,
         audience: TurnAudience,
     },
@@ -159,6 +161,7 @@ struct SessionsInner {
 type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
 
 pub struct SessionManager {
+    pub(crate) reply_routes: reply_routes::Routes,
     imports: import::Imports,
     wake_lock: Mutex<()>,
     comms: Arc<CommsHub>,
@@ -264,6 +267,7 @@ impl SessionManager {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             imports: import::Imports::default(),
+            reply_routes: Default::default(),
             wake_lock: Mutex::new(()),
             comms,
             store,
@@ -496,7 +500,11 @@ impl SessionManager {
                         })
                     };
                     if let Some(tx) = cmd_tx {
-                        let _ = tx.try_send(SessionCommand::Prompt { prompt, audience });
+                        let _ = tx.try_send(SessionCommand::Prompt {
+                            prompt,
+                            audience,
+                            source_seq: Some(msg.seq),
+                        });
                     }
                 }
                 Err(err) => {
@@ -601,7 +609,11 @@ impl SessionManager {
             Some(delta) => format!("{delta}\n\n[{}]: {}", notice.from_handle, notice.body),
             None => format!("[{}]: {}", notice.from_handle, notice.body),
         };
-        let _ = cmd_tx.try_send(SessionCommand::Prompt { prompt, audience });
+        let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            prompt,
+            audience,
+            source_seq: Some(notice.seq),
+        });
     }
 
     fn build_room_primer(
@@ -742,6 +754,7 @@ impl SessionManager {
             change.rev, change.key, detail, change.by_handle
         );
         let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            source_seq: None,
             prompt,
             audience: TurnAudience::Coordination,
         });
@@ -857,6 +870,7 @@ impl SessionManager {
             None => notice,
         };
         let _ = parent.cmd_tx.try_send(SessionCommand::Prompt {
+            source_seq: None,
             prompt,
             audience: TurnAudience::Coordination,
         });
@@ -1176,6 +1190,7 @@ impl SessionManager {
                             .find(|t| t.seq == seq && t.role == "user")
                             .ok_or("Interrupted prompt unavailable; resume without retrying.")?;
                         Ok::<_, &str>(SessionCommand::Prompt {
+                            source_seq: None,
                             prompt: turn.text.clone(),
                             audience,
                         })
@@ -1469,7 +1484,11 @@ impl SessionManager {
             };
 
             match cmd {
-                SessionCommand::Prompt { prompt, audience } => {
+                SessionCommand::Prompt {
+                    prompt,
+                    audience,
+                    source_seq,
+                } => {
                     while cancel_rx.try_recv().is_ok() {}
                     let replay = replay_pending
                         .then(|| self.build_resume_replay_preamble(&session_id))
@@ -1525,6 +1544,9 @@ impl SessionManager {
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
+                    let reply_turn = reply_channel
+                        .zip(source_seq)
+                        .and_then(|(room, seq)| self.reply_routes.activate(&session_id, room, seq));
                     let turn_res = proc
                         .run_turn(
                             &session_id,
@@ -1627,6 +1649,7 @@ impl SessionManager {
                         )
                         .await;
 
+                    drop(reply_turn);
                     self.clear_pending_permissions(&session_id);
 
                     match turn_res {
@@ -1901,6 +1924,7 @@ impl SessionManager {
         };
         cmd_tx
             .send(SessionCommand::Prompt {
+                source_seq: None,
                 prompt,
                 audience: TurnAudience::Coordination,
             })
@@ -2281,6 +2305,7 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             inner.order.retain(|id| id != session_id);
             inner.previews.remove_session(session_id);
+            self.reply_routes.forget(session_id);
             let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
             let stop = match &entry.runtime {
                 SessionRuntime::Live { stop, .. } => Some(stop.clone()),

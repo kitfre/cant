@@ -161,7 +161,6 @@ pub fn arguments(
         if object.contains_key(field) {
             return Err(fail(format!("duplicate argument {field}")));
         }
-        // Symbolic capability identities are an explicit discovery convenience, not generic JSON coercion.
         let keyword = binding
             .keywords
             .iter()
@@ -182,7 +181,12 @@ pub fn arguments(
                 _ => json::to_json_at(value, &location)?,
             }
         } else {
-            json::to_json_at(value, &location)?
+            match value {
+                SteelVal::SymbolV(s) if keyword.symbols.iter().any(|v| v == s.as_str()) => {
+                    Value::String(s.to_string())
+                }
+                _ => json::to_json_at(value, &location)?,
+            }
         };
         object.insert(field.clone(), value);
         index += 1;
@@ -196,6 +200,39 @@ pub fn arguments(
         }
     }
     Ok(Value::Object(object))
+}
+
+#[test]
+fn only_opted_in_string_enums_accept_matching_symbols() {
+    use cant_host::capability::{ArgumentMode, CapabilityMeta};
+    use cant_host::language::GuestLanguage;
+    use serde_json::json;
+
+    let meta = CapabilityMeta {
+        tool_name: "demo_select".into(),
+        api_path: vec!["demo".into(), "select".into()],
+        description: String::new(),
+        params_schema: json!({"type": "object", "properties": {
+            "mode": {"type": "string", "enum": ["fast"], "x-steel-symbols": true},
+            "plain": {"type": "string", "enum": ["fast"]}
+        }}),
+        result_schema: Value::Null,
+        argument_mode: ArgumentMode::Single,
+        language_hints: Map::from_iter([("steel".into(), json!({"positional": ["mode"]}))]),
+    };
+    let wire = cant_lang_steel::SteelLanguage::new().project_bindings(&[meta]);
+    let [binding]: [SteelBinding; 1] = serde_json::from_value(wire).unwrap();
+    let mut engine = crate::test_engine();
+    let mut call = |source: &'static str| {
+        let args = engine.compile_and_run_raw_program(source).unwrap();
+        arguments(&binding, &args, &BTreeMap::new())
+    };
+    assert_eq!(call("'fast").unwrap(), json!({"mode": "fast"}));
+    assert_eq!(call("'#:mode 'fast").unwrap(), json!({"mode": "fast"}));
+    assert_eq!(call(r#""fast""#).unwrap(), json!({"mode": "fast"}));
+    assert!(call("'slow").is_err());
+    assert!(call("'#:plain 'fast").is_err());
+    assert!(call("'(fast)").is_err());
 }
 
 #[test]
