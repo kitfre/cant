@@ -1445,6 +1445,9 @@ impl SessionManager {
                         .as_deref()
                         .and_then(|ch_id| self.snapshot_child_status_rev(&session_id, ch_id));
 
+                    let reply_channel = channel_id.as_deref().filter(|_| reply_to_channel);
+                    let mut pending_anchor = reply_channel;
+                    let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
                     let turn_res = proc
@@ -1459,10 +1462,16 @@ impl SessionManager {
                             |ev| match ev {
                                 SessionEvent::Delta(text) => {
                                     timing.on_delta(Instant::now());
+                                    if let Some(ch_id) =
+                                        pending_anchor.take_if(|_| !text.is_empty())
+                                    {
+                                        reply_position = self.comms.start_reply(&session_id, ch_id);
+                                    }
                                     self.emit(
                                         &session_id,
                                         DaemonEvent::SessionDelta {
                                             session_id: session_id.clone(),
+                                            reply_position,
                                             text,
                                         },
                                     );
@@ -1566,15 +1575,14 @@ impl SessionManager {
                                             "assistant",
                                             assistant_text.clone(),
                                         );
-                                        if reply_to_channel {
-                                            if let Some(ref ch_id) = channel_id {
-                                                let _ = self.comms.send_message(
-                                                    &session_id,
-                                                    &cwd_path,
-                                                    ch_id,
-                                                    assistant_text.clone(),
-                                                );
-                                            }
+                                        if let Some(ch_id) = reply_channel {
+                                            let _ = self.comms.send_message_with_position(
+                                                &session_id,
+                                                &cwd_path,
+                                                ch_id,
+                                                assistant_text.clone(),
+                                                reply_position,
+                                            );
                                         }
                                     }
                                     self.set_status(

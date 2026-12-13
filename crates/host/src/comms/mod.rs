@@ -13,8 +13,8 @@ mod tests;
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
-    ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, RoomBinding,
-    RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
+    ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, ReplyPosition,
+    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -269,6 +269,8 @@ struct ChannelRecord {
     notified_cursors: HashMap<String, u64>,
     messages: Vec<ChannelMessage>,
     next_seq: u64,
+    // Per-room and ephemeral: any persisted reply has already advanced next_seq.
+    last_reply_ordinal: u64,
     env: env::RoomEnv,
 }
 
@@ -549,6 +551,7 @@ impl CommsHub {
                                 notified_cursors: pc.row.notified_cursors,
                                 messages: pc.messages,
                                 next_seq: pc.row.next_seq,
+                                last_reply_ordinal: 0,
                                 env: room_env,
                             },
                         );
@@ -1067,7 +1070,7 @@ impl CommsHub {
 
             let (message, deliveries, events, wakeups) = if let Some(body) = opts.message {
                 let (msg, deliveries, events, wakeups) =
-                    append_message_locked(&mut inner, caller_id, &channel_id, body, now)?;
+                    append_message_locked(&mut inner, caller_id, &channel_id, body, None, now)?;
                 (Some(msg), deliveries, events, wakeups)
             } else {
                 (None, Vec::new(), Vec::new(), Vec::new())
@@ -1193,7 +1196,7 @@ impl CommsHub {
                 create_channel_locked(&mut inner, ChannelKind::Direct, None, None, members)
             };
             let (message, deliveries, events, wakeups) =
-                append_message_locked(&mut inner, caller_id, &channel_id, body, now)?;
+                append_message_locked(&mut inner, caller_id, &channel_id, body, None, now)?;
             (
                 SendResult {
                     channel_id,
@@ -1209,12 +1212,37 @@ impl CommsHub {
         Ok(result)
     }
 
+    /// Snapshot the display anchor without reserving a delivery sequence or posting a message.
+    pub(crate) fn start_reply(&self, caller_id: &str, channel_id: &str) -> Option<ReplyPosition> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get_mut(channel_id)?;
+        if ch.closed || !ch.can_access(Some(caller_id)) {
+            return None;
+        }
+        ch.last_reply_ordinal = ch.last_reply_ordinal.checked_add(1)?;
+        Some(ReplyPosition {
+            after_seq: ch.next_seq,
+            ordinal: ch.last_reply_ordinal,
+        })
+    }
+
     pub fn send_message(
         &self,
         caller_id: &str,
         caller_cwd: &Path,
         channel: &str,
         body: String,
+    ) -> Result<SendResult, String> {
+        self.send_message_with_position(caller_id, caller_cwd, channel, body, None)
+    }
+
+    pub(crate) fn send_message_with_position(
+        &self,
+        caller_id: &str,
+        caller_cwd: &Path,
+        channel: &str,
+        body: String,
+        reply_position: Option<ReplyPosition>,
     ) -> Result<SendResult, String> {
         let (result, events, wakeups) = {
             let mut inner = self.inner.lock().unwrap();
@@ -1228,7 +1256,7 @@ impl CommsHub {
             );
             let ch_id = resolve_channel_locked(&inner, channel)?;
             let (message, deliveries, events, wakeups) =
-                append_message_locked(&mut inner, caller_id, &ch_id, body, now)?;
+                append_message_locked(&mut inner, caller_id, &ch_id, body, reply_position, now)?;
             (
                 SendResult {
                     channel_id: ch_id,
@@ -1868,6 +1896,7 @@ fn stage_channel(
         notified_cursors: HashMap::new(),
         messages: Vec::new(),
         next_seq: 0,
+        last_reply_ordinal: 0,
         env: env::RoomEnv::default(),
     }
 }
@@ -1884,6 +1913,7 @@ fn append_message_locked(
     caller_id: &str,
     channel_id: &str,
     body: String,
+    reply_position: Option<ReplyPosition>,
     now: u64,
 ) -> Result<AppendedMessage, String> {
     if body.trim().is_empty() {
@@ -1914,6 +1944,7 @@ fn append_message_locked(
     let seq = ch.next_seq;
     let message = ChannelMessage {
         history: None,
+        reply_position,
         seq,
         channel_id: ch.id.clone(),
         from: caller_id.to_string(),
@@ -2467,6 +2498,7 @@ fn build_notice(
         channel_name: ch.name.clone(),
         topic: ch.topic.clone(),
         seq: msg.seq,
+        reply_position: msg.reply_position,
         from: msg.from.clone(),
         from_handle: msg.from_handle.clone(),
         from_harness,

@@ -198,6 +198,7 @@ impl CommsHub {
                     from_handle: m.author.unwrap_or_else(|| role.into()),
                     body: m.text,
                     timestamp_ms: m.at_ms.unwrap_or(0),
+                    reply_position: None,
                     history: Some(HistoricalOrigin {
                         import_id: receipt.import_id.clone(),
                         role: m.role,

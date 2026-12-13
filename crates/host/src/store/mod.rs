@@ -782,8 +782,9 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             }
             conn.execute(
                 "INSERT OR REPLACE INTO channel_messages(
-                    channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms, history_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes,
+                    timestamp_ms, history_json, reply_position_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     channel_id,
                     message.seq as i64,
@@ -793,8 +794,18 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     payload.blob_hash,
                     payload.raw_bytes as i64,
                     message.timestamp_ms as i64,
-                    message.history.as_ref().map(serde_json::to_string).transpose()
+                    message
+                        .history
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
                         .map_err(|e| format!("serialize historical origin: {e}"))?,
+                    message
+                        .reply_position
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| format!("serialize reply position: {e}"))?,
                 ],
             )
             .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
@@ -1135,6 +1146,23 @@ fn insert_room_change(
     Ok(())
 }
 
+fn optional_json<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|raw| {
+            serde_json::from_str(&raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+        })
+        .transpose()
+}
+
 fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, String> {
     let next_channel_num: u64 = conn
         .query_row(
@@ -1203,7 +1231,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         let messages = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes, timestamp_ms, history_json
+                    "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes,
+                            timestamp_ms, history_json, reply_position_json
                      FROM channel_messages WHERE channel_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load messages: {e}"))?;
@@ -1213,18 +1242,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     let hash: Option<String> = r.get(4)?;
                     let raw_bytes = r.get::<_, i64>(5)?.max(0) as usize;
                     Ok(ChannelMessage {
-                        history: r
-                            .get::<_, Option<String>>(7)?
-                            .map(|raw| {
-                                serde_json::from_str(&raw).map_err(|e| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        7,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(e),
-                                    )
-                                })
-                            })
-                            .transpose()?,
+                        history: optional_json(r, 7)?,
+                        reply_position: optional_json(r, 8)?,
                         seq: r.get::<_, i64>(0)?.max(0) as u64,
                         channel_id: cid.clone(),
                         from: r.get(1)?,
@@ -1617,6 +1636,7 @@ mod tests {
                 channel_id: "ch-3".into(),
                 message: ChannelMessage {
                     history: None,
+                    reply_position: None,
                     seq: 1,
                     channel_id: "ch-3".into(),
                     from: "human".into(),

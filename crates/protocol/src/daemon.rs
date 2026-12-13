@@ -224,11 +224,23 @@ pub enum ChannelVisibility {
     Private,
 }
 
+/// Display a streamed reply just after the messages committed when its first
+/// text appeared. Concurrent replies sharing an anchor use start order. Never
+/// use this position as a delivery, unread or history cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyPosition {
+    pub after_seq: u64,
+    pub ordinal: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<crate::conversation::HistoricalOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_position: Option<ReplyPosition>,
     pub seq: u64,
     pub channel_id: String,
     pub from: String,
@@ -240,6 +252,8 @@ pub struct ChannelMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelNotice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_position: Option<ReplyPosition>,
     pub channel_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_name: Option<String>,
@@ -1052,6 +1066,8 @@ pub enum DaemonEvent {
         session_id: String,
     },
     SessionDelta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_position: Option<ReplyPosition>,
         session_id: String,
         text: String,
     },
@@ -1279,6 +1295,28 @@ mod tests {
         assert!(!env.contains_key("EMPTY_VAR"));
         assert!(!env.contains_key("TERM"));
         assert!(!env.contains_key("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn reply_position_is_optional_and_does_not_replace_the_message_cursor() {
+        use super::{ChannelMessage, DaemonEvent, ReplyPosition};
+        let original = serde_json::json!({"seq": 8, "channelId": "room", "from": "s",
+            "fromHandle": "helper", "body": "hello", "timestampMs": 100});
+        let mut msg: ChannelMessage = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&msg).unwrap(), original);
+        msg.reply_position = Some(ReplyPosition {
+            after_seq: 5,
+            ordinal: 2,
+        });
+        let row = serde_json::to_value(&msg).unwrap();
+        assert_eq!(row["seq"], 8);
+        assert_eq!(
+            row["replyPosition"],
+            serde_json::json!({"afterSeq":5,"ordinal":2})
+        );
+        let delta = serde_json::json!({"event":"session_delta", "session_id":"s", "text":"hello"});
+        let event: DaemonEvent = serde_json::from_value(delta.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), delta);
     }
 
     #[test]

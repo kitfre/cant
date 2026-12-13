@@ -147,6 +147,7 @@ async fn durable_native_import_is_ordered_non_dispatching_and_idempotent() {
         assert!(messages.len() <= 500);
         for msg in messages.into_iter().rev() {
             assert_eq!(msg.seq, want);
+            assert_eq!(msg.reply_position, None);
             let origin = msg.history.unwrap();
             assert_eq!(origin.import_id, receipt.import_id);
             if want % 2 == 1 {

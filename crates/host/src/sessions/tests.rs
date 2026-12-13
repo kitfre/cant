@@ -125,7 +125,15 @@ exec sleep 30
     timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await.unwrap() {
-                (sid, DaemonEvent::SessionDelta { text, .. }) if sid == started.id => {
+                (
+                    sid,
+                    DaemonEvent::SessionDelta {
+                        text,
+                        reply_position,
+                        ..
+                    },
+                ) if sid == started.id => {
+                    assert_eq!(reply_position, None);
                     deltas.push_str(&text);
                 }
                 (
@@ -586,8 +594,13 @@ echo '{"id":99,"method":"item/commandExecution/requestApproval","params":{"comma
 read -r appr_reply
 printf '%s' "$appr_reply" > appr_reply.json
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m1","delta":"Codex "}}'
+echo '{"id":100,"method":"item/commandExecution/requestApproval","params":{"command":"cargo test"}}'
+read -r appr_reply
 echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m1","delta":"ready"}}'
 echo '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed","items":[]}}}'
+read -r turn_line
+echo '{"id":4,"result":{"turn":{"id":"tu-2"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed","items":[{"type":"agentMessage","text":"Unstreamed"}]}}}'
 exec sleep 30
 "#,
     )
@@ -607,42 +620,82 @@ exec sleep 30
     ));
     let mut events = mgr.subscribe_events();
 
+    let id = comms
+        .open_channel(
+            "user",
+            dir.path(),
+            OpenChannelOpts {
+                name: Some("#demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
     let summary = mgr
         .start_session(StartSessionOpts {
             driver: "codex".into(),
             cwd: dir.path().to_string_lossy().into_owned(),
             handle: Some("codex".into()),
+            channel: Some(id.clone()),
             ..Default::default()
         })
         .await
         .unwrap();
     wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
 
-    mgr.prompt(&summary.id, "run tests".into()).await.unwrap();
+    let post = |from, body: &str| {
+        comms
+            .send_message(from, dir.path(), &id, body.into())
+            .unwrap()
+    };
+    post("user", "run tests");
 
-    let perm_id = timeout(Duration::from_secs(5), async {
+    // Approvals gate the two chunks: post an update before the first, then a
+    // human follow-up while the reply is visible. Only the former is the anchor.
+    let mut positions = Vec::new();
+    timeout(Duration::from_secs(5), async {
         loop {
-            match events.recv().await {
-                Ok((sid, DaemonEvent::SessionPermissionRequested { request }))
-                    if sid == summary.id =>
-                {
+            match events.recv().await.unwrap().1 {
+                DaemonEvent::SessionPermissionRequested { request } => {
                     assert!(request.title.contains("cargo test"));
-                    return request.request_id;
+                    if positions.is_empty() {
+                        post(&summary.id, "Starting tests");
+                    } else {
+                        post("user", "Any updates?");
+                    }
+                    mgr.respond_permission(&summary.id, &request.request_id, Some("accept".into()))
+                        .unwrap();
                 }
-                Ok(_) => continue,
-                Err(e) => panic!("stream closed: {e}"),
+                DaemonEvent::SessionDelta { reply_position, .. } => {
+                    positions.push(reply_position.unwrap());
+                }
+                DaemonEvent::SessionUpdated { session }
+                    if session.status == SessionStatus::Idle =>
+                {
+                    break
+                }
+                _ => {}
             }
         }
     })
     .await
-    .expect("expected codex approval request");
+    .unwrap();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].after_seq, 2);
+    assert_eq!(positions[1], positions[0]);
 
-    mgr.respond_permission(&summary.id, &perm_id, Some("accept".into()))
-        .unwrap();
+    // The queued turn has a final answer but no streamed text.
     wait_for_status(&mut events, &summary.id, SessionStatus::Idle).await;
-
+    let (_, messages) = comms.peek_channel(Some("user"), &id, 10).unwrap();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[2].body, "Any updates?");
+    assert_eq!(messages[3].body, "Codex ready");
+    assert_eq!(messages[3].reply_position, Some(positions[0]));
+    assert_eq!(messages[4].body, "Unstreamed");
+    assert_eq!(messages[4].reply_position, None);
     let (_, turns) = mgr.session_history(&summary.id).unwrap();
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 4);
     assert_eq!(turns[1].text, "Codex ready");
     let reply_json: Value =
         serde_json::from_slice(&fs::read(dir.path().join("appr_reply.json")).unwrap()).unwrap();

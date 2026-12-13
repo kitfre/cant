@@ -423,6 +423,48 @@ async fn capabilities_round_trip_peers_and_channels() {
 }
 
 #[test]
+fn concurrent_reply_positions_preserve_start_order_without_reserving_sequences() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let room = hub
+        .open_channel(
+            "user",
+            cwd,
+            OpenChannelOpts {
+                name: Some("#demo".into()),
+                message: Some("First question".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(room.message.unwrap().reply_position.is_none());
+    let id = &room.channel.id;
+    let first = hub.start_reply("alpha", id).unwrap();
+    let second = hub.start_reply("beta", id).unwrap();
+    assert_eq!((first.after_seq, second.after_seq), (1, 1));
+    assert!(first.ordinal < second.ordinal);
+
+    let note = hub
+        .send_message("user", cwd, id, "Follow-up".into())
+        .unwrap()
+        .message;
+    assert_eq!(note.seq, 2);
+    assert_eq!(note.reply_position, None);
+    for (peer, position) in [("beta", second), ("alpha", first)] {
+        hub.send_message_with_position(peer, cwd, id, "Done".into(), Some(position))
+            .unwrap();
+    }
+    let notices = hub.drain_notices("user");
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| (n.seq, n.reply_position))
+            .collect::<Vec<_>>(),
+        [(3, Some(second)), (4, Some(first))]
+    );
+}
+
+#[test]
 fn sending_before_reading_preserves_unread_messages_and_queued_notices() {
     let hub = Arc::new(CommsHub::new());
     hub.touch_peer("alice", Path::new("/code/alice"), HarnessKind::Antigravity);
@@ -1434,6 +1476,7 @@ async fn private_room_checks_membership_before_lookup_mutation_and_worker_admiss
     assert!(create(Some("#project-green")).is_err());
     assert!(room.last_activity_ms > 0);
     let sid = "kea-impostor";
+    assert!(hub.start_reply(sid, &room.id).is_none());
     hub.announce(sid, cwd, Some("editor"), None, None).unwrap();
     let ctx = test_ctx(Arc::clone(&hub), sid, "/workspace/demo");
     let peer_list = ctx

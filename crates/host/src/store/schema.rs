@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -318,6 +318,10 @@ CREATE TABLE conversation_imports (
 CREATE UNIQUE INDEX import_new_room ON conversation_imports(source_key) WHERE created_room;
 "#;
 
+const MIGRATION_V6: &str = r#"
+ALTER TABLE channel_messages ADD COLUMN reply_position_json TEXT;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -400,6 +404,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v5", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v5 migration", e))?;
+    }
+    if version < 6 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v6 migration", e))?;
+        tx.execute_batch(MIGRATION_V6)
+            .map_err(|e| classify_migration_error("apply v6 migration", e))?;
+        tx.pragma_update(None, "user_version", 6u32)
+            .map_err(|e| classify_migration_error("set user_version v6", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v6 migration", e))?;
     }
     Ok(())
 }
@@ -489,5 +504,90 @@ pub(crate) fn open_or_recover_disk(
             ))
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PersistenceConfig;
+    use crate::store::{StateStore, StoreOp};
+    use cant_protocol::daemon::{ChannelMessage, ReplyPosition};
+
+    #[test]
+    fn v5_messages_stay_unpositioned_and_new_replies_keep_position_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        {
+            let conn = Connection::open(dir.path().join("cant.db")).unwrap();
+            for migration in [
+                MIGRATION_V1,
+                MIGRATION_V2,
+                MIGRATION_V3,
+                MIGRATION_V4,
+                MIGRATION_V5,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                r#"INSERT INTO channels(id, kind, next_seq, created_at, updated_at)
+                   VALUES ('ch-1', 'room', 1, 100, 100);
+                   INSERT INTO channel_messages(channel_id, seq, from_id, from_handle, body, timestamp_ms, history_json)
+                   VALUES ('ch-1', 1, 'source', 'author', 'Earlier note', 100,
+                           '{"importId":"sample","role":"user","timestampKnown":true}');
+                   PRAGMA user_version = 5;"#,
+            ).unwrap();
+        }
+
+        let position = ReplyPosition {
+            after_seq: 1,
+            ordinal: u64::MAX,
+        };
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("migrate v5");
+            assert!(notice.is_none());
+            // The human message arrives while the reply is still streaming.
+            for (seq, sender, reply_position) in [(2, "human", None), (3, "agent", Some(position))]
+            {
+                store.send(StoreOp::InsertMessage {
+                    channel_id: "ch-1".into(),
+                    message: ChannelMessage {
+                        history: None,
+                        reply_position,
+                        seq,
+                        channel_id: "ch-1".into(),
+                        from: sender.into(),
+                        from_handle: sender.into(),
+                        body: format!("Message {seq}"),
+                        timestamp_ms: 100 + seq,
+                    },
+                });
+            }
+            store.flush();
+            store.shutdown();
+        }
+
+        let (store, notice) = StateStore::open(&cfg).expect("reopen migrated store");
+        assert!(notice.is_none());
+        let snapshot = store.load_comms_snapshot().unwrap();
+        let channel = &snapshot.channels[0];
+        assert_eq!(channel.row.next_seq, 3);
+        assert_eq!(
+            channel.messages[0].history.as_ref().unwrap().import_id,
+            "sample"
+        );
+        assert_eq!(
+            channel
+                .messages
+                .iter()
+                .map(|m| (m.seq, m.reply_position))
+                .collect::<Vec<_>>(),
+            [(1, None), (2, None), (3, Some(position))]
+        );
+        store.shutdown();
     }
 }

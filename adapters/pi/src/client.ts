@@ -60,7 +60,13 @@ export interface CompletionNotice {
 
 export type ChannelKind = "direct" | "room";
 
+interface ReplyPosition {
+	afterSeq: number;
+	ordinal: number;
+}
+
 export interface ChannelMessage {
+	replyPosition?: ReplyPosition;
 	seq: number;
 	channelId: string;
 	from: string;
@@ -83,6 +89,7 @@ export interface ChannelSummary {
 }
 
 export interface ChannelNotice {
+	replyPosition?: ReplyPosition;
 	channelId: string;
 	channelName?: string;
 	topic?: string;
