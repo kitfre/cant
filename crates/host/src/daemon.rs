@@ -4,7 +4,7 @@
 use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
 use crate::sessions::DocumentCaller;
-use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse};
+use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse, RoomBindingRevision};
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -401,6 +401,11 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => {}
         }
 
+        // Borrow the variant-specific field before moving the common fields in the shared arm.
+        let compute_data = match req {
+            DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
+            _ => None,
+        };
         let mut stop_after = false;
         let resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
@@ -914,7 +919,16 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 key,
                 revision,
                 state,
+            }
+            | DaemonRequest::RoomComputeData {
+                session_id,
+                channel_id,
+                key,
+                revision,
+                state,
+                ..
             } => {
+                let pin = RoomBindingRevision { key, revision };
                 // Kea keeps its write half open until cancellation. EOF or shutdown
                 // drops the runner and slot; nonempty lookahead stays buffered for
                 // the next request and disables only the EOF arm of this select.
@@ -923,11 +937,19 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     _ = shutdown.cancelled() => return,
                     Ok([]) | Err(_) = reader.fill_buf() => return,
                     result = manager.sessions().room_compute(
-                        manager.languages(), &session_id, &channel_id, &key, revision, state,
+                        manager.languages(), &session_id, &channel_id, &pin, compute_data, state,
                     ) => result,
                 };
+                let RoomBindingRevision { key, revision } = pin;
                 match result {
-                    Ok(value) => DaemonResponse::RoomCompute {
+                    Ok((value, Some(data))) => DaemonResponse::RoomComputeData {
+                        channel_id,
+                        key,
+                        revision,
+                        value,
+                        data,
+                    },
+                    Ok((value, None)) => DaemonResponse::RoomCompute {
                         channel_id,
                         key,
                         revision,

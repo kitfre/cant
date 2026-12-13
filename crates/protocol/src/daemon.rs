@@ -371,6 +371,14 @@ pub struct RoomBinding {
     pub updated_ms: u64,
 }
 
+/// Exact Room Env binding identity, not the room's current revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomBindingRevision {
+    pub key: String,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoomChangeOp {
@@ -1009,6 +1017,15 @@ pub enum DaemonRequest {
         revision: u64,
         state: Value,
     },
+    /// Distinct RPC so an older daemon cannot silently omit the requested input.
+    RoomComputeData {
+        channel_id: String,
+        session_id: String,
+        key: String,
+        revision: u64,
+        state: Value,
+        data: String,
+    },
     RoomEnvSnapshot {
         channel: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1302,6 +1319,13 @@ pub enum DaemonResponse {
         key: String,
         revision: u64,
         value: Value,
+    },
+    RoomComputeData {
+        channel_id: String,
+        key: String,
+        revision: u64,
+        value: Value,
+        data: RoomBindingRevision,
     },
     RoomEnv {
         snapshot: RoomEnvSnapshot,

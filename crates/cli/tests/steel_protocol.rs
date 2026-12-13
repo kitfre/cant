@@ -87,6 +87,11 @@ fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
     let ok = compute(r#"(lambda (state) (display "not wire data") (obj (value json-null)))"#);
     assert!(ok.status.success());
     assert_eq!(ok.stdout, br#"{"value":null}"#);
+    let cards = compute(
+        "(lambda (s) (let ((n 2)) (map (lambda (x) (+ n x)) (filter (lambda (x) (> x 1)) (list 1 2 3)))))",
+    );
+    assert!(cards.status.success());
+    assert_eq!(cards.stdout, b"[4,5]");
     for source in [
         "(lambda (s) (procedure? tool-call))",
         "(lambda (s) (procedure? tool-raw))",
@@ -95,6 +100,7 @@ fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
         "(lambda (s) (lambda () 1))",
         "(lambda (s) (make-string 262143 #\\x))",
         "(lambda (s extra) s)",
+        "42 (lambda (s) s)",
     ] {
         let result = compute(source);
         assert!(

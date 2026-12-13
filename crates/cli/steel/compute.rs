@@ -27,11 +27,13 @@ pub fn run(input: File, mut output: File) -> Result<(), Box<dyn std::error::Erro
     }
     // room/share stores a lambda expression. Never interpolate state into guest code.
     let mut values = engine.compile_and_run_raw_program(source)?;
-    if values.len() != 1 {
+    // Steel lifts nested component lambdas to definitions, contributing a
+    // leading Void per lifted function even for one source expression.
+    let function = values.pop().ok_or("Expected a function")?;
+    if !values.iter().all(|v| matches!(v, steel::SteelVal::Void)) {
         return Err("Expected one function".into());
     }
-    let result =
-        engine.call_function_with_args(values.pop().unwrap(), vec![json::from_json(&state)?])?;
+    let result = engine.call_function_with_args(function, vec![json::from_json(&state)?])?;
     let bytes = serde_json::to_vec(&json::to_json(&result)?)?;
     if bytes.len() > RoomComputation::MAX_RESULT_BYTES {
         return Err("Oversized result".into());

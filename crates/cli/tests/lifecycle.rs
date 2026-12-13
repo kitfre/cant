@@ -173,9 +173,8 @@ fn eval(socket: &Path, code: &str) -> Value {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
-    let dir = TestDir::new("room-compute");
+fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
+    let dir = TestDir::new(name);
     let scratch = dir.0.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     let socket = dir.0.join("cant.sock");
@@ -193,6 +192,13 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
         .unwrap()
         .status
         .success());
+    (dir, socket, scratch)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
+    let (_dir, socket, scratch) = compute_daemon("room-compute");
     let setup = eval(
         &socket,
         r##"
@@ -229,6 +235,7 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
         json!({"key":"session-a/personal", "revision":3}),
         json!({"revision":2}),
         json!({"state":[]}),
+        json!({"state":{"label":label, "binding":pin, "data":null}}),
         json!({"state":{"label":"x".repeat(65536)}}),
         json!({"key":"room/leak", "revision":4}),
         json!({"key":"room/history-read", "revision":5}),
@@ -244,6 +251,9 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     let mut spin = request.clone();
     spin["key"] = json!("room/spin");
     spin["revision"] = json!(7);
+    let mut data_spin = spin.clone();
+    data_spin["type"] = json!("room_compute_data");
+    data_spin["data"] = json!("room/seed");
     let send = |frames: &str| {
         let mut stream = UnixStream::connect(&socket).unwrap();
         stream
@@ -257,7 +267,7 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     let runners = || std::fs::read_dir(&scratch).unwrap().count();
     let baseline = runners();
     let saturate = || {
-        let clients = [send(&spin.to_string()), send(&spin.to_string())];
+        let clients = [send(&data_spin.to_string()), send(&spin.to_string())];
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while runners() != baseline + 2 {
             assert!(std::time::Instant::now() < deadline, "slots never filled");
@@ -292,6 +302,82 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     for mut client in pending {
         assert_eq!(client.read_line(&mut String::new()).unwrap(), 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn room_compute_data_binds_current_json_with_host_provenance_and_a_total_state_budget() {
+    let (_dir, socket, _) = compute_daemon("room-input");
+    let setup = eval(
+        &socket,
+        r##"
+        (channels/open #:name "#orchard")
+        (room/share (echo state) state)
+        (room/share (pretend state) (obj (data (obj (key "room/fake") (revision 99)))))
+    "##,
+    );
+    assert_eq!(setup["status"], "ok", "{setup}");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let publish = |value: Value| {
+        rpc(json!({"type":"room_env_set", "channel":"#orchard", "name":"rows", "value":value}))
+            ["snapshot"]
+            .clone()
+    };
+    let rows = json!({"items":["(error \"not code\")",null,7,true]});
+    let before = publish(rows.clone());
+    let id = &before["channelId"];
+    let request = json!({"type":"room_compute_data", "channel_id":id, "session_id":"kea-demo",
+        "key":"room/echo", "revision":1, "state":{"label":""}, "data":"room/rows"});
+    let expected = json!({"type":"room_compute_data", "channel_id":id, "key":"room/echo", "revision":1,
+        "value":{"label":"", "data":{"key":"room/rows", "revision":3, "value":rows}},
+        "data":{"key":"room/rows", "revision":3}});
+    assert_eq!(rpc(request.clone()), expected);
+    let mut plain = request.clone();
+    plain["type"] = json!("room_compute");
+    plain.as_object_mut().unwrap().remove("data");
+    assert_eq!(rpc(plain)["value"], request["state"]);
+    let mut pretend = request.clone();
+    pretend["key"] = json!("room/pretend");
+    pretend["revision"] = json!(2);
+    let reply = rpc(pretend);
+    assert_eq!(reply["value"]["data"]["key"], "room/fake");
+    assert_eq!(reply["data"], expected["data"]);
+    for patch in [
+        json!({"state":{"data":null}}),
+        json!({"state":{"data":expected["value"]["data"]}}),
+        json!({"data":null}),
+        json!({"data":"rows"}),
+        json!({"data":"room/pretend"}),
+        json!({"channel_id":"#orchard"}),
+        json!({"session_id":"session-a"}),
+        json!({"revision":2}),
+    ] {
+        let mut invalid = request.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert_eq!(rpc(invalid)["type"], "error", "{patch}");
+    }
+    let mut boundary = request.clone();
+    let remaining = 65536 - expected["value"].to_string().len();
+    boundary["state"]["label"] = json!("x".repeat(remaining));
+    assert_eq!(rpc(boundary.clone())["type"], "room_compute_data");
+    boundary["state"]["label"] = json!("x".repeat(remaining + 1));
+    assert_eq!(rpc(boundary)["type"], "error");
+    assert_eq!(
+        rpc(json!({"type":"room_env_snapshot", "channel":"#orchard"}))["snapshot"],
+        before
+    );
+    publish(Value::Null);
+    let updated = rpc(request.clone());
+    assert_eq!(updated["data"], json!({"key":"room/rows", "revision":4}));
+    assert_eq!(
+        updated["value"]["data"],
+        json!({"key":"room/rows", "revision":4, "value":null})
+    );
+    publish(json!("x".repeat(65536)));
+    assert_eq!(rpc(request)["type"], "error");
 }
 
 fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufReader<UnixStream> {

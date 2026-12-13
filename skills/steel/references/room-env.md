@@ -75,6 +75,36 @@ To use an existing function, skip the write. Read `(define meta (room/get "room/
 - Only explicit activation runs the pinned function. If it changes or disappears, review and repin deliberately. Unlike `room/use`, computation runs in a fresh Linux sandbox without host tools, Room Env reads, or REPL bindings. It fails closed on unsupported hosts and does not publish the result.
 - Kea passes one active-screen record (≤64 KiB): `screen` (variant ID or null), `control` (button ID), `meters` and `toggles` (current named values, including defaults), `selected` (dataset IDs to row keys), and `binding`. Return one complete view (≤256 KiB) with the next values. Reuse `(get state 'binding)` directly to keep the same pin.
 
+### Reusing a function with current room data
+
+Pin the **code**, name the **input**. For example, suppose `room/recipes` and `room/drinks` each hold a JSON array of rows like `[{"name":"Mint tea"}]`. One function can display either list. The following **writes** `room/show-list` and requires authorization:
+
+```scheme
+(room/share (show-list state)
+  (let ([input-data (get state 'data)])
+    (view/column
+      (view/table (get input-data 'value) #:columns '(name))
+      (view/button "Refresh" #:id "refresh" #:compute (get state 'binding)
+                   #:data (get input-data 'key)))))
+```
+
+Inspect `(define meta (room/get "room/show-list" #:meta #t))` as above, then use an ordinary local function to build both buttons. No helper registration is needed:
+
+```scheme
+(define pin (view/binding (get meta 'key) (get meta 'rev)))
+(define (list-button label id key)
+  (view/button label #:id id #:compute pin #:data key))
+(view/column
+  (list-button "Recipes" "recipes" "room/recipes")
+  (list-button "Drinks" "drinks" "room/drinks"))
+```
+
+`list-button` runs in your REPL to construct records. It is **not** captured by `show-list`; put any helper needed at activation inside the shared function. Each activation of **Refresh** keeps the function pin and asks for the current value of the same key.
+
+- `#:data` is optional and only valid with `#:compute`. Use a different key from the function, with the same strict `room/` syntax. No aliases, personal bindings, functions as data, documents or other rooms.
+- Constructing or displaying a button reads nothing. On explicit activation, Cant checks access to the open room and resolves the pinned function and current shared value together. A missing or invalid input fails; it never falls back to running without data.
+- Only Cant adds `state.data = {key, revision, value}`. `value` is JSON (even null), not source to evaluate. The 64 KiB compact JSON limit includes this entire record. Without `#:data`, the field is absent. The sandbox cannot query the room or call host tools.
+
 ## Reading published room documents
 
 A private preview is not a room document. After someone explicitly publishes in Kea, **members** of that open, unarchived room can fetch the saved value on demand. A public room or inherited `CANT_ROOM_CHANNEL` hint alone does not grant access.

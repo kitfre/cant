@@ -23,10 +23,12 @@ pub struct RoomComputation {
 
 impl RoomComputation {
     pub const FLAG: &'static str = "--room-compute";
+    pub const MAX_STATE_BYTES: usize = 64 * 1024;
     pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 
     pub fn valid_state(state: &Value) -> bool {
-        state.is_object() && serde_json::to_vec(state).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
+        state.is_object()
+            && serde_json::to_vec(state).is_ok_and(|bytes| bytes.len() <= Self::MAX_STATE_BYTES)
     }
 }
 

@@ -51,7 +51,7 @@ const CONSTRUCTORS: &[(&str, &str)] = &[
     ("binding", "key revision"),
     (
         "button",
-        "label [#:id id (#:target variant | #:ask #t | #:adjust deltas | #:compute binding)]",
+        "label [#:id id (#:target variant | #:ask #t | #:adjust deltas | #:compute binding [#:data key])]",
     ),
     ("toggle", "label #:id id #:checked bool"),
     (
@@ -241,7 +241,7 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
                 let key = keyword.strip_prefix("#:").ok_or_else(invalid)?;
                 let value = match (name, key) {
                     ("style", "bold")
-                    | ("button", "id" | "target" | "ask" | "adjust" | "compute")
+                    | ("button", "id" | "target" | "ask" | "adjust" | "compute" | "data")
                     | ("toggle", "id" | "checked")
                     | ("data", "id") => value.clone(),
                     ("style", key) if STYLE_ENUMS.iter().any(|&(name, _)| name == key) => {
@@ -292,7 +292,9 @@ fn construct(name: &str, args: &[SteelVal], signature: &str) -> Result<SteelVal>
     let value = SteelVal::HashMapV(Gc::new(fields).into());
     let mut check = Check::default();
     match name {
-        "binding" => check.binding(&value)?,
+        "binding" => {
+            check.binding(&value)?;
+        }
         "data" => check.data(&value, &[])?,
         "variant" => {
             check.variant(&value, 1)?;
@@ -498,7 +500,17 @@ impl Check {
         Ok(())
     }
 
-    fn binding(&mut self, value: &SteelVal) -> Result<()> {
+    fn room_key<'a>(&mut self, what: &str, value: &'a SteelVal) -> Result<&'a str> {
+        let key = self.text(what, value)?;
+        if !key.strip_prefix("room/").is_some_and(valid_id) {
+            return Err(json::argument_error(format!(
+                "{what} must be room/ followed by a valid ID"
+            )));
+        }
+        Ok(key)
+    }
+
+    fn binding<'a>(&mut self, value: &'a SteelVal) -> Result<&'a str> {
         let SteelVal::HashMapV(map) = value else {
             return Err(json::type_error(
                 "view/button #:compute",
@@ -515,40 +527,46 @@ impl Check {
         for key in map.keys() {
             self.name(key)?;
         }
-        let key = self.text("view/binding key", field(map, "key")?)?;
-        if !key.strip_prefix("room/").is_some_and(valid_id) {
-            return Err(json::argument_error(
-                "view/binding key must be room/ followed by a valid ID",
-            ));
-        }
+        let key = self.room_key("view/binding key", field(map, "key")?)?;
         self.integer(map, "revision", 1, 9_007_199_254_740_991)?;
-        Ok(())
+        Ok(key)
     }
 
     fn button(&mut self, map: &SteelHashMap) -> Result<usize> {
         self.nonblank(map, "label")?;
+        let data = map.get(&string("data"));
         let actions = (
             map.get(&string("target")),
             map.get(&string("ask")),
             map.get(&string("adjust")),
             map.get(&string("compute")),
+            data,
         );
         match actions {
-            (None, None, None, None) if !map.contains_key(&string("id")) => return Ok(3),
-            (Some(target), None, None, None) => {
+            (None, None, None, None, None) if !map.contains_key(&string("id")) => return Ok(3),
+            (Some(target), None, None, None, None) => {
                 self.id("view/button target", target)?;
             }
-            (None, Some(SteelVal::BoolV(true)), None, None) => self.encoded(true)?,
-            (None, None, Some(deltas), None) => self.adjust(deltas)?,
-            (None, None, None, Some(binding)) => self.binding(binding)?,
+            (None, Some(SteelVal::BoolV(true)), None, None, None) => self.encoded(true)?,
+            (None, None, Some(deltas), None, None) => self.adjust(deltas)?,
+            (None, None, None, Some(binding), data) => {
+                let key = self.binding(binding)?;
+                if let Some(value) = data {
+                    if self.room_key("view/button #:data", value)? == key {
+                        return Err(json::argument_error(
+                            "view/button #:data must differ from the #:compute key",
+                        ));
+                    }
+                }
+            }
             _ => {
                 return Err(json::argument_error(
-                    "view/button requires #:id and exactly one of #:target, #:ask #t, #:adjust or #:compute",
+                    "view/button requires #:id and exactly one of #:target, #:ask #t, #:adjust or #:compute [#:data key]",
                 ))
             }
         }
         self.id("view/button id", field(map, "id")?)?;
-        Ok(5)
+        Ok(5 + usize::from(data.is_some()))
     }
 
     fn variant<'a>(&mut self, value: &'a SteelVal, depth: usize) -> Result<&'a str> {
@@ -989,6 +1007,63 @@ mod tests {
     }
 
     #[test]
+    fn compute_data_is_a_flat_key_reusable_with_the_same_pin() {
+        let mut engine = engine();
+        let pin = json!({"key":"room/refresh", "revision":12});
+        let state =
+            json!({"binding":pin, "data":{"key":"room/recipes", "revision":13, "value":["tea"]}});
+        engine.register_value("state", json::from_json(&state).unwrap());
+        for source in [
+            r#"(view/button "Refresh" #:id "refresh" #:compute (view/binding "room/refresh" 12) #:data "room/recipes")"#,
+            r#"(view/button "Refresh" #:data (get (get state 'data) 'key) #:compute (get state 'binding) #:id "refresh")"#,
+        ] {
+            let values = engine.compile_and_run_raw_program(source).unwrap();
+            assert_eq!(
+                view_payload(values.last().unwrap()).unwrap(),
+                json!({"kind":VIEW,"type":"button","id":"refresh","label":"Refresh","compute":pin,"data":"room/recipes"})
+            );
+        }
+    }
+
+    #[test]
+    fn compute_data_requires_a_distinct_explicit_room_key_and_compute_action() {
+        let mut engine = engine();
+        engine
+            .compile_and_run_raw_program(
+                r#"
+            (define pin (view/binding "room/run" 1))
+            (define (run key) (view/button "Run" #:id "go" #:compute pin #:data key))
+            (run (string-append "room/" (make-string 64 #\a)))
+            (run "room/A_0-z")
+        "#,
+            )
+            .unwrap();
+        for source in [
+            "(run json-null)",
+            "(run 'room/items)",
+            "(run pin)",
+            r#"(run "room/run")"#,
+            r#"(run "items")"#,
+            r#"(run "peer/items")"#,
+            r#"(run "room/")"#,
+            r#"(run "room/a/b")"#,
+            r#"(run "room/é")"#,
+            r#"(run (string-append "room/" (make-string 65 #\a)))"#,
+            r#"(view/button "Run" #:data "room/items")"#,
+            r#"(view/button "Run" #:id "go" #:ask #t #:data "room/items")"#,
+            r#"(view/button "Run" #:id "go" #:compute pin #:data "room/a" #:data "room/b")"#,
+            r#"(view/row (hash-insert (run "room/items") "data" "room/run"))"#,
+            r#"(view/row (hash-insert (run "room/items") "data" json-null))"#,
+            r#"(view/row (hash-insert (run "room/items") "revision" 5))"#,
+        ] {
+            assert!(
+                engine.compile_and_run_raw_program(source).is_err(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_payload_resolves_links_and_screen_local_ids() {
         let mut engine = engine();
         engine.compile_and_run_raw_program(r#"
@@ -1347,7 +1422,7 @@ mod tests {
                            (view/frame "Results\n"
                              (view/style (view/grid 1 (view/progress "Done" 10 12 #:id "n")
                                                      (view/button "Undo" #:adjust (obj (n -1)) #:id "undo")
-                                                     (view/button "Run" #:id "run" #:compute (view/binding "room/run" 42))
+                                                     (view/button "Run" #:id "run" #:compute (view/binding "room/run" 42) #:data "room/items")
                                                      (view/button "Ask" #:ask #t #:id "ask")
                                                      (view/toggle "Show" #:checked #f #:id "show")
                                                      (view/button "OK") (view/spacer 1)

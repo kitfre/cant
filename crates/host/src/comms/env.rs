@@ -1,11 +1,12 @@
 //! Revisioned shared room environment (`room/*`) with structural diffs and read-set tracking.
 
 use cant_protocol::daemon::{
-    RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomEnvSnapshot,
+    RoomBinding, RoomBindingKind, RoomBindingRevision, RoomChangeOp, RoomEnvChange, RoomEnvSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 const MAX_CHANGELOG_LEN: usize = 128;
 const MAX_KEY_SEGMENT_LEN: usize = 64;
@@ -273,7 +274,8 @@ pub struct RoomSetOpts {
 #[derive(Debug, Default)]
 pub struct RoomEnv {
     rev: u64,
-    bindings: BTreeMap<String, RoomBinding>,
+    // Computations can retain an immutable input across writes without copying it under lock.
+    bindings: BTreeMap<String, Arc<RoomBinding>>,
     changelog: VecDeque<RoomEnvChange>,
     seen_rev: HashMap<String, u64>,
     read_sets: HashMap<String, HashMap<String, ReadCursor>>,
@@ -281,24 +283,31 @@ pub struct RoomEnv {
     next_watch_seq: u64,
 }
 
+fn computation_key(key: &str) -> bool {
+    key.strip_prefix("room/").is_some_and(|name| {
+        (1..=MAX_KEY_SEGMENT_LEN).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
 impl super::CommsHub {
-    /// Snapshot only the pinned function under the room access lock. No aliases,
-    /// namespace fallback, read cursors, or copies of unrelated room state.
-    pub(crate) fn room_function(
+    /// One snapshot under the room access lock. No aliases, namespace fallback,
+    /// read cursors, or copies of unrelated room state.
+    pub(crate) fn room_computation(
         &self,
         viewer: &str,
         channel_id: &str,
-        key: &str,
-        revision: u64,
-    ) -> Result<String, String> {
-        if !key.strip_prefix("room/").is_some_and(|name| {
-            (1..=MAX_KEY_SEGMENT_LEN).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        }) || !(1..=9_007_199_254_740_991).contains(&revision)
-        {
+        pin: &RoomBindingRevision,
+        data: Option<&str>,
+    ) -> Result<(String, Option<Arc<RoomBinding>>), String> {
+        const REVISIONS: std::ops::RangeInclusive<u64> = 1..=9_007_199_254_740_991;
+        if !computation_key(&pin.key) || !REVISIONS.contains(&pin.revision) {
             return Err("Invalid shared function reference.".into());
+        }
+        if data.is_some_and(|key| !computation_key(key) || key == pin.key) {
+            return Err("Invalid shared data reference.".into());
         }
         let inner = self.inner.lock().unwrap();
         let room = inner
@@ -311,16 +320,32 @@ impl super::CommsHub {
                     && ch.can_access(Some(viewer))
             })
             .ok_or("Unknown or inaccessible room.")?;
-        match room.env.bindings.get(key) {
+        let bindings = &room.env.bindings;
+        let source = match bindings.get(&pin.key).map(Arc::as_ref) {
             Some(RoomBinding {
                 rev,
                 kind: RoomBindingKind::Fn { source, .. },
                 ..
-            }) if *rev == revision && source.len() <= cant_protocol::runner::MAX_SOURCE_BYTES => {
-                Ok(source.clone())
+            }) if *rev == pin.revision
+                && source.len() <= cant_protocol::runner::MAX_SOURCE_BYTES =>
+            {
+                source
             }
-            _ => Err("Shared function unavailable or revision changed.".into()),
-        }
+            _ => return Err("Shared function unavailable or revision changed.".into()),
+        };
+        let input = data
+            .map(|key| {
+                bindings
+                    .get(key)
+                    .filter(|b| {
+                        matches!(b.kind, RoomBindingKind::Value { .. })
+                            && REVISIONS.contains(&b.rev)
+                    })
+                    .cloned()
+                    .ok_or("Shared data unavailable.")
+            })
+            .transpose()?;
+        Ok((source.clone(), input))
     }
 }
 
@@ -334,7 +359,7 @@ impl RoomEnv {
     ) -> Self {
         let mut bmap = BTreeMap::new();
         for b in bindings {
-            bmap.insert(b.key.clone(), b);
+            bmap.insert(b.key.clone(), Arc::new(b));
         }
         let mut log: VecDeque<RoomEnvChange> = changelog.into();
         while log.len() > MAX_CHANGELOG_LEN {
@@ -419,7 +444,7 @@ impl RoomEnv {
         };
 
         self.bindings
-            .insert(key.as_str().to_string(), binding.clone());
+            .insert(key.as_str().to_string(), Arc::new(binding.clone()));
         self.push_change(change.clone());
 
         // Writer knows its own latest write; refresh its read cursor if it had read this key.
@@ -527,7 +552,7 @@ impl RoomEnv {
         let binding = self
             .bindings
             .get(&resolved_key)
-            .cloned()
+            .map(|b| b.as_ref().clone())
             .ok_or_else(|| format!("Unknown room binding '{resolved_key}'."))?;
 
         self.read_sets
@@ -574,7 +599,7 @@ impl RoomEnv {
             op: RoomChangeOp::Removed,
             by_handle: caller_handle.to_string(),
             by_session_id: caller_sid.to_string(),
-            shape: removed.shape,
+            shape: removed.shape.clone(),
             diff: None,
             doc: None,
             timestamp_ms: now_ms,
@@ -629,7 +654,7 @@ impl RoomEnv {
             channel_id: channel_id.to_string(),
             channel_name,
             rev: self.rev,
-            bindings: self.bindings.values().cloned().collect(),
+            bindings: self.bindings.values().map(|b| b.as_ref().clone()).collect(),
             recent_changes: self.history(16),
         }
     }
@@ -1024,7 +1049,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn room_function_requires_an_open_accessible_room_and_leaves_no_read_set() {
+    fn room_computation_is_an_exact_read_only_snapshot_of_one_accessible_room() {
         let dir = tempfile::tempdir().unwrap();
         let hub = crate::comms::CommsHub::new();
         let room = hub
@@ -1032,37 +1057,99 @@ mod tests {
             .unwrap();
         let id = &room.id;
         let source = "(lambda (state) state)";
-        let publish = |name: &str| {
-            hub.room_env_set(
-                "owner",
-                Some(id),
-                RoomSetOpts {
-                    name: name.into(),
-                    kind: RoomBindingKind::Fn {
-                        source: source.into(),
-                        params: vec![],
+        let publish = |room: &str, name: &str, kind, shared| {
+            let binding = hub
+                .room_env_set(
+                    "owner",
+                    Some(room),
+                    RoomSetOpts {
+                        name: name.into(),
+                        kind,
+                        doc: None,
+                        shared,
+                        based_on: None,
                     },
-                    doc: None,
-                    shared: true,
-                    based_on: None,
-                },
+                )
+                .unwrap()
+                .1;
+            RoomBindingRevision {
+                key: binding.key,
+                revision: binding.rev,
+            }
+        };
+        let function = RoomBindingKind::Fn {
+            source: source.into(),
+            params: vec![],
+        };
+        let pin = publish(id, "run_1", function.clone(), true);
+        let invalid = publish(id, "run!", function.clone(), true);
+        let other_fn = publish(id, "other", function, true);
+        let value = RoomBindingKind::Value {
+            value: json!([null, 7]),
+        };
+        let private = publish(id, "private", value.clone(), false);
+        let other = hub
+            .open_private_room(
+                "owner",
+                "editor",
+                dir.path(),
+                Some("#other"),
+                Default::default(),
             )
+            .unwrap();
+        publish(&other.id, "elsewhere", value.clone(), true);
+        publish(id, "bad!", value.clone(), true);
+        let first = publish(id, "rows", value.clone(), true);
+        let lookup = |who| hub.room_computation(who, id, &pin, Some("room/rows"));
+        let (code, snapshot) = lookup("owner").unwrap();
+        let snapshot = snapshot.unwrap();
+        // Only the selected binding revision must be representable in Steel.
+        hub.inner
+            .lock()
+            .unwrap()
+            .channels
+            .get_mut(id)
+            .unwrap()
+            .env
+            .rev = 9_007_199_254_740_990;
+        let next = publish(
+            id,
+            "rows",
+            RoomBindingKind::Value { value: Value::Null },
+            true,
+        );
+        publish(id, "overflow", value.clone(), true);
+        assert_eq!(code, source);
+        assert_eq!(snapshot.rev, first.revision);
+        assert_eq!(snapshot.kind, value);
+        assert_eq!(lookup("owner").unwrap().1.unwrap().rev, next.revision);
+        assert!(hub
+            .room_computation("owner", id, &pin, None)
             .unwrap()
             .1
-            .rev
-        };
-        let pin = publish("run_1");
-        let invalid = publish("run!"); // Legitimate Room Env name, not a computation key.
-        let lookup = |who| hub.room_function(who, id, "room/run_1", pin);
-        assert_eq!(lookup("owner").unwrap(), source);
+            .is_none());
+        for key in [
+            "rows",
+            " room/rows",
+            "room/rows ",
+            "room/bad!",
+            "room/elsewhere",
+            "room/overflow",
+            &pin.key,
+            &other_fn.key,
+            &private.key,
+        ] {
+            assert!(
+                hub.room_computation("owner", id, &pin, Some(key)).is_err(),
+                "{key}"
+            );
+        }
+        assert!(hub.room_computation("owner", id, &invalid, None).is_err());
         assert!(hub.inner.lock().unwrap().channels[id]
             .env
             .read_sets
             .is_empty());
         assert!(lookup("outsider").is_err());
-        assert!(hub
-            .room_function("owner", id, "room/run!", invalid)
-            .is_err());
         hub.archive_channel(Some("owner"), id, true).unwrap();
         assert!(lookup("owner").is_err());
         hub.archive_channel(Some("owner"), id, false).unwrap();
