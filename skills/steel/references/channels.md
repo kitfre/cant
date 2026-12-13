@@ -95,7 +95,8 @@ When using Cant worker APIs (`delegate/start`, `agents/run`, `agents/start`, `ag
 
 When you are running as a managed session attached to a collaborative room:
 
-- **Replies auto-post:** Your final assistant message is mirrored back into the room automatically. Do not call `(channels/send ...)` just to reply—use it only for mid-turn status updates or messaging other channels.
+- **Room reply:** Human room questions, including ones addressed to a specialist, stream and post automatically. Do not duplicate the answer with `(channels/send ...)`.
+- **Coordination:** Use `(sessions/prompt session-id "...")` to delegate. Direct session prompts, room watches, parent handoffs, mentions from other managed sessions and active job completions in managed room Pi workers run without posting or streaming answers to chat. Session history, tools, permissions and errors remain available. Use a status handoff for routine work; deliberately send a promised result, material disagreement, blocker or decision to the right room with `(channels/send channel-id "...")`. Explicit messages are still visible. These labels describe delivery, not confidentiality. On older daemons follow the room primer.
 - **Mentions route wakeups:** In multi-agent rooms, only `@mention` another agent when you intentionally want to wake them (mentions inside inline code spans `` `@handle` `` or fenced code blocks are ignored by the router).
 - **Mounted workspaces:** Rooms can mount multiple repo directories (`channels/add-workspace` / `channels/remove-workspace`). Inspect `(channels/list)` to see all mounted paths.
 - **Shared Room Env (`room/*`):** Keep chat concise and human-readable; publish reusable lists, parsed data, and verification helpers into the Room Env instead of pasting big tables into chat. See [Shared room environment](room-env.md).

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -351,6 +351,10 @@ CREATE TABLE room_documents (
 );
 "#;
 
+const MIGRATION_V10: &str = r#"
+ALTER TABLE session_turns ADD COLUMN room_reply INTEGER NOT NULL DEFAULT 0 CHECK(room_reply IN (0, 1));
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -478,6 +482,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v9 migration", e))?;
     }
+    if version < 10 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v10 migration", e))?;
+        tx.execute_batch(MIGRATION_V10)
+            .map_err(|e| classify_migration_error("apply v10 migration", e))?;
+        tx.pragma_update(None, "user_version", 10u32)
+            .map_err(|e| classify_migration_error("set user_version v10", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v10 migration", e))?;
+    }
     Ok(())
 }
 
@@ -575,6 +590,86 @@ mod tests {
     use crate::config::PersistenceConfig;
     use crate::store::{StateStore, StoreOp};
     use cant_protocol::daemon::{ChannelMessage, ReplyPosition};
+
+    #[test]
+    fn only_the_exact_interrupted_user_turn_can_opt_into_a_room_reply() {
+        use crate::sessions::TurnAudience::{Coordination, Room};
+        use cant_protocol::daemon::SessionTurn;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        {
+            let conn = Connection::open(dir.path().join("cant.db")).unwrap();
+            for migration in [
+                MIGRATION_V1,
+                MIGRATION_V2,
+                MIGRATION_V3,
+                MIGRATION_V4,
+                MIGRATION_V5,
+                MIGRATION_V6,
+                MIGRATION_V7,
+                MIGRATION_V8,
+                MIGRATION_V9,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO sessions(id, channel_id, driver, cwd, created_at, updated_at)
+                 VALUES ('peer', 'ch-1', 'pi', '/workspace/demo', 1, 1);
+                 INSERT INTO session_turns(session_id, seq, role, text, timestamp_ms)
+                 VALUES ('peer', 1, 'user', 'Legacy prompt', 1);
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+        {
+            let (store, _) = StateStore::open(&cfg).expect("migrate v9");
+            for (seq, role, audience) in [
+                (2, "user", Room),
+                (3, "assistant", Room),
+                (4, "user", Coordination),
+            ] {
+                store.send(StoreOp::InsertTurn {
+                    session_id: "peer".into(),
+                    next_turn_seq: seq,
+                    turn: SessionTurn {
+                        seq,
+                        role: role.into(),
+                        text: format!("Turn {seq}"),
+                        timestamp_ms: seq,
+                    },
+                    audience,
+                });
+            }
+            store.shutdown();
+        }
+
+        let (store, _) = StateStore::open(&cfg).expect("reopen migrated store");
+        for (seq, expected) in [
+            (1, Coordination), // legacy
+            (2, Room),
+            (3, Coordination), // assistant
+            (4, Coordination),
+            (5, Coordination), // missing
+        ] {
+            store.send(StoreOp::ClaimTurn {
+                session_id: "peer".into(),
+                turn_seq: seq,
+                daemon_epoch_id: "previous".into(),
+            });
+            store.reconcile_previous_epoch().unwrap();
+            let snap = store.load_sessions_snapshot().unwrap();
+            let session = &snap.sessions[0];
+            assert_eq!(session.turns.len(), 4);
+            assert_eq!(session.row.interrupted_turn_seq, Some(seq));
+            assert_eq!(session.interrupted_audience, expected, "turn {seq}");
+        }
+        store.shutdown();
+    }
 
     #[test]
     fn v5_messages_stay_unpositioned_and_new_replies_keep_position_after_restart() {
