@@ -484,6 +484,24 @@ fn source_views_are_compact_parallel_and_retain_records() {
 }
 
 #[test]
+fn dense_grep_context_returns_a_usable_prefix_in_steel() {
+    let dir = TestDir::new("dense-grep");
+    let socket = dir.0.join("cant.sock");
+    // Overlapping context exhausts Steel's JSON node budget before the byte or hit limit.
+    std::fs::write(dir.0.join("dense"), "x\n".repeat(2000)).unwrap();
+    cli(&socket, "ping");
+    assert_eval(
+        eval(
+            &socket,
+            r#"(let ([hit (car (grep "x" "dense" #:context 20 #:limit 3000))])
+                (list (get hit 'limitReached) (length (get hit 'after))))"#,
+        ),
+        1,
+        "(#t 20)",
+    );
+}
+
+#[test]
 fn captured_rows_can_be_grouped_after_the_inline_preview_was_truncated() {
     let dir = TestDir::new("capture");
     let socket = dir.0.join("cant.sock");
