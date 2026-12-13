@@ -403,6 +403,7 @@ done
             room_channel: None,
             model: None,
             system_prompt: None,
+            workbench_skills: Default::default(),
             pi_session_file: None,
             resume_handle: Some(handle),
             strict_native: true,

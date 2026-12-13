@@ -164,6 +164,24 @@ You can check the arguments for any capability with `(capabilities/describe 'fil
 
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
+## Workbench skills
+
+A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.
+
+Use a two-field header (`---`, `name: demo-guide`, `description: Explain the example.`, `---` on separate lines) and a nonempty Markdown body. Names are lowercase ASCII slugs starting with a letter (64 bytes max). Use plain prose starting with a word for descriptions (1024 characters max); avoid YAML syntax. A snapshot is limited to 32 documents and 256 KiB in total.
+
+Each new or resumed managed Pi process in the room gets its own private `--skill` directory for its lifetime. Already-running agents keep their snapshot. Other drivers are unchanged. With persistence enabled, documents are stored with the room in the local database, not sent in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
+
+The administrative `skills` RPC manages additional reviewed snapshots independently of `session_start`:
+
+```json
+{"type":"skills","session_id":"viewer","request":{"action":"list","scope":{"room":"ch-1"},"cwd":"/workspace/demo"}}
+```
+
+`add` takes `markdown` instead of `cwd`; `remove` takes `name`. Room operations require membership by exact room ID. Use `{"workspace":"/workspace/demo"}` to target one canonical directory. Each scope has the same limits as the workbench snapshot. Adding identical bytes is idempotent; changing them requires explicit removal first.
+
+A room listing resolves the workbench, the room and the innermost mounted workspace containing `cwd`, just like a managed launch. A workspace listing returns that scope alone. `skill_catalog` entries contain names, BLAKE3 digests, sources and conflict flags, never document bodies. Duplicate contents share one entry. Conflicting documents under the same name are all withheld; the first turn reports the affected names. Independent harness skill directories are outside this resolution policy.
+
 ## Security & notes
 
 **Private rooms limit what other agents see through Cant.** Only the creating client session and agents explicitly invited by a local client can access them through session-scoped APIs. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Public rooms and member-only direct threads are unchanged.

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -322,6 +322,22 @@ const MIGRATION_V6: &str = r#"
 ALTER TABLE channel_messages ADD COLUMN reply_position_json TEXT;
 "#;
 
+const MIGRATION_V7: &str = r#"
+ALTER TABLE channels ADD COLUMN workbench_skills_json TEXT;
+"#;
+
+const MIGRATION_V8: &str = r#"
+CREATE TABLE scoped_skills (
+    channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
+    workspace TEXT,
+    name TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    CHECK ((channel_id IS NULL) <> (workspace IS NULL)),
+    UNIQUE (channel_id, name),
+    UNIQUE (workspace, name)
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -415,6 +431,28 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v6", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v6 migration", e))?;
+    }
+    if version < 7 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v7 migration", e))?;
+        tx.execute_batch(MIGRATION_V7)
+            .map_err(|e| classify_migration_error("apply v7 migration", e))?;
+        tx.pragma_update(None, "user_version", 7u32)
+            .map_err(|e| classify_migration_error("set user_version v7", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v7 migration", e))?;
+    }
+    if version < 8 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v8 migration", e))?;
+        tx.execute_batch(MIGRATION_V8)
+            .map_err(|e| classify_migration_error("apply v8 migration", e))?;
+        tx.pragma_update(None, "user_version", 8u32)
+            .map_err(|e| classify_migration_error("set user_version v8", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v8 migration", e))?;
     }
     Ok(())
 }

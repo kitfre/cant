@@ -7,6 +7,7 @@ pub mod codex_app;
 pub mod driver;
 mod import;
 pub mod pi_rpc;
+pub mod skills;
 pub(crate) mod sources;
 #[cfg(all(test, unix))]
 mod tests;
@@ -40,6 +41,7 @@ const MAX_SESSION_TURNS: usize = 500;
 
 #[derive(Debug, Clone, Default)]
 pub struct StartSessionOpts {
+    pub workbench_skills: Option<Vec<String>>,
     pub driver: String,
     pub cwd: String,
     pub model: Option<String>,
@@ -872,6 +874,20 @@ impl SessionManager {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
 
+        let registration = match opts.workbench_skills {
+            Some(documents)
+                if admission == SessionAdmission::LocalAdmin && requested_channel.is_some() =>
+            {
+                Some(skills::WorkbenchSkills::try_from(documents)?)
+            }
+            Some(_) => {
+                return Err(
+                    "Only a local workbench starting a room session can register skills".into(),
+                )
+            }
+            None => None,
+        };
+
         let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
 
         let mut channel_id = None;
@@ -940,6 +956,12 @@ impl SessionManager {
         let spawn_env = InteractiveSpawnEnv {
             session_id: session_id.clone(),
             room_channel: inherited_room_channel,
+            workbench_skills: self.launch_skills(
+                &session_id,
+                channel_id.as_deref(),
+                &cwd_path,
+                registration.as_ref(),
+            ),
             model: model.clone(),
             system_prompt: system_prompt.clone(),
             pi_session_file,
@@ -956,6 +978,11 @@ impl SessionManager {
                 return Err(e);
             }
         };
+
+        if let (Some(channel), Some(skills)) = (channel_id.as_deref(), registration) {
+            self.comms
+                .register_workbench_skills(&session_id, channel, skills);
+        }
 
         let summary = SessionSummary {
             id: session_id.clone(),
@@ -1179,6 +1206,12 @@ impl SessionManager {
         let spawn_env = InteractiveSpawnEnv {
             session_id: session_id.to_string(),
             room_channel: inherited_room_channel,
+            workbench_skills: self.launch_skills(
+                session_id,
+                channel_id.as_deref(),
+                &cwd_path,
+                None,
+            ),
             model,
             system_prompt,
             pi_session_file,
@@ -1388,6 +1421,7 @@ impl SessionManager {
                 .is_some_and(|e| e.next_turn_seq == 0);
         let mut primer_sent = is_resume && init_outcome.resumed_natively && !needs_primer;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
+        let mut skill_notice = spawn_env.workbench_skills.notice.as_deref();
 
         loop {
             let cmd = tokio::select! {
@@ -1439,6 +1473,11 @@ impl SessionManager {
                         }
                     } else {
                         prompt.clone()
+                    };
+
+                    let effective_prompt = match skill_notice.take() {
+                        Some(notice) => format!("[skill discovery] {notice}\n\n{effective_prompt}"),
+                        None => effective_prompt,
                     };
 
                     let status_rev_before = channel_id

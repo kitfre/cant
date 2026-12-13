@@ -10,6 +10,7 @@ use privacy::{install_private_room, stage_private_room, PeerView};
 #[cfg(test)]
 mod tests;
 
+use crate::sessions::skills::WorkbenchSkills;
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
@@ -265,6 +266,7 @@ struct ChannelRecord {
     members: BTreeSet<String>,
     workspaces: Vec<ChannelWorkspace>,
     prompts: Option<RoomPrompts>,
+    workbench_skills: WorkbenchSkills,
     read_cursors: HashMap<String, u64>,
     notified_cursors: HashMap<String, u64>,
     messages: Vec<ChannelMessage>,
@@ -547,6 +549,8 @@ impl CommsHub {
                                 members: pc.row.members,
                                 workspaces: pc.row.workspaces,
                                 prompts: pc.row.prompts,
+                                workbench_skills: WorkbenchSkills::try_from(pc.workbench_skills)
+                                    .unwrap_or_default(),
                                 read_cursors: pc.row.read_cursors,
                                 notified_cursors: pc.row.notified_cursors,
                                 messages: pc.messages,
@@ -608,6 +612,52 @@ impl CommsHub {
             return None;
         }
         Some(ch.summary(viewer_id, &inner.peers))
+    }
+
+    /// An inherited room hint for a headless worker isn't membership, even
+    /// for a public channel. Only actual members receive the documents.
+    pub(crate) fn skill_context(
+        &self,
+        session_id: &str,
+        id: &str,
+    ) -> Option<(WorkbenchSkills, Vec<String>)> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(id)?;
+        if !ch.is_open_room() || !ch.members.contains(session_id) {
+            return None;
+        }
+        Some((
+            ch.workbench_skills.clone(),
+            ch.workspaces.iter().map(|ws| ws.path.clone()).collect(),
+        ))
+    }
+
+    /// Register after a successful local spawn. Skill bodies are not prompts or
+    /// Room Env entries, and must not be broadcast with ordinary room updates.
+    pub(crate) fn register_workbench_skills(
+        &self,
+        session_id: &str,
+        channel_id: &str,
+        skills: WorkbenchSkills,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(ch) = inner.channels.get_mut(channel_id) else {
+            return;
+        };
+        if !ch.is_open_room() || !ch.members.contains(session_id) || ch.workbench_skills == skills {
+            return;
+        }
+        ch.workbench_skills = skills;
+        if let Some(store) = &self.store {
+            store.send(StoreOp::SetWorkbenchSkills {
+                channel_id: channel_id.to_owned(),
+                documents: ch
+                    .workbench_skills
+                    .iter()
+                    .map(|(_, text)| text.to_owned())
+                    .collect(),
+            });
+        }
     }
 
     fn emit_channel_update(&self, channel_id: String, last_message: Option<ChannelMessage>) {
@@ -1891,6 +1941,7 @@ fn stage_channel(
         updated_at: ts,
         members,
         workspaces: Vec::new(),
+        workbench_skills: WorkbenchSkills::default(),
         prompts: None,
         read_cursors: HashMap::new(),
         notified_cursors: HashMap::new(),

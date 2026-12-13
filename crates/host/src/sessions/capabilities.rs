@@ -63,6 +63,7 @@ impl Capability for SessionsStart {
             _ => AgentRole::Peer,
         };
         let opts = StartSessionOpts {
+            workbench_skills: None,
             driver,
             cwd,
             model: opt_str(&args, "model").map(ToString::to_string),

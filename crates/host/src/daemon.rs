@@ -739,6 +739,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::Skills {
+                session_id,
+                request,
+            } => match manager.sessions().manage_skills(&session_id, request) {
+                Ok(Some(entries)) => DaemonResponse::SkillCatalog { entries },
+                Ok(None) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::SessionStart {
                 driver,
                 cwd,
@@ -748,9 +756,11 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 parent_session_id,
                 system_prompt,
                 role,
+                workbench_skills,
             } => match manager
                 .sessions()
                 .start_session(crate::sessions::StartSessionOpts {
+                    workbench_skills,
                     driver,
                     cwd,
                     model,

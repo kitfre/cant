@@ -660,9 +660,38 @@ pub struct SessionTurn {
     pub timestamp_ms: u64,
 }
 
+/// Explicit registration targets. Workbench built-ins come from SessionStart only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillScope {
+    Workspace(String),
+    Room(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SkillRequest {
+    Add { scope: SkillScope, markdown: String },
+    Remove { scope: SkillScope, name: String },
+    List { scope: SkillScope, cwd: String },
+}
+
+/// One row per distinct document, including withheld conflicts. Never its body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillCatalogEntry {
+    pub name: String,
+    pub digest: String,
+    pub sources: Vec<String>,
+    pub conflict: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    Skills {
+        session_id: String,
+        request: SkillRequest,
+    },
     Ping,
     Repl {
         key: WorkspaceKey,
@@ -847,6 +876,9 @@ pub enum DaemonRequest {
         system_prompt: Option<String>,
         #[serde(default)]
         role: AgentRole,
+        /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workbench_skills: Option<Vec<String>>,
     },
     GetAgentProfiles,
     SetDefaultSteward {
@@ -1124,6 +1156,9 @@ pub struct RejectedCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    SkillCatalog {
+        entries: Vec<SkillCatalogEntry>,
+    },
     Pong {
         version: String,
         pid: u32,

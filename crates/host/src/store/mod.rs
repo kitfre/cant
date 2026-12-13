@@ -8,6 +8,7 @@ pub mod blobs;
 pub mod gc;
 pub(crate) mod import;
 pub mod schema;
+mod skills;
 
 use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
@@ -83,6 +84,7 @@ pub struct PersistedWatch {
 
 #[derive(Debug, Clone)]
 pub struct PersistedChannel {
+    pub(crate) workbench_skills: Vec<String>,
     pub row: ChannelRow,
     pub messages: Vec<ChannelMessage>,
     pub bindings: Vec<RoomBinding>,
@@ -133,6 +135,10 @@ pub struct EpochReconciliation {
 pub enum StoreOp {
     SetNextChannelNum(u64),
     UpsertChannel(ChannelRow),
+    SetWorkbenchSkills {
+        channel_id: String,
+        documents: Vec<String>,
+    },
     DeleteChannel(String),
     InsertMessage {
         channel_id: String,
@@ -201,6 +207,7 @@ pub enum StoreOp {
 
 enum StoreCmd {
     Import(import::Command),
+    Skills(skills::Command),
     Write(Box<StoreOp>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
@@ -541,6 +548,10 @@ fn handle_control(
             command.execute(conn, blobs);
             false
         }
+        StoreCmd::Skills(command) => {
+            command.execute(conn);
+            false
+        }
         StoreCmd::LoadComms(reply) => {
             let _ = reply.send(load_comms(conn, blobs));
             false
@@ -763,6 +774,17 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
+        }
+        StoreOp::SetWorkbenchSkills {
+            channel_id,
+            documents,
+        } => {
+            let json = serde_json::to_string(documents).map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE channels SET workbench_skills_json = ?2 WHERE id = ?1",
+                params![channel_id, json],
+            )
+            .map_err(|e| format!("save workbench skills: {e}"))?;
         }
         StoreOp::DeleteChannel(cid) => {
             let _ = conn.execute(
@@ -1179,12 +1201,12 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
 
-    let rows: Vec<ChannelRow> = ch_stmt
+    let rows: Vec<(ChannelRow, Option<String>)> = ch_stmt
         .query_map([], |r| {
             let ws_json: String = r.get(8)?;
             let members_json: String = r.get(9)?;
@@ -1194,7 +1216,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             let prompts = prompts_json
                 .and_then(|s| serde_json::from_str::<RoomPrompts>(&s).ok())
                 .and_then(RoomPrompts::normalized);
-            Ok(ChannelRow {
+            let row = ChannelRow {
                 id: r.get(0)?,
                 kind: str_to_kind(&r.get::<_, String>(1)?),
                 visibility: if r.get::<_, bool>(18)? {
@@ -1218,7 +1240,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                 next_watch_seq: r.get::<_, i64>(14)?.max(0) as u64,
                 created_at: r.get::<_, i64>(15)?.max(0) as u64,
                 updated_at: r.get::<_, i64>(16)?.max(0) as u64,
-            })
+            };
+            Ok((row, r.get(19)?))
         })
         .map_err(|e| format!("query channels: {e}"))?
         .flatten()
@@ -1226,7 +1249,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
     drop(ch_stmt);
 
     let mut channels = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (row, skills) in rows {
         let cid = row.id.clone();
         let messages = {
             let mut stmt = conn
@@ -1346,6 +1369,9 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         };
 
         channels.push(PersistedChannel {
+            workbench_skills: skills
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
             row,
             messages,
             bindings,

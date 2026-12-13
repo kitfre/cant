@@ -4,12 +4,16 @@ use super::driver::{
     kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
     ThoughtBurstTracker, MAX_FRAME,
 };
+use super::skills::WorkbenchSkills;
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
@@ -34,6 +38,32 @@ impl Default for PiLaunchConfig {
     }
 }
 
+fn stage_workbench_skills(
+    cmd: &mut Command,
+    skills: &WorkbenchSkills,
+) -> std::io::Result<Option<TempDir>> {
+    let mut skills = skills.iter().peekable();
+    if skills.peek().is_none() {
+        return Ok(None);
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("cant-pi-skills-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let path = root
+        .path()
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("pi skill directory must be UTF-8"))?;
+    for (name, markdown) in skills {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("SKILL.md"), markdown)?;
+    }
+    cmd.arg("--skill").arg(path);
+    Ok(Some(root))
+}
+
 pub struct PiRpcProcess {
     child: Child,
     stdin: ChildStdin,
@@ -43,6 +73,8 @@ pub struct PiRpcProcess {
     next_req_id: u64,
     session_file: Option<std::path::PathBuf>,
     resumed_existing_file: bool,
+    // Pi reads skill bodies on demand and re-scans the directory on reload.
+    _skill_dir: Option<TempDir>,
 }
 
 impl Drop for PiRpcProcess {
@@ -122,6 +154,8 @@ impl PiRpcProcess {
         {
             cmd.args(["--append-system-prompt", sp]);
         }
+        let skill_dir = stage_workbench_skills(&mut cmd, &env.workbench_skills)
+            .map_err(|e| format!("staging pi workbench skills: {e}"))?;
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -159,6 +193,7 @@ impl PiRpcProcess {
             next_req_id: 1,
             session_file,
             resumed_existing_file,
+            _skill_dir: skill_dir,
         })
     }
 
@@ -639,4 +674,58 @@ fn extract_pi_tool_result(result: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_workbench_skills_need_no_directory_or_arguments() {
+        let mut cmd = Command::new("pi");
+        let dir = stage_workbench_skills(&mut cmd, &WorkbenchSkills::default()).unwrap();
+        assert!(dir.is_none());
+        assert_eq!(cmd.as_std().get_args().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn pi_owns_a_private_skill_directory_until_shutdown() {
+        let cwd = tempfile::tempdir().unwrap();
+        let launch = PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec![
+                "-c".into(),
+                r#"[ "$#" = 5 ] && [ "$4" = --skill ] && printf '%s' "$5""#.into(),
+                "pi".into(),
+            ],
+        };
+        let env = InteractiveSpawnEnv {
+            session_id: "demo".into(),
+            room_channel: None,
+            model: None,
+            system_prompt: None,
+            workbench_skills: WorkbenchSkills::try_from(vec![
+                "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n".to_string(),
+                "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n".to_string(),
+            ])
+            .unwrap(),
+            pi_session_file: None,
+            resume_handle: None,
+            strict_native: false,
+        };
+        let mut pi = PiRpcProcess::spawn(&launch, cwd.path(), &env).unwrap();
+        let mut arg = String::new();
+        pi.stdout.read_to_string(&mut arg).await.unwrap();
+        let root = Path::new(&arg);
+        assert!(root.is_absolute());
+        assert_eq!(root.metadata().unwrap().permissions().mode() & 0o077, 0);
+        for (name, markdown) in env.workbench_skills.iter() {
+            assert_eq!(
+                fs::read_to_string(root.join(name).join("SKILL.md")).unwrap(),
+                markdown
+            );
+        }
+        pi.shutdown().await;
+        assert!(!root.exists());
+    }
 }

@@ -235,6 +235,7 @@ pub struct InteractiveSpawnEnv {
     pub room_channel: Option<String>,
     pub model: Option<String>,
     pub system_prompt: Option<String>,
+    pub workbench_skills: super::skills::WorkbenchSkills,
     pub pi_session_file: Option<PathBuf>,
     pub resume_handle: Option<DriverSessionHandle>,
     /// Imported sessions must never start blank or replay prompts on a failed load.
