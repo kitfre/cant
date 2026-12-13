@@ -45,6 +45,13 @@ pub struct DeliveryReport {
     pub status: DeliveryStatus,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Join,
+    /// Create a named public room for a handoff, without claiming a handle in it.
+    CreateOnly,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenChannelOpts {
     pub to: Option<String>,
@@ -993,6 +1000,16 @@ impl CommsHub {
         caller_cwd: &Path,
         opts: OpenChannelOpts,
     ) -> Result<OpenChannelResult, String> {
+        self.open_channel_with_mode(caller_id, caller_cwd, opts, OpenMode::Join)
+    }
+
+    fn open_channel_with_mode(
+        &self,
+        caller_id: &str,
+        caller_cwd: &Path,
+        opts: OpenChannelOpts,
+        mode: OpenMode,
+    ) -> Result<OpenChannelResult, String> {
         let (result, events, wakeups) = {
             let mut inner = self.inner.lock().unwrap();
             let now = now_ms();
@@ -1005,7 +1022,9 @@ impl CommsHub {
             );
 
             let mut target_peer_ids = BTreeSet::new();
-            target_peer_ids.insert(caller_id.to_string());
+            if mode == OpenMode::Join {
+                target_peer_ids.insert(caller_id.to_string());
+            }
             if let Some(ref to) = opts.to {
                 let resolved =
                     resolve_peer_locked(&inner, caller_id, to, now, self.stale_after_ms)?;
@@ -1045,7 +1064,9 @@ impl CommsHub {
                     .filter(|id| inner.channels.get(*id).is_some_and(|ch| !ch.closed))
                     .cloned();
                 if let Some(existing_id) = open_existing {
-                    if inner.channels[&existing_id].visibility == ChannelVisibility::Private {
+                    if mode == OpenMode::CreateOnly
+                        || inner.channels[&existing_id].visibility == ChannelVisibility::Private
+                    {
                         return Err("Room name is unavailable.".into());
                     }
                     admit_members_locked(

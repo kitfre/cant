@@ -422,6 +422,99 @@ async fn capabilities_round_trip_peers_and_channels() {
     assert_eq!(got["messages"][0]["body"], "hello beta");
 }
 
+#[tokio::test]
+async fn channels_open_without_join_leaves_the_handle_free_in_the_new_room() {
+    let hub = Arc::new(CommsHub::new());
+    let north = test_ctx(Arc::clone(&hub), "north", "/workspace/demo");
+    let south = test_ctx(Arc::clone(&hub), "south", "/workspace/demo");
+    let open = north
+        .catalog
+        .get_by_api_path(&["channels".into(), "open".into()])
+        .unwrap();
+    hub.announce("north", &north.cwd, Some("guide"), None, None)
+        .unwrap();
+    let original = open.call(&north, json!({"name": "ridge"})).await.unwrap();
+    assert_eq!(original["channel"]["memberIds"], json!(["north"]));
+
+    let args = json!({
+        "name": "valley", "join": false, "topic": "Trail map",
+        "workspaces": [{"path": "/workspace/maps/", "label": "Maps"}]
+    });
+    let created = open.call(&north, args).await.unwrap();
+    let room = &created["channel"];
+    let id = room["id"].as_str().unwrap();
+    assert_ne!(room["id"], original["channel"]["id"]);
+    assert_eq!(room["kind"], "room");
+    assert_eq!(room["visibility"], "public");
+    assert_eq!(room["memberIds"], json!([]));
+    assert_eq!(room["topic"], "Trail map");
+    assert_eq!(room["workspaces"][0]["path"], "/workspace/maps");
+    assert_eq!(room["workspaces"][0]["label"], "Maps");
+    let stored = hub.channel_summary(Some("south"), id).unwrap();
+    assert!(stored.member_ids.is_empty());
+
+    hub.claim_handle("south", &south.cwd, "guide", HandleScope::Room(id))
+        .unwrap();
+    let joined = open
+        .call(&south, json!({"name": "#valley", "join": true}))
+        .await
+        .unwrap();
+    assert_eq!(joined["channel"]["id"], id);
+    assert_eq!(joined["channel"]["memberIds"], json!(["south"]));
+    assert_eq!(joined["channel"]["members"], json!(["guide"]));
+    let err = hub.join_channel("north", &north.cwd, id).unwrap_err();
+    assert!(err.contains("already in use"), "{err}");
+    assert_eq!(hub.channel_summary(None, id).unwrap().member_ids, ["south"]);
+}
+
+#[tokio::test]
+async fn channels_open_without_join_rejects_invalid_requests_atomically() {
+    let hub = Arc::new(CommsHub::new());
+    let ctx = test_ctx(Arc::clone(&hub), "caller", "/workspace/demo");
+    let other = test_ctx(Arc::clone(&hub), "other", "/workspace/maps");
+    let open = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "open".into()])
+        .unwrap();
+    open.call(&other, json!({"name": "ridge"})).await.unwrap();
+    hub.open_private_room(
+        "owner",
+        "guide",
+        &ctx.cwd,
+        Some("cove"),
+        RoomPrompts::default(),
+    )
+    .unwrap();
+
+    // The owner sees the private room; the caller would see any unintended direct thread.
+    let snapshot = || {
+        json!([
+            hub.list_channels(Some("owner"), true),
+            hub.list_channels(Some("caller"), true)
+        ])
+    };
+    let before = snapshot();
+    let mut updates = hub.subscribe_channel_updates();
+    for args in [
+        json!({"join": "false", "name": "new"}),
+        json!({"join": 0, "name": "new"}),
+        json!({"join": null, "name": "new"}),
+        json!({"join": false, "name": "#"}),
+        json!({"join": false, "topic": "Unnamed"}),
+        json!({"join": false, "to": "other"}),
+        json!({"join": false, "name": "new", "to": "other"}),
+        json!({"join": false, "name": "new", "members": ["other"]}),
+        json!({"join": false, "name": "new", "members": []}),
+        json!({"join": false, "name": "new", "message": "Hello"}),
+        json!({"join": false, "name": "#ridge", "topic": "Changed", "workspaces": ["/workspace/x"]}),
+        json!({"join": false, "name": "#cove", "topic": "Changed", "workspaces": ["/workspace/x"]}),
+    ] {
+        assert!(open.call(&ctx, args.clone()).await.is_err(), "{args}");
+        assert_eq!(snapshot(), before, "{args}");
+        assert!(updates.try_recv().is_err(), "{args}");
+    }
+}
+
 #[test]
 fn concurrent_reply_positions_preserve_start_order_without_reserving_sequences() {
     let hub = CommsHub::new();

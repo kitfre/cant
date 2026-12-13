@@ -59,6 +59,18 @@ Named rooms are idempotent on open and discoverable by all local peers. Every ch
 (channels/leave "#api-v2")
 ```
 
+**Creating a room for another steward:** `channels/open` normally joins you. Handles are unique within a room, so if you are already `@steward`, joining a second room would claim that name there too. Use `#:join #f` to create a **new public room** without becoming a member, then pass its stable ID to the new session:
+
+```scheme
+(define opened (channels/open #:name "design-review" #:join #f
+                              #:topic "Review the layout"))
+(define room-id (get-in opened '(channel id)))
+(sessions/start "pi" "/workspace/demo" #:channel room-id
+                #:role "steward" #:handle "steward")
+```
+
+You can supply `#:workspaces` at creation. This mode rejects existing names, `#:to`, `#:members` and `#:message`. It never leaves an existing room or renames a peer. If a peer handle is ambiguous across rooms, use `steward@#design-review` or its session ID.
+
 Direct threads (`#:to`) are member-only within Cant: nonmembers cannot list, read, join, wait on, post to, close, or attach workers to another pair's direct thread. This is session-ID membership enforcement for local coordination, not cryptographic authentication across same-user processes.
 
 `(channels/send ...)` returns per-recipient delivery statuses (`pushed`, `woken`, `queued`) so you immediately know whether the peer received it live or if it is queued for their next turn.

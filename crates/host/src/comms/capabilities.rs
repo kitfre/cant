@@ -1,6 +1,6 @@
 //! Steel capabilities for `peers/*` and `channels/*`.
 
-use super::{OpenChannelOpts, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS};
+use super::{OpenChannelOpts, OpenMode, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS};
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
@@ -163,6 +163,28 @@ impl Capability for ChannelsOpen {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let mode = match args.get("join") {
+            None | Some(Value::Bool(true)) => OpenMode::Join,
+            Some(Value::Bool(false)) => {
+                if opt_str(&args, "name").is_none()
+                    || ["to", "members", "message"]
+                        .iter()
+                        .any(|key| args.get(key).is_some())
+                {
+                    return Err(CapabilityError::invalid_args(
+                        "channels/open",
+                        "#:join #f requires a new named room without #:to, #:members or #:message.",
+                    ));
+                }
+                OpenMode::CreateOnly
+            }
+            Some(_) => {
+                return Err(CapabilityError::invalid_args(
+                    "channels/open",
+                    "'join' must be a boolean.",
+                ))
+            }
+        };
         let opts = OpenChannelOpts {
             to: opt_str(&args, "to").map(ToString::to_string),
             name: opt_str(&args, "name").map(ToString::to_string),
@@ -177,7 +199,7 @@ impl Capability for ChannelsOpen {
         };
         let res = ctx
             .comms
-            .open_channel(&ctx.session_id, &ctx.cwd, opts)
+            .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode)
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }
@@ -428,7 +450,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "additionalProperties": false,
                 "properties": {
                     "to": { "type": "string", "description": "Target peer handle, handle@room (e.g. 'steward@#ops'), or session ID for a direct channel." },
-                    "name": { "type": "string", "description": "Named room slug (e.g. 'api-contract' or '#api-contract'). Idempotent if already open." },
+                    "name": { "type": "string", "description": "Named room slug (e.g. 'api-contract' or '#api-contract'). Idempotent by default." },
+                    "join": { "type": "boolean", "description": "Join as the caller (default true). False creates a new named public room without joining; no to, members or message." },
                     "members": { "type": "array", "items": { "type": "string" }, "description": "Additional peer handles, handle@room refs, or session IDs to invite." },
                     "topic": { "type": "string", "description": "Channel topic/purpose." },
                     "workspaces": { "type": "array", "description": "Optional list of workspace paths (strings or {path, label?} objects) associated with this channel." },
