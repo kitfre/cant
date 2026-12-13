@@ -3347,3 +3347,120 @@ exec sleep 30
     assert!(persisted.available_models.is_empty());
     store2.shutdown();
 }
+
+#[tokio::test]
+async fn delete_archived_channel_checks_identity_and_survives_reopen() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub.clone(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store.clone(),
+    ));
+    let viewer = previews::local_kea_id();
+    let dir = fixture.dir.path();
+    let open = |name: &str| {
+        hub.open_private_room(&viewer, "local", dir, Some(name), Default::default())
+            .unwrap()
+            .id
+    };
+    let keep = open("keep");
+    let id = open("orchard");
+    hub.send_message(&viewer, dir, &id, "vanishingapple".into())
+        .unwrap();
+    hub.room_env_set(
+        &viewer,
+        Some(&id),
+        crate::comms::env::RoomSetOpts {
+            name: "example".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(1) },
+            shared: true,
+            based_on: None,
+            doc: None,
+        },
+    )
+    .unwrap();
+    let mut events = mgr.subscribe_events();
+    let agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+    let private_file = store.pi_session_path(&agent.id).unwrap();
+    fs::write(&private_file, "fixture").unwrap();
+    assert_eq!(
+        store.search_messages("vanishingapple", 10).unwrap().len(),
+        1
+    );
+    assert!(mgr.delete_channel(&viewer, &id, "orchard", 0).is_err());
+    let at = hub
+        .archive_channel(Some(&viewer), &id, true)
+        .unwrap()
+        .archived_at
+        .unwrap();
+    let mut removed = hub.subscribe_deletions();
+    assert!(mgr.delete_channel(&agent.id, &id, "orchard", at).is_err());
+    assert!(mgr
+        .delete_channel(&viewer, "#orchard", "orchard", at)
+        .is_err());
+    assert!(mgr.delete_channel(&viewer, &id, "other", at).is_err());
+    hub.archive_channel(Some(&viewer), &id, false).unwrap();
+    assert!(mgr.delete_channel(&viewer, &id, "orchard", at).is_err());
+    let previous = at;
+    let at = hub
+        .archive_channel(Some(&viewer), &id, true)
+        .unwrap()
+        .archived_at
+        .unwrap();
+    assert_ne!(previous, at);
+    assert!(mgr
+        .delete_channel(&viewer, &id, "orchard", previous)
+        .is_err());
+    assert!(mgr.has_session(&agent.id) && removed.try_recv().is_err());
+    mgr.delete_channel(&viewer, &id, "orchard", at).unwrap();
+    assert_eq!(removed.try_recv().unwrap(), id);
+    assert!(!mgr.has_session(&agent.id));
+    assert!(!private_file.exists() && fixture.script.exists());
+    assert!(hub.channel_summary(None, &id).is_none());
+    assert!(store
+        .search_messages("vanishingapple", 10)
+        .unwrap()
+        .is_empty());
+    let fresh = open("orchard");
+    assert_ne!(fresh, id);
+    assert!(mgr.delete_channel(&viewer, &id, "orchard", at).is_err());
+    store.shutdown();
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(store.clone());
+    assert!(hub.channel_summary(None, &id).is_none());
+    assert!(hub.channel_summary(None, &keep).is_some());
+    assert_eq!(hub.channel_summary(None, &fresh).unwrap().message_count, 0);
+    assert!(hub
+        .room_env_snapshot(Some(&viewer), &fresh)
+        .unwrap()
+        .bindings
+        .is_empty());
+    assert!(store.load_sessions_snapshot().unwrap().sessions.is_empty());
+    store.shutdown();
+    let at = hub
+        .archive_channel(None, &fresh, true)
+        .unwrap()
+        .archived_at
+        .unwrap();
+    assert!(hub.delete_archived(&viewer, &fresh, "orchard", at).is_err());
+    assert!(hub.channel_summary(None, &fresh).is_some());
+}

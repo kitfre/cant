@@ -125,11 +125,11 @@ fn remove_pi_session_files_for_channel(
     freed
 }
 
-fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), String> {
-    let _ = conn.execute(
+pub(super) fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), String> {
+    conn.execute(
         "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
-    );
+    ).map_err(|e| format!("delete channel search entries: {e}"))?;
     conn.execute(
         "DELETE FROM sessions WHERE channel_id = ?1",
         params![channel_id],

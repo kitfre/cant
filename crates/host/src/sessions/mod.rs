@@ -941,15 +941,17 @@ impl SessionManager {
         let mut resolved_handle = requested_handle.clone();
         let mut push_guard: Option<PushGuard> = None;
 
-        // Serialize private steward admission through session publication. Detached
-        // sessions (including a retryable Error) keep the slot until stopped/removed.
+        // Never let deletion interleave between binding an agent and publishing
+        // its session. Private stewards also retain their exclusive slot check.
         let private_invite = admission == SessionAdmission::LocalAdmin
             && requested_channel
                 .as_deref()
                 .is_some_and(|id| self.comms.is_private_room(id));
-        let steward_slot =
-            (private_invite && role == AgentRole::Steward).then(|| self.wake_lock.lock().unwrap());
-        if steward_slot.is_some()
+        let admission_guard = requested_channel
+            .as_ref()
+            .map(|_| self.wake_lock.lock().unwrap());
+        if private_invite
+            && role == AgentRole::Steward
             && self.inner.lock().unwrap().sessions.values().any(|e| {
                 e.summary.channel_id == requested_channel
                     && e.summary.role == AgentRole::Steward
@@ -1082,7 +1084,7 @@ impl SessionManager {
             inner.order.push(session_id.clone());
             inner.sessions.insert(session_id.clone(), entry);
         }
-        drop(steward_slot);
+        drop(admission_guard);
 
         self.emit(
             &session_id,
@@ -2294,38 +2296,61 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
-        // Do not let a concurrent wake republish this session after revocation.
+    pub(crate) fn delete_channel(
+        &self,
+        viewer: &str,
+        id: &str,
+        expected_name: &str,
+        archived_at: u64,
+    ) -> Result<(), String> {
         let _wake = self.wake_lock.lock().unwrap();
-        let (stop, resolved_perms, pi_session_file) = {
+        let removed = {
             let mut inner = self.inner.lock().unwrap();
-            let mut entry = inner
+            Self::check_local_kea(&inner, viewer)?;
+            self.comms
+                .delete_archived(viewer, id, expected_name, archived_at)?;
+            let ids: Vec<_> = inner
                 .sessions
-                .remove(session_id)
-                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-            inner.order.retain(|id| id != session_id);
-            inner.previews.remove_session(session_id);
-            self.reply_routes.forget(session_id);
-            let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
-            let stop = match &entry.runtime {
-                SessionRuntime::Live { stop, .. } => Some(stop.clone()),
-                SessionRuntime::Detached => None,
-            };
-            // A driver can report an arbitrary path. Only the generated private
-            // path for this session is ever ours to unlink.
-            let pi_session_file = self
-                .store
-                .as_ref()
-                .and_then(|s| s.pi_session_path(session_id));
-            if let Some(ref store) = self.store {
-                store.send(StoreOp::DeleteSession(session_id.to_string()));
-            }
-            (stop, resolved, pi_session_file)
+                .values()
+                .filter(|entry| entry.summary.channel_id.as_deref() == Some(id))
+                .map(|entry| entry.summary.id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|sid| self.take_session(&mut inner, &sid))
+                .collect::<Vec<_>>()
         };
+        for entry in removed {
+            self.finish_removal(entry);
+        }
+        Ok(())
+    }
 
-        if let Some(stop) = stop {
+    pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
+        let _wake = self.wake_lock.lock().unwrap();
+        let entry = self
+            .take_session(&mut self.inner.lock().unwrap(), session_id)
+            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        if let Some(store) = &self.store {
+            store.send(StoreOp::DeleteSession(session_id.to_owned()));
+        }
+        self.finish_removal(entry);
+        Ok(())
+    }
+
+    fn take_session(&self, inner: &mut SessionsInner, session_id: &str) -> Option<SessionEntry> {
+        let entry = inner.sessions.remove(session_id)?;
+        inner.order.retain(|id| id != session_id);
+        inner.previews.remove_session(session_id);
+        self.reply_routes.forget(session_id);
+        Some(entry)
+    }
+
+    fn finish_removal(&self, entry: SessionEntry) {
+        let session_id = entry.summary.id.as_str();
+        if let SessionRuntime::Live { stop, .. } = entry.runtime {
             stop.cancel();
         }
+        let resolved_perms = entry.pending_permissions.into_keys();
         self.comms.remove_peer(session_id);
         for request_id in resolved_perms {
             self.emit(
@@ -2342,10 +2367,14 @@ impl SessionManager {
                 session_id: session_id.to_string(),
             },
         );
-        if let Some(path) = pi_session_file {
+        // Never follow a driver-provided path, a workspace path, or a source transcript.
+        if let Some(path) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.pi_session_path(session_id))
+        {
             let _ = std::fs::remove_file(path);
         }
-        Ok(())
     }
 
     pub fn has_session(&self, session_id: &str) -> bool {

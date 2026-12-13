@@ -998,6 +998,31 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelDelete {
+                session_id,
+                channel_id,
+                expected_name,
+                archived_at,
+            } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    sessions.delete_channel(
+                        &session_id,
+                        &channel_id,
+                        &expected_name,
+                        archived_at,
+                    )?;
+                    Ok::<_, String>(channel_id)
+                })
+                .await
+                {
+                    Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Channel deletion interrupted: {e}"),
+                    },
+                }
+            }
             DaemonRequest::ChannelArchive {
                 channel,
                 archived,
@@ -1195,6 +1220,10 @@ async fn run_subscription(
     let mut rx = manager.jobs().subscribe_split();
     let mut sessions_rx = manager.sessions().subscribe_events();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
+    // Only the unscoped local workbench can receive deleted IDs: there is no
+    // longer a channel against which to check scoped viewers' membership.
+    let mut deletions = (include_channel_updates && session_filter.is_none())
+        .then(|| manager.comms().subscribe_deletions());
     let mut channel_updates_rx =
         include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
     let mut env_updates_rx =
@@ -1292,6 +1321,13 @@ async fn run_subscription(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = async { deletions.as_mut().unwrap().recv().await }, if deletions.is_some() => {
+                // Reconnect for a fresh snapshot if a slow client missed a deletion.
+                let Ok(channel_id) = ev else { break };
+                if write_response(&mut write_half, &DaemonResponse::ChannelDeleted { channel_id }).await.is_err() {
+                    break;
                 }
             }
             ev = async { channel_updates_rx.as_mut().unwrap().recv().await }, if channel_updates_rx.is_some() => {

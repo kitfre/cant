@@ -468,6 +468,7 @@ pub struct CommsHub {
     store: Option<Arc<StateStore>>,
     stale_after_ms: u64,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
+    deletions_tx: broadcast::Sender<String>,
     channel_updates_tx: broadcast::Sender<(String, Option<ChannelMessage>)>,
     env_updates_tx: broadcast::Sender<(String, DaemonEvent)>,
     wait_tx: broadcast::Sender<(String, String)>,
@@ -581,6 +582,7 @@ impl CommsHub {
             stale_after_ms: stale_after.as_millis().min(u64::MAX as u128) as u64,
             event_tx,
             channel_updates_tx,
+            deletions_tx: broadcast::channel(64).0,
             env_updates_tx,
             wait_tx,
         }
@@ -676,6 +678,9 @@ impl CommsHub {
             if let Some(ch) = inner.channels.get_mut(&channel_id) {
                 ch.updated_at = now_ms();
                 store.send(StoreOp::UpsertChannel(ch.to_row()));
+            } else {
+                // A queued announcement can race a committed deletion.
+                return;
             }
             if let Some(ref msg) = last_message {
                 store.send(StoreOp::InsertMessage {
@@ -711,6 +716,39 @@ impl CommsHub {
         Ok(out)
     }
 
+    pub(crate) fn subscribe_deletions(&self) -> broadcast::Receiver<String> {
+        self.deletions_tx.subscribe()
+    }
+
+    /// Called with the sessions lock held, in the same order as an import.
+    /// Never follow aliases: a stale confirmation must not touch a replacement.
+    pub(crate) fn delete_archived(
+        &self,
+        viewer: &str,
+        id: &str,
+        expected_name: &str,
+        archived_at: u64,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let room = inner
+            .channels
+            .get(id)
+            .filter(|ch| ch.is_open_room() && ch.can_access(Some(viewer)))
+            .ok_or("Unknown or inaccessible channel.")?;
+        if room.archived_at != Some(archived_at)
+            || room.name.as_deref().unwrap_or(id) != expected_name
+        {
+            return Err("Channel changed; review the archive again.".into());
+        }
+        if let Some(store) = &self.store {
+            store.delete_channel(id)?;
+        }
+        inner.channels.remove(id);
+        inner.room_by_name.retain(|_, target| target != id);
+        let _ = self.deletions_tx.send(id.to_owned());
+        Ok(())
+    }
+
     pub fn archive_channel(
         &self,
         caller_id: Option<&str>,
@@ -721,7 +759,9 @@ impl CommsHub {
         let ch_id = resolve_channel_locked(&inner, channel)?;
         let ch = inner.channels.get_mut(&ch_id).unwrap();
         ch.ensure_access(caller_id)?;
-        let ts = now_ms();
+        // The archive timestamp is also the delete confirmation token. A quick
+        // restore and re-archive must invalidate it even within one clock tick.
+        let ts = now_ms().max(ch.updated_at.saturating_add(1));
         ch.archived_at = archived.then_some(ts);
         ch.updated_at = ts;
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);

@@ -916,6 +916,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Local workbench only. Never resolve names or implicitly archive an active room.
+    ChannelDelete {
+        session_id: String,
+        channel_id: String,
+        expected_name: String,
+        archived_at: u64,
+    },
     ChannelArchive {
         channel: String,
         archived: bool,
@@ -1254,6 +1261,9 @@ pub struct RejectedCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    ChannelDeleted {
+        channel_id: String,
+    },
     SkillCatalog {
         entries: Vec<SkillCatalogEntry>,
     },

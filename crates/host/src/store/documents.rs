@@ -276,7 +276,6 @@ fn run(
 mod tests {
     use super::*;
     use crate::config::PersistenceConfig;
-    use crate::store::StoreOp;
     use serde_json::json;
     use tempfile::TempDir;
     use DocumentRequest::*;
@@ -423,7 +422,7 @@ mod tests {
                 entries: vec![upper, latest]
             }
         );
-        store.send(StoreOp::DeleteChannel("ch-1".into()));
+        store.delete_channel("ch-1").unwrap();
         assert_eq!(
             store.room_document("ch-2", List).unwrap(),
             DocumentReply::List {

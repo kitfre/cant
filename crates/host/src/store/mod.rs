@@ -142,7 +142,7 @@ pub enum StoreOp {
         channel_id: String,
         documents: Vec<String>,
     },
-    DeleteChannel(String),
+
     InsertMessage {
         channel_id: String,
         message: ChannelMessage,
@@ -210,6 +210,10 @@ pub enum StoreOp {
 }
 
 enum StoreCmd {
+    DeleteChannel {
+        id: String,
+        reply: Sender<Result<(), String>>,
+    },
     Document(documents::Command),
     Import(import::Command),
     Skills(skills::Command),
@@ -349,7 +353,7 @@ impl StateStore {
     }
 
     pub fn pi_session_path(&self, session_id: &str) -> Option<PathBuf> {
-        if !self.persistent {
+        if !self.persistent || session_id.contains('/') || session_id.is_empty() {
             return None;
         }
         let dir = self.data_dir.as_ref()?.join("driver-sessions").join("pi");
@@ -420,6 +424,18 @@ impl StateStore {
         reply_rx
             .recv()
             .map_err(|_| "store actor dropped".to_string())?
+    }
+
+    /// Acknowledge only after prior writes have drained and the entire deletion commits.
+    pub(crate) fn delete_channel(&self, id: &str) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::DeleteChannel {
+                id: id.to_owned(),
+                reply,
+            })
+            .map_err(|_| "store actor closed".to_owned())?;
+        rx.recv().map_err(|_| "store actor dropped".to_owned())?
     }
 
     pub fn run_gc(&self, dry_run: bool) -> Result<GcReport, String> {
@@ -592,6 +608,15 @@ fn handle_control(
                 driver_sessions_dir,
                 cfg,
             ));
+            false
+        }
+        StoreCmd::DeleteChannel { id, reply } => {
+            let result = (|| {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                gc::delete_channel_and_fts(&tx, &id)?;
+                tx.commit().map_err(|e| e.to_string())
+            })();
+            let _ = reply.send(result);
             false
         }
         StoreCmd::Gc { dry_run, reply } => {
@@ -794,14 +819,6 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 params![channel_id, json],
             )
             .map_err(|e| format!("save workbench skills: {e}"))?;
-        }
-        StoreOp::DeleteChannel(cid) => {
-            let _ = conn.execute(
-                "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
-                params![cid],
-            );
-            conn.execute("DELETE FROM channels WHERE id = ?1", params![cid])
-                .map_err(|e| format!("delete channel {cid}: {e}"))?;
         }
         StoreOp::InsertMessage {
             channel_id,
