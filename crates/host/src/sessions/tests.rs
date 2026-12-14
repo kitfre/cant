@@ -3305,9 +3305,17 @@ exec sleep 30
         .unwrap();
     wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
 
-    let (switched, mode) = mgr.set_model(&started.id, "fixture-pi-b").await.unwrap();
+    mgr.catalog
+        .seed_external_for_test(super::catalog::parse_pi_list_models(
+            "provider model context max-out thinking images\ndemo fixture-pi-b 32K 8K yes yes\n",
+        ))
+        .await;
+    let (switched, mode) = mgr
+        .set_model(&started.id, "fixture-pi-b:high")
+        .await
+        .unwrap();
     assert_eq!(mode, ModelSwitchMode::Resumed);
-    assert_eq!(switched.model.as_deref(), Some("fixture-pi-b"));
+    assert_eq!(switched.model.as_deref(), Some("demo/fixture-pi-b:high"));
     wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
 
     let logged = fs::read_to_string(&args_log).unwrap();
@@ -3323,7 +3331,7 @@ exec sleep 30
         lines[0]
     );
     assert!(
-        lines[1].contains("--model fixture-pi-b"),
+        lines[1].contains("--model demo/fixture-pi-b:high"),
         "line1={}",
         lines[1]
     );
