@@ -52,6 +52,16 @@ enum OpenMode {
     CreateOnly,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChannelUpdate {
+    pub channel: String,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub visibility: Option<ChannelVisibility>,
+    pub pinned: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenChannelOpts {
     pub to: Option<String>,
@@ -705,7 +715,6 @@ impl CommsHub {
         ch.pinned = pinned;
         ch.updated_at = now_ms();
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
-        drop(inner);
         if let Some(ref store) = self.store {
             store.send(StoreOp::SetChannelPinned {
                 channel_id: ch_id.clone(),
@@ -752,18 +761,15 @@ impl CommsHub {
     /// Advance a single session's read/notified cursors to the latest message so
     /// waking after a context reset will not replay older room chat.
     pub(crate) fn advance_session_cursor(&self, channel_id: &str, session_id: &str) {
-        let row = {
-            let mut inner = self.inner.lock().unwrap();
-            let Some(ch) = inner.channels.get_mut(channel_id) else {
-                return;
-            };
-            let floor = ch.next_seq;
-            ch.read_cursors.insert(session_id.to_owned(), floor);
-            ch.notified_cursors.insert(session_id.to_owned(), floor);
-            ch.to_row()
+        let mut inner = self.inner.lock().unwrap();
+        let Some(ch) = inner.channels.get_mut(channel_id) else {
+            return;
         };
+        let floor = ch.next_seq;
+        ch.read_cursors.insert(session_id.to_owned(), floor);
+        ch.notified_cursors.insert(session_id.to_owned(), floor);
         if let Some(ref store) = self.store {
-            store.send(StoreOp::UpsertChannel(row));
+            store.send(StoreOp::UpsertChannel(ch.to_row()));
         }
     }
 
@@ -1754,39 +1760,119 @@ impl CommsHub {
         channel: &str,
         new_name: &str,
     ) -> Result<ChannelSummary, String> {
-        let room_name = normalize_room_name(new_name)?;
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, channel)?;
-        {
-            let ch = inner.channels.get(&ch_id).unwrap();
-            ch.ensure_access(caller_id)?;
-            if ch.closed {
-                return Err(format!("Channel '{}' is closed.", ch.display_label()));
-            }
-            if ch.kind != ChannelKind::Room {
-                return Err("Direct message channels cannot be renamed.".into());
-            }
+        let ch = &inner.channels[&ch_id];
+        ch.ensure_access(caller_id)?;
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
         }
-        if let Some(existing_id) = inner.room_by_name.get(&room_name) {
-            if existing_id != &ch_id && inner.channels.get(existing_id).is_some_and(|c| !c.closed) {
-                return Err(format!("Room '#{room_name}' already exists."));
-            }
+        if ch.kind != ChannelKind::Room {
+            return Err("Direct message channels cannot be renamed.".into());
         }
-        let old_name = inner.channels.get(&ch_id).and_then(|c| c.name.clone());
-        if let Some(old) = old_name {
-            if old != room_name
-                && inner.room_by_name.get(&old).map(String::as_str) == Some(ch_id.as_str())
-            {
-                inner.room_by_name.remove(&old);
-            }
-        }
-        inner.room_by_name.insert(room_name.clone(), ch_id.clone());
-        if let Some(ch) = inner.channels.get_mut(&ch_id) {
-            ch.name = Some(room_name);
-        }
+        let room_name = checked_room_name(&inner, &ch_id, new_name)?;
+        rename_room_locked(&mut inner, &ch_id, room_name);
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
         drop(inner);
         self.emit_channel_update(ch_id, None);
+        Ok(out)
+    }
+
+    pub(crate) fn update_channel(
+        &self,
+        caller_id: Option<&str>,
+        caller: Option<&SessionSummary>,
+        update: ChannelUpdate,
+        bound_stewards: impl FnOnce(&str) -> usize,
+    ) -> Result<ChannelSummary, String> {
+        let ChannelUpdate {
+            channel,
+            name,
+            topic,
+            visibility,
+            pinned,
+        } = update;
+        if name.is_none() && topic.is_none() && visibility.is_none() && pinned.is_none() {
+            return Err("Specify at least one of name, topic, visibility or pinned.".into());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = resolve_channel_locked(&inner, &channel)?;
+        let ch = &inner.channels[&ch_id];
+        ch.ensure_access(caller_id)?;
+        if !ch.is_open_room() {
+            return Err(
+                "Only open rooms can be updated, not direct threads or closed rooms.".into(),
+            );
+        }
+        if let Some(id) = caller_id {
+            if !matches!(
+                Self::cleanup_authority(id, caller, inner.peers.get(id), Some(ch)),
+                CleanupAuthority::Steward | CleanupAuthority::Operator
+            ) {
+                return Err("Only this room's steward or a local operator can update it.".into());
+            }
+        }
+        let privatizing = ch.visibility == ChannelVisibility::Public
+            && visibility == Some(ChannelVisibility::Private);
+        if privatizing {
+            if ch.members.iter().any(|id| {
+                inner
+                    .peers
+                    .get(id)
+                    .is_some_and(|peer| peer.harness == HarnessKind::Worker)
+                    || infer_harness(id) == HarnessKind::Worker
+            }) {
+                return Err("Detach workers before making a room private.".into());
+            }
+            if bound_stewards(&ch_id) > 1 {
+                return Err("A private room cannot have multiple stewards.".into());
+            }
+        }
+
+        // Like reset, keep the hub locked through commit so the staged membership
+        // stays current. The store actor never calls back into sessions or comms.
+        let name = name
+            .as_deref()
+            .map(|raw| checked_room_name(&inner, &ch_id, raw))
+            .transpose()?;
+        let topic = match topic {
+            Some(topic) => {
+                let topic = topic.trim();
+                (!topic.is_empty()).then(|| topic.to_owned())
+            }
+            None => ch.topic.clone(),
+        };
+        let visibility = visibility.unwrap_or(ch.visibility);
+        let pinned = pinned.unwrap_or(ch.pinned);
+        let updated_at = now_ms();
+        if let Some(store) = &self.store {
+            let mut row = ch.to_row();
+            if let Some(name) = &name {
+                row.name = Some(name.clone());
+            }
+            row.topic = topic.clone();
+            row.visibility = visibility;
+            row.pinned = pinned;
+            row.updated_at = updated_at;
+            store.commit(if privatizing {
+                StoreOp::PrivatizeChannel(row)
+            } else {
+                StoreOp::UpsertChannel(row)
+            })?;
+        }
+        if let Some(name) = name {
+            rename_room_locked(&mut inner, &ch_id, name);
+        }
+        let ch = inner.channels.get_mut(&ch_id).unwrap();
+        if privatizing {
+            ch.env.retain_member_watches(&ch.members);
+        }
+        ch.topic = topic;
+        ch.visibility = visibility;
+        ch.pinned = pinned;
+        ch.updated_at = updated_at;
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        let _ = self.channel_updates_tx.send((ch_id, None));
         Ok(out)
     }
 
@@ -2647,6 +2733,26 @@ fn upsert_workspace(workspaces: &mut Vec<ChannelWorkspace>, ws: ChannelWorkspace
     } else {
         workspaces.push(ws);
     }
+}
+
+fn checked_room_name(inner: &CommsInner, ch_id: &str, raw: &str) -> Result<String, String> {
+    let name = normalize_room_name(raw)?;
+    if let Some(existing) = inner.room_by_name.get(&name) {
+        if existing != ch_id && inner.channels.get(existing).is_some_and(|ch| !ch.closed) {
+            return Err(format!("Room '#{name}' already exists."));
+        }
+    }
+    Ok(name)
+}
+
+fn rename_room_locked(inner: &mut CommsInner, ch_id: &str, name: String) {
+    let ch = inner.channels.get_mut(ch_id).unwrap();
+    if let Some(old) = ch.name.replace(name.clone()) {
+        if inner.room_by_name.get(&old).is_some_and(|id| id == ch_id) {
+            inner.room_by_name.remove(&old);
+        }
+    }
+    inner.room_by_name.insert(name, ch_id.to_owned());
 }
 
 fn normalize_room_name(raw: &str) -> Result<String, String> {

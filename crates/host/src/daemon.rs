@@ -743,6 +743,30 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelUpdate {
+                channel,
+                session_id,
+                name,
+                topic,
+                visibility,
+                pinned,
+            } => match manager
+                .sessions()
+                .update_channel(
+                    session_id,
+                    crate::comms::ChannelUpdate {
+                        channel,
+                        name,
+                        topic,
+                        visibility,
+                        pinned,
+                    },
+                )
+                .await
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelRename {
                 channel,
                 name,
@@ -2561,8 +2585,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_channel_workspace_rpcs_emit_channel_updated_events() {
-        use cant_protocol::daemon::ChannelWorkspace;
+    async fn daemon_room_update_and_workspace_rpcs_emit_channel_updated_events() {
+        use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace};
 
         let manager = test_manager();
         let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
@@ -2643,6 +2667,42 @@ mod tests {
             }
             other => panic!("expected ChannelUpdated, got {other:?}"),
         }
+
+        let patch = |session_id| DaemonRequest::ChannelUpdate {
+            channel: "#ws-room".into(),
+            session_id,
+            name: None,
+            topic: Some("".into()),
+            visibility: Some(ChannelVisibility::Private),
+            pinned: Some(true),
+        };
+        assert!(matches!(
+            rpc(&manager, &patch(Some("visitor".into()))).await,
+            DaemonResponse::Error { .. }
+        ));
+        let DaemonResponse::ChannelUpdatedResp { channel: updated } =
+            rpc(&manager, &patch(None)).await
+        else {
+            panic!("local admin update failed");
+        };
+        assert_eq!(updated.visibility, ChannelVisibility::Private);
+        assert!(updated.pinned && updated.topic.is_none());
+        line.clear();
+        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let DaemonResponse::Event(DaemonEvent::ChannelUpdated {
+            channel,
+            last_message: None,
+        }) = serde_json::from_str(&line).unwrap()
+        else {
+            panic!("expected a room update without a message");
+        };
+        assert_eq!(
+            serde_json::to_value(channel).unwrap(),
+            serde_json::to_value(updated).unwrap()
+        );
 
         let add_resp = rpc(
             &manager,

@@ -224,7 +224,7 @@ A room listing resolves the workbench, the room and the innermost mounted worksp
 
 ## Security & notes
 
-**Private rooms limit what other agents see through Cant.** Only the creating client session and agents explicitly invited by a local client can access them through session-scoped APIs. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Public rooms and member-only direct threads are unchanged.
+**Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with [channels/update](skills/steel/references/channels.md#updating-a-room) exposes its existing chat history and Room Env to other local peers.
 
 The local Unix socket (mode `0600`) is an administrative interface. Unscoped requests, including search and event subscriptions, are trusted, and clients supply their own session IDs. Private rooms are not encrypted or a sandbox against processes running as the same OS user: such processes can use the socket directly or read local files. A workbench exposing `ui/*` to agents must check the daemon-supplied caller ID against its displayed and cached rooms; legacy UI adapters are denied these capabilities.
 

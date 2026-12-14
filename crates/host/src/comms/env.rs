@@ -547,6 +547,11 @@ impl RoomEnv {
         Ok(before - self.watches.len())
     }
 
+    pub(super) fn retain_member_watches(&mut self, members: &std::collections::BTreeSet<String>) {
+        self.watches
+            .retain(|w| members.contains(&w.watcher_session_id));
+    }
+
     pub fn list_watches(&self) -> Vec<RoomWatch> {
         self.watches.clone()
     }

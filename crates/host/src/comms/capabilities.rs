@@ -205,6 +205,27 @@ impl Capability for ChannelsOpen {
     }
 }
 
+struct ChannelsUpdate {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for ChannelsUpdate {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let update = serde_json::from_value(args)
+            .map_err(|e| CapabilityError::invalid_args("channels/update", e.to_string()))?;
+        let updated = ctx
+            .sessions
+            .update_channel(Some(ctx.session_id.clone()), update)
+            .await
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        serde_json::to_value(updated)
+            .map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
+    }
+}
+
 struct ChannelsAddWorkspace {
     meta: CapabilityMeta,
 }
@@ -461,6 +482,29 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: positional_hints(&[]),
+        },
+    }));
+
+    catalog.register(Arc::new(ChannelsUpdate {
+        meta: CapabilityMeta {
+            tool_name: "__cant_channels_update".into(),
+            api_path: vec!["channels".into(), "update".into()],
+            description: "Update one or more settings of an open room as its steward or a local operator. Making a room public exposes its history and Room Env.".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel"],
+                "properties": {
+                    "channel": { "type": "string" },
+                    "name": { "type": "string" },
+                    "topic": { "type": "string", "description": "Empty string clears the topic." },
+                    "visibility": { "type": "string", "enum": ["public", "private"] },
+                    "pinned": { "type": "boolean" }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: positional_hints(&["channel"]),
         },
     }));
 

@@ -1063,7 +1063,10 @@ impl GuestLanguage for DummyLang {
 }
 
 fn session_context(fixture: &MockAcpFixture) -> CallContext {
-    let comms = Arc::new(CommsHub::new());
+    session_context_with_hub(fixture, Arc::new(CommsHub::new()))
+}
+
+fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> CallContext {
     let sessions = Arc::new(SessionManager::with_agy_launch(
         Arc::clone(&comms),
         fixture.launch_config(),
@@ -1979,6 +1982,40 @@ done
         assert!(!(sid == steward.id && matches!(event, DaemonEvent::SessionDelta { .. })));
     }
 
+    // A turn started while public may finish after the parent leaves and the
+    // room becomes private. Neither the reply nor the error path may wake it.
+    let room = worker.channel_id.as_deref().unwrap();
+    let before = mgr.snapshot_child_status_rev(&worker.id, room).unwrap();
+    comms.leave_channel(&steward.id, room).unwrap();
+    mgr.update_channel(
+        None,
+        ChannelUpdate {
+            channel: room.into(),
+            name: None,
+            topic: None,
+            pinned: None,
+            visibility: Some(cant_protocol::daemon::ChannelVisibility::Private),
+        },
+    )
+    .await
+    .unwrap();
+    for error in [None, Some("private error")] {
+        mgr.maybe_notify_parent_steward_turn_ended(
+            &worker.id,
+            room,
+            before,
+            false,
+            "private reply",
+            error,
+        );
+    }
+    // A direct prompt is a FIFO barrier behind any leaked fallback commands.
+    mgr.prompt(&steward.id, "next task".into()).await.unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    let (_, turns) = mgr.session_history(&steward.id).unwrap();
+    assert_eq!(turns[4].text, "next task");
+    assert!(mgr.snapshot_child_status_rev(&worker.id, room).is_none());
+
     mgr.shutdown_all();
 }
 
@@ -2359,6 +2396,153 @@ async fn room_agent(ctx: &CallContext, room: &str, handle: &str, role: AgentRole
         .unwrap();
     wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
     agent.id
+}
+
+#[tokio::test]
+async fn channel_update_steward_changes_visibility_and_revokes_outsider_watches_durably() {
+    use crate::comms::env::RoomWatchFilter;
+    use cant_protocol::daemon::ChannelVisibility;
+
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}exec sleep 30"));
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(fixture.dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let mut ctx = session_context_with_hub(&fixture, Arc::new(CommsHub::with_store(store.clone())));
+    crate::comms::register_comms_capabilities(&ctx.catalog);
+    let update = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "update".into()])
+        .unwrap();
+    let room = public_room(&ctx, "garden");
+    ctx.session_id = room_agent(&ctx, &room, "lead", AgentRole::Steward).await;
+    let hub = &ctx.comms;
+    let members = hub.channel_summary(None, &room).unwrap().member_ids;
+    for id in ["visitor", &ctx.session_id, "visitor"] {
+        hub.room_env_watch(
+            id,
+            Some(&room),
+            "*",
+            RoomWatchFilter::AnyChange,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    let mut events = hub.subscribe_channel_updates();
+    let patch = json!({
+        "channel": "#garden", "name": "#New Garden", "topic": " Spring ",
+        "visibility": "private", "pinned": true
+    });
+    let result = update.call(&ctx, patch).await.unwrap();
+    assert_eq!(result["name"], "new-garden");
+    let (id, message) = events.try_recv().unwrap();
+    assert_eq!(id, room);
+    assert!(message.is_none());
+    assert!(events.is_empty());
+    assert!(hub.peek_channel(None, "#garden", 1).is_err());
+    assert!(hub.room_env_list("visitor", Some(&room), None).is_err());
+    assert!(hub.read_channel(Some("visitor"), &room, false, 1).is_err());
+    assert!(hub
+        .send_message("visitor", &ctx.cwd, &room, "hello".into())
+        .is_err());
+
+    let check_watches = |hub: &CommsHub| {
+        let (_, watches) = hub.room_env_watches("cli", Some(&room)).unwrap();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].watcher_session_id, ctx.session_id);
+    };
+    check_watches(hub);
+    store.flush();
+    let restored = CommsHub::with_store(store.clone());
+    check_watches(&restored);
+    let private = restored
+        .peek_channel(Some("cli"), "#new-garden", 1)
+        .unwrap()
+        .0;
+    assert_eq!(private.visibility, ChannelVisibility::Private);
+    assert_eq!(private.topic.as_deref(), Some("Spring"));
+    assert!(private.pinned);
+    assert_eq!(private.member_ids, members);
+    assert!(!restored.can_access_channel(Some("visitor"), &room));
+
+    update
+        .call(&ctx, json!({"channel":room, "visibility":"public"}))
+        .await
+        .unwrap();
+    store.flush();
+    let restored = CommsHub::with_store(store.clone());
+    let public = restored.channel_summary(Some("visitor"), &room).unwrap();
+    assert_eq!(public.visibility, ChannelVisibility::Public);
+    assert_eq!(public.topic, private.topic);
+    assert!(public.pinned);
+    assert_eq!(public.member_ids, members);
+    check_watches(&restored);
+    ctx.sessions.shutdown_all();
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn channel_update_requires_current_bound_steward_and_preserves_private_admission_rules() {
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}exec sleep 30"));
+    let mut ctx = session_context(&fixture);
+    crate::comms::register_comms_capabilities(&ctx.catalog);
+    let capability = |name: &str| {
+        ctx.catalog
+            .get_by_api_path(&["channels".into(), name.into()])
+            .unwrap()
+    };
+    let update = capability("update");
+    let room = public_room(&ctx, "garden");
+    let other = public_room(&ctx, "orchard");
+    let lead = room_agent(&ctx, &room, "lead", AgentRole::Steward).await;
+    let visitor = room_agent(&ctx, &other, "visitor", AgentRole::Steward).await;
+    let peer = room_agent(&ctx, &room, "scout", AgentRole::Peer).await;
+    let args = json!({"channel":room, "pinned":true});
+    for caller in [&peer, &visitor] {
+        ctx.session_id = caller.clone();
+        assert!(update.call(&ctx, args.clone()).await.is_err());
+    }
+    ctx.comms.join_channel(&visitor, &ctx.cwd, &room).unwrap();
+    assert!(update.call(&ctx, args.clone()).await.is_err());
+    ctx.session_id = lead;
+    capability("leave")
+        .call(&ctx, json!({"channel":room}))
+        .await
+        .unwrap();
+    assert!(update.call(&ctx, args.clone()).await.is_err());
+    ctx.session_id = previews::local_kea_id();
+    update.call(&ctx, args).await.unwrap();
+
+    let second = room_agent(&ctx, &room, "second", AgentRole::Steward).await;
+    let private = json!({"channel":room, "visibility":"private", "pinned":false});
+    // Leaving a public room doesn't release the bound steward slot.
+    assert!(update.call(&ctx, private.clone()).await.is_err());
+    ctx.sessions.stop_session(&second).unwrap();
+    let (worker, _) = ctx
+        .comms
+        .attach_worker_to_channels(
+            "cli",
+            &ctx.cwd,
+            "job-a",
+            "helper",
+            &ctx.cwd,
+            &crate::comms::ChannelArg::Refs(vec![room.clone()]),
+            None,
+        )
+        .unwrap();
+    assert!(update.call(&ctx, private.clone()).await.is_err());
+    assert!(ctx.comms.channel_summary(None, &room).unwrap().pinned);
+    drop(worker);
+    update.call(&ctx, private).await.unwrap();
+    // The scoped operator was never a member and cannot reopen the room.
+    assert!(update
+        .call(&ctx, json!({"channel":room, "visibility":"public"}))
+        .await
+        .is_err());
+    ctx.sessions.shutdown_all();
 }
 
 #[tokio::test]

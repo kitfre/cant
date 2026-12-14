@@ -1253,6 +1253,136 @@ async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
     assert_eq!(snap.bindings.len(), 1);
 }
 
+#[tokio::test]
+async fn channel_update_failed_watch_revocation_rolls_back_the_entire_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let room = hub
+        .open_channel(
+            "cli",
+            dir.path(),
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.room_env_watch(
+        "visitor",
+        Some(&room.id),
+        "*",
+        env::RoomWatchFilter::AnyChange,
+        false,
+        None,
+    )
+    .unwrap();
+    store.flush();
+    // Fail the second statement, after the channel upsert has already run.
+    let conn = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_revoke BEFORE DELETE ON room_env_watches
+        BEGIN SELECT RAISE(ABORT, 'watch deletion rejected'); END;",
+    )
+    .unwrap();
+    let events = hub.subscribe_channel_updates();
+    let mgr = Arc::new(crate::sessions::SessionManager::new(hub.clone()));
+    let err = mgr
+        .update_channel(
+            None,
+            ChannelUpdate {
+                channel: room.id.clone(),
+                name: Some("grove".into()),
+                topic: Some("draft".into()),
+                pinned: Some(true),
+                visibility: Some(ChannelVisibility::Private),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("watch deletion rejected"), "{err}");
+    assert!(events.is_empty());
+    let check = |hub: &CommsHub| {
+        assert!(hub.peek_channel(None, "#grove", 1).is_err());
+        let current = hub.peek_channel(Some("visitor"), "#garden", 1).unwrap().0;
+        assert_eq!(current.id, room.id);
+        assert_eq!(current.visibility, ChannelVisibility::Public);
+        assert!(!current.pinned && current.topic.is_none());
+        let (_, watches) = hub.room_env_watches("visitor", Some(&room.id)).unwrap();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].watcher_session_id, "visitor");
+    };
+    check(&hub);
+    check(&CommsHub::with_store(store.clone()));
+    store.shutdown();
+}
+
+#[tokio::test]
+async fn channel_update_rejects_invalid_patches_atomically() {
+    let hub = Arc::new(CommsHub::new());
+    let ctx = test_ctx(hub.clone(), "cli", "/workspace/demo");
+    let update = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "update".into()])
+        .unwrap();
+    let open = |name: &str| {
+        hub.open_channel(
+            "cli",
+            &ctx.cwd,
+            OpenChannelOpts {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+    };
+    let room = open("garden");
+    let taken = open("orchard");
+    let mut events = hub.subscribe_channel_updates();
+    for args in [
+        json!({"channel":room.id}),
+        json!({"channel":room.id, "name":"###", "pinned":true}),
+        json!({"channel":room.id, "visibility":"hidden", "pinned":true}),
+        json!({"channel":room.id, "pinned":"false", "name":"moved"}),
+        json!({"channel":room.id, "name":"#Orchard", "pinned":true, "topic":"new", "visibility":"private"}),
+    ] {
+        assert!(update.call(&ctx, args.clone()).await.is_err(), "{args}");
+    }
+    assert!(events.try_recv().is_err());
+    let current = hub.peek_channel(None, "#garden", 1).unwrap().0;
+    assert_eq!(json!(current), json!(room));
+    assert_eq!(
+        hub.peek_channel(None, "#orchard", 1).unwrap().0.id,
+        taken.id
+    );
+    hub.close_channel("cli", &room.id, None).unwrap();
+    hub.touch_peer("guest", &ctx.cwd, HarnessKind::Pi);
+    let dm = hub
+        .open_channel(
+            "cli",
+            &ctx.cwd,
+            OpenChannelOpts {
+                to: Some("guest".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    for channel in [room.id, dm.id] {
+        assert!(update
+            .call(&ctx, json!({"channel":channel,"pinned":true}))
+            .await
+            .is_err());
+    }
+}
+
 #[test]
 fn rename_channel_updates_lookup_and_rejects_collisions() {
     let hub = CommsHub::new();

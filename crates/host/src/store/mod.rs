@@ -139,6 +139,8 @@ pub struct EpochReconciliation {
 pub enum StoreOp {
     SetNextChannelNum(u64),
     UpsertChannel(ChannelRow),
+    /// Upsert and revoke non-member watches in the same transaction.
+    PrivatizeChannel(ChannelRow),
     SetWorkbenchSkills {
         channel_id: String,
         documents: Vec<String>,
@@ -233,6 +235,10 @@ enum StoreCmd {
     Import(import::Command),
     Skills(skills::Command),
     Write(Box<StoreOp>),
+    Commit {
+        op: Box<StoreOp>,
+        reply: Sender<Result<(), String>>,
+    },
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
     LoadActivities {
@@ -378,6 +384,18 @@ impl StateStore {
 
     pub fn send(&self, op: StoreOp) {
         let _ = self.tx.send(StoreCmd::Write(Box::new(op)));
+    }
+
+    /// Run a single write in its own transaction and wait for the commit result.
+    pub(crate) fn commit(&self, op: StoreOp) -> Result<(), String> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(StoreCmd::Commit {
+                op: Box::new(op),
+                reply,
+            })
+            .map_err(|_| "store actor closed".to_owned())?;
+        rx.recv().map_err(|_| "store actor dropped".to_owned())?
     }
 
     pub fn load_comms_snapshot(&self) -> Result<CommsSnapshot, String> {
@@ -620,6 +638,10 @@ fn handle_control(
             }
             false
         }
+        StoreCmd::Commit { op, reply } => {
+            let _ = reply.send(apply_batch(conn, blobs, &[*op]));
+            false
+        }
         StoreCmd::Pool(command) => {
             command.execute(conn);
             false
@@ -852,7 +874,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             )
             .map_err(|e| format!("set next_channel_num: {e}"))?;
         }
-        StoreOp::UpsertChannel(row) => {
+        StoreOp::UpsertChannel(row) | StoreOp::PrivatizeChannel(row) => {
             let ws_json = serde_json::to_string(&row.workspaces).unwrap_or_else(|_| "[]".into());
             let prompts_json = row
                 .prompts
@@ -881,7 +903,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     next_seq=excluded.next_seq, env_rev=excluded.env_rev,
                     next_watch_seq=excluded.next_watch_seq,
                     updated_at=excluded.updated_at,
-                    prompts_json=excluded.prompts_json",
+                    prompts_json=excluded.prompts_json, private=excluded.private",
                 params![
                     row.id,
                     kind_to_str(row.kind),
@@ -905,6 +927,14 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
+            if matches!(op, StoreOp::PrivatizeChannel(_)) {
+                conn.execute(
+                    "DELETE FROM room_env_watches WHERE channel_id = ?1
+                     AND watcher_session_id NOT IN (SELECT value FROM json_each(?2))",
+                    params![row.id, members_json],
+                )
+                .map_err(|e| format!("revoke non-member watches for {}: {e}", row.id))?;
+            }
         }
         StoreOp::SetWorkbenchSkills {
             channel_id,

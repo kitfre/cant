@@ -166,6 +166,47 @@ fn restart_idle_then_live_with_subscribers() {
     cli(&socket, "shutdown");
 }
 
+#[test]
+fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
+    let dir = TestDir::new("room-patch");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code| eval_for(&socket, "cli-demo", code);
+    assert_eq!(run(r#"(channels/open #:name "garden")"#)["status"], "ok");
+    let (ack, mut updates) = exchange(
+        &socket,
+        json!({
+            "type":"subscribe", "session_id":"session-a", "include_channel_updates":true
+        }),
+    );
+    assert_eq!(ack["type"], "ok");
+    assert_eval(
+        run(r##"
+            (define updated (channels/update "#garden" #:name "grove" #:topic "planting"
+                                             #:visibility "private" #:pinned #t))
+            (and (get updated 'pinned) (equal? (get updated 'topic) "planting")
+                 (equal? (get updated 'visibility) "private"))
+        "##),
+        1,
+        "#t",
+    );
+    // The outsider's next event must be for a different public room.
+    assert_eq!(run(r#"(channels/open #:name "meadow")"#)["status"], "ok");
+    assert_eq!(read_frame(&mut updates)["channel"]["name"], "meadow");
+    assert_eval(
+        run(
+            r##"(get (channels/update "#grove" #:topic "" #:visibility "public" #:pinned #f) 'pinned)"##,
+        ),
+        1,
+        "#f",
+    );
+    assert_eq!(read_frame(&mut updates)["channel"]["name"], "grove");
+    assert_eq!(
+        eval(&socket, r##"(channels/update "#grove" #:pinned #t)"##)["status"],
+        "error"
+    );
+}
+
 fn eval(socket: &Path, code: &str) -> Value {
     eval_for(socket, "session-a", code)
 }

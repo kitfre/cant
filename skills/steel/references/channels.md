@@ -49,7 +49,7 @@ Channels unify 1:1 direct threads (`#:to`) and named multi-party rooms (`#:name`
 (channels/close ch-id #:summary "Agreed on `access_token`.")
 ```
 
-Named rooms are idempotent on open and discoverable by all local peers. Every channel has a stable `ch-N` ID; named rooms also expose a `#room` alias that points to the current open room (closing and reopening a room moves `#room` to the new channel while keeping the closed history readable by its original `ch-N` ID):
+Public rooms are idempotent on open and discoverable by all local peers. Every channel has a stable `ch-N` ID; named rooms also expose a `#room` alias that points to the current open room (closing and reopening a room moves `#room` to the new channel while keeping the closed history readable by its original `ch-N` ID):
 
 ```scheme
 (channels/open #:name "api-v2" #:topic "schema migration")
@@ -74,6 +74,18 @@ You can supply `#:workspaces` at creation. This mode rejects existing names, `#:
 Direct threads (`#:to`) are member-only within Cant: nonmembers cannot list, read, join, wait on, post to, close, or attach workers to another pair's direct thread. This is session-ID membership enforcement for local coordination, not cryptographic authentication across same-user processes.
 
 `(channels/send ...)` returns per-recipient delivery statuses (`pushed`, `woken`, `queued`) so you immediately know whether the peer received it live or if it is queued for their next turn.
+
+## Updating a Room
+
+The room's steward must still be a member to update it. A local operator with access can also change settings. Use the stable ID or current alias. The result is the updated channel summary, and a failed update changes nothing.
+
+```scheme
+(channels/update "#api-v2" #:name "api-review" #:topic "Review migrations" #:pinned #t)
+(channels/update "#api-review" #:topic "" #:pinned #f) ;; clear topic and unpin
+(channels/update "#api-review" #:visibility "private")
+```
+
+Omitted settings stay unchanged. Direct threads and closed rooms cannot be updated. Before making a room private, check the member list: **current members keep access**, and non-members lose access and Room Env watches. Detach workers and stop any extra stewards first. Setting `#:visibility "public"` makes existing messages and Room Env bindings visible to all local peers.
 
 ## Spawning Workers With `#:channel`
 

@@ -23,7 +23,7 @@ use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
-use crate::comms::{CommsHub, HandleScope, PushGuard, SessionAdmission};
+use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelNotice, ChannelSummary, DaemonEvent, HarnessKind, ModelOption,
@@ -195,6 +195,19 @@ struct SessionsInner {
     sessions: HashMap<String, SessionEntry>,
     previews: previews::Previews,
     order: Vec<String>,
+}
+
+impl SessionsInner {
+    fn bound_stewards(&self, channel_id: &str) -> usize {
+        self.sessions
+            .values()
+            .filter(|entry| {
+                entry.summary.channel_id.as_deref() == Some(channel_id)
+                    && entry.summary.role == AgentRole::Steward
+                    && entry.summary.status != SessionStatus::Stopped
+            })
+            .count()
+    }
 }
 
 type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
@@ -642,6 +655,27 @@ impl SessionManager {
         });
     }
 
+    pub(crate) async fn update_channel(
+        self: &Arc<Self>,
+        caller_id: Option<String>,
+        update: ChannelUpdate,
+    ) -> Result<ChannelSummary, String> {
+        let sessions = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // Serialize with admission and wake, including the gap between binding a
+            // member in comms and publishing its managed session.
+            let _wake = sessions.wake_lock.lock().unwrap();
+            let inner = sessions.inner.lock().unwrap();
+            let id = caller_id.as_deref();
+            let caller = id.and_then(|id| inner.sessions.get(id)).map(|e| &e.summary);
+            sessions
+                .comms
+                .update_channel(id, caller, update, |id| inner.bound_stewards(id))
+        })
+        .await
+        .map_err(|e| format!("Channel update interrupted: {e}"))?
+    }
+
     pub(crate) fn room_env_del(
         &self,
         caller_id: &str,
@@ -814,10 +848,10 @@ impl SessionManager {
     /// in the same `channel_id`, return `(child_handle, ParentStewardTarget)`.
     fn live_parent_steward(
         &self,
+        inner: &SessionsInner,
         session_id: &str,
         channel_id: &str,
     ) -> Option<(String, ParentStewardTarget)> {
-        let inner = self.inner.lock().unwrap();
         let child = inner.sessions.get(session_id)?;
         if child.summary.channel_id.as_deref() != Some(channel_id) {
             return None;
@@ -829,6 +863,7 @@ impl SessionManager {
         let parent = inner.sessions.get(parent_id)?;
         if parent.summary.role != AgentRole::Steward
             || parent.summary.channel_id.as_deref() != Some(channel_id)
+            || !self.comms.can_access_channel(Some(parent_id), channel_id)
             || matches!(
                 parent.summary.status,
                 SessionStatus::Stopped | SessionStatus::Error
@@ -871,7 +906,8 @@ impl SessionManager {
     /// Record `<handle>/status` rev before a turn starts when `session_id` has a live parent
     /// Steward in `channel_id`. Returns `None` when no live parent Steward is attached.
     fn snapshot_child_status_rev(&self, session_id: &str, channel_id: &str) -> Option<Option<u64>> {
-        let (peer_handle, parent) = self.live_parent_steward(session_id, channel_id)?;
+        let inner = self.inner.lock().unwrap();
+        let (peer_handle, parent) = self.live_parent_steward(&inner, session_id, channel_id)?;
         Some(self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle))
     }
 
@@ -884,7 +920,11 @@ impl SessionManager {
         assistant_text: &str,
         turn_error: Option<&str>,
     ) {
-        let Some((peer_handle, parent)) = self.live_parent_steward(session_id, channel_id) else {
+        // A public room can turn private mid-turn. Recheck the parent's access
+        // and serialize with visibility changes until the notice is queued.
+        let inner = self.inner.lock().unwrap();
+        let Some((peer_handle, parent)) = self.live_parent_steward(&inner, session_id, channel_id)
+        else {
             return;
         };
         let errored = turn_error.is_some();
@@ -991,28 +1031,22 @@ impl SessionManager {
         let mut resolved_handle = requested_handle.clone();
         let mut push_guard: Option<PushGuard> = None;
 
-        // Never let deletion interleave between binding an agent and publishing
-        // its session. Private stewards also retain their exclusive slot check.
-        let private_invite = admission == SessionAdmission::LocalAdmin
-            && requested_channel
-                .as_deref()
-                .is_some_and(|id| self.comms.is_private_room(id));
+        // Never let deletion or a visibility change interleave with binding a
+        // member and publishing its session.
         let admission_guard = requested_channel
             .as_ref()
             .map(|_| self.wake_lock.lock().unwrap());
-        if private_invite
-            && role == AgentRole::Steward
-            && self.inner.lock().unwrap().sessions.values().any(|e| {
-                e.summary.channel_id == requested_channel
-                    && e.summary.role == AgentRole::Steward
-                    && e.summary.status != SessionStatus::Stopped
-            })
-        {
-            return Err(
-                "Room already has a steward. Stop or remove it before starting another.".into(),
-            );
-        }
         if let Some(ch_ref) = requested_channel {
+            let private_invite =
+                admission == SessionAdmission::LocalAdmin && self.comms.is_private_room(&ch_ref);
+            if private_invite
+                && role == AgentRole::Steward
+                && self.inner.lock().unwrap().bound_stewards(&ch_ref) > 0
+            {
+                return Err(
+                    "Room already has a steward. Stop or remove it before starting another.".into(),
+                );
+            }
             self.ensure_channel_router();
             let joined = self.comms.bind_new_session(
                 &session_id,
