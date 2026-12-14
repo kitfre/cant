@@ -1,0 +1,786 @@
+//! Real CLI tests use disposable repositories and the public manager fences.
+use super::*;
+use crate::config::{OverlayEntry, OverlayMode};
+use std::{os::unix::fs::symlink, process::Command};
+
+fn cmd(p: &Path, args: &str) -> String {
+    let mut words = args.split_ascii_whitespace();
+    let out = Command::new(words.next().unwrap())
+        .args(words)
+        .current_dir(p)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs([
+            ("HOME", "/dev/null"),
+            ("JJ_CONFIG", "/dev/null"),
+            ("JJ_USER", "Demo"),
+            ("JJ_EMAIL", "demo@example.com"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "Demo"),
+            ("GIT_AUTHOR_EMAIL", "demo@example.com"),
+            ("GIT_COMMITTER_NAME", "Demo"),
+            ("GIT_COMMITTER_EMAIL", "demo@example.com"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+fn put(p: &Path, file: &str, data: &str) {
+    fs::write(p.join(file), data).unwrap();
+}
+fn get(p: &Path, file: &str) -> String {
+    fs::read_to_string(p.join(file)).unwrap()
+}
+fn jj_available() -> bool {
+    Command::new("jj")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+fn init(kind: &str) -> (Fixture, PathBuf) {
+    let f = Fixture::new();
+    let r = f.dir.path().join("demo");
+    if kind == "git" {
+        cmd(&r, "git init -b trunk");
+    } else {
+        cmd(&r, &format!("jj git init --{kind} ."));
+    }
+    put(&r, ".gitignore", "/target/\n.env\n/local\n*.tmp\n");
+    put(&r, "base", "original\n");
+    if kind == "git" {
+        cmd(&r, "git add .");
+        cmd(&r, "git commit -m base");
+    } else {
+        cmd(&r, "jj commit -m base");
+        cmd(&r, "jj bookmark create trunk -r @-");
+    }
+    (f, r)
+}
+async fn start(f: &Fixture) -> WorkspacePoolManager {
+    WorkspacePoolManager::start(
+        f.store.clone(),
+        f.config.pool_settings().unwrap(),
+        Arc::new(VcsBackend),
+    )
+    .await
+    .unwrap()
+}
+async fn grant(pool: &WorkspacePoolManager) -> Result<LeaseGrant> {
+    pool.acquire(Acquire {
+        repo: pool.snapshot().repos[0].id.clone(),
+        ..acquire()
+    })
+    .await
+}
+fn sentinel(p: &Path) {
+    fs::create_dir(p.join("target")).unwrap();
+    put(p, "target/warm", "kept");
+}
+fn ready(s: &SlotSummary) -> Revision {
+    match &s.state {
+        SlotState::ReadyToLand {
+            head_rev,
+            commit_count: 1,
+            ..
+        } => head_rev.clone(),
+        state => panic!("not ready: {state:?}"),
+    }
+}
+
+#[tokio::test]
+async fn git_warm_reuse_dirty_discard_and_ff() {
+    let (f, r) = init("git");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    put(p, "base", "edit");
+    cmd(p, "git add base");
+    put(p, "extra", "new");
+    let dirty = release(&pool, &g).await.unwrap();
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    assert_eq!(
+        pool.discard(fence(&g, dirty.version), false).await,
+        Err(PoolError::InvalidRequest)
+    );
+    put(p, "extra", "changed");
+    assert_eq!(
+        pool.discard(fence(&g, dirty.version), true).await,
+        Err(PoolError::Changed)
+    );
+    let version = pool.snapshot().repos[0].slots[0].version;
+    assert_eq!(
+        pool.discard(fence(&g, version), true).await.unwrap().state,
+        SlotState::Idle
+    );
+    assert!(!p.join("extra").exists());
+    assert_eq!(get(p, "base"), "original\n");
+    let g = grant(&pool).await.unwrap();
+    assert_eq!(p, &g.path);
+    put(p, "base", "landed");
+    cmd(p, "git commit -am update");
+    let s = release(&pool, &g).await.unwrap();
+    let head = ready(&s);
+    put(&r, "dirty", "keep");
+    assert_eq!(
+        pool.land(fence(&g, s.version), head.clone()).await,
+        Err(PoolError::Changed)
+    );
+    assert_eq!(get(&r, "dirty"), "keep");
+    fs::remove_file(r.join("dirty")).unwrap();
+    let version = pool.snapshot().repos[0].slots[0].version;
+    assert_eq!(
+        pool.land(fence(&g, version), head).await.unwrap().state,
+        SlotState::Idle
+    );
+    assert_eq!(get(&r, "base"), "landed");
+    assert_eq!(get(p, "target/warm"), "kept");
+}
+#[tokio::test]
+async fn git_replay_and_conflict() {
+    if !Command::new("git")
+        .args(["replay", "-h"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--ref-action"))
+    {
+        return;
+    }
+    for conflict in [false, true] {
+        let (f, r) = init("git");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        sentinel(p);
+        put(p, "base", "local\n");
+        cmd(p, "git commit -am local");
+        put(&r, if conflict { "base" } else { "upstream" }, "upstream\n");
+        cmd(&r, "git add .");
+        cmd(&r, "git commit -m remote");
+        let t = cmd(&r, "git rev-parse trunk");
+        let s = release(&pool, &g).await.unwrap();
+        let h = ready(&s);
+        let result = pool.land(fence(&g, s.version), h.clone()).await;
+        if conflict {
+            assert_eq!(result, Err(PoolError::Conflict));
+            assert_eq!(cmd(&r, "git rev-parse trunk"), t);
+            assert_eq!(cmd(p, "git rev-parse HEAD"), h.0);
+            assert_eq!(get(p, "base"), "local\n");
+            assert!(cmd(p, "git status --porcelain").is_empty());
+            assert_eq!(ready(&pool.snapshot().repos[0].slots[0]), h);
+        } else {
+            assert_eq!(result.unwrap().state, SlotState::Idle);
+            assert_eq!(get(&r, "base"), "local\n");
+            assert_eq!(get(p, "upstream"), "upstream\n");
+        }
+        assert_eq!(get(p, "target/warm"), "kept");
+    }
+}
+
+#[tokio::test]
+async fn jj_dirty_scratch_discard_reuse() {
+    if !jj_available() {
+        return;
+    }
+    for kind in ["colocate", "no-colocate"] {
+        let (f, r) = init(kind);
+        put(&r, "base", "primary dirty\n");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        sentinel(p);
+        assert_eq!(get(p, "base"), "original\n");
+        assert_eq!(get(&r, "base"), "primary dirty\n");
+        assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+        for edit in ["describe", "edit", "both"] {
+            let g = grant(&pool).await.unwrap();
+            assert_eq!(&g.path, p);
+            if edit == "both" {
+                put(p, "committed", "commit");
+                cmd(p, "jj commit -m local");
+            }
+            if edit == "describe" {
+                cmd(p, "jj describe -m work");
+            } else {
+                put(p, "base", "dirty");
+            }
+            let s = release(&pool, &g).await.unwrap();
+            assert!(
+                matches!(
+                    s.state,
+                    SlotState::Dirty {
+                        reason: DirtyReason::Edits,
+                        ..
+                    }
+                ),
+                "{:?}",
+                s.state
+            );
+            assert_eq!(s.ahead, Some(u32::from(edit == "both")));
+            assert_eq!(
+                pool.discard(fence(&g, s.version), true)
+                    .await
+                    .unwrap()
+                    .state,
+                SlotState::Idle
+            );
+            assert_eq!(get(p, "target/warm"), "kept");
+            assert_eq!(get(&r, "base"), "primary dirty\n");
+        }
+    }
+}
+#[tokio::test]
+async fn jj_staged_rebase_preserves_primary() {
+    if !jj_available() {
+        return;
+    }
+    for kind in ["colocate", "no-colocate"] {
+        for conflict in [false, true] {
+            let (f, r) = init(kind);
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            sentinel(p);
+            put(p, "base", "local\n");
+            cmd(p, "jj commit -m local");
+            put(&r, if conflict { "base" } else { "remote" }, "upstream\n");
+            cmd(&r, "jj commit -m remote");
+            cmd(&r, "jj bookmark move trunk --to @-");
+            let rev = |path: &Path, set: &str| {
+                cmd(
+                    path,
+                    &format!("jj --ignore-working-copy log -G -r {set} -T commit_id"),
+                )
+            };
+            let t = rev(&r, "trunk");
+            let primary = rev(&r, "@");
+            put(&r, "unrelated", "dirty");
+            let s = release(&pool, &g).await.unwrap();
+            let h = ready(&s);
+            let op = jj::live(p).await.unwrap();
+            let result = pool.land(fence(&g, s.version), h.clone()).await;
+            if conflict {
+                assert_eq!(result, Err(PoolError::Conflict));
+                assert_eq!(jj::live(p).await.unwrap(), op);
+                assert_eq!(rev(p, "trunk"), t);
+                assert_eq!(rev(p, "@-"), h.0);
+                assert_eq!(ready(&pool.snapshot().repos[0].slots[0]), h);
+            } else {
+                assert_eq!(result.unwrap().state, SlotState::Idle);
+                let c = rev(p, "trunk");
+                assert_ne!(c, t);
+                assert_eq!(rev(p, "@-"), c);
+                assert_eq!(rev(p, "@--"), t);
+                assert_eq!(get(p, "remote"), "upstream\n");
+                if kind == "colocate" {
+                    assert_eq!(cmd(&r, "git rev-parse trunk"), c);
+                }
+            }
+            assert_eq!(rev(&r, "@"), primary);
+            assert_eq!(get(&r, "unrelated"), "dirty");
+            assert_eq!(get(p, "base"), "local\n");
+            assert_eq!(get(p, "target/warm"), "kept");
+        }
+    }
+}
+
+fn entry(path: &str, mode: OverlayMode) -> OverlayEntry {
+    OverlayEntry {
+        path: path.into(),
+        mode,
+    }
+}
+#[tokio::test]
+async fn managed_copy_link_sibling_and_drift() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        let sibling = f.dir.path().join("support");
+        fs::create_dir(&sibling).unwrap();
+        cmd(&sibling, "git init -b trunk");
+        let repo = f.config.pool.repos.get_mut(&r).unwrap();
+        repo.siblings.insert("support".into(), sibling.clone());
+        repo.overlay = vec![
+            entry(".env", OverlayMode::Copy),
+            entry("local", OverlayMode::Symlink),
+        ];
+        put(&r, ".env", "sample");
+        fs::create_dir(r.join("local")).unwrap();
+        put(&r, "local/data", "shared");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        assert_eq!(
+            fs::read_link(p.parent().unwrap().join("support")).unwrap(),
+            sibling
+        );
+        assert_eq!(get(p, ".env"), "sample");
+        assert_eq!(
+            fs::metadata(p.join(".env")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_link(p.join("local")).unwrap(), r.join("local"));
+        assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+        put(&r, ".env", "refresh");
+        let g = grant(&pool).await.unwrap();
+        assert_eq!(get(p, ".env"), "refresh");
+        put(p, ".env", "changed");
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+        assert!(matches!(
+            pool.snapshot().repos[0].slots[0].state,
+            SlotState::Dirty { .. }
+        ));
+        assert_eq!(get(p, ".env"), "changed");
+        assert_eq!(get(&r, ".env"), "refresh");
+    }
+}
+#[tokio::test]
+async fn unsafe_overlays_and_configuration_fail_before_reservation() {
+    for path in ["../other", "base", "local/escape", ".env"] {
+        let (mut f, r) = init("git");
+        f.config
+            .pool
+            .repos
+            .get_mut(&r)
+            .unwrap()
+            .overlay
+            .push(entry(path, OverlayMode::Copy));
+        if path.starts_with("../") {
+            assert!(f.config.pool_settings().is_err());
+            continue;
+        }
+        if path == "local/escape" {
+            symlink(f.dir.path(), r.join("local")).unwrap();
+            put(f.dir.path(), "escape", "untouched");
+        }
+        if path == ".env" {
+            fs::hard_link(r.join("base"), r.join(".env")).unwrap();
+        }
+        let pool = start(&f).await;
+        assert_eq!(grant(&pool).await, Err(PoolError::Unsafe));
+        assert!(pool.snapshot().repos[0].slots.is_empty());
+    }
+    let (f, r) = init("git");
+    let logs = r.join(".git/logs/refs/heads");
+    fs::rename(&logs, f.dir.path().join("redirect")).unwrap();
+    symlink(f.dir.path().join("redirect"), logs).unwrap();
+    let pool = start(&f).await;
+    assert_eq!(grant(&pool).await, Err(PoolError::Unsafe));
+    assert!(pool.snapshot().repos[0].slots.is_empty());
+    let (_f, r) = init("git");
+    cmd(&r, "git config filter.example.clean false");
+    assert_eq!(VcsBackend.identify(&r).await, Err(PoolError::Unsafe));
+}
+#[tokio::test]
+async fn git_ignored_artifacts_and_attached_head_are_not_reusable() {
+    for attached in [false, true] {
+        let (f, _) = init("git");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        if attached {
+            cmd(&g.path, "git switch -c other");
+        } else {
+            put(&g.path, "unknown.tmp", "keep");
+        }
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+        assert!(matches!(
+            pool.snapshot().repos[0].slots[0].state,
+            SlotState::Dirty { .. }
+        ));
+    }
+}
+#[test]
+fn slot_wrapper_is_a_delta_and_respects_empty_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sccache");
+    let base = BTreeMap::from([("PATH".into(), format!(".:{}", dir.path().display()))]);
+    if std::env::var_os("RUSTC_WRAPPER").is_some() {
+        assert_eq!(
+            slot_sccache(SccacheMode::Auto, &[&base]).0,
+            SccacheStatus::Off
+        );
+        return;
+    }
+    assert_eq!(
+        slot_sccache(SccacheMode::Auto, &[&base]).0,
+        SccacheStatus::Unavailable
+    );
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        slot_sccache(SccacheMode::Auto, &[&base]),
+        (
+            SccacheStatus::Active,
+            BTreeMap::from([("RUSTC_WRAPPER".into(), path.display().to_string())])
+        )
+    );
+    assert_eq!(
+        slot_sccache(SccacheMode::Off, &[&base]),
+        (SccacheStatus::Off, BTreeMap::new())
+    );
+    for value in ["", "custom"] {
+        let overrides = BTreeMap::from([("RUSTC_WRAPPER".into(), value.into())]);
+        assert_eq!(
+            slot_sccache(SccacheMode::Auto, &[&base, &overrides]),
+            (SccacheStatus::Off, BTreeMap::new())
+        );
+    }
+}
+
+#[tokio::test]
+async fn unchecked_git_cas_pin_and_reflog_drift() {
+    let (f, r) = init("git");
+    cmd(&r, "git switch -c primary");
+    put(&r, "base", "dirty primary");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "local");
+    cmd(&g.path, "git commit -am update");
+    let s = release(&pool, &g).await.unwrap();
+    let h = ready(&s);
+    let pin = format!("refs/cant/pool/{}", g.slot_id.0);
+    assert_eq!(cmd(&r, &format!("git rev-parse {pin}")), h.0);
+    assert_eq!(
+        pool.land(fence(&g, s.version), h.clone())
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    assert_eq!(cmd(&r, "git rev-parse trunk"), h.0);
+    assert_eq!(get(&r, "base"), "dirty primary");
+    assert!(cmd(&r, "git for-each-ref refs/cant").is_empty());
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "lost tip");
+    cmd(&g.path, "git commit -am side");
+    cmd(&g.path, "git reset --hard HEAD^");
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert!(matches!(
+        pool.snapshot().repos[0].slots[0].state,
+        SlotState::Dirty { .. }
+    ));
+}
+
+#[tokio::test]
+async fn jj_two_workspaces_ff_reuse_and_shared_stack_refusal() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let pool = start(&f).await;
+    let a = grant(&pool).await.unwrap();
+    let b = grant(&pool).await.unwrap();
+    assert_ne!(a.path, b.path);
+    sentinel(&a.path);
+    assert_eq!(release(&pool, &a).await.unwrap().state, SlotState::Idle);
+    put(&b.path, "new", "land");
+    cmd(&b.path, "jj commit -m update");
+    let s = release(&pool, &b).await.unwrap();
+    let h = ready(&s);
+    assert_eq!(
+        pool.land(fence(&b, s.version), h.clone())
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    assert_eq!(
+        cmd(&r, "jj --ignore-working-copy log -G -r trunk -T commit_id"),
+        h.0
+    );
+    let again = grant(&pool).await.unwrap();
+    assert_eq!(again.path, a.path);
+    assert_eq!(get(&a.path, "target/warm"), "kept");
+    assert_eq!(get(&a.path, "new"), "land");
+    put(&a.path, "new", "pending");
+    cmd(&a.path, "jj commit -m pending");
+    cmd(&a.path, "jj bookmark create shared -r @-");
+    assert_eq!(release(&pool, &again).await, Err(PoolError::Changed));
+    assert!(matches!(
+        pool.snapshot().repos[0].slots[0].state,
+        SlotState::Dirty { .. }
+    ));
+}
+
+#[tokio::test]
+async fn jj_never_snapshots_overlay_after_ignore_rule_removed() {
+    if !jj_available() {
+        return;
+    }
+    let (mut f, r) = init("no-colocate");
+    put(&r, ".env", "sample");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry(".env", OverlayMode::Copy));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let op = jj::live(&g.path).await.unwrap();
+    put(&g.path, ".gitignore", "");
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert_eq!(jj::live(&g.path).await.unwrap(), op);
+}
+
+#[tokio::test]
+async fn git_hooks_disabled_and_sibling_swap_invalidates_registration() {
+    let (mut f, r) = init("git");
+    let hook = r.join(".git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let other = f.dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    cmd(&other, "git init -b trunk");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .siblings
+        .insert("other".into(), other);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    assert!(!g.path.join("hook-ran").exists());
+    let alias = g.path.parent().unwrap().join("other");
+    fs::remove_file(&alias).unwrap();
+    symlink(&r, &alias).unwrap();
+    assert_eq!(
+        pool.renew(g.slot_id, g.lease_id, 60000).await,
+        Err(PoolError::RecoveryRequired)
+    );
+    assert_eq!(fs::read_link(alias).unwrap(), r);
+}
+
+#[tokio::test]
+async fn jj_refuses_shared_scratch_before_rewriting_peer() {
+    if !jj_available() {
+        return;
+    }
+    let (f, _) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    let peer = f.dir.path().join("peer");
+    cmd(
+        p,
+        &format!(
+            "jj workspace add --no-colocate --name peer -r @ {}",
+            peer.display()
+        ),
+    );
+    cmd(&peer, "jj bookmark create peer-tip -r @");
+    let tip = || {
+        cmd(
+            &peer,
+            "jj --ignore-working-copy log -G -r peer-tip -T commit_id",
+        )
+    };
+    let old = tip();
+    let op = jj::live(p).await.unwrap();
+    put(p, "base", "unsnapshotted");
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert_eq!(jj::live(p).await.unwrap(), op);
+    assert_eq!(tip(), old);
+    assert_eq!(
+        cmd(&peer, "jj --ignore-working-copy log -G -r @ -T commit_id"),
+        old
+    );
+    assert_eq!(get(&peer, "base"), "original\n");
+}
+
+#[tokio::test]
+async fn jj_ignore_language_and_previously_tracked_files_cannot_leak_overlay_blobs() {
+    if !jj_available() {
+        return;
+    }
+    for tracked in [false, true] {
+        let (mut f, r) = init("colocate");
+        put(&r, ".env", "managed sample");
+        f.config
+            .pool
+            .repos
+            .get_mut(&r)
+            .unwrap()
+            .overlay
+            .push(entry(".env", OverlayMode::Copy));
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        if tracked {
+            put(p, ".gitignore", "");
+            put(p, ".env", "formerly public");
+            cmd(p, "jj util snapshot");
+            put(p, ".gitignore", "/.env\n");
+            put(p, ".env", "managed sample");
+        } else {
+            put(p, ".gitignore", "/.{env,local}\n");
+        }
+        let blob = cmd(&r, "git hash-object --no-filters .env");
+        let op = jj::live(p).await.unwrap();
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+        assert_eq!(jj::live(p).await.unwrap(), op);
+        assert_ne!(
+            vcs::run(&r, Vcs::Git, &["cat-file", "-e", &blob])
+                .await
+                .unwrap()
+                .code,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn jj_preserved_stat_edit_is_never_clean_even_with_commits() {
+    if !jj_available() {
+        return;
+    }
+    for commit in [false, true] {
+        let (f, _) = init("no-colocate");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        let file = fs::File::open(p.join("base")).unwrap();
+        let stamp = UNIX_EPOCH + Duration::from_secs(60);
+        file.set_modified(stamp).unwrap();
+        if commit {
+            put(p, "committed", "first");
+            cmd(p, "jj commit -m first");
+        } else {
+            cmd(p, "jj util snapshot");
+        }
+        put(p, "base", "modified\n");
+        file.set_modified(stamp).unwrap();
+        cmd(p, "jj util snapshot");
+        assert_eq!(
+            cmd(p, "jj --ignore-working-copy log -G -r @ -T empty"),
+            "true"
+        );
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+        assert!(matches!(
+            pool.snapshot().repos[0].slots[0].state,
+            SlotState::Dirty { .. }
+        ));
+        assert_eq!(get(p, "base"), "modified\n");
+    }
+}
+
+#[tokio::test]
+async fn jj_idle_refresh_rolls_proof_without_changing_local_cursor() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    release(&pool, &g).await.unwrap();
+    let initial = f.record().observed.unwrap();
+    for name in ["marker1", "marker2"] {
+        cmd(&r, &format!("jj bookmark create {name} -r @-"));
+        assert_eq!(
+            pool.refresh(g.slot_id.clone()).await.unwrap().state,
+            SlotState::Idle
+        );
+        let obs = f.record().observed.unwrap();
+        assert!(obs.same_work(&initial));
+        assert_ne!(obs.verified_op, initial.verified_op);
+        assert_eq!(obs.verified_op, Some(jj::live(&r).await.unwrap()));
+    }
+}
+
+#[test]
+fn exclusive_reservation_rejects_preexisting_directory_and_link_swap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("slot-1");
+    fs::create_dir(&path).unwrap();
+    assert!(overlay::Reservation::acquire(&path, None).is_err());
+    let other = tmp.path().join("other");
+    fs::rename(&path, &other).unwrap();
+    let reserved = overlay::Reservation::acquire(&path, None).unwrap();
+    fs::rename(&path, tmp.path().join("moved")).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(reserved.verify(&path).is_err());
+    assert!(overlay::Reservation::acquire(&path, None).is_err());
+    assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn git_ff_refuses_hardlinked_primary_head_log() {
+    let (f, r) = init("git");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "candidate");
+    cmd(&g.path, "git commit -am advance");
+    let s = release(&pool, &g).await.unwrap();
+    let other = f.dir.path().join("other");
+    fs::hard_link(r.join(".git/logs/HEAD"), &other).unwrap();
+    let before = fs::read(&other).unwrap();
+    assert!(pool.land(fence(&g, s.version), ready(&s)).await.is_err());
+    assert_eq!(fs::read(other).unwrap(), before);
+    assert_eq!(get(&r, "base"), "original\n");
+    assert_eq!(cmd(&r, "git rev-parse trunk"), g.base_rev.0);
+}
+
+#[tokio::test]
+async fn git_discard_cannot_restore_rules_that_expose_managed_files() {
+    let (mut f, r) = init("git");
+    put(&r, ".env", "managed");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry(".env", OverlayMode::Copy));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    let ignored = get(p, ".gitignore");
+    put(p, ".gitignore", "/target/\n");
+    cmd(p, "git commit -am expose");
+    put(p, ".gitignore", &ignored);
+    put(p, "untracked", "keep");
+    let s = release(&pool, &g).await.unwrap();
+    assert!(pool.discard(fence(&g, s.version), true).await.is_err());
+    assert_eq!(get(p, ".env"), "managed");
+    assert_eq!(get(p, ".gitignore"), ignored);
+    assert_eq!(get(p, "untracked"), "keep");
+}
+
+#[tokio::test]
+async fn symlink_overlay_walks_large_assets_without_copying_them() {
+    let (mut f, r) = init("git");
+    fs::create_dir(r.join("local")).unwrap();
+    fs::File::create(r.join("local/asset"))
+        .unwrap()
+        .set_len(64 << 20)
+        .unwrap();
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry("local", OverlayMode::Symlink));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    assert_eq!(
+        fs::read_link(g.path.join("local")).unwrap(),
+        r.join("local")
+    );
+    assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+}

@@ -1,0 +1,587 @@
+//! Jujutsu operations share one store, not a working copy. All graph queries
+//! are pinned; the only staged operation ever integrated is the verified Q.
+use super::{vcs::*, *};
+use std::fs;
+
+async fn jj(p: &Path, args: &[&str]) -> Result<String> {
+    run(p, Vcs::Jj, args).await?.success()
+}
+async fn at(p: &Path, op: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = vec!["--ignore-working-copy", "--at-op", op];
+    cmd.extend(args);
+    jj(p, &cmd).await
+}
+fn hex_op(id: &str) -> Result<()> {
+    ensure(id.len() == 128 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+pub(super) async fn live(p: &Path) -> Result<String> {
+    // Do not let a read-only query implicitly reconcile concurrent heads.
+    let heads = store(p)?.join("op_heads/heads");
+    canonical(&heads)?;
+    let mut entries = safe(fs::read_dir(heads))?;
+    let head = safe(entries.next().ok_or(PoolError::Unsafe)?)?;
+    ensure(entries.next().is_none() && safe(head.file_type())?.is_file())?;
+    let op = safe(head.file_name().into_string())?;
+    hex_op(&op)?;
+    ensure(at(p, "@", &["op", "log", "-G", "-n1", "-T", "id"]).await? == op)?;
+    Ok(op)
+}
+fn id(r: &Revision) -> String {
+    format!("commit_id({})", r.0)
+}
+async fn log(p: &Path, op: &str, set: &str, template: &str) -> Result<String> {
+    at(p, op, &["log", "-G", "-r", set, "-T", template]).await
+}
+pub(super) fn store(p: &Path) -> Result<PathBuf> {
+    let dot = p.join(".jj");
+    canonical(&dot)?;
+    let repo = dot.join("repo");
+    let store = if repo.is_dir() {
+        canonical(&repo)?;
+        repo
+    } else {
+        safe(dot.join(metadata(&repo)?).canonicalize())?
+    };
+    ensure(
+        store.ends_with(".jj/repo")
+            && metadata(&store.join("store/type"))? == "git"
+            && metadata(&dot.join("working_copy/type"))? == "local",
+    )?;
+    for cfg in [
+        dot.join("config.toml"),
+        dot.join("working_copy/config.toml"),
+        store.join("config.toml"),
+    ] {
+        ensure(absent(&cfg))?;
+    }
+    Ok(store)
+}
+pub(super) fn git_dir(store: &Path) -> Result<PathBuf> {
+    let root = store.join("store");
+    let dir = match metadata(&root.join("git_target"))?.as_str() {
+        "git" => root.join("git"),
+        "../../../.git" => store
+            .ancestors()
+            .nth(2)
+            .ok_or(PoolError::Unsafe)?
+            .join(".git"),
+        _ => return Err(PoolError::Unsafe),
+    };
+    canonical(&dir)?;
+    Ok(dir)
+}
+pub(super) async fn identify(p: &Path) -> Result<(RepoId, Vcs)> {
+    let repo = store(p)?;
+    let git = git_dir(&repo)?;
+    git::validate(&git).await?;
+    let o = live(p).await?;
+    ensure(
+        at(p, &o, &["workspace", "root"]).await?.trim_end() == string(p)?
+            && at(p, &o, &["git", "root"]).await?.trim_end() == string(&git)?,
+    )?;
+    Ok((key(&repo), Vcs::Jj))
+}
+fn workspace(repo: &Repository, s: &SlotRecord) -> String {
+    format!("cant-{}-{}", &repo.id.0[..16], s.index)
+}
+
+// The cheap lease/renew path must not invoke jj or snapshot. Read only the
+// length-delimited fields of the local 0.47 checkout and workspace index.
+// An unknown layout deliberately invalidates registration.
+fn field<'a>(buf: &mut &'a [u8], tag: u8) -> Result<&'a [u8]> {
+    ensure(buf.first() == Some(&tag))?;
+    *buf = &buf[1..];
+    let mut len = 0;
+    for shift in [0, 7, 14, 21] {
+        let (&byte, rest) = buf.split_first().ok_or(PoolError::Unsafe)?;
+        *buf = rest;
+        len |= usize::from(byte & 127) << shift;
+        if byte < 128 {
+            let (value, tail) = buf.split_at_checked(len).ok_or(PoolError::Unsafe)?;
+            *buf = tail;
+            return Ok(value);
+        }
+    }
+    Err(PoolError::Unsafe)
+}
+pub(super) fn registration(repo: &Repository, s: &SlotRecord) -> Result<()> {
+    let root = repo.store()?;
+    ensure(store(&s.path)? == root && absent(&s.path.join(".git")))?;
+    let w = workspace(repo, s);
+    let checkout = metadata_bytes(&s.path.join(".jj/working_copy/checkout"))?;
+    let mut data = checkout.as_slice();
+    ensure(
+        field(&mut data, 18)?.len() == 64
+            && field(&mut data, 26)? == w.as_bytes()
+            && data.is_empty(),
+    )?;
+    let index = metadata_bytes(&root.join("workspace_store/index"))?;
+    let mut data = index.as_slice();
+    let mut found = false;
+    while !data.is_empty() {
+        let mut entry = field(&mut data, 10)?;
+        let name = field(&mut entry, 10)?;
+        let path = safe(std::str::from_utf8(field(&mut entry, 18)?))?;
+        ensure(entry.is_empty())?;
+        if name == w.as_bytes() {
+            ensure(!found && safe(root.join(path).canonicalize())? == s.path)?;
+            found = true;
+        }
+    }
+    ensure(found)
+}
+async fn bookmark(p: &Path, op: &str, name: &str) -> Result<Revision> {
+    let value = at(
+        p,
+        op,
+        &[
+            "bookmark",
+            "list",
+            &format!("exact:{name}"),
+            "-T",
+            r#"if(!remote, conflict ++ "\n")"#,
+        ],
+    )
+    .await?;
+    if value.is_empty() {
+        return Err(PoolError::NotFound);
+    }
+    ensure(value == "false\n")?;
+    let set = format!(r#"exactly(bookmarks(exact:"{name}"),1)"#);
+    let target = revision(&log(p, op, &set, "commit_id").await?)?;
+    ensure(
+        log(
+            p,
+            op,
+            &format!("{} & (conflicts() | divergent())", id(&target)),
+            "commit_id",
+        )
+        .await?
+        .is_empty(),
+    )?;
+    Ok(target)
+}
+pub(super) async fn target(p: &Path, name: &str) -> Result<Revision> {
+    bookmark(p, &live(p).await?, name).await
+}
+pub(super) async fn provision(
+    repo: &Repository,
+    s: &SlotRecord,
+    base: &Base,
+    reservation: &overlay::Reservation,
+) -> Result<()> {
+    let w = workspace(repo, s);
+    let r = &repo.source;
+    let op = live(r).await?;
+    ensure(bookmark(r, &op, &base.name).await? == base.rev)?;
+    if s.anchor.is_none() {
+        ensure(
+            !at(r, &op, &["workspace", "list", "-T", r#"name ++ "\n""#])
+                .await?
+                .lines()
+                .any(|n| n == w),
+        )?;
+        reservation.verify(&s.path)?;
+        jj(
+            r,
+            &[
+                "--at-op",
+                &op,
+                "workspace",
+                "add",
+                "--no-colocate",
+                "--sparse-patterns",
+                "full",
+                "--name",
+                &w,
+                "-r",
+                &id(&base.rev),
+                string(&s.path)?,
+            ],
+        )
+        .await?;
+    } else if previous(s)?.head != base.rev {
+        reservation.verify(&s.path)?;
+        jj(&s.path, &["new", &id(&base.rev)]).await?;
+    }
+    reservation.verify(&s.path)?;
+    ensure(
+        at(r, &live(r).await?, &["workspace", "root", "--name", &w])
+            .await?
+            .trim_end()
+            == string(&s.path)?,
+    )?;
+    Ok(())
+}
+
+struct Scratch {
+    wc: Revision,
+    head: Revision,
+    dirty: Option<DirtyReason>,
+}
+async fn scratch(p: &Path, op: &str) -> Result<Scratch> {
+    let template = concat!(
+        r#"commit_id ++ " " ++ empty ++ " " ++ conflict ++ " " ++ description.len()"#,
+        r#" ++ " " ++ parents.map(|p| p.commit_id()).join(",")"#,
+    );
+    let text = log(p, op, "@", template).await?;
+    let parts = text.split(' ').collect::<Vec<_>>();
+    let [wc, empty, conflict, len, parent] = parts.as_slice() else {
+        return Err(PoolError::Unsafe);
+    };
+    let dirty = match (*empty, *conflict, *len) {
+        (_, "true", _) => Some(DirtyReason::Conflict),
+        ("true", "false", "0") => None,
+        _ => Some(DirtyReason::Edits),
+    };
+    Ok(Scratch {
+        wc: revision(wc)?,
+        head: revision(parent)?,
+        dirty,
+    })
+}
+const STACK: &str = r#"commit_id ++ " " ++ change_id ++ "\n""#;
+// Roll the shared proof checkpoint on every successful observation, even if
+// the slot-local cursor didn't move. A missing, merged or excessively long
+// unverified interval requires manual recovery; never skip a hole in the log.
+async fn lineage(p: &Path, op: &str, a: &Anchor, old: &Observed) -> Result<String> {
+    let checkpoint = old.verified_op.as_deref().unwrap_or(&a.cursor);
+    if op == checkpoint {
+        return Ok(old.cursor.clone());
+    }
+    let ops = at(
+        p,
+        op,
+        &[
+            "op",
+            "log",
+            "-G",
+            "-n1025",
+            "-T",
+            r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ "\n""#,
+        ],
+    )
+    .await?;
+    let mut chain = Vec::new();
+    let mut expected = op;
+    for row in ops.lines() {
+        let (current, parent) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+        ensure(expected == current)?;
+        chain.push(current);
+        if current == checkpoint {
+            break;
+        }
+        expected = parent;
+    }
+    ensure(chain.last() == Some(&checkpoint))?;
+    let mut prev = Vec::new();
+    let mut cursor = old.cursor.clone();
+    for current in chain.into_iter().rev() {
+        let rows = log(p, current, &format!("{}..@", id(&a.expected_head)), STACK).await?;
+        let stack: Vec<_> = rows.lines().rev().map(str::to_owned).collect();
+        ensure(!stack.is_empty())?;
+        if let Some((last, prefix)) = prev.split_last() {
+            ensure(
+                stack.starts_with(prefix)
+                    && stack.get(prefix.len()).is_some_and(|v| {
+                        v.split_once(' ').map(|x| x.1) == last.split_once(' ').map(|x| x.1)
+                    }),
+            )?;
+        }
+        if !prev.is_empty() && stack != prev {
+            cursor = current.to_owned();
+        }
+        prev = stack;
+    }
+    Ok(cursor)
+}
+// Require the entire mutable descendant set to be exactly this linear stack.
+async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<String>> {
+    let range = format!("({}..@)", id(t));
+    let protected =
+        "bookmarks() | remote_bookmarks() | tags() | immutable() | divergent() | merges()";
+    let unsafe_set = format!("(roots({range}):: ~ {range}) | ({range} & ({protected}))");
+    ensure(log(p, op, &unsafe_set, "commit_id").await?.is_empty())?;
+    let copies = log(
+        p,
+        op,
+        &range,
+        r#"working_copies.map(|w|w.name() ++ "\n").join("")"#,
+    )
+    .await?;
+    ensure(copies == format!("{w}\n"))?;
+    Ok(log(p, op, &range, STACK)
+        .await?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+pub(super) async fn inspect(
+    repo: &Repository,
+    s: &SlotRecord,
+    name: &str,
+    fresh: bool,
+) -> Result<Observed> {
+    let p = &s.path;
+    let before = live(p).await?;
+    let interrupted = !fresh
+        && s.pending
+            .as_ref()
+            .is_some_and(|i| matches!(i.phase, Phase::Publishing | Phase::Published));
+    if interrupted {
+        return Err(PoolError::RecoveryRequired);
+    }
+    // Refuse a stale WC. Snapshotting can rebase descendants and move refs,
+    // so establish private ownership and overlay safety *before* it runs.
+    let proof = prove(repo, s, name, fresh, before.clone()).await?;
+    if !repo.config.overlay.is_empty() {
+        overlay::tracked(repo, p, Some(&before)).await?;
+        overlay::check_rules(repo, p, true).await?;
+    }
+    repo.registration(s)?;
+    ensure(live(p).await? == before)?;
+    jj(p, &["util", "snapshot"]).await?;
+    repo.registration(s)?;
+    let op = live(p).await?;
+    // An identical pinned operation proves the graph is unchanged. If jj
+    // rewrote the private WC, repeat the whole proof at its new operation.
+    if op == before {
+        return Ok(proof);
+    }
+    ensure(!fresh)?;
+    prove(repo, s, name, false, op).await
+}
+async fn prove(
+    repo: &Repository,
+    s: &SlotRecord,
+    name: &str,
+    fresh: bool,
+    op: String,
+) -> Result<Observed> {
+    let p = &s.path;
+    let w = workspace(repo, s);
+    let t = bookmark(p, &op, name).await?;
+    let wc = scratch(p, &op).await?;
+    let cursor = if fresh {
+        op.clone()
+    } else {
+        let a = anchor(s)?;
+        let b = id(&a.base_rev);
+        ensure(
+            log(p, &op, &format!("{b} & ::@- & ::{}", id(&t)), "commit_id").await? == a.base_rev.0,
+        )?;
+        lineage(p, &op, a, previous(s)?).await?
+    };
+    let stack = exclusive(p, &op, &t, &w).await?;
+    let ahead = safe(
+        stack
+            .len()
+            .checked_sub(1)
+            .ok_or(PoolError::Unsafe)?
+            .try_into(),
+    )?;
+    let conflict = !log(
+        p,
+        &op,
+        &format!("({}..@) & conflicts()", id(&t)),
+        "commit_id",
+    )
+    .await?
+    .is_empty();
+    ensure(live(p).await? == op)?;
+    Ok(Observed {
+        target: t,
+        head: wc.head,
+        ahead,
+        dirty: if conflict {
+            Some(DirtyReason::Conflict)
+        } else {
+            wc.dirty
+        },
+        fingerprint: wc.wc.0,
+        verified_op: Some(op),
+        cursor,
+    })
+}
+
+async fn stage(p: &Path, parent: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = vec!["--at-op", parent, "--no-integrate-operation"];
+    cmd.extend(args);
+    let output = run(p, Vcs::Jj, &cmd).await?;
+    if output.code != 0 {
+        return Err(PoolError::Unsupported);
+    }
+    let mut matches = output.err.lines().filter_map(|line| {
+        line.strip_prefix(
+            "Operation left uncommitted because --no-integrate-operation was requested: ",
+        )
+    });
+    let prefix = matches.next().ok_or(PoolError::Unsupported)?;
+    ensure(
+        matches.next().is_none()
+            && prefix.len() == 12
+            && prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+    )?;
+    let row = at(
+        p,
+        prefix,
+        &[
+            "op",
+            "log",
+            "-G",
+            "-n1",
+            "-T",
+            r#"id ++ " " ++ parents.map(|p| p.id()).join(",")"#,
+        ],
+    )
+    .await?;
+    let (full, actual) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+    hex_op(full)?;
+    ensure(full.starts_with(prefix) && parent == actual)?;
+    Ok(full.to_owned())
+}
+async fn peers(p: &Path, op: &str, w: &str, name: &str) -> Result<(String, String)> {
+    let workspaces = at(
+        p,
+        op,
+        &[
+            "workspace",
+            "list",
+            "-T",
+            &format!(r#"if(name != "{w}",json(self) ++ "\n")"#),
+        ],
+    )
+    .await?;
+    let refs = at(
+        p,
+        op,
+        &[
+            "bookmark",
+            "list",
+            "--all-remotes",
+            "-T",
+            &format!(r#"if(name != "{name}" || remote, json(self) ++ "\n")"#),
+        ],
+    )
+    .await?;
+    // A remote's tracking_target is the *local* bookmark. Moving the
+    // latter changes this derived field, not the remote's actual target.
+    let mut refs_only = String::new();
+    for row in refs.lines() {
+        let mut value: serde_json::Value = safe(serde_json::from_str(row))?;
+        value
+            .as_object_mut()
+            .ok_or(PoolError::Unsafe)?
+            .remove("tracking_target");
+        refs_only.push_str(&value.to_string());
+    }
+    Ok((workspaces, refs_only))
+}
+pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed> {
+    let s = j.slot().clone();
+    let p = &s.path;
+    let name = &anchor(&s)?.base_ref;
+    let obs = previous(&s)?;
+    let t = &obs.target;
+    let w = workspace(repo, &s);
+    let o = live(p).await?;
+    let mirror = repo.git_dir()? == repo.source.join(".git");
+    if mirror {
+        git::checked_out(repo, name, t).await?;
+    }
+    j.checkpoint(Phase::Prepared, t.clone(), None).await?;
+    let stack = exclusive(p, &o, t, &w).await?;
+    let ff = !log(p, &o, &format!("{} & ::@-", id(t)), "commit_id")
+        .await?
+        .is_empty();
+    let staged = if ff {
+        o.clone()
+    } else {
+        let first = revision(
+            stack
+                .last()
+                .and_then(|v| v.split_once(' '))
+                .ok_or(PoolError::Unsafe)?
+                .0,
+        )?;
+        stage(p, &o, &["rebase", "-s", &id(&first), "-o", &id(t)]).await?
+    };
+    if !log(
+        p,
+        &staged,
+        &format!("({}..@) & (conflicts() | divergent())", id(t)),
+        "commit_id",
+    )
+    .await?
+    .is_empty()
+    {
+        return Err(PoolError::Conflict);
+    }
+    let new = exclusive(p, &staged, t, &w).await?;
+    ensure(
+        stack
+            .iter()
+            .map(|v| v.split_once(' ').map(|x| x.1))
+            .eq(new.iter().map(|v| v.split_once(' ').map(|x| x.1))),
+    )?;
+    let candidate = scratch(p, &staged).await?;
+    let c = candidate.head;
+    ensure(
+        candidate.dirty.is_none()
+            && !log(p, &staged, &format!("{} & ::@-", id(t)), "commit_id")
+                .await?
+                .is_empty(),
+    )?;
+    overlay::incoming(repo, &c, false).await?;
+    let q = stage(
+        p,
+        &staged,
+        &[
+            "bookmark",
+            "move",
+            &format!("exact:{name}"),
+            "--from",
+            &id(t),
+            "--to",
+            &id(&c),
+        ],
+    )
+    .await?;
+    ensure(
+        bookmark(p, &q, name).await? == c
+            && scratch(p, &q).await?.wc == candidate.wc
+            && peers(p, &o, &w, name).await? == peers(p, &q, &w, name).await?,
+    )?;
+    repo.recheck(&s).await?;
+    if mirror {
+        git::checked_out(repo, name, t).await?;
+    }
+    ensure(live(p).await? == o)?;
+    j.slot.pending.as_mut().ok_or(PoolError::Unsafe)?.staged_op = Some(q.clone());
+    j.checkpoint(Phase::Publishing, t.clone(), Some(c.clone()))
+        .await?;
+    ensure(live(p).await? == o)?;
+    jj(p, &["--ignore-working-copy", "op", "integrate", &q]).await?;
+    ensure(live(p).await? == q && bookmark(p, &q, name).await? == c)?;
+    if mirror {
+        git::publish(repo, name, t, &c).await?;
+    }
+    j.checkpoint(Phase::Published, t.clone(), Some(c.clone()))
+        .await?;
+    repo.registration(&s)?;
+    ensure(live(p).await? == q)?;
+    if !ff {
+        jj(p, &["workspace", "update-stale"]).await?;
+    }
+    ensure(live(p).await? == q)?;
+    repo.observe(&s, name, true).await
+}
+pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
+    let t = &previous(s)?.target;
+    let p = &s.path;
+    let op = live(p).await?;
+    exclusive(p, &op, t, &workspace(repo, s)).await?;
+    // Leave the old stack recoverable. Do not abandon shared history.
+    jj(p, &["new", &id(t)]).await?;
+    repo.observe(s, &anchor(s)?.base_ref, true).await
+}

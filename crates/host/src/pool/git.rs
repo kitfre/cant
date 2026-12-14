@@ -1,0 +1,605 @@
+//! Detached, locked Git worktrees. Replay only computes objects: the only
+//! publication paths are an expected-old CAS or the primary's clean FF.
+use super::{vcs::*, *};
+
+pub(super) async fn git(p: &Path, args: &[&str]) -> Result<String> {
+    run(p, Vcs::Git, args).await?.success()
+}
+fn admin(p: &Path) -> Result<PathBuf> {
+    let dot = p.join(".git");
+    if dot.is_dir() {
+        canonical(&dot)?;
+        return Ok(dot);
+    }
+    let file = metadata(&dot)?;
+    let dir = p.join(file.strip_prefix("gitdir: ").ok_or(PoolError::Unsafe)?);
+    canonical(&dir)?;
+    ensure(
+        metadata(&dir.join("gitdir"))? == string(&dot)?
+            && metadata(&dir.join("commondir"))? == "../..",
+    )?;
+    Ok(dir)
+}
+pub(super) fn common(p: &Path) -> Result<PathBuf> {
+    let dir = admin(p)?;
+    if dir == p.join(".git") {
+        return Ok(dir);
+    }
+    let parent = dir.parent().ok_or(PoolError::Unsafe)?;
+    ensure(parent.ends_with("worktrees"))?;
+    Ok(parent.parent().ok_or(PoolError::Unsafe)?.to_owned())
+}
+
+// Read through the Git config parser, explicitly *without* includes, from
+// outside the repository. Unknown execution/configuration surfaces fail closed.
+pub(super) async fn validate(dir: &Path) -> Result<()> {
+    canonical(dir)?;
+    for name in ["objects", "refs", "HEAD", "config"] {
+        canonical(&dir.join(name))?;
+    }
+    for name in [
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "info/grafts",
+        "modules",
+        "shallow",
+        "config.worktree",
+        "info/sparse-checkout",
+    ] {
+        ensure(absent(&dir.join(name)))?;
+    }
+    for name in [
+        "objects/info",
+        "objects/pack",
+        "refs/heads",
+        "refs/cant",
+        "refs/cant/pool",
+        "worktrees",
+        "logs",
+        "packed-refs",
+        "info",
+    ] {
+        ensure(!dir.join(name).is_symlink())?;
+    }
+    let cfg = dir.join("config");
+    metadata_bytes(&cfg)?;
+    let entries = git(
+        Path::new("/"),
+        &[
+            "config",
+            "--file",
+            string(&cfg)?,
+            "--no-includes",
+            "--list",
+            "-z",
+        ],
+    )
+    .await?;
+    for entry in entries.split_terminator('\0') {
+        let k = entry.split('\n').next().unwrap_or("");
+        ensure(
+            matches!(
+                k,
+                "core.repositoryformatversion"
+                    | "core.filemode"
+                    | "core.bare"
+                    | "core.logallrefupdates"
+                    | "core.ignorecase"
+                    | "core.precomposeunicode"
+                    | "core.symlinks"
+                    | "core.hookspath"
+                    | "core.fsmonitor"
+                    | "user.name"
+                    | "user.email"
+                    | "user.signingkey"
+                    | "commit.gpgsign"
+                    | "extensions.objectformat"
+                    | "push.default"
+                    | "pull.rebase"
+                    | "pull.ff"
+            ) || (k.starts_with("remote.")
+                && matches!(
+                    k.rsplit('.').next(),
+                    Some("url" | "fetch" | "pushurl" | "push" | "tagopt")
+                ))
+                || (k.starts_with("branch.")
+                    && matches!(
+                        k.rsplit('.').next(),
+                        Some("remote" | "merge" | "rebase" | "pushremote")
+                    )),
+        )?;
+    }
+    Ok(())
+}
+pub(super) async fn identify(p: &Path) -> Result<(RepoId, Vcs)> {
+    let dir = common(p)?;
+    validate(&dir).await?;
+    // A Git-only linked checkout must not open a second mutation lane
+    // against the Git backend of a colocated jj source.
+    ensure(absent(&dir.parent().ok_or(PoolError::Unsafe)?.join(".jj")))?;
+    ensure(
+        git(
+            p,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+        )
+        .await?
+            == format!("{}\n{}\n", string(p)?, string(&dir)?),
+    )?;
+    Ok((key(&dir), Vcs::Git))
+}
+pub(super) fn registration(repo: &Repository, s: &SlotRecord) -> Result<()> {
+    let dir = admin(&s.path)?;
+    ensure(
+        absent(&s.path.join(".jj"))
+            && dir.parent() == Some(repo.store()?.join("worktrees").as_path())
+            && metadata(&dir.join("locked"))? == "cant-pool"
+            && absent(&dir.join("config.worktree")),
+    )?;
+    for file in ["HEAD", "index", "logs/HEAD"] {
+        let file = dir.join(file);
+        canonical(&file)?;
+        ensure(safe(file.metadata())?.is_file())?;
+    }
+    Ok(())
+}
+// Git can write through a redirected directory or append to a hard-linked
+// reflog even when the final ref itself is updated with --no-deref.
+fn check_ref_paths(p: &Path, name: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = common(p)?;
+    for base in [&dir, &dir.join("logs")] {
+        let mut path = base.clone();
+        for part in name.split('/') {
+            ensure(!matches!(part, "" | "." | ".."))?;
+            path.push(part);
+            if absent(&path) {
+                break;
+            }
+            let m = safe(path.symlink_metadata())?;
+            ensure(m.is_dir() || (m.is_file() && m.nlink() == 1))?;
+        }
+    }
+    Ok(())
+}
+pub(super) async fn target(p: &Path, name: &str) -> Result<Revision> {
+    let branch = format!("refs/heads/{name}");
+    git(p, &["check-ref-format", &branch]).await?;
+    check_ref_paths(p, &branch)?;
+    let check = run(p, Vcs::Git, &["show-ref", "--verify", "--quiet", &branch]).await?;
+    if check.code == 1 {
+        return Err(PoolError::NotFound);
+    }
+    check.success()?;
+    ensure(
+        run(p, Vcs::Git, &["symbolic-ref", "-q", &branch])
+            .await?
+            .code
+            == 1,
+    )?;
+    revision(
+        git(
+            p,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{branch}^{{commit}}"),
+            ],
+        )
+        .await?
+        .trim(),
+    )
+}
+async fn head(p: &Path) -> Result<Revision> {
+    revision(git(p, &["rev-parse", "--verify", "HEAD"]).await?.trim())
+}
+async fn detached(p: &Path) -> Result<()> {
+    ensure(
+        run(p, Vcs::Git, &["symbolic-ref", "-q", "HEAD"])
+            .await?
+            .code
+            == 1,
+    )
+}
+async fn checkout(p: &Path, to: &Revision) -> Result<()> {
+    detached(p).await?;
+    if head(p).await? != *to {
+        git(p, &["checkout", "--detach", "--no-overwrite-ignore", &to.0]).await?;
+    }
+    Ok(())
+}
+pub(super) async fn provision(
+    repo: &Repository,
+    s: &SlotRecord,
+    base: &Base,
+    reservation: &overlay::Reservation,
+) -> Result<()> {
+    reservation.verify(&s.path)?;
+    if s.anchor.is_none() {
+        git(
+            &repo.source,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                "--reason",
+                "cant-pool",
+                string(&s.path)?,
+                &base.rev.0,
+            ],
+        )
+        .await?;
+    } else {
+        checkout(&s.path, &base.rev).await?;
+    }
+    reservation.verify(&s.path)
+}
+async fn status(p: &Path) -> Result<String> {
+    let dir = admin(p)?;
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "BISECT_START",
+        "index.lock",
+        "info/sparse-checkout",
+    ] {
+        ensure(absent(&dir.join(name)))?;
+    }
+    let flags = git(p, &["ls-files", "-v", "-z"]).await?;
+    ensure(
+        flags
+            .split_terminator('\0')
+            .all(|f| f.starts_with("H ") || f.starts_with("M ")),
+    )?;
+    git(
+        p,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .await
+}
+async fn ancestor(p: &Path, a: &Revision, b: &Revision) -> Result<bool> {
+    match run(p, Vcs::Git, &["merge-base", "--is-ancestor", &a.0, &b.0])
+        .await?
+        .code
+    {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(PoolError::Unsafe),
+    }
+}
+async fn stack(p: &Path, t: &Revision, h: &Revision) -> Result<String> {
+    let range = format!("{}..{}", t.0, h.0);
+    ensure(git(p, &["rev-list", "--merges", &range]).await?.is_empty())?;
+    git(
+        p,
+        &[
+            "log",
+            "--no-show-signature",
+            "--format=%an%x00%ae%x00%at%x00%B",
+            "-z",
+            &range,
+        ],
+    )
+    .await
+}
+fn reflog(s: &SlotRecord, h: &Revision, fresh: bool) -> Result<String> {
+    let log = metadata_bytes(&admin(&s.path)?.join("logs/HEAD"))?;
+    let text = safe(std::str::from_utf8(&log))?;
+    ensure(
+        text.ends_with('\n') && text.lines().last().and_then(|l| l.split(' ').nth(1)) == Some(&h.0),
+    )?;
+    if !fresh {
+        let a = anchor(s)?;
+        let (len, hash) = a.cursor.split_once(':').ok_or(PoolError::Unsafe)?;
+        let (before, after) = text
+            .split_at_checked(safe(len.parse())?)
+            .ok_or(PoolError::Unsafe)?;
+        ensure(blake3::hash(before.as_bytes()).to_hex().as_str() == hash)?;
+        let mut tip = a.expected_head.clone();
+        for entry in after.lines() {
+            let (ids, msg) = entry.split_once('\t').ok_or(PoolError::Unsafe)?;
+            let mut ids = ids.split(' ');
+            ensure(ids.next() == Some(&tip.0) && msg.starts_with("commit: "))?;
+            tip = revision(ids.next().ok_or(PoolError::Unsafe)?)?;
+        }
+        ensure(&tip == h)?;
+    }
+    Ok(format!("{}:{}", log.len(), blake3::hash(&log).to_hex()))
+}
+fn pin_name(s: &SlotRecord) -> String {
+    format!("refs/cant/pool/{}", s.id.0)
+}
+async fn pin(s: &SlotRecord, h: &Revision, ahead: u32, fresh: bool) -> Result<()> {
+    let name = pin_name(s);
+    check_ref_paths(&s.path, &name)?;
+    let current = run(&s.path, Vcs::Git, &["rev-parse", "--verify", "-q", &name]).await?;
+    match current.code {
+        0 => {
+            ensure(!fresh && revision(current.out.trim())? == *h)?;
+            if ahead == 0 {
+                ensure(!matches!(
+                    s.pending.as_ref().map(|i| i.phase),
+                    Some(Phase::Publishing | Phase::Published)
+                ))?;
+                unpin(s, h).await?;
+            }
+        }
+        1 if ahead > 0 => {
+            ensure(!fresh && s.observed.as_ref().is_some_and(|o| o.ahead == 0))?;
+            git(&s.path, &["update-ref", "--no-deref", &name, &h.0, ""]).await?;
+        }
+        1 => (),
+        _ => return Err(PoolError::Unsafe),
+    }
+    Ok(())
+}
+async fn unpin(s: &SlotRecord, h: &Revision) -> Result<()> {
+    check_ref_paths(&s.path, &pin_name(s))?;
+    git(
+        &s.path,
+        &["update-ref", "--no-deref", "-d", &pin_name(s), &h.0],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn inspect(
+    repo: &Repository,
+    s: &SlotRecord,
+    name: &str,
+    fresh: bool,
+) -> Result<Observed> {
+    let p = &s.path;
+    detached(p).await?;
+    let h = head(p).await?;
+    let t = repo.target(name).await?;
+    let trees = git(&repo.source, &["worktree", "list", "--porcelain", "-z"]).await?;
+    ensure(
+        trees
+            .split("\0\0")
+            .filter(|r| {
+                *r == format!(
+                    "worktree {}\0HEAD {}\0detached\0locked cant-pool",
+                    p.display(),
+                    h.0
+                )
+            })
+            .count()
+            == 1,
+    )?;
+    let cursor = reflog(s, &h, fresh)?;
+    if !fresh {
+        let b = &anchor(s)?.base_rev;
+        ensure(ancestor(p, b, &h).await? && ancestor(p, b, &t).await?)?;
+    }
+    let range = format!("{}..{}", t.0, h.0);
+    ensure(git(p, &["rev-list", "--merges", &range]).await?.is_empty())?;
+    let ahead = safe(
+        git(p, &["rev-list", "--count", &range])
+            .await?
+            .trim()
+            .parse(),
+    )?;
+    let status = status(p).await?;
+    let dirty = if status.split('\0').any(|r| r.starts_with("u ")) {
+        Some(DirtyReason::Conflict)
+    } else {
+        (!status.is_empty()).then_some(DirtyReason::Edits)
+    };
+    pin(s, &h, ahead, fresh).await?;
+    Ok(Observed {
+        target: t,
+        head: h,
+        ahead,
+        dirty,
+        cursor,
+        fingerprint: status,
+        verified_op: None,
+    })
+}
+
+// Return true only if an FF in the source is required and safe. A colocated
+// jj primary must never be switched or merged by Git.
+pub(super) async fn checked_out(repo: &Repository, name: &str, t: &Revision) -> Result<bool> {
+    let p = &repo.source;
+    ensure(target(p, name).await? == *t)?;
+    let branch = format!("refs/heads/{name}");
+    let list = git(p, &["worktree", "list", "--porcelain", "-z"]).await?;
+    let mut found = false;
+    for rec in list.split("\0\0") {
+        if rec.split('\0').any(|a| a == format!("branch {branch}")) {
+            if found
+                || repo.vcs != Vcs::Git
+                || !rec.starts_with(&format!("worktree {}\0", p.display()))
+                || git(p, &["symbolic-ref", "HEAD"]).await?.trim() != branch
+                || head(p).await? != *t
+                || !status(p).await?.is_empty()
+            {
+                return Err(PoolError::Changed);
+            }
+            // FF appends to the checked-out worktree's own HEAD log as well
+            // as the common branch log. Reject aliases before either write.
+            let log = admin(p)?.join("logs/HEAD");
+            if !absent(&log) {
+                metadata_bytes(&log)?;
+            } else {
+                ensure(!log.parent().ok_or(PoolError::Unsafe)?.is_symlink())?;
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+pub(super) async fn publish(
+    repo: &Repository,
+    name: &str,
+    t: &Revision,
+    c: &Revision,
+) -> Result<()> {
+    let p = &repo.source;
+    if checked_out(repo, name, t).await? {
+        git(
+            p,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                "--no-edit",
+                &c.0,
+            ],
+        )
+        .await?;
+        ensure(checked_out(repo, name, c).await?)?;
+    } else {
+        git(
+            p,
+            &[
+                "update-ref",
+                "--no-deref",
+                &format!("refs/heads/{name}"),
+                &c.0,
+                &t.0,
+            ],
+        )
+        .await?;
+        ensure(target(p, name).await? == *c)?;
+    }
+    Ok(())
+}
+async fn candidate(p: &Path, name: &str, t: &Revision, h: &Revision) -> Result<Revision> {
+    if ancestor(p, t, h).await? {
+        return Ok(h.clone());
+    }
+    let help = run(p, Vcs::Git, &["replay", "-h"]).await?;
+    if !help.out.contains("--ref-action") || !help.out.contains("print") {
+        return Err(PoolError::Unsupported);
+    }
+    let branch = format!("refs/heads/{name}");
+    let result = run(
+        p,
+        Vcs::Git,
+        &[
+            "replay",
+            "--ref-action=print",
+            &format!("--onto={}", t.0),
+            &format!("--ref={branch}"),
+            &format!("{}..{}", t.0, h.0),
+        ],
+    )
+    .await?;
+    match result.code {
+        1 => return Err(PoolError::Conflict),
+        0 => (),
+        _ => return Err(PoolError::Unsupported),
+    }
+    let c = revision(
+        result
+            .out
+            .strip_prefix(&format!("update {branch} "))
+            .and_then(|r| r.strip_suffix(&format!(" {}\n", t.0)))
+            .ok_or(PoolError::Unsafe)?,
+    )?;
+    ensure(ancestor(p, t, &c).await? && stack(p, t, h).await? == stack(p, t, &c).await?)?;
+    Ok(c)
+}
+pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed> {
+    let s = j.slot().clone();
+    let name = &anchor(&s)?.base_ref;
+    let obs = previous(&s)?;
+    let t = &obs.target;
+    let h = &obs.head;
+    checked_out(repo, name, t).await?;
+    j.checkpoint(Phase::Prepared, t.clone(), None).await?;
+    let c = candidate(&s.path, name, t, h).await?;
+    overlay::incoming(repo, &c, false).await?;
+    repo.recheck(&s).await?;
+    checked_out(repo, name, t).await?;
+    j.checkpoint(Phase::Publishing, t.clone(), Some(c.clone()))
+        .await?;
+    publish(repo, name, t, &c).await?;
+    j.checkpoint(Phase::Published, t.clone(), Some(c.clone()))
+        .await?;
+    repo.registration(&s)?;
+    ensure(head(&s.path).await? == *h && status(&s.path).await?.is_empty())?;
+    checkout(&s.path, &c).await?;
+    unpin(&s, h).await?;
+    repo.observe(&s, name, true).await
+}
+// Use literal file pathspecs, never `clean .` or a directory preview that
+// implicitly grants permission to remove an entire unreviewed subtree.
+async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
+    let files = git(p, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    files
+        .split_terminator('\0')
+        .map(|name| {
+            let path = Path::new(name);
+            ensure(!path.starts_with("target") && !overlay::overlaps(&repo.config.overlay, path))?;
+            ensure(
+                !name.contains(['\r', '\n']) && safe(p.join(path).symlink_metadata())?.is_file(),
+            )?;
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
+    let obs = previous(s)?;
+    let p = &s.path;
+    detached(p).await?;
+    ensure(head(p).await? == obs.head)?;
+    // Restore can itself change .gitignore. The old HEAD must protect all
+    // overlays, and no newly unignored path is authorized for removal.
+    overlay::incoming(repo, &obs.head, false).await?;
+    let allowed = removals(repo, p).await?;
+    repo.recheck(s).await?;
+    git(
+        p,
+        &[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    repo.registration(s)?;
+    detached(p).await?;
+    ensure(removals(repo, p).await? == allowed)?;
+    for files in allowed.chunks(64) {
+        let mut clean = vec!["--literal-pathspecs", "clean", "-n", "-e", "/target/", "--"];
+        clean.extend(files.iter().map(String::as_str));
+        let preview = git(p, &clean).await?;
+        ensure(
+            preview
+                .lines()
+                .eq(files.iter().map(|name| format!("Would remove {name}"))),
+        )?;
+        clean[2] = "-f";
+        git(p, &clean).await?;
+    }
+    ensure(status(p).await?.is_empty())?;
+    checkout(p, &obs.target).await?;
+    if obs.ahead > 0 {
+        unpin(s, &obs.head).await?;
+    }
+    repo.observe(s, &anchor(s)?.base_ref, true).await
+}

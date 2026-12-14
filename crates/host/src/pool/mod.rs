@@ -2,8 +2,13 @@
 //! renewals remain live while the backend performs work outside the actor.
 mod actor;
 mod command;
+mod git;
+mod jj;
+mod overlay;
 mod root;
+mod vcs;
 pub use root::SlotIdentity;
+pub use vcs::{slot_sccache, VcsBackend};
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +68,21 @@ pub struct Observed {
     pub dirty: Option<DirtyReason>,
     pub fingerprint: String,
     pub cursor: String,
+    /// Last fully verified shared operation. Persist on each observation, but
+    /// do not fence a slot merely because another workspace advanced the log.
+    #[serde(default)]
+    pub verified_op: Option<String>,
+}
+
+impl Observed {
+    fn same_work(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.head == other.head
+            && self.ahead == other.ahead
+            && self.dirty == other.dirty
+            && self.fingerprint == other.fingerprint
+            && self.cursor == other.cursor
+    }
 }
 
 pub struct Base {
@@ -71,7 +91,7 @@ pub struct Base {
 }
 
 pub struct Provisioned {
-    /// Capture immediately after verifying the created directory and registration.
+    /// Captured at exclusive directory reservation and checked after registration.
     pub identity: SlotIdentity,
     pub observed: Observed,
     pub overlay_manifest: BTreeMap<PathBuf, String>,
@@ -104,6 +124,8 @@ pub struct Intent {
     pub old_head: Option<Revision>,
     pub target: Option<Revision>,
     pub candidate: Option<Revision>,
+    #[serde(default)]
+    pub staged_op: Option<String>,
     pub phase: Phase,
 }
 

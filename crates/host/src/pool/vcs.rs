@@ -1,0 +1,413 @@
+//! Real, local-only pool backend. Never pass repository text back to a shell,
+//! a revision parser, or a client as an error message.
+use super::*;
+use crate::config::valid_base_ref;
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+};
+
+pub struct VcsBackend;
+
+fn executable(path: &OsStr, name: &str) -> Option<PathBuf> {
+    env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(name))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+                && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok()
+        })
+}
+
+/// Call only after resolving a pooled cwd. Layers are in increasing priority;
+/// an explicitly empty wrapper disables injection just like any other override.
+pub fn slot_sccache(
+    mode: SccacheMode,
+    layers: &[&BTreeMap<String, String>],
+) -> (SccacheStatus, BTreeMap<String, String>) {
+    let mut delta = BTreeMap::new();
+    if mode == SccacheMode::Off
+        || env::var_os("RUSTC_WRAPPER").is_some()
+        || layers.iter().any(|l| l.contains_key("RUSTC_WRAPPER"))
+    {
+        return (SccacheStatus::Off, delta);
+    }
+    let path = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.get("PATH"))
+        .map(Into::into)
+        .or_else(|| env::var_os("PATH"));
+    let Some(bin) = path
+        .and_then(|p| executable(&p, "sccache"))
+        .and_then(|p| p.into_os_string().into_string().ok())
+    else {
+        return (SccacheStatus::Unavailable, delta);
+    };
+    delta.insert("RUSTC_WRAPPER".into(), bin);
+    (SccacheStatus::Active, delta)
+}
+
+pub(super) fn ensure(b: bool) -> Result<()> {
+    b.then_some(()).ok_or(PoolError::Unsafe)
+}
+pub(super) fn safe<T, E>(r: std::result::Result<T, E>) -> Result<T> {
+    r.map_err(|_| PoolError::Unsafe)
+}
+pub(super) fn string(p: &Path) -> Result<&str> {
+    p.to_str()
+        .filter(|s| !s.contains(['\r', '\n']))
+        .ok_or(PoolError::Unsafe)
+}
+pub(super) fn canonical(p: &Path) -> Result<()> {
+    ensure(safe(p.canonicalize())?.as_os_str() == p.as_os_str())
+}
+pub(super) fn absent(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+pub(super) fn metadata_bytes(p: &Path) -> Result<Vec<u8>> {
+    canonical(p)?;
+    let f = safe(
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p),
+    )?;
+    let m = safe(f.metadata())?;
+    ensure(m.is_file() && m.nlink() == 1)?;
+    let mut buf = Vec::new();
+    safe(f.take(4 << 20).read_to_end(&mut buf))?;
+    ensure(buf.len() < 4 << 20)?;
+    Ok(buf)
+}
+pub(super) fn metadata(p: &Path) -> Result<String> {
+    Ok(safe(String::from_utf8(metadata_bytes(p)?))?
+        .trim_end_matches('\n')
+        .into())
+}
+pub(super) fn revision(s: &str) -> Result<Revision> {
+    ensure(matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Ok(Revision(s.into()))
+}
+pub(super) fn key(store: &Path) -> RepoId {
+    RepoId(
+        blake3::hash(store.as_os_str().as_encoded_bytes())
+            .to_hex()
+            .to_string(),
+    )
+}
+
+// Drain both pipes before wait: until then the leader (possibly a zombie)
+// keeps the process group ID from being recycled. Cancellation also reaps.
+struct Group(Option<Child>);
+impl Group {
+    fn terminate(&mut self) -> Option<Child> {
+        let child = self.0.take()?;
+        let pid = child.id()?;
+        // SAFETY: spawned in its own group, not yet waited on.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        Some(child)
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.terminate() {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+async fn drain(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    safe(pipe.take(8 << 20).read_to_end(&mut buf).await)?;
+    ensure(buf.len() < 8 << 20)?;
+    Ok(buf)
+}
+pub(super) struct Output {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+}
+impl Output {
+    pub fn success(self) -> Result<String> {
+        ensure(self.code == 0)?;
+        Ok(self.out)
+    }
+}
+pub(super) async fn run(cwd: &Path, vcs: Vcs, args: &[&str]) -> Result<Output> {
+    let path = env::var_os("PATH").ok_or(PoolError::Unsupported)?;
+    let bin = |name| executable(&path, name).ok_or(PoolError::Unsupported);
+    let git = bin("git")?;
+    let mut cmd = Command::new(match vcs {
+        Vcs::Git => git.clone(),
+        Vcs::Jj => bin("jj")?,
+    });
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", git.parent().ok_or(PoolError::Unsafe)?)
+        .envs([
+            ("LC_ALL", "C"),
+            ("HOME", "/dev/null"),
+            ("JJ_CONFIG", "/dev/null"),
+            ("JJ_USER", "Cant"),
+            ("JJ_EMAIL", "pool@example.com"),
+            ("GIT_AUTHOR_NAME", "Cant"),
+            ("GIT_COMMITTER_NAME", "Cant"),
+            ("GIT_AUTHOR_EMAIL", "pool@example.com"),
+            ("GIT_COMMITTER_EMAIL", "pool@example.com"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_ATTR_NOSYSTEM", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_OPTIONAL_LOCKS", "0"),
+            ("GIT_PAGER", "cat"),
+            ("GIT_ALLOW_PROTOCOL", ""),
+        ]);
+    let settings = [
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("maintenance.auto", "false"),
+        ("gc.auto", "0"),
+        ("commit.gpgSign", "false"),
+        ("merge.autoStash", "false"),
+        ("submodule.recurse", "false"),
+        ("color.ui", "false"),
+        ("core.untrackedCache", "false"),
+    ];
+    cmd.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    for (i, (k, v)) in settings.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), v);
+    }
+    if vcs == Vcs::Jj {
+        cmd.args([
+            "--no-pager",
+            "--color=never",
+            "--config",
+            "signing.behavior='drop'",
+        ]);
+    }
+    let mut child = safe(
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn(),
+    )?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut group = Group(Some(child));
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let (out, err) = tokio::try_join!(drain(stdout), drain(stderr))?;
+        let status = safe(group.0.as_mut().unwrap().wait().await)?;
+        group.0 = None;
+        Ok((status.code().ok_or(PoolError::Unsafe)?, out, err))
+    })
+    .await;
+    if let Some(mut child) = group.terminate() {
+        safe(child.wait().await)?;
+    }
+    let (code, out, err) = safe(result)??;
+    Ok(Output {
+        code,
+        out: safe(String::from_utf8(out))?,
+        err: String::from_utf8_lossy(&err).into_owned(),
+    })
+}
+
+pub(super) fn anchor(slot: &SlotRecord) -> Result<&Anchor> {
+    slot.anchor.as_ref().ok_or(PoolError::Unsafe)
+}
+pub(super) fn previous(slot: &SlotRecord) -> Result<&Observed> {
+    slot.observed.as_ref().ok_or(PoolError::Unsafe)
+}
+
+impl Repository {
+    pub(super) fn store(&self) -> Result<PathBuf> {
+        let store = match self.vcs {
+            Vcs::Git => git::common(&self.source)?,
+            Vcs::Jj => jj::store(&self.source)?,
+        };
+        ensure(key(&store) == self.id)?;
+        Ok(store)
+    }
+    pub(super) fn git_dir(&self) -> Result<PathBuf> {
+        let store = self.store()?;
+        match self.vcs {
+            Vcs::Git => Ok(store),
+            Vcs::Jj => jj::git_dir(&store),
+        }
+    }
+    pub(super) async fn validate(&self) -> Result<()> {
+        canonical(&self.source)?;
+        git::validate(&self.git_dir()?).await?;
+        ensure((self.vcs == Vcs::Jj) == !absent(&self.source.join(".jj")))
+    }
+    pub(super) async fn target(&self, name: &str) -> Result<Revision> {
+        ensure(
+            valid_base_ref(name) && !name.starts_with("refs/") && !name.starts_with("remotes/"),
+        )?;
+        match self.vcs {
+            Vcs::Git => git::target(&self.source, name).await,
+            Vcs::Jj => jj::target(&self.source, name).await,
+        }
+    }
+    pub(super) fn registration(&self, slot: &SlotRecord) -> Result<()> {
+        ensure(
+            slot.repo == self.id && slot.path == self.bucket.join(format!("slot-{}", slot.index)),
+        )?;
+        canonical(&slot.path)?;
+        if let Some(a) = &slot.anchor {
+            ensure(a.identity == SlotIdentity::capture(&slot.path)?)?;
+        }
+        overlay::siblings(self, false)?;
+        match self.vcs {
+            Vcs::Git => git::registration(self, slot),
+            Vcs::Jj => jj::registration(self, slot),
+        }
+    }
+    pub(super) async fn observe(
+        &self,
+        slot: &SlotRecord,
+        name: &str,
+        fresh: bool,
+    ) -> Result<Observed> {
+        self.registration(slot)?;
+        let mut obs = match self.vcs {
+            Vcs::Git => git::inspect(self, slot, name, fresh).await?,
+            Vcs::Jj => jj::inspect(self, slot, name, fresh).await?,
+        };
+        overlay::inspect(self, slot, &mut obs).await?;
+        if let Some(op) = &obs.verified_op {
+            ensure(jj::live(&slot.path).await? == *op)?;
+        }
+        self.registration(slot)?;
+        Ok(obs)
+    }
+    pub(super) async fn recheck(&self, slot: &SlotRecord) -> Result<()> {
+        self.validate().await?;
+        if !self
+            .observe(slot, &anchor(slot)?.base_ref, false)
+            .await?
+            .same_work(previous(slot)?)
+        {
+            return Err(PoolError::Changed);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl PoolBackend for VcsBackend {
+    async fn identify(&self, source: &Path) -> Result<(RepoId, Vcs)> {
+        canonical(source)?;
+        string(source)?;
+        if !absent(&source.join(".jj")) {
+            jj::identify(source).await
+        } else {
+            git::identify(source).await
+        }
+    }
+    fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+        repo.registration(slot)
+    }
+    async fn preflight(&self, repo: &Repository, base_ref: Option<&str>) -> Result<Base> {
+        repo.validate().await?;
+        for path in repo.config.siblings.values() {
+            self.identify(path).await?;
+        }
+        let default = ["trunk", "main", "master"];
+        for &name in base_ref
+            .as_ref()
+            .map(std::slice::from_ref)
+            .unwrap_or(&default)
+        {
+            match repo.target(name).await {
+                Ok(rev) => {
+                    overlay::incoming(repo, &rev, true).await?;
+                    return Ok(Base {
+                        name: name.into(),
+                        rev,
+                    });
+                }
+                Err(PoolError::NotFound) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(PoolError::NotFound)
+    }
+    async fn provision(
+        &self,
+        repo: &Repository,
+        j: &mut Journal,
+        base: &Base,
+    ) -> Result<Provisioned> {
+        let slot = j.slot();
+        repo.validate().await?;
+        ensure(repo.target(&base.name).await? == base.rev)?;
+        overlay::incoming(repo, &base.rev, true).await?;
+        if slot.anchor.is_some() {
+            repo.recheck(slot).await?;
+        }
+        overlay::siblings(repo, true)?;
+        ensure(slot.path == repo.bucket.join(format!("slot-{}", slot.index)))?;
+        let reservation =
+            overlay::Reservation::acquire(&slot.path, slot.anchor.as_ref().map(|a| &a.identity))?;
+        match repo.vcs {
+            Vcs::Git => git::provision(repo, slot, base, &reservation).await?,
+            Vcs::Jj => jj::provision(repo, slot, base, &reservation).await?,
+        }
+        repo.registration(slot)?;
+        let mut prepared = slot.clone();
+        prepared.overlay_manifest = overlay::install(repo, slot, &reservation).await?;
+        reservation.verify(&slot.path)?;
+        let observed = repo.observe(&prepared, &base.name, true).await?;
+        reservation.verify(&slot.path)?;
+        let identity = reservation.identity;
+        let (sccache, env) = slot_sccache(repo.sccache, &[]);
+        Ok(Provisioned {
+            identity,
+            observed,
+            overlay_manifest: prepared.overlay_manifest,
+            env,
+            sccache,
+        })
+    }
+    async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed> {
+        repo.validate().await?;
+        repo.observe(slot, &anchor(slot)?.base_ref, false).await
+    }
+    async fn land(&self, repo: &Repository, j: &mut Journal) -> Result<Observed> {
+        match repo.vcs {
+            Vcs::Git => git::land(repo, j).await,
+            Vcs::Jj => jj::land(repo, j).await,
+        }
+    }
+    async fn discard(&self, repo: &Repository, j: &mut Journal) -> Result<Observed> {
+        let slot = j.slot();
+        overlay::incoming(repo, &previous(slot)?.target, false).await?;
+        repo.recheck(slot).await?;
+        match repo.vcs {
+            Vcs::Git => git::discard(repo, slot).await,
+            Vcs::Jj => jj::discard(repo, slot).await,
+        }
+    }
+}

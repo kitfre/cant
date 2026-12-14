@@ -139,7 +139,10 @@ impl SlotRecord {
             anchor.cursor = obs.cursor.clone();
         } else if intent.phase == Phase::Published
             || intent.target.as_ref() != Some(&obs.target)
-            || self.observed.as_ref() != Some(&obs)
+            || !self
+                .observed
+                .as_ref()
+                .is_some_and(|old| old.same_work(&obs))
             || intent.old_head.as_ref() != Some(&obs.head)
         {
             return false;
@@ -170,7 +173,7 @@ impl SlotRecord {
                 || old.fingerprint != obs.fingerprint
                 || old.cursor != obs.cursor;
         }
-        old != obs
+        !old.same_work(obs)
     }
 
     fn undelivered(&mut self) {
@@ -492,6 +495,7 @@ impl Actor {
             old_head: slot.observed.as_ref().map(|o| o.head.clone()),
             target: base.map(|b| b.rev.clone()),
             candidate: None,
+            staged_op: None,
             phase: if base.is_some() {
                 Phase::Prepared
             } else {
@@ -525,7 +529,15 @@ impl Actor {
             tokio::select! {
                 result = &mut worker => return Ok(result),
                 Some(renewal) = renewals.recv() => self.renew(renewal, tx).await,
-                _ = tokio::time::sleep(self.wait()) => self.expire(tx).await?,
+                _ = tokio::time::sleep(self.wait()) => {
+                    if let Err(error) = self.expire(tx).await {
+                        // Dropping a spawn_blocking handle detaches its work.
+                        // Keep the actor (and root lock) alive until every
+                        // in-flight mutation has drained, then fail the lane.
+                        let _ = worker.await;
+                        return Err(error);
+                    }
+                },
             }
         }
     }
@@ -535,11 +547,11 @@ impl Actor {
         mut requests: mpsc::Receiver<Request>,
         mut renewals: mpsc::Receiver<Renewal>,
         tx: Latest,
-    ) {
+    ) -> Result<()> {
         loop {
             let (action, reply) = tokio::select! {
                 Some(renewal) = renewals.recv() => { self.renew(renewal, &tx).await; continue; }
-                _ = tokio::time::sleep(self.wait()) => { if self.expire(&tx).await.is_err() { break; } continue; }
+                _ = tokio::time::sleep(self.wait()) => { self.expire(&tx).await?; continue; }
                 request = requests.recv() => match request { Some(request) => request, None => break },
             };
             let backend = self.backend.clone();
@@ -580,7 +592,7 @@ impl Actor {
                         let _ = reply.send(Err(err));
                         continue;
                     }
-                    Err(_) => return,
+                    Err(error) => return Err(error),
                 }
             } else {
                 None
@@ -597,17 +609,11 @@ impl Actor {
                 slot: self.slots[i].clone(),
             };
             let worker = journal.perform(&repo, backend.as_ref(), &root, action, base);
-            let Ok(outcome) = self.during(worker, &mut renewals, &tx).await else {
-                return;
-            };
-            if self
-                .finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
-                .await
-                .is_err()
-            {
-                return;
-            }
+            let outcome = self.during(worker, &mut renewals, &tx).await?;
+            self.finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
+                .await?;
         }
+        Ok(())
     }
 
     async fn finish(

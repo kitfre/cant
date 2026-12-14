@@ -1,4 +1,6 @@
 use super::*;
+#[path = "real_tests.rs"]
+mod real_tests;
 use crate::config::{CantConfig, PersistenceConfig};
 use std::{
     fs,
@@ -15,6 +17,7 @@ use tokio::sync::Notify;
 struct Fake {
     tree: Mutex<BTreeMap<SlotId, Observed>>,
     pause: AtomicBool,
+    install: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     entered: Notify,
     resume: Notify,
     mutations: AtomicUsize,
@@ -27,6 +30,7 @@ fn observation(head: &str, ahead: u32) -> Observed {
         ahead,
         dirty: None,
         fingerprint: head.into(),
+        verified_op: None,
         cursor: "start".into(),
     }
 }
@@ -70,6 +74,17 @@ impl PoolBackend for Fake {
         assert_eq!(j.slot().pending.as_ref().unwrap().phase, Phase::Prepared);
         fs::create_dir_all(&j.slot().path).unwrap();
         let identity = SlotIdentity::capture(&j.slot().path)?;
+        let stalled = self.install.lock().unwrap().take();
+        if let Some(rx) = stalled {
+            let path = j.slot().path.join("install-finished");
+            self.entered.notify_one();
+            overlay::blocking(move || {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| PoolError::Unsafe)?;
+                fs::write(path, "done").map_err(|_| PoolError::Unsafe)
+            })
+            .await?;
+        }
         if self.pause.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
@@ -501,6 +516,7 @@ async fn interrupted_land() -> (Fixture, LeaseGrant) {
         old_head: Some(Revision("pending".into())),
         target: Some(Revision("base".into())),
         candidate: Some(Revision("candidate".into())),
+        staged_op: None,
         phase: Phase::Publishing,
     });
     f.store.pool_cas(&mut record, None).await.unwrap();
@@ -876,4 +892,41 @@ async fn interrupted_discard_is_quarantined_even_if_tree_looks_clean() {
         PoolError::Exhausted
     );
     pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn expiry_write_failure_drains_blocking_install_before_unlock() {
+    let f = Fixture::new();
+    let pool = f.start(2).await;
+    let mut req = acquire();
+    if let Claimant::External { ttl_ms, .. } = &mut req.claimant {
+        *ttl_ms = 400;
+    }
+    pool.acquire(req).await.unwrap();
+    let (resume, wait) = std::sync::mpsc::channel();
+    *f.backend.install.lock().unwrap() = Some(wait);
+    let client = pool.clone();
+    let second = tokio::spawn(async move { client.acquire(acquire()).await });
+    f.backend.entered.notified().await;
+    let marker = pool.snapshot().repos[0].slots[1]
+        .path
+        .join("install-finished");
+    second.abort();
+    let _ = second.await;
+    f.store.shutdown();
+    let mut shutdown = Box::pin(pool.shutdown());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(650), &mut shutdown)
+            .await
+            .is_err()
+    );
+    let path = f.dir.path().join("pool");
+    assert!(matches!(
+        root::RootLock::acquire(path.clone()),
+        Err(PoolError::Busy)
+    ));
+    resume.send(()).unwrap();
+    assert_eq!(shutdown.await, Err(PoolError::PersistenceUnavailable));
+    assert!(marker.exists());
+    root::RootLock::acquire(path).unwrap();
 }

@@ -52,8 +52,8 @@ pub(super) enum Reply {
 pub(super) type Request = (Action, oneshot::Sender<Result<Reply>>);
 pub(super) type Renewal = (SlotId, LeaseId, u64, oneshot::Sender<Result<SlotSummary>>);
 
-#[derive(Clone)]
 struct Lane {
+    actor: tokio::task::JoinHandle<Result<()>>,
     work: mpsc::Sender<Request>,
     renew: mpsc::Sender<Renewal>,
 }
@@ -131,8 +131,8 @@ impl WorkspacePoolManager {
         for (id, actor) in actors {
             let (work, requests) = mpsc::channel(64);
             let (renew, renewals) = mpsc::channel(64);
-            tokio::spawn(actor.run(requests, renewals, tx.clone()));
-            lanes.insert(id, Lane { work, renew });
+            let actor = tokio::spawn(actor.run(requests, renewals, tx.clone()));
+            lanes.insert(id, Lane { actor, work, renew });
         }
         Ok(Self {
             lanes: Arc::new(lanes),
@@ -235,17 +235,18 @@ impl WorkspacePoolManager {
     /// Close admission and wait for pending durable operations after all handles
     /// have drained. Never release the root lock from under an active worker.
     pub async fn shutdown(self) -> Result<()> {
-        let Self {
-            lanes,
-            mut latest,
-            root,
-        } = self;
-        if Arc::strong_count(&lanes) != 1 {
-            return Err(PoolError::Busy);
+        let Self { lanes, root, .. } = self;
+        let lanes = Arc::try_unwrap(lanes).map_err(|_| PoolError::Busy)?;
+        // Close every sender before joining. Watch closure alone doesn't prove
+        // the actor has dropped its root guard (including on panic).
+        let actors: Vec<_> = lanes.into_values().map(|lane| lane.actor).collect();
+        let mut result = Ok(());
+        for actor in actors {
+            if let Err(error) = actor.await.unwrap_or(Err(PoolError::RecoveryRequired)) {
+                result = Err(error);
+            }
         }
-        drop(lanes);
-        while latest.changed().await.is_ok() {}
         drop(root);
-        Ok(())
+        result
     }
 }

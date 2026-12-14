@@ -25,7 +25,7 @@ impl SlotIdentity {
         Self::from_metadata(fs::symlink_metadata(path).map_err(|_| PoolError::Unsafe)?)
     }
 
-    fn from_metadata(meta: fs::Metadata) -> Result<Self, PoolError> {
+    pub(super) fn from_metadata(meta: fs::Metadata) -> Result<Self, PoolError> {
         if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
             return Err(PoolError::Unsafe);
         }
@@ -203,4 +203,31 @@ impl RootLock {
         }
         Ok(())
     }
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        // flock belongs to the open file description, not the descriptor.
+        // A concurrent fork can retain a duplicate until exec despite CLOEXEC.
+        // Release explicitly when the final manager/actor guard goes away.
+        let _ = self.lock.unlock();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn final_guard_unlocks_even_if_a_fork_retains_the_description() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pool");
+    let (guard, identity, _) = RootLock::acquire(path.clone()).unwrap();
+    let inherited = guard.lock.try_clone().unwrap();
+    assert!(matches!(
+        RootLock::acquire(path.clone()),
+        Err(PoolError::Busy)
+    ));
+    drop(guard);
+    let (_next, reopened, fresh) = RootLock::acquire(path).unwrap();
+    assert!(!fresh);
+    assert_eq!(identity, reopened);
+    drop(inherited);
 }
