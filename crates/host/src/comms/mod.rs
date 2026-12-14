@@ -15,7 +15,7 @@ use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
     ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, ReplyPosition,
-    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
+    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts, SessionStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -747,6 +747,88 @@ impl CommsHub {
         inner.room_by_name.retain(|_, target| target != id);
         let _ = self.deletions_tx.send(id.to_owned());
         Ok(())
+    }
+
+    /// Advance a single session's read/notified cursors to the latest message so
+    /// waking after a context reset will not replay older room chat.
+    pub(crate) fn advance_session_cursor(&self, channel_id: &str, session_id: &str) {
+        let row = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(ch) = inner.channels.get_mut(channel_id) else {
+                return;
+            };
+            let floor = ch.next_seq;
+            ch.read_cursors.insert(session_id.to_owned(), floor);
+            ch.notified_cursors.insert(session_id.to_owned(), floor);
+            ch.to_row()
+        };
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::UpsertChannel(row));
+        }
+    }
+
+    /// Called with the sessions lock held, in the same order as `delete_archived`.
+    /// Never follow aliases; refuses archived or closed rooms.
+    pub(crate) fn reset_channel(
+        &self,
+        viewer: &str,
+        id: &str,
+        pruned_session_ids: &[String],
+        reset_session_ids: &[String],
+        reset_status: SessionStatus,
+    ) -> Result<ChannelSummary, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let room = inner
+            .channels
+            .get(id)
+            .filter(|ch| ch.is_open_room() && ch.can_access(Some(viewer)))
+            .ok_or("Unknown or inaccessible channel.")?;
+        if room.archived_at.is_some() {
+            return Err("Restore archived channel before resetting it.".into());
+        }
+        let floor = room.next_seq;
+        let ts = now_ms().max(room.updated_at.saturating_add(1));
+        let mut next_members = room.members.clone();
+        for sid in pruned_session_ids {
+            next_members.remove(sid);
+        }
+        let mut next_read = HashMap::new();
+        let mut next_notified = HashMap::new();
+        for member in &next_members {
+            next_read.insert(member.clone(), floor);
+            next_notified.insert(member.clone(), floor);
+        }
+        for sid in reset_session_ids {
+            next_read.insert(sid.clone(), floor);
+            next_notified.insert(sid.clone(), floor);
+        }
+        let mut row = room.to_row();
+        row.members = next_members.clone();
+        row.read_cursors = next_read.clone();
+        row.notified_cursors = next_notified.clone();
+        row.env_rev = room.env.rev().saturating_add(1);
+        row.updated_at = ts;
+        if let Some(store) = &self.store {
+            store.reset_channel(
+                row,
+                pruned_session_ids.to_vec(),
+                reset_session_ids.to_vec(),
+                reset_status,
+            )?;
+        }
+        let room = inner.channels.get_mut(id).unwrap();
+        room.messages.clear();
+        room.last_reply_ordinal = 0;
+        room.env.clear_all();
+        room.members = next_members;
+        room.read_cursors = next_read;
+        room.notified_cursors = next_notified;
+        room.updated_at = ts;
+        Ok(inner.channels[id].summary(Some(viewer), &inner.peers))
+    }
+
+    pub(crate) fn emit_channel_reset(&self, channel_id: String, event: DaemonEvent) {
+        let _ = self.env_updates_tx.send((channel_id, event));
     }
 
     pub fn archive_channel(

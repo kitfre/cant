@@ -177,10 +177,12 @@ impl JobManager {
             | DaemonEvent::JobCompleted { .. }
             | DaemonEvent::ChannelMessage { .. }
             | DaemonEvent::ChannelUpdated { .. }
+            | DaemonEvent::ChannelReset { .. }
             | DaemonEvent::RoomEnvUpdated { .. }
             | DaemonEvent::RoomWatchTriggered { .. }
             | DaemonEvent::SessionUpdated { .. }
             | DaemonEvent::SessionRemoved { .. }
+            | DaemonEvent::SessionReset { .. }
             | DaemonEvent::SessionDelta { .. }
             | DaemonEvent::SessionActivity { .. }
             | DaemonEvent::SessionPermissionRequested { .. }

@@ -2796,11 +2796,18 @@ exec sleep 30
                     driver: "agy".into(),
                     cwd: fixture.dir.path().to_string_lossy().into_owned(),
                     model: Some("fixture-alpha".into()),
-                    available_models: vec![ModelOption {
-                        id: "fixture-alpha".into(),
-                        label: "Fixture Alpha".into(),
-                        description: None,
-                    }],
+                    available_models: vec![
+                        ModelOption {
+                            id: "fixture-alpha".into(),
+                            label: "Fixture Alpha".into(),
+                            description: None,
+                        },
+                        ModelOption {
+                            id: "fixture-next".into(),
+                            label: "Fixture Next".into(),
+                            description: None,
+                        },
+                    ],
                     channel_id: None,
                     handle: None,
                     parent_session_id: None,
@@ -3463,4 +3470,363 @@ async fn delete_archived_channel_checks_identity_and_survives_reopen() {
         .unwrap();
     assert!(hub.delete_archived(&viewer, &fresh, "orchard", at).is_err());
     assert!(hub.channel_summary(None, &fresh).is_some());
+}
+
+#[tokio::test]
+async fn set_runtime_validates_against_catalog_normalizes_and_honors_force_trapdoor() {
+    use super::catalog::{parse_codex_models_cache, parse_pi_list_models};
+    use super::pi_rpc::PiLaunchConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("mock_pi.sh");
+    let session_file = dir.path().join("session.jsonl");
+    fs::write(&session_file, "{\"type\":\"session\"}\n").unwrap();
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+set -eu
+read -r req
+echo '{{"type":"response","id":"init-1","success":true,"data":{{"sessionFile":"{}"}}}}'
+exec sleep 30
+"#,
+            session_file.display()
+        ),
+    )
+    .unwrap();
+
+    let comms = Arc::new(CommsHub::new());
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        comms,
+        InteractiveLaunchConfig {
+            pi: PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![script.as_os_str().to_os_string()],
+            },
+            ..Default::default()
+        },
+    ));
+    let mut seeded = parse_pi_list_models(
+        "provider model context max-out thinking images\n\
+         anthropic claude-opus-5-5 1M 128K yes yes\n\
+         anthropic claude-sonnet-5-5 1M 128K yes yes\n\
+         openrouter claude-sonnet-5-5 1M 128K yes yes\n",
+    );
+    seeded.extend(parse_codex_models_cache(
+        r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list"}]}"#, 
+    ));
+    mgr.catalog.seed_external_for_test(seeded).await;
+    let mut events = mgr.subscribe_events();
+
+    let started = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            model: Some("anthropic/claude-opus-5-5".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    // Invalid model for pi is rejected BEFORE tearing down the live process.
+    let err = mgr
+        .set_runtime_with_options(&started.id, Some("pi"), "gpt-6.3-astra", false)
+        .await
+        .expect_err("codex-only model must be rejected on pi");
+    assert!(err.contains("Unknown model"), "err={err}");
+    let still_live = mgr
+        .list_sessions()
+        .0
+        .into_iter()
+        .find(|s| s.id == started.id)
+        .unwrap();
+    assert_eq!(still_live.status, SessionStatus::Idle);
+    assert_eq!(
+        still_live.model.as_deref(),
+        Some("anthropic/claude-opus-5-5")
+    );
+
+    // Ambiguous canonical slug across two pi providers is rejected with exact choices.
+    let amb = mgr
+        .set_runtime_with_options(&started.id, Some("pi"), "claude-sonnet-5-5", false)
+        .await
+        .expect_err("ambiguous canonical slug must be rejected");
+    assert!(
+        amb.contains("anthropic/claude-sonnet-5-5") && amb.contains("openrouter/claude-sonnet-5-5")
+    );
+
+    // Unique canonical slug normalizes to provider/model.
+    let (norm, _) = mgr
+        .set_runtime_with_options(&started.id, Some("pi"), "claude-opus-5-5", false)
+        .await
+        .unwrap();
+    assert_eq!(norm.model.as_deref(), Some("anthropic/claude-opus-5-5"));
+    wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+    // Explicit force=true trapdoor allows an unverified raw model string.
+    let (forced, _) = mgr
+        .set_runtime_with_options(&started.id, Some("pi"), "custom/unlisted-preview", true)
+        .await
+        .unwrap();
+    assert_eq!(forced.model.as_deref(), Some("custom/unlisted-preview"));
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub.clone(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store.clone(),
+    ));
+    let viewer = previews::local_kea_id();
+    let dir = fixture.dir.path();
+    let room = hub
+        .open_private_room(&viewer, "local", dir, Some("ctx-room"), Default::default())
+        .unwrap()
+        .id;
+    hub.send_message(&viewer, dir, &room, "older room context".into())
+        .unwrap();
+    hub.room_env_set(
+        &viewer,
+        Some(&room),
+        crate::comms::env::RoomSetOpts {
+            name: "digest".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value {
+                value: json!({"decisions": ["keep me"]}),
+            },
+            shared: true,
+            based_on: None,
+            doc: None,
+        },
+    )
+    .unwrap();
+
+    let mut events = mgr.subscribe_events();
+    let agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+
+    // Seed a turn, a pi transcript path, and a driver handle, then reset.
+    {
+        let mut inner = mgr.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(&agent.id).unwrap();
+        entry.turns.push(cant_protocol::daemon::SessionTurn {
+            seq: 1,
+            role: "user".into(),
+            text: "old bloated prompt".into(),
+            timestamp_ms: 1,
+        });
+        entry.driver_handle_json = Some("{\"kind\":\"agy\",\"session_id\":\"old\"}".into());
+        let row = entry.to_store_row(Some(store.daemon_epoch_id().into()));
+        store.send(StoreOp::UpsertSession(row));
+        store.send(StoreOp::InsertTurn {
+            session_id: agent.id.clone(),
+            next_turn_seq: 2,
+            turn: entry.turns[0].clone(),
+            audience: TurnAudience::Coordination,
+        });
+    }
+    store.flush();
+    let pi_file = store.pi_session_path(&agent.id).unwrap();
+    fs::write(&pi_file, "stale pi transcript").unwrap();
+
+    let reset = mgr.reset_session(&agent.id).unwrap();
+    assert_eq!(reset.status, SessionStatus::Hibernated);
+    assert!(reset.resume_mode.is_none());
+    assert!(!pi_file.exists(), "pi transcript file must be removed");
+    assert!(mgr.session_history(&agent.id).unwrap().1.is_empty());
+    // Room messages and Room Env stay intact.
+    assert_eq!(
+        hub.channel_summary(Some(&viewer), &room)
+            .unwrap()
+            .message_count,
+        1
+    );
+    assert_eq!(
+        hub.room_env_snapshot(Some(&viewer), &room)
+            .unwrap()
+            .bindings
+            .len(),
+        1
+    );
+    // Unread count for the reset agent is 0 so next wake will not replay old chat.
+    assert_eq!(
+        hub.channel_summary(Some(&agent.id), &room).unwrap().unread,
+        0
+    );
+
+    // Verify driver_handle_json and turns stay wiped across store reload (no COALESCE resurrection).
+    mgr.shutdown_all();
+    store.shutdown();
+    let store2 = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let snap = store2.load_sessions_snapshot().unwrap();
+    let persisted = snap
+        .sessions
+        .iter()
+        .find(|s| s.row.summary.id == agent.id)
+        .unwrap();
+    assert_eq!(persisted.row.summary.status, SessionStatus::Hibernated);
+    assert!(persisted.row.driver_handle_json.is_none());
+    assert!(persisted.row.resume_mode.is_none());
+    assert!(persisted.turns.is_empty());
+    store2.shutdown();
+}
+
+#[tokio::test]
+async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub.clone(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store.clone(),
+    ));
+    let viewer = previews::local_kea_id();
+    let dir = fixture.dir.path();
+    let room = hub
+        .open_private_room(&viewer, "local", dir, Some("wipe-me"), Default::default())
+        .unwrap()
+        .id;
+    hub.pin_channel(Some(&viewer), &room, true).unwrap();
+    let m1 = hub
+        .send_message(&viewer, dir, &room, "ephemeralneedle message".into())
+        .unwrap();
+    hub.room_env_set(
+        &viewer,
+        Some(&room),
+        crate::comms::env::RoomSetOpts {
+            name: "digest".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value {
+                value: json!({"decisions": ["throw away"]}),
+            },
+            shared: true,
+            based_on: None,
+            doc: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.search_messages("ephemeralneedle", 10).unwrap().len(),
+        1
+    );
+
+    let mut events = mgr.subscribe_events();
+    let mut env_events = hub.subscribe_env_updates();
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let peer = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("scout".into()),
+            role: AgentRole::Peer,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+    // Non-local-kea caller is rejected.
+    assert!(mgr.reset_channel(&peer.id, &room).is_err());
+    // Alias resolution is rejected (exact channel_id required).
+    assert!(mgr.reset_channel(&viewer, "#wipe-me").is_err());
+
+    let (summary, pruned, reset) = mgr.reset_channel(&viewer, &room).unwrap();
+    assert_eq!(summary.id, room);
+    assert!(summary.pinned, "pin must survive room reset");
+    assert_eq!(summary.message_count, 0);
+    assert_eq!(pruned, vec![peer.id.clone()]);
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].id, steward.id);
+    assert_eq!(reset[0].status, SessionStatus::Hibernated);
+    assert!(!mgr.has_session(&peer.id));
+    assert!(mgr.has_session(&steward.id));
+    assert!(store
+        .search_messages("ephemeralneedle", 10)
+        .unwrap()
+        .is_empty());
+    assert!(hub
+        .room_env_snapshot(Some(&viewer), &room)
+        .unwrap()
+        .bindings
+        .is_empty());
+
+    // Monotonic next_seq: a new message gets a strictly higher seq than m1.
+    let m2 = hub
+        .send_message(&viewer, dir, &room, "fresh start".into())
+        .unwrap();
+    assert!(
+        m2.message.seq > m1.message.seq,
+        "seq must stay monotonic across reset"
+    );
+
+    // ChannelReset event was broadcast on env_updates.
+    let mut saw_reset_ev = false;
+    while let Ok((ch_id, ev)) = env_events.try_recv() {
+        if ch_id == room && matches!(ev, DaemonEvent::ChannelReset { .. }) {
+            saw_reset_ev = true;
+        }
+    }
+    assert!(saw_reset_ev, "expected DaemonEvent::ChannelReset broadcast");
+
+    // Reload from SQLite and verify wipe persisted cleanly.
+    mgr.shutdown_all();
+    store.shutdown();
+    let store2 = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub2 = CommsHub::with_store(store2.clone());
+    let reloaded = hub2.channel_summary(Some(&viewer), &room).unwrap();
+    assert!(reloaded.pinned);
+    assert_eq!(reloaded.message_count, 1);
+    assert!(hub2
+        .room_env_snapshot(Some(&viewer), &room)
+        .unwrap()
+        .bindings
+        .is_empty());
+    let snap = store2.load_sessions_snapshot().unwrap();
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].row.summary.id, steward.id);
+    assert!(snap.sessions[0].row.driver_handle_json.is_none());
+    store2.shutdown();
 }

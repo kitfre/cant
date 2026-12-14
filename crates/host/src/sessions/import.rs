@@ -240,6 +240,7 @@ impl SessionManager {
                         interrupted: None,
                         resume_mode: None,
                         created_at: now_ms(),
+                        runtime_gen: 0,
                         runtime: SessionRuntime::Detached,
                         pending_permissions: HashMap::new(),
                     };

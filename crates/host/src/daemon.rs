@@ -852,14 +852,26 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 driver,
                 model,
+                force,
             } => {
                 match manager
                     .sessions()
-                    .set_runtime(&session_id, driver.as_deref(), &model)
+                    .set_runtime_with_options(&session_id, driver.as_deref(), &model, force)
                     .await
                 {
                     Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
                     Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SessionReset { session_id } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || sessions.reset_session(&session_id)).await
+                {
+                    Ok(Ok(session)) => DaemonResponse::SessionReset { session },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Session reset interrupted: {e}"),
+                    },
                 }
             }
             DaemonRequest::ModelsList { refresh } => {
@@ -1020,6 +1032,29 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Ok(Err(message)) => DaemonResponse::Error { message },
                     Err(e) => DaemonResponse::Error {
                         message: format!("Channel deletion interrupted: {e}"),
+                    },
+                }
+            }
+            DaemonRequest::ChannelReset {
+                session_id,
+                channel_id,
+            } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    sessions.reset_channel(&session_id, &channel_id)
+                })
+                .await
+                {
+                    Ok(Ok((channel, pruned_session_ids, reset_sessions))) => {
+                        DaemonResponse::ChannelReset {
+                            channel,
+                            pruned_session_ids,
+                            reset_sessions,
+                        }
+                    }
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Channel reset interrupted: {e}"),
                     },
                 }
             }
@@ -2054,10 +2089,12 @@ mod tests {
                     DaemonEvent::JobOutput { .. }
                     | DaemonEvent::ChannelMessage { .. }
                     | DaemonEvent::ChannelUpdated { .. }
+                    | DaemonEvent::ChannelReset { .. }
                     | DaemonEvent::RoomEnvUpdated { .. }
                     | DaemonEvent::RoomWatchTriggered { .. }
                     | DaemonEvent::SessionUpdated { .. }
                     | DaemonEvent::SessionRemoved { .. }
+                    | DaemonEvent::SessionReset { .. }
                     | DaemonEvent::SessionDelta { .. }
                     | DaemonEvent::SessionActivity { .. }
                     | DaemonEvent::SessionPermissionRequested { .. }
@@ -3218,6 +3255,7 @@ mod tests {
                 session_id: "sess_dead".into(),
                 driver: None,
                 model: "fixture-switched".into(),
+                force: true,
             },
         )
         .await;
