@@ -1,5 +1,6 @@
 //! Revisioned shared room environment (`room/*`) with structural diffs and read-set tracking.
 
+use crate::sessions::CleanupAuthority;
 use cant_protocol::daemon::{
     RoomBinding, RoomBindingKind, RoomBindingRevision, RoomChangeOp, RoomEnvChange, RoomEnvSnapshot,
 };
@@ -23,10 +24,6 @@ pub struct RoomBindingKey {
 impl RoomBindingKey {
     pub fn as_str(&self) -> &str {
         &self.full
-    }
-
-    pub fn namespace(&self) -> &str {
-        &self.namespace
     }
 
     pub fn parse_qualified(raw: &str) -> Result<Self, String> {
@@ -256,6 +253,7 @@ pub struct RoomWatch {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomWatchHit {
+    pub once: bool,
     pub watch_id: String,
     pub watcher_session_id: String,
     pub note: Option<String>,
@@ -486,6 +484,7 @@ impl RoomEnv {
                 continue;
             }
             hits.push(RoomWatchHit {
+                once: w.once,
                 watch_id: w.id.clone(),
                 watcher_session_id: w.watcher_session_id.clone(),
                 note: w.note.clone(),
@@ -578,34 +577,59 @@ impl RoomEnv {
         Ok(binding)
     }
 
-    pub fn delete(
+    pub(super) fn delete(
         &mut self,
         caller_sid: &str,
         caller_handle: &str,
         raw_key: &str,
-        allow_any_owner: bool,
+        scope: CleanupAuthority,
+        owner_active: impl FnOnce(&str) -> bool,
         now_ms: u64,
     ) -> Result<RoomEnvChange, String> {
-        let resolved_key = self.resolve_existing_key(caller_handle, raw_key)?;
-        let parsed = RoomBindingKey::parse_qualified(&resolved_key)?;
-        let caller_ns = sanitize_namespace(caller_handle);
-        if !allow_any_owner && parsed.namespace() != caller_ns && parsed.namespace() != "room" {
+        let key = self.resolve_existing_key(caller_handle, raw_key)?;
+        let owner = &self.bindings[&key].owner_session_id;
+        // Handles can be reassigned. Only the writing session owns a personal binding.
+        let allowed = key.starts_with("room/")
+            || (!owner.is_empty() && owner == caller_sid)
+            || match scope {
+                CleanupAuthority::Member => false,
+                CleanupAuthority::Steward => !owner_active(owner),
+                CleanupAuthority::Operator => true,
+            };
+        if !allowed {
             return Err(format!(
-                "Cannot delete '{}' as '{}'; only its owner or a shared room binding can be removed.",
-                resolved_key, caller_ns
+                "Cannot delete '{key}' as '{caller_handle}'; binding belongs to another session."
             ));
         }
+        let removed = self.bindings.remove(&key).expect("resolved binding");
+        Ok(self.record_removal(&removed, caller_sid, caller_handle, now_ms))
+    }
 
-        let removed = self
+    pub(super) fn retire(&mut self, sid: &str, now_ms: u64) -> Vec<RoomEnvChange> {
+        let removed: Vec<_> = self
             .bindings
-            .remove(&resolved_key)
-            .ok_or_else(|| format!("Unknown room binding '{resolved_key}'."))?;
+            .extract_if(.., |key, b| {
+                !key.starts_with("room/") && b.owner_session_id == sid
+            })
+            .collect();
+        removed
+            .into_iter()
+            .map(|(_, b)| self.record_removal(&b, sid, &b.owner_handle, now_ms))
+            .collect()
+    }
 
+    fn record_removal(
+        &mut self,
+        removed: &RoomBinding,
+        caller_sid: &str,
+        caller_handle: &str,
+        now_ms: u64,
+    ) -> RoomEnvChange {
         self.rev += 1;
         let rev = self.rev;
         let change = RoomEnvChange {
             rev,
-            key: resolved_key.clone(),
+            key: removed.key.clone(),
             op: RoomChangeOp::Removed,
             by_handle: caller_handle.to_string(),
             by_session_id: caller_sid.to_string(),
@@ -617,10 +641,10 @@ impl RoomEnv {
         self.push_change(change.clone());
 
         if let Some(reads) = self.read_sets.get_mut(caller_sid) {
-            reads.remove(&resolved_key);
+            reads.remove(&removed.key);
         }
 
-        Ok(change)
+        change
     }
 
     pub fn list(&self, owner_filter: Option<&str>) -> Vec<RoomBindingManifest> {
@@ -628,16 +652,23 @@ impl RoomEnv {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
+        self.manifest(|b| {
+            owner_norm.as_ref().is_none_or(|f| {
+                b.owner_handle.eq_ignore_ascii_case(f)
+                    || b.key
+                        .split_once('/')
+                        .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case(f))
+            })
+        })
+    }
+
+    pub(super) fn manifest(
+        &self,
+        mut include: impl FnMut(&RoomBinding) -> bool,
+    ) -> Vec<RoomBindingManifest> {
         self.bindings
             .values()
-            .filter(|b| {
-                owner_norm.as_ref().is_none_or(|f| {
-                    b.owner_handle.eq_ignore_ascii_case(f)
-                        || b.key
-                            .split_once('/')
-                            .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case(f))
-                })
-            })
+            .filter(|b| include(b))
             .map(|b| RoomBindingManifest {
                 key: b.key.clone(),
                 kind: match b.kind {
@@ -1418,8 +1449,15 @@ mod tests {
 
         // Re-reading clears staleness; subsequent update warns with new base rev
         env.get("s-cli", "cli", "room/scope").unwrap();
-        env.delete("s-alice", "alice", "room/scope", true, 300)
-            .unwrap();
+        env.delete(
+            "s-alice",
+            "alice",
+            "room/scope",
+            CleanupAuthority::Member,
+            |_| unreachable!(),
+            300,
+        )
+        .unwrap();
         let d3 = env.take_delta("s-cli", "#workbench").unwrap();
         assert!(d3.contains("! stale-read: room/scope was removed (was r2 by alice)"));
     }

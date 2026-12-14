@@ -1248,6 +1248,13 @@ async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
         let res = cap(op).call(&ctx, args).await;
         assert!(res.is_err(), "{op}");
     }
+    // Even a CLI capability is scoped: a private session must first be visible.
+    ctx.session_id = "cli".into();
+    ctx.comms.peer_me(&ctx.session_id, &ctx.cwd);
+    assert!(cap("remove")
+        .call(&ctx, json!({"sessionId": invited.id}))
+        .await
+        .is_err());
     assert!(ctx.comms.can_access_channel(Some(&invited.id), &room.id));
     for caller in ["caller-1", invited.id.as_str()] {
         ctx.session_id = caller.into();
@@ -1333,6 +1340,8 @@ async fn session_steel_capabilities_start_list_and_stop() {
         .unwrap();
     assert_eq!(stopped["stopped"], true);
 
+    // The caller has no CLI or steward privileges; it can remove its own child.
+    assert_eq!(started["parentSessionId"], ctx.session_id);
     let removed = remove_cap
         .call(&ctx, json!({ "sessionId": sid }))
         .await
@@ -2302,6 +2311,251 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     assert!(!custom_peer.contains("Role: Peer."));
 }
 
+fn publish_binding(hub: &CommsHub, room: &str, owner: &str, name: &str) -> String {
+    hub.room_env_set(
+        owner,
+        Some(room),
+        crate::comms::env::RoomSetOpts {
+            name: name.into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(1) },
+            shared: false,
+            based_on: None,
+            doc: None,
+        },
+    )
+    .unwrap()
+    .1
+    .key
+}
+
+fn public_room(ctx: &CallContext, name: &str) -> String {
+    ctx.comms
+        .open_channel(
+            "cli",
+            &ctx.cwd,
+            OpenChannelOpts {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id
+}
+
+async fn room_agent(ctx: &CallContext, room: &str, handle: &str, role: AgentRole) -> String {
+    let mut events = ctx.sessions.subscribe_events();
+    let agent = ctx
+        .sessions
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: ctx.cwd.to_string_lossy().into_owned(),
+            channel: Some(room.into()),
+            handle: Some(handle.into()),
+            role,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+    agent.id
+}
+
+#[tokio::test]
+async fn room_env_steward_can_only_clean_up_inactive_owners_in_the_bound_room() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let mut ctx = session_context(&fixture);
+    crate::comms::register_comms_capabilities(&ctx.catalog);
+    let del = ctx
+        .catalog
+        .get_by_api_path(&["room".into(), "del".into()])
+        .unwrap();
+    let hub = &ctx.comms;
+    let room = public_room(&ctx, "garden");
+    let other = public_room(&ctx, "orchard");
+
+    let steward = room_agent(&ctx, &room, "lead", AgentRole::Steward).await;
+    let peer = room_agent(&ctx, &room, "scout", AgentRole::Peer).await;
+    let key = publish_binding(hub, &room, &peer, "status");
+    let mgr = &ctx.sessions;
+    ctx.session_id = steward.clone();
+    // A managed owner remains protected without a CommsHub registration.
+    hub.detach_peer(&peer);
+    for status in [
+        SessionStatus::Starting,
+        SessionStatus::Running,
+        SessionStatus::Hibernated,
+        SessionStatus::Error,
+    ] {
+        mgr.set_status(&peer, status, None);
+        assert!(
+            del.call(&ctx, json!({"key": key})).await.is_err(),
+            "{status:?}"
+        );
+    }
+    mgr.stop_session(&peer).unwrap();
+    ctx.session_id = room_agent(&ctx, &room, "scout", AgentRole::Peer).await;
+    // The new handle holder isn't the writer, even with a bare key.
+    assert!(del.call(&ctx, json!({"key": "status"})).await.is_err());
+    ctx.session_id = steward.clone();
+    del.call(&ctx, json!({"key": key, "channel": "#garden"}))
+        .await
+        .unwrap();
+    let missing = publish_binding(hub, &other, "absent", "old");
+    hub.join_channel(&steward, &ctx.cwd, &other).unwrap();
+    assert!(del
+        .call(&ctx, json!({"key": missing, "channel": "#orchard"}))
+        .await
+        .is_err());
+
+    hub.touch_peer("worker-seed", &ctx.cwd, HarnessKind::Worker);
+    let worker = publish_binding(hub, &room, "worker-seed", "result");
+    assert!(mgr.room_env_del(&steward, Some(&room), &worker).is_err());
+    hub.remove_peer("worker-seed");
+    mgr.room_env_del(&steward, Some(&room), &worker).unwrap();
+    let legacy = publish_binding(hub, &room, "", "legacy");
+    mgr.room_env_del(&steward, Some(&room), &legacy).unwrap();
+    let personal = publish_binding(hub, &room, &steward, "notes");
+    mgr.room_env_del("cli", Some(&room), &personal).unwrap();
+    mgr.shutdown_all();
+}
+
+#[tokio::test]
+async fn session_removal_requires_more_than_visibility_or_membership() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let mut ctx = session_context(&fixture);
+    let remove = ctx
+        .catalog
+        .get_by_api_path(&["sessions".into(), "remove".into()])
+        .unwrap();
+    let room = public_room(&ctx, "garden");
+    let other = public_room(&ctx, "orchard");
+    let steward = room_agent(&ctx, &room, "lead", AgentRole::Steward).await;
+    let visitor = room_agent(&ctx, &other, "visitor", AgentRole::Steward).await;
+    let peer = room_agent(&ctx, &room, "scout", AgentRole::Peer).await;
+    let target = room_agent(&ctx, &room, "writer", AgentRole::Peer).await;
+    let hub = &ctx.comms;
+    let key = publish_binding(hub, &room, &target, "status");
+    ctx.sessions.stop_session(&target).unwrap();
+    let args = json!({"sessionId": target});
+    hub.join_channel(&visitor, &ctx.cwd, &room).unwrap();
+    hub.leave_channel(&steward, &room).unwrap();
+    assert!(ctx
+        .sessions
+        .room_env_del(&steward, Some(&room), &key)
+        .is_err());
+    for caller in [&peer, &visitor, &steward] {
+        ctx.session_id = caller.clone();
+        assert!(hub.can_access_channel(Some(caller), &room));
+        assert!(remove.call(&ctx, args.clone()).await.is_err(), "{caller}");
+    }
+    assert!(ctx.sessions.has_session(&target));
+    assert_eq!(
+        hub.room_env_snapshot(Some("cli"), &room).unwrap().bindings[0].key,
+        key
+    );
+
+    hub.join_channel(&steward, &ctx.cwd, &room).unwrap();
+    ctx.session_id = steward;
+    remove.call(&ctx, args).await.unwrap();
+    assert!(!ctx.sessions.has_session(&target));
+    assert!(hub
+        .room_env_snapshot(Some("cli"), &room)
+        .unwrap()
+        .bindings
+        .is_empty());
+    ctx.sessions.shutdown_all();
+}
+
+#[tokio::test]
+async fn retired_and_unknown_peers_never_inherit_operator_cleanup() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let mut ctx = session_context(&fixture);
+    let remove = ctx
+        .catalog
+        .get_by_api_path(&["sessions".into(), "remove".into()])
+        .unwrap();
+    let room = public_room(&ctx, "garden");
+    let retired = room_agent(&ctx, &room, "former", AgentRole::Peer).await;
+    let target = room_agent(&ctx, &room, "writer", AgentRole::Peer).await;
+    let hub = &ctx.comms;
+    let key = publish_binding(hub, &room, &target, "status");
+    ctx.session_id = retired.clone();
+    remove
+        .call(&ctx, json!({"sessionId": retired}))
+        .await
+        .unwrap();
+    assert_eq!(
+        hub.peer_me(&retired, &ctx.cwd).harness,
+        HarnessKind::Unknown
+    );
+    let operator = previews::local_kea_id();
+    let lookalike = format!("{operator}-other");
+    hub.peer_me(&lookalike, &ctx.cwd);
+    hub.peer_me("external", &ctx.cwd);
+    // Even stale CLI metadata cannot turn a managed ID into an operator.
+    hub.touch_peer("sess_legacy", &ctx.cwd, HarnessKind::Cli);
+    let args = json!({"sessionId": target});
+    for caller in [retired.as_str(), "external", "sess_legacy", &lookalike] {
+        ctx.session_id = caller.into();
+        assert!(ctx
+            .sessions
+            .room_env_del(caller, Some(&room), &key)
+            .is_err());
+        assert!(remove.call(&ctx, args.clone()).await.is_err());
+    }
+    hub.peer_me(&operator, &ctx.cwd);
+    ctx.sessions
+        .room_env_del(&operator, Some(&room), &key)
+        .unwrap();
+    ctx.session_id = "cli".into();
+    remove.call(&ctx, args).await.unwrap();
+    assert!(!ctx.sessions.has_session(&target));
+}
+
+#[tokio::test]
+async fn room_env_primer_filters_before_capping_and_keeps_full_list_available() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let ctx = session_context(&fixture);
+    let hub = &ctx.comms;
+    let room = public_room(&ctx, "garden");
+
+    let peer = room_agent(&ctx, &room, "alpha", AgentRole::Peer).await;
+    let mgr = &ctx.sessions;
+    let primer = || {
+        mgr.build_room_primer("cli", &room, None, AgentRole::Peer, None)
+            .unwrap()
+    };
+    publish_binding(hub, &room, &peer, "status");
+    hub.detach_peer(&peer);
+    mgr.set_status(&peer, SessionStatus::Hibernated, None);
+    assert!(primer().contains("alpha/status"));
+    mgr.stop_session(&peer).unwrap();
+    let missing = publish_binding(hub, &room, "absent", "old");
+    let inactive = primer();
+    assert!(inactive.contains("0 bindings):"));
+    assert!(inactive.contains("+2 inactive-peer bindings"));
+    publish_binding(hub, &room, &peer, "room/digest");
+    hub.touch_peer("worker-seed", &ctx.cwd, HarnessKind::Worker);
+    let worker = publish_binding(hub, &room, "worker-seed", "result");
+    assert!(primer().contains(&worker));
+    for i in 0..20 {
+        publish_binding(hub, &room, "absent", &format!("room/item{i:02}"));
+    }
+    let text = primer();
+    assert!(text.contains("22 bindings):"));
+    assert!(text.contains("room/digest"));
+    assert!(!text.contains("alpha/status") && !text.contains(&missing));
+    assert_eq!(text.matches("  - ").count(), 20);
+    assert!(text.contains("and 2 more via"));
+    assert_eq!(text.matches("+2 inactive-peer bindings").count(), 1);
+    assert_eq!(
+        hub.room_env_list("cli", Some(&room), None).unwrap().2.len(),
+        24
+    );
+    mgr.shutdown_all();
+}
+
 #[tokio::test]
 async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurrects() {
     use crate::config::PersistenceConfig;
@@ -2341,6 +2595,18 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
         comms
             .join_channel("sess_errored", Path::new("/workspace/demo"), &ch_id)
             .unwrap();
+
+        comms
+            .claim_handle(
+                "sess_stopped",
+                Path::new("/workspace/demo"),
+                "old-pi",
+                HandleScope::Room(&ch_id),
+            )
+            .unwrap();
+        for name in ["status", "first", "second", "room/shared"] {
+            publish_binding(&comms, &ch_id, "sess_stopped", name);
+        }
 
         for (sid, status, handle, driver, handle_json) in [
             (
@@ -2421,8 +2687,56 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
         let (sessions, _) = mgr.list_sessions();
         assert_eq!(sessions.len(), 2);
 
+        // A replacement has claimed the same handle and overwritten just one key.
+        comms
+            .claim_handle(
+                "worker-new",
+                Path::new("/workspace/demo"),
+                "old-pi",
+                HandleScope::Room(&room_id),
+            )
+            .unwrap();
+        assert_eq!(
+            publish_binding(&comms, &room_id, "worker-new", "status"),
+            "old-pi/status"
+        );
+        comms
+            .room_env_watch(
+                "human",
+                Some(&room_id),
+                "old-pi/*",
+                crate::comms::env::RoomWatchFilter::AnyChange,
+                true,
+                None,
+            )
+            .unwrap();
+        let mut updates = comms.subscribe_env_updates();
+        let mut watches = comms.subscribe_events();
         mgr.remove_session("sess_stopped").unwrap();
         mgr.remove_session("sess_errored").unwrap();
+        for (expected, key) in [(6, "old-pi/first"), (7, "old-pi/second")] {
+            let (
+                channel,
+                DaemonEvent::RoomEnvUpdated {
+                    change,
+                    binding: None,
+                    rev,
+                    ..
+                },
+            ) = updates.try_recv().unwrap()
+            else {
+                panic!("expected removal")
+            };
+            assert_eq!(channel, room_id);
+            assert_eq!((rev, change.rev), (expected, expected));
+            assert_eq!(change.op, cant_protocol::daemon::RoomChangeOp::Removed);
+            assert_eq!(change.key, key);
+            assert_eq!(change.by_session_id, "sess_stopped");
+        }
+        assert!(
+            matches!(watches.try_recv(), Ok((id, DaemonEvent::RoomWatchTriggered { change, .. })) if id == "human" && change.rev == 6)
+        );
+        assert!(watches.try_recv().is_err());
         assert!(mgr.list_sessions().0.is_empty());
         assert!(!pi_file.exists(), "stale pi session file should be removed");
 
@@ -2459,6 +2773,21 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
         assert!(mgr.list_sessions().0.is_empty());
         let ch = comms.channel_summary(Some("human"), &room_id).unwrap();
         assert!(!ch.member_ids.iter().any(|id| id == "sess_stopped"));
+        let snap = comms.room_env_snapshot(Some("human"), &room_id).unwrap();
+        assert_eq!(snap.rev, 7);
+        assert_eq!(snap.bindings.len(), 2);
+        assert_eq!(snap.bindings[0].key, "old-pi/status");
+        assert_eq!(snap.bindings[0].owner_session_id, "worker-new");
+        assert_eq!(snap.bindings[1].key, "room/shared");
+        assert_eq!(
+            snap.recent_changes.last().unwrap().op,
+            cant_protocol::daemon::RoomChangeOp::Removed
+        );
+        assert!(comms
+            .room_env_watches("human", Some(&room_id))
+            .unwrap()
+            .1
+            .is_empty());
         assert!(!ch.member_ids.iter().any(|id| id == "sess_errored"));
         store.shutdown();
     }

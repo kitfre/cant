@@ -26,7 +26,7 @@ use self::driver::{
 use crate::comms::{CommsHub, HandleScope, PushGuard, SessionAdmission};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, CatalogModel, ChannelNotice, ChannelSummary, DaemonEvent, ModelOption,
+    AgentRole, CatalogModel, ChannelNotice, ChannelSummary, DaemonEvent, HarnessKind, ModelOption,
     ModelSwitchMode, PermissionRequest, ResumeMode, SessionActivityRecord, SessionStatus,
     SessionSummary, SessionTurn, TurnMetrics,
 };
@@ -81,6 +81,44 @@ impl TurnAudience {
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
                  If the human needs a result, decision, material disagreement or failure, deliberately send a concise message with (channels/send \"{room}\" \"...\")."
             ),
+        }
+    }
+}
+
+enum RemovalCaller<'a> {
+    LocalAdmin,
+    Capability(&'a str),
+}
+
+pub(crate) enum CleanupAuthority {
+    Member,
+    Steward,
+    Operator,
+}
+
+impl CleanupAuthority {
+    pub(crate) fn resolve(
+        id: &str,
+        session: Option<&SessionSummary>,
+        harness: Option<HarnessKind>,
+        member_of: Option<&str>,
+    ) -> Self {
+        match session {
+            Some(s)
+                if s.role == AgentRole::Steward
+                    && s.status != SessionStatus::Stopped
+                    && member_of.is_some_and(|room| s.channel_id.as_deref() == Some(room)) =>
+            {
+                Self::Steward
+            }
+            // Peer records may outlive a managed session or be recreated by peers/me.
+            None if !id.starts_with("sess_")
+                && (harness == Some(HarnessKind::Cli)
+                    || (id.starts_with("kea-") && id == previews::local_kea_id())) =>
+            {
+                Self::Operator
+            }
+            _ => Self::Member,
         }
     }
 }
@@ -618,6 +656,20 @@ impl SessionManager {
         });
     }
 
+    pub(crate) fn room_env_del(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        key: &str,
+    ) -> Result<(String, cant_protocol::daemon::RoomEnvChange), String> {
+        // Lock sessions before comms; neither the owner nor its status can change
+        // between the steward check and the actual removal.
+        let inner = self.inner.lock().unwrap();
+        self.comms.room_env_del(caller_id, channel, key, |id| {
+            inner.sessions.get(id).map(|entry| &entry.summary)
+        })
+    }
+
     fn build_room_primer(
         &self,
         session_id: &str,
@@ -681,14 +733,19 @@ impl SessionManager {
                     .into(),
             );
         }
-        if let Ok(snap) = self.comms.room_env_snapshot(Some(session_id), channel_id) {
-            if !snap.bindings.is_empty() {
+        let manifest = {
+            let inner = self.inner.lock().unwrap();
+            self.comms.active_room_manifest(session_id, &ch.id, |id| {
+                inner.sessions.get(id).map(|entry| &entry.summary)
+            })
+        };
+        if let Some((rev, active, omitted)) = manifest {
+            if !active.is_empty() || omitted > 0 {
                 let mut lines = vec![format!(
-                    "Active Room Env manifest (rev r{}, {} bindings):",
-                    snap.rev,
-                    snap.bindings.len()
+                    "Active Room Env manifest (rev r{rev}, {} bindings):",
+                    active.len()
                 )];
-                for b in snap.bindings.iter().take(20) {
+                for b in active.iter().take(20) {
                     let doc_suffix = b
                         .doc
                         .as_deref()
@@ -700,10 +757,15 @@ impl SessionManager {
                         b.key, b.rev, b.shape
                     ));
                 }
-                if snap.bindings.len() > 20 {
+                if active.len() > 20 {
                     lines.push(format!(
                         "  … and {} more via `(room/list)`",
-                        snap.bindings.len() - 20
+                        active.len() - 20
+                    ));
+                }
+                if omitted > 0 {
+                    lines.push(format!(
+                        "  … +{omitted} inactive-peer bindings via `(room/list)`"
                     ));
                 }
                 header.push(lines.join("\n"));
@@ -2653,10 +2715,25 @@ impl SessionManager {
     }
 
     pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
+        self.remove_session_as(RemovalCaller::LocalAdmin, session_id)
+    }
+
+    fn remove_session_as(&self, caller: RemovalCaller<'_>, session_id: &str) -> Result<(), String> {
         let _wake = self.wake_lock.lock().unwrap();
-        let entry = self
-            .take_session(&mut self.inner.lock().unwrap(), session_id)
-            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        let entry = {
+            let mut inner = self.inner.lock().unwrap();
+            let unknown = || format!("Unknown session '{session_id}'.");
+            if let RemovalCaller::Capability(id) = caller {
+                let target = &inner.sessions.get(session_id).ok_or_else(unknown)?.summary;
+                let caller = inner.sessions.get(id).map(|entry| &entry.summary);
+                if !self.comms.can_remove_session(id, caller, target) {
+                    return Err(unknown());
+                }
+            }
+            self.take_session(&mut inner, session_id)
+                .ok_or_else(unknown)?
+        };
+
         if let Some(store) = &self.store {
             store.send(StoreOp::DeleteSession(session_id.to_owned()));
         }
@@ -2679,6 +2756,9 @@ impl SessionManager {
         }
         let resolved_perms = entry.pending_permissions.into_keys();
         self.comms.remove_peer(session_id);
+        if let Some(channel_id) = entry.summary.channel_id.as_deref() {
+            self.comms.retire_room_bindings(channel_id, session_id);
+        }
         for request_id in resolved_perms {
             self.emit(
                 session_id,
