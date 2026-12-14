@@ -10,13 +10,14 @@ pub mod driver;
 mod import;
 pub mod pi_rpc;
 mod previews;
+pub(crate) mod reply_routes;
 pub mod skills;
 pub(crate) mod sources;
 #[cfg(all(test, unix))]
 mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
-use self::catalog::ModelCatalogCache;
+use self::catalog::{ModelCatalogCache, ModelCheck};
 pub(crate) use self::documents::DocumentCaller;
 use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend,
@@ -25,9 +26,9 @@ use self::driver::{
 use crate::comms::{CommsHub, HandleScope, PushGuard, SessionAdmission};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, CatalogModel, ChannelNotice, DaemonEvent, ModelOption, ModelSwitchMode,
-    PermissionRequest, ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary,
-    SessionTurn, TurnMetrics,
+    AgentRole, CatalogModel, ChannelNotice, ChannelSummary, DaemonEvent, ModelOption,
+    ModelSwitchMode, PermissionRequest, ResumeMode, SessionActivityRecord, SessionStatus,
+    SessionSummary, SessionTurn, TurnMetrics,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -86,6 +87,7 @@ impl TurnAudience {
 
 enum SessionCommand {
     Prompt {
+        source_seq: Option<u64>,
         prompt: String,
         audience: TurnAudience,
     },
@@ -128,6 +130,7 @@ struct SessionEntry {
     interrupted: Option<(u64, TurnAudience)>,
     resume_mode: Option<String>,
     created_at: u64,
+    runtime_gen: u64,
     runtime: SessionRuntime,
     pending_permissions: HashMap<String, PendingPermission>,
 }
@@ -159,6 +162,7 @@ struct SessionsInner {
 type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
 
 pub struct SessionManager {
+    pub(crate) reply_routes: reply_routes::Routes,
     imports: import::Imports,
     wake_lock: Mutex<()>,
     comms: Arc<CommsHub>,
@@ -252,6 +256,7 @@ impl SessionManager {
                                     .map(|seq| (seq, ps.interrupted_audience)),
                                 resume_mode: ps.row.resume_mode,
                                 created_at: ps.row.created_at,
+                                runtime_gen: 0,
                                 runtime: SessionRuntime::Detached,
                                 pending_permissions: HashMap::new(),
                             },
@@ -264,6 +269,7 @@ impl SessionManager {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             imports: import::Imports::default(),
+            reply_routes: Default::default(),
             wake_lock: Mutex::new(()),
             comms,
             store,
@@ -496,7 +502,11 @@ impl SessionManager {
                         })
                     };
                     if let Some(tx) = cmd_tx {
-                        let _ = tx.try_send(SessionCommand::Prompt { prompt, audience });
+                        let _ = tx.try_send(SessionCommand::Prompt {
+                            prompt,
+                            audience,
+                            source_seq: Some(msg.seq),
+                        });
                     }
                 }
                 Err(err) => {
@@ -601,7 +611,11 @@ impl SessionManager {
             Some(delta) => format!("{delta}\n\n[{}]: {}", notice.from_handle, notice.body),
             None => format!("[{}]: {}", notice.from_handle, notice.body),
         };
-        let _ = cmd_tx.try_send(SessionCommand::Prompt { prompt, audience });
+        let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            prompt,
+            audience,
+            source_seq: Some(notice.seq),
+        });
     }
 
     fn build_room_primer(
@@ -742,6 +756,7 @@ impl SessionManager {
             change.rev, change.key, detail, change.by_handle
         );
         let _ = cmd_tx.try_send(SessionCommand::Prompt {
+            source_seq: None,
             prompt,
             audience: TurnAudience::Coordination,
         });
@@ -857,6 +872,7 @@ impl SessionManager {
             None => notice,
         };
         let _ = parent.cmd_tx.try_send(SessionCommand::Prompt {
+            source_seq: None,
             prompt,
             audience: TurnAudience::Coordination,
         });
@@ -927,15 +943,17 @@ impl SessionManager {
         let mut resolved_handle = requested_handle.clone();
         let mut push_guard: Option<PushGuard> = None;
 
-        // Serialize private steward admission through session publication. Detached
-        // sessions (including a retryable Error) keep the slot until stopped/removed.
+        // Never let deletion interleave between binding an agent and publishing
+        // its session. Private stewards also retain their exclusive slot check.
         let private_invite = admission == SessionAdmission::LocalAdmin
             && requested_channel
                 .as_deref()
                 .is_some_and(|id| self.comms.is_private_room(id));
-        let steward_slot =
-            (private_invite && role == AgentRole::Steward).then(|| self.wake_lock.lock().unwrap());
-        if steward_slot.is_some()
+        let admission_guard = requested_channel
+            .as_ref()
+            .map(|_| self.wake_lock.lock().unwrap());
+        if private_invite
+            && role == AgentRole::Steward
             && self.inner.lock().unwrap().sessions.values().any(|e| {
                 e.summary.channel_id == requested_channel
                     && e.summary.role == AgentRole::Steward
@@ -1052,6 +1070,7 @@ impl SessionManager {
                 interrupted: None,
                 resume_mode: None,
                 created_at,
+                runtime_gen: 1,
                 runtime: SessionRuntime::Live {
                     cmd_tx,
                     perm_reply_tx,
@@ -1068,7 +1087,7 @@ impl SessionManager {
             inner.order.push(session_id.clone());
             inner.sessions.insert(session_id.clone(), entry);
         }
-        drop(steward_slot);
+        drop(admission_guard);
 
         self.emit(
             &session_id,
@@ -1094,6 +1113,7 @@ impl SessionManager {
                 stop,
                 push_guard,
                 false,
+                1,
             )
             .await;
         });
@@ -1176,6 +1196,7 @@ impl SessionManager {
                             .find(|t| t.seq == seq && t.role == "user")
                             .ok_or("Interrupted prompt unavailable; resume without retrying.")?;
                         Ok::<_, &str>(SessionCommand::Prompt {
+                            source_seq: None,
                             prompt: turn.text.clone(),
                             audience,
                         })
@@ -1270,7 +1291,7 @@ impl SessionManager {
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let stop = CancellationToken::new();
 
-        let summary = {
+        let (summary, runtime_gen) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -1281,6 +1302,8 @@ impl SessionManager {
             entry.summary.last_error = None;
             entry.summary.interrupted_turn_seq = None;
             entry.interrupted = None;
+            entry.runtime_gen = entry.runtime_gen.saturating_add(1);
+            let runtime_gen = entry.runtime_gen;
             entry.runtime = SessionRuntime::Live {
                 cmd_tx: cmd_tx.clone(),
                 perm_reply_tx,
@@ -1291,7 +1314,7 @@ impl SessionManager {
                 let epoch = Some(store.daemon_epoch_id().to_string());
                 store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
             }
-            entry.summary.clone()
+            (entry.summary.clone(), runtime_gen)
         };
 
         self.emit(
@@ -1323,6 +1346,7 @@ impl SessionManager {
                 stop,
                 push_guard,
                 true,
+                runtime_gen,
             )
             .await;
         });
@@ -1379,6 +1403,7 @@ impl SessionManager {
         stop: CancellationToken,
         push_guard: Option<PushGuard>,
         is_resume: bool,
+        runtime_gen: u64,
     ) {
         let init_started = Instant::now();
         let init_outcome = match proc.initialize(&cwd_path, &spawn_env, &stop).await {
@@ -1386,13 +1411,13 @@ impl SessionManager {
             Err(err) => {
                 let stderr = proc.shutdown().await;
                 drop(push_guard);
-                if channel_id.is_some() {
+                if channel_id.is_some() && self.is_current_runtime(&session_id, runtime_gen) {
                     self.comms.detach_peer(&session_id);
                 }
                 if stop.is_cancelled() {
-                    self.finish_stopped(&session_id);
+                    self.finish_stopped(&session_id, runtime_gen);
                 } else {
-                    self.finish_error(&session_id, enrich_error(err, &stderr));
+                    self.finish_error(&session_id, runtime_gen, enrich_error(err, &stderr));
                 }
                 return;
             }
@@ -1469,7 +1494,11 @@ impl SessionManager {
             };
 
             match cmd {
-                SessionCommand::Prompt { prompt, audience } => {
+                SessionCommand::Prompt {
+                    prompt,
+                    audience,
+                    source_seq,
+                } => {
                     while cancel_rx.try_recv().is_ok() {}
                     let replay = replay_pending
                         .then(|| self.build_resume_replay_preamble(&session_id))
@@ -1525,6 +1554,9 @@ impl SessionManager {
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
+                    let reply_turn = reply_channel
+                        .zip(source_seq)
+                        .and_then(|(room, seq)| self.reply_routes.activate(&session_id, room, seq));
                     let turn_res = proc
                         .run_turn(
                             &session_id,
@@ -1627,6 +1659,7 @@ impl SessionManager {
                         )
                         .await;
 
+                    drop(reply_turn);
                     self.clear_pending_permissions(&session_id);
 
                     match turn_res {
@@ -1696,14 +1729,16 @@ impl SessionManager {
                         Err(err) => {
                             let stderr = proc.shutdown().await;
                             drop(push_guard);
-                            if channel_id.is_some() {
+                            if channel_id.is_some()
+                                && self.is_current_runtime(&session_id, runtime_gen)
+                            {
                                 self.comms.detach_peer(&session_id);
                             }
                             if stop.is_cancelled() {
-                                self.finish_stopped(&session_id);
+                                self.finish_stopped(&session_id, runtime_gen);
                             } else {
                                 let enriched = enrich_error(err, &stderr);
-                                self.finish_error(&session_id, enriched.clone());
+                                self.finish_error(&session_id, runtime_gen, enriched.clone());
                                 if !self.shutting_down.load(Ordering::SeqCst) {
                                     if let (Some(ref ch_id), Some(before_rev)) =
                                         (&channel_id, status_rev_before)
@@ -1776,14 +1811,16 @@ impl SessionManager {
                             Err(SetModelError::Transport(err)) => {
                                 let stderr = proc.shutdown().await;
                                 drop(push_guard);
-                                if channel_id.is_some() {
+                                if channel_id.is_some()
+                                    && self.is_current_runtime(&session_id, runtime_gen)
+                                {
                                     self.comms.detach_peer(&session_id);
                                 }
                                 let enriched = enrich_error(err, &stderr);
                                 if stop.is_cancelled() {
-                                    self.finish_stopped(&session_id);
+                                    self.finish_stopped(&session_id, runtime_gen);
                                 } else {
-                                    self.finish_error(&session_id, enriched.clone());
+                                    self.finish_error(&session_id, runtime_gen, enriched.clone());
                                 }
                                 let _ = reply.send(Err(enriched));
                                 return;
@@ -1859,10 +1896,10 @@ impl SessionManager {
 
         let _ = proc.shutdown().await;
         drop(push_guard);
-        if channel_id.is_some() {
+        if channel_id.is_some() && self.is_current_runtime(&session_id, runtime_gen) {
             self.comms.detach_peer(&session_id);
         }
-        self.finish_stopped(&session_id);
+        self.finish_stopped(&session_id, runtime_gen);
     }
 
     pub async fn prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<(), String> {
@@ -1901,6 +1938,7 @@ impl SessionManager {
         };
         cmd_tx
             .send(SessionCommand::Prompt {
+                source_seq: None,
                 prompt,
                 audience: TurnAudience::Coordination,
             })
@@ -2077,6 +2115,17 @@ impl SessionManager {
         driver: Option<&str>,
         model: &str,
     ) -> Result<(SessionSummary, ModelSwitchMode), String> {
+        self.set_runtime_with_options(session_id, driver, model, false)
+            .await
+    }
+
+    pub async fn set_runtime_with_options(
+        self: &Arc<Self>,
+        session_id: &str,
+        driver: Option<&str>,
+        model: &str,
+        force: bool,
+    ) -> Result<(SessionSummary, ModelSwitchMode), String> {
         let clean = model.trim();
         if clean.is_empty() {
             return Err("Model cannot be empty.".into());
@@ -2092,6 +2141,92 @@ impl SessionManager {
                 Some(norm)
             }
             None => None,
+        };
+
+        // Pre-validate against the target harness's catalog before mutating or tearing down any live process.
+        let (effective_driver, live_same_agy, live_agy_models) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if entry.imported_through.is_some()
+                && requested_driver
+                    .as_ref()
+                    .is_some_and(|d| d != &entry.summary.driver)
+            {
+                return Err("Cannot switch native drivers for an imported conversation".into());
+            }
+            match entry.summary.status {
+                SessionStatus::Running | SessionStatus::WaitingPermission => {
+                    return Err(
+                        "Cannot switch model while a turn is running; interrupt or wait for completion."
+                            .into(),
+                    );
+                }
+                SessionStatus::Starting => {
+                    return Err(
+                        "Cannot switch model while session is starting; wait for initialization to finish."
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
+            let effective = requested_driver
+                .clone()
+                .unwrap_or_else(|| entry.summary.driver.clone());
+            let mut seen = HashSet::new();
+            let mut agy_models = Vec::new();
+            if entry.summary.driver.eq_ignore_ascii_case("agy") {
+                for opt in &entry.summary.available_models {
+                    if seen.insert(opt.id.to_ascii_lowercase()) {
+                        agy_models.push(opt.clone());
+                    }
+                }
+            }
+            for sid in inner.order.iter().rev() {
+                let Some(other) = inner.sessions.get(sid) else {
+                    continue;
+                };
+                if !other.summary.driver.eq_ignore_ascii_case("agy") {
+                    continue;
+                }
+                for opt in &other.summary.available_models {
+                    if seen.insert(opt.id.to_ascii_lowercase()) {
+                        agy_models.push(opt.clone());
+                    }
+                }
+            }
+            let live_same_agy = matches!(entry.runtime, SessionRuntime::Live { .. })
+                && effective.eq_ignore_ascii_case("agy")
+                && entry.summary.driver.eq_ignore_ascii_case("agy");
+            (effective, live_same_agy, agy_models)
+        };
+
+        let resolved_model = if force {
+            clean.to_string()
+        } else {
+            let catalog = self
+                .catalog
+                .list_models_with_probes(
+                    live_agy_models.clone(),
+                    false,
+                    self.launch.pi.prefix_args.is_empty(),
+                )
+                .await;
+            match catalog::validate_model_for_driver(
+                &effective_driver,
+                clean,
+                &live_agy_models,
+                &catalog,
+                false,
+            ) {
+                ModelCheck::Resolved(m) | ModelCheck::UnverifiedPassThrough(m) => m,
+                // Live agy switches in-place without tearing down the process; let ACP
+                // authoritatively validate dynamic model/thought options.
+                ModelCheck::Rejected(_) if live_same_agy => clean.to_string(),
+                ModelCheck::Rejected(err) => return Err(err),
+            }
         };
 
         enum Target {
@@ -2143,7 +2278,7 @@ impl SessionManager {
                             entry.resume_mode = None;
                         }
                     }
-                    entry.summary.model = Some(clean.to_string());
+                    entry.summary.model = Some(resolved_model.clone());
                     entry.summary.last_error = None;
                     if was_error {
                         entry.summary.status = SessionStatus::Hibernated;
@@ -2207,7 +2342,7 @@ impl SessionManager {
                 cmd_tx
                     .send(SessionCommand::SetModel {
                         driver: requested_driver,
-                        model: clean.to_string(),
+                        model: resolved_model,
                         reply: reply_tx,
                     })
                     .await
@@ -2270,37 +2405,279 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
-        // Do not let a concurrent wake republish this session after revocation.
+    pub(crate) fn delete_channel(
+        &self,
+        viewer: &str,
+        id: &str,
+        expected_name: &str,
+        archived_at: u64,
+    ) -> Result<(), String> {
         let _wake = self.wake_lock.lock().unwrap();
-        let (stop, resolved_perms, pi_session_file) = {
+        let removed = {
             let mut inner = self.inner.lock().unwrap();
-            let mut entry = inner
+            Self::check_local_kea(&inner, viewer)?;
+            self.comms
+                .delete_archived(viewer, id, expected_name, archived_at)?;
+            let ids: Vec<_> = inner
                 .sessions
-                .remove(session_id)
+                .values()
+                .filter(|entry| entry.summary.channel_id.as_deref() == Some(id))
+                .map(|entry| entry.summary.id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|sid| self.take_session(&mut inner, &sid))
+                .collect::<Vec<_>>()
+        };
+        for entry in removed {
+            self.finish_removal(entry);
+        }
+        Ok(())
+    }
+
+    fn reset_entry_in_memory(
+        &self,
+        inner: &mut SessionsInner,
+        session_id: &str,
+    ) -> Option<(Option<CancellationToken>, Vec<String>, SessionSummary)> {
+        inner.previews.remove_session(session_id);
+        self.reply_routes.forget(session_id);
+        let entry = inner.sessions.get_mut(session_id)?;
+        let stop = match std::mem::replace(&mut entry.runtime, SessionRuntime::Detached) {
+            SessionRuntime::Live { stop, .. } => Some(stop),
+            SessionRuntime::Detached => None,
+        };
+        entry.runtime_gen = entry.runtime_gen.saturating_add(1);
+        entry.imported_through = None;
+        entry.driver_handle_json = None;
+        entry.turns.clear();
+        entry.in_flight_turn_seq = None;
+        entry.interrupted = None;
+        entry.resume_mode = None;
+        entry.summary.status = SessionStatus::Hibernated;
+        entry.summary.last_error = None;
+        entry.summary.resume_mode = None;
+        entry.summary.interrupted_turn_seq = None;
+        entry.summary.last_turn_metrics = None;
+        let resolved_perms: Vec<String> =
+            entry.pending_permissions.drain().map(|(k, _)| k).collect();
+        Some((stop, resolved_perms, entry.summary.clone()))
+    }
+
+    fn remove_pi_transcript(&self, session_id: &str) {
+        if let Some(path) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.pi_session_path(session_id))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Clear a single agent session's conversation context and leave it hibernated for a clean next wake.
+    pub fn reset_session(&self, session_id: &str) -> Result<SessionSummary, String> {
+        let _wake = self.wake_lock.lock().unwrap();
+        let (stop, resolved_perms, channel_id, summary) = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-            inner.order.retain(|id| id != session_id);
-            inner.previews.remove_session(session_id);
-            let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
-            let stop = match &entry.runtime {
-                SessionRuntime::Live { stop, .. } => Some(stop.clone()),
-                SessionRuntime::Detached => None,
-            };
-            // A driver can report an arbitrary path. Only the generated private
-            // path for this session is ever ours to unlink.
-            let pi_session_file = self
-                .store
-                .as_ref()
-                .and_then(|s| s.pi_session_path(session_id));
-            if let Some(ref store) = self.store {
-                store.send(StoreOp::DeleteSession(session_id.to_string()));
+            match entry.summary.status {
+                SessionStatus::Running | SessionStatus::WaitingPermission => {
+                    return Err(
+                        "Cannot reset context while a turn is running; interrupt or wait for completion."
+                            .into(),
+                    );
+                }
+                SessionStatus::Starting => {
+                    return Err(
+                        "Cannot reset context while session is starting; wait for initialization to finish."
+                            .into(),
+                    );
+                }
+                _ => {}
             }
-            (stop, resolved, pi_session_file)
+            let ch_id = entry.summary.channel_id.clone();
+            if let Some(ref store) = self.store {
+                store.reset_session(session_id, SessionStatus::Hibernated, now_ms())?;
+            }
+            let (stop, resolved_perms, summary) = self
+                .reset_entry_in_memory(&mut inner, session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            (stop, resolved_perms, ch_id, summary)
         };
 
         if let Some(stop) = stop {
             stop.cancel();
         }
+        self.remove_pi_transcript(session_id);
+        if let Some(ref ch_id) = channel_id {
+            self.comms.detach_peer(session_id);
+            self.comms.advance_session_cursor(ch_id, session_id);
+        }
+        for request_id in resolved_perms {
+            self.emit(
+                session_id,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: session_id.to_string(),
+                    request_id,
+                },
+            );
+        }
+        self.emit(
+            session_id,
+            DaemonEvent::SessionReset {
+                session: summary.clone(),
+            },
+        );
+        Ok(summary)
+    }
+
+    /// Local workbench only: wipe messages, Room Env (including Living Brief), documents and imports,
+    /// prune extra peers, and reset remaining steward context while preserving room identity & mounts.
+    pub(crate) fn reset_channel(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+    ) -> Result<(ChannelSummary, Vec<String>, Vec<SessionSummary>), String> {
+        let _wake = self.wake_lock.lock().unwrap();
+        let (channel, pruned_entries, pruned_ids, reset_stops, reset_perms, reset_summaries) = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::check_local_kea(&inner, viewer)?;
+            let mut room_sessions: Vec<(String, AgentRole, SessionStatus)> = Vec::new();
+            for sid in &inner.order {
+                let Some(entry) = inner.sessions.get(sid) else {
+                    continue;
+                };
+                if entry.summary.channel_id.as_deref() != Some(channel_id) {
+                    continue;
+                }
+                match entry.summary.status {
+                    SessionStatus::Running
+                    | SessionStatus::WaitingPermission
+                    | SessionStatus::Starting => {
+                        let handle = entry
+                            .summary
+                            .handle
+                            .as_deref()
+                            .unwrap_or(entry.summary.driver.as_str());
+                        return Err(format!(
+                            "Cannot reset channel while @{handle} is busy; interrupt or wait for completion."
+                        ));
+                    }
+                    _ => {}
+                }
+                room_sessions.push((sid.clone(), entry.summary.role, entry.summary.status));
+            }
+            let has_steward = room_sessions
+                .iter()
+                .any(|(_, role, _)| *role == AgentRole::Steward);
+            let mut pruned_ids = Vec::new();
+            let mut retained_ids = Vec::new();
+            for (sid, role, status) in room_sessions {
+                let keep = if has_steward {
+                    role == AgentRole::Steward
+                } else {
+                    status != SessionStatus::Stopped
+                };
+                if keep {
+                    retained_ids.push(sid);
+                } else {
+                    pruned_ids.push(sid);
+                }
+            }
+            // Commit SQLite + CommsHub first so a storage or access failure leaves sessions untouched.
+            let channel = self.comms.reset_channel(
+                viewer,
+                channel_id,
+                &pruned_ids,
+                &retained_ids,
+                SessionStatus::Hibernated,
+            )?;
+            let pruned_entries: Vec<SessionEntry> = pruned_ids
+                .iter()
+                .filter_map(|sid| self.take_session(&mut inner, sid))
+                .collect();
+            let mut reset_stops = Vec::new();
+            let mut reset_perms = Vec::new();
+            let mut reset_summaries = Vec::new();
+            for sid in &retained_ids {
+                if let Some((stop, perms, summary)) = self.reset_entry_in_memory(&mut inner, sid) {
+                    if let Some(s) = stop {
+                        reset_stops.push(s);
+                    }
+                    for req in perms {
+                        reset_perms.push((sid.clone(), req));
+                    }
+                    reset_summaries.push(summary);
+                }
+            }
+            (
+                channel,
+                pruned_entries,
+                pruned_ids,
+                reset_stops,
+                reset_perms,
+                reset_summaries,
+            )
+        };
+
+        for stop in reset_stops {
+            stop.cancel();
+        }
+        for s in &reset_summaries {
+            self.remove_pi_transcript(&s.id);
+            self.comms.detach_peer(&s.id);
+        }
+        for (sid, request_id) in reset_perms {
+            self.emit(
+                &sid,
+                DaemonEvent::SessionPermissionResolved {
+                    session_id: sid.clone(),
+                    request_id,
+                },
+            );
+        }
+        for entry in pruned_entries {
+            self.finish_removal(entry);
+        }
+        self.comms.emit_channel_reset(
+            channel_id.to_owned(),
+            DaemonEvent::ChannelReset {
+                channel: channel.clone(),
+                pruned_session_ids: pruned_ids.clone(),
+                reset_sessions: reset_summaries.clone(),
+            },
+        );
+        Ok((channel, pruned_ids, reset_summaries))
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> Result<(), String> {
+        let _wake = self.wake_lock.lock().unwrap();
+        let entry = self
+            .take_session(&mut self.inner.lock().unwrap(), session_id)
+            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        if let Some(store) = &self.store {
+            store.send(StoreOp::DeleteSession(session_id.to_owned()));
+        }
+        self.finish_removal(entry);
+        Ok(())
+    }
+
+    fn take_session(&self, inner: &mut SessionsInner, session_id: &str) -> Option<SessionEntry> {
+        let entry = inner.sessions.remove(session_id)?;
+        inner.order.retain(|id| id != session_id);
+        inner.previews.remove_session(session_id);
+        self.reply_routes.forget(session_id);
+        Some(entry)
+    }
+
+    fn finish_removal(&self, entry: SessionEntry) {
+        let session_id = entry.summary.id.as_str();
+        if let SessionRuntime::Live { stop, .. } = entry.runtime {
+            stop.cancel();
+        }
+        let resolved_perms = entry.pending_permissions.into_keys();
         self.comms.remove_peer(session_id);
         for request_id in resolved_perms {
             self.emit(
@@ -2317,10 +2694,14 @@ impl SessionManager {
                 session_id: session_id.to_string(),
             },
         );
-        if let Some(path) = pi_session_file {
+        // Never follow a driver-provided path, a workspace path, or a source transcript.
+        if let Some(path) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.pi_session_path(session_id))
+        {
             let _ = std::fs::remove_file(path);
         }
-        Ok(())
     }
 
     pub fn has_session(&self, session_id: &str) -> bool {
@@ -2492,14 +2873,31 @@ impl SessionManager {
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
     }
 
-    fn finish_stopped(&self, session_id: &str) {
+    fn is_current_runtime(&self, session_id: &str, runtime_gen: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.runtime_gen == runtime_gen)
+    }
+
+    fn finish_stopped(&self, session_id: &str, runtime_gen: u64) {
+        if !self.is_current_runtime(session_id, runtime_gen) {
+            return;
+        }
         self.clear_pending_permissions(session_id);
         let summary = {
             let mut inner = self.inner.lock().unwrap();
-            inner.previews.remove_session(session_id);
-            let Some(entry) = inner.sessions.get_mut(session_id) else {
+            if !inner
+                .sessions
+                .get(session_id)
+                .is_some_and(|entry| entry.runtime_gen == runtime_gen)
+            {
                 return;
-            };
+            }
+            inner.previews.remove_session(session_id);
+            let entry = inner.sessions.get_mut(session_id).unwrap();
             entry.runtime = SessionRuntime::Detached;
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
@@ -2518,14 +2916,17 @@ impl SessionManager {
         self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
     }
 
-    fn finish_error(&self, session_id: &str, error: String) {
+    fn finish_error(&self, session_id: &str, runtime_gen: u64, error: String) {
+        if !self.is_current_runtime(session_id, runtime_gen) {
+            return;
+        }
         self.clear_pending_permissions(session_id);
         let summary = {
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(session_id) else {
                 return;
             };
-            if entry.summary.status == SessionStatus::Stopped {
+            if entry.runtime_gen != runtime_gen || entry.summary.status == SessionStatus::Stopped {
                 return;
             }
             entry.runtime = SessionRuntime::Detached;

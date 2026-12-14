@@ -48,6 +48,7 @@ struct WorkspaceMeta {
     workspace_id: String,
     generation: AtomicU64,
     active: AtomicBool,
+    replies: std::sync::Mutex<crate::sessions::reply_routes::Contracts>,
 }
 
 impl WorkspaceMeta {
@@ -59,6 +60,7 @@ impl WorkspaceMeta {
             workspace_id,
             generation: AtomicU64::new(1),
             active: AtomicBool::new(false),
+            replies: Default::default(),
         }
     }
 
@@ -81,7 +83,7 @@ impl WorkspaceMeta {
 
 struct WorkspaceCatalog {
     builtin_version: u64,
-    external: Vec<CapabilityMeta>,
+    adapters: Vec<CapabilityMeta>,
 }
 
 pub struct ReplWorkspace {
@@ -193,6 +195,7 @@ impl ReplWorkspace {
             exec.dispose().await;
         }
         self.installed_catalog = None;
+        *self.meta.replies.lock().unwrap() = Default::default();
         self.outputs = Default::default();
         self.generation += 1;
         self.sync_meta();
@@ -316,6 +319,15 @@ impl ReplWorkspace {
     }
 
     pub async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
+        let reply = self.sessions.reply_routes.snapshot(&self.session_id);
+        self.run_scoped(request, reply).await
+    }
+
+    async fn run_scoped(
+        &mut self,
+        request: ReplRequest,
+        reply: crate::sessions::reply_routes::Snapshot,
+    ) -> ReplToolResponse {
         match request {
             ReplRequest::Reset => {
                 let (from, to) = self.clear_workspace().await;
@@ -365,20 +377,21 @@ impl ReplWorkspace {
             _ => {}
         }
 
-        // The runner freezes its bindings, but calls dispatch through this submission's
-        // snapshot, so replacing a connection with identical metadata needn't drop state.
-        let extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
+        // Builtins and ordinary adapters still define the fixed catalog. Reply
+        // procedures can arrive later and never carry authority between calls.
+        let mut extra_capabilities = self.adapters.capabilities_for_session(&self.session_id);
         let builtin_version = self.catalog.version();
         let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
         let builtin_count = builtins.len();
-        let metas = merge_visible_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
-        let external = &metas[builtin_count..];
+        let mut metas =
+            merge_visible_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
         // Cancellation drops the in-flight executor. Do not silently warm a new
         // runner or submit more work as though the previous bindings survived.
         let cancelled = self.installed_catalog.is_some() && self.executor.is_none();
         if cancelled
             || self.installed_catalog.as_ref().is_some_and(|prev| {
-                prev.builtin_version != builtin_version || prev.external.as_slice() != external
+                prev.builtin_version != builtin_version
+                    || prev.adapters.as_slice() != &metas[builtin_count..]
             })
         {
             let reason = if cancelled {
@@ -479,6 +492,30 @@ impl ReplWorkspace {
             _ => None,
         };
 
+        if self.executor.is_none() {
+            let command = match self.language.runner_command() {
+                Ok(p) => p,
+                Err(msg) => {
+                    return self.error_reply(submission_id, "RunnerLaunchError", &msg, false)
+                }
+            };
+            self.executor = Some(RunnerExecutor::new(command));
+        }
+        self.installed_catalog
+            .get_or_insert_with(|| WorkspaceCatalog {
+                builtin_version,
+                adapters: metas[builtin_count..].to_vec(),
+            });
+        reply.extend(
+            &self.catalog,
+            &mut extra_capabilities,
+            &mut metas,
+            &self.disabled_namespaces,
+            self.language.as_ref(),
+            std::slice::from_mut(&mut self.meta.replies.lock().unwrap()),
+        );
+        self.sync_meta();
+
         let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
         let spread_api_paths: Vec<Vec<String>> = metas
             .iter()
@@ -500,23 +537,6 @@ impl ReplWorkspace {
                 language_bindings,
             },
         };
-
-        if self.executor.is_none() {
-            let command = match self.language.runner_command() {
-                Ok(p) => p,
-                Err(msg) => {
-                    return self.error_reply(submission_id, "RunnerLaunchError", &msg, false)
-                }
-            };
-            self.executor = Some(RunnerExecutor::new(command));
-        }
-        if self.installed_catalog.is_none() {
-            self.installed_catalog = Some(WorkspaceCatalog {
-                builtin_version,
-                external: external.to_vec(),
-            });
-            self.sync_meta();
-        }
 
         let ctx = CallContext {
             cwd: self.cwd.clone(),
@@ -550,6 +570,9 @@ impl ReplWorkspace {
         let started = Instant::now();
         let mut executor = self.executor.take().unwrap();
         let exec_res = executor.execute(execution, ctx).await;
+        if !executor.additive_bindings() {
+            self.meta.replies.lock().unwrap().seal();
+        }
         self.executor = Some(executor);
         self.sync_meta();
         if let Some(entry) = self
@@ -961,6 +984,8 @@ impl ReplManager {
             .get(&key.language)
             .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
         let sid = key.session_id.clone();
+        // Capture before waiting behind another submission, never borrow a later turn.
+        let reply = self.sessions.reply_routes.snapshot(&sid);
         let cwd_path = PathBuf::from(&key.cwd);
         let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
         let map_key = (
@@ -1002,7 +1027,7 @@ impl ReplManager {
         if !incoming_env.is_empty() {
             ws.env = incoming_env;
         }
-        let mut resp = ws.run(request).await;
+        let mut resp = ws.run_scoped(request, reply).await;
         if is_close {
             self.comms.detach_peer(&sid);
         } else if is_eval {
@@ -1048,12 +1073,35 @@ impl ReplManager {
             .languages
             .get(language_id)
             .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
-        let extras = self.adapters.capabilities_for_optional_session(session_id);
-        let metas = merge_visible_metas(
+        let mut extras = self.adapters.capabilities_for_optional_session(session_id);
+        let mut metas = merge_visible_metas(
             self.catalog.metas_filtered(disabled_namespaces),
             &extras,
             disabled_namespaces,
         );
+        if let Some(id) = session_id {
+            // Session-level discovery has no cwd. Only advertise names that
+            // fit every matching workspace, without reserving any new names.
+            let mut contracts: Vec<_> = self
+                .workspaces
+                .lock()
+                .await
+                .values()
+                .filter(|s| s.meta.session_id == id && s.meta.language == language_id)
+                .map(|s| s.meta.replies.lock().unwrap().clone())
+                .collect();
+            if contracts.is_empty() {
+                contracts.push(Default::default());
+            }
+            self.sessions.reply_routes.snapshot(id).extend(
+                &self.catalog,
+                &mut extras,
+                &mut metas,
+                disabled_namespaces,
+                lang.as_ref(),
+                &mut contracts,
+            );
+        }
         let description = lang.tool_description(&metas);
         let schema = json!({
             "type": "object",

@@ -838,6 +838,10 @@ pub enum DaemonRequest {
     },
     ChannelSend {
         target: String,
+        /// After ChannelSent, keep this socket open for sequential InvokeCapability calls
+        /// from one live reply turn. Answer each with its matching AdapterResult.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reply_capabilities: Vec<ExternalCapabilitySpec>,
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
@@ -913,6 +917,18 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Local workbench only. Never resolve names or implicitly archive an active room.
+    ChannelDelete {
+        session_id: String,
+        channel_id: String,
+        expected_name: String,
+        archived_at: u64,
+    },
+    /// Local workbench only. Never resolve names or reset archived/closed rooms.
+    ChannelReset {
+        session_id: String,
+        channel_id: String,
+    },
     ChannelArchive {
         channel: String,
         archived: bool,
@@ -974,6 +990,12 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         driver: Option<String>,
         model: String,
+        /// Explicit trapdoor: bypasses catalog validation while still requiring a valid driver and non-empty model.
+        #[serde(default)]
+        force: bool,
+    },
+    SessionReset {
+        session_id: String,
     },
     ModelsList {
         #[serde(default)]
@@ -1168,6 +1190,13 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_message: Option<ChannelMessage>,
     },
+    ChannelReset {
+        channel: ChannelSummary,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pruned_session_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset_sessions: Vec<SessionSummary>,
+    },
     RoomEnvUpdated {
         channel_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1191,6 +1220,9 @@ pub enum DaemonEvent {
     },
     SessionRemoved {
         session_id: String,
+    },
+    SessionReset {
+        session: SessionSummary,
     },
     SessionDelta {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1251,6 +1283,16 @@ pub struct RejectedCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    ChannelDeleted {
+        channel_id: String,
+    },
+    ChannelReset {
+        channel: ChannelSummary,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pruned_session_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset_sessions: Vec<SessionSummary>,
+    },
     SkillCatalog {
         entries: Vec<SkillCatalogEntry>,
     },
@@ -1362,6 +1404,9 @@ pub enum DaemonResponse {
     SessionModelSet {
         session: SessionSummary,
         mode: ModelSwitchMode,
+    },
+    SessionReset {
+        session: SessionSummary,
     },
     ModelsList {
         models: Vec<CatalogModel>,

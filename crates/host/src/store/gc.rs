@@ -125,11 +125,11 @@ fn remove_pi_session_files_for_channel(
     freed
 }
 
-fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), String> {
-    let _ = conn.execute(
+pub(super) fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), String> {
+    conn.execute(
         "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
-    );
+    ).map_err(|e| format!("delete channel search entries: {e}"))?;
     conn.execute(
         "DELETE FROM sessions WHERE channel_id = ?1",
         params![channel_id],
@@ -137,6 +137,96 @@ fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Result<(), Str
     .map_err(|e| format!("delete channel sessions: {e}"))?;
     conn.execute("DELETE FROM channels WHERE id = ?1", params![channel_id])
         .map_err(|e| format!("delete channel: {e}"))?;
+    Ok(())
+}
+
+pub(super) fn reset_session_tx(
+    conn: &Connection,
+    session_id: &str,
+    status: &str,
+    updated_at: u64,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM session_turns WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("delete session turns: {e}"))?;
+    conn.execute(
+        "DELETE FROM session_activities WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("delete session activities: {e}"))?;
+    conn.execute(
+        "DELETE FROM conversation_imports WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("delete session import record: {e}"))?;
+    conn.execute(
+        "UPDATE sessions SET
+            status = ?2,
+            driver_handle_json = NULL,
+            in_flight_turn_seq = NULL,
+            interrupted_turn_seq = NULL,
+            resume_mode = NULL,
+            last_error = NULL,
+            updated_at = ?3
+         WHERE id = ?1",
+        params![session_id, status, updated_at as i64],
+    )
+    .map_err(|e| format!("reset session row: {e}"))?;
+    Ok(())
+}
+
+pub(super) fn reset_channel_tx(
+    conn: &Connection,
+    channel_id: &str,
+    pruned_session_ids: &[String],
+    reset_session_ids: &[String],
+    reset_status: &str,
+    updated_at: u64,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete channel search entries: {e}"))?;
+    conn.execute(
+        "DELETE FROM channel_messages WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete channel messages: {e}"))?;
+    conn.execute(
+        "DELETE FROM room_env_bindings WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete room env bindings: {e}"))?;
+    conn.execute(
+        "DELETE FROM room_env_changes WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete room env changes: {e}"))?;
+    conn.execute(
+        "DELETE FROM room_env_watches WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete room env watches: {e}"))?;
+    conn.execute(
+        "DELETE FROM room_documents WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete room documents: {e}"))?;
+    conn.execute(
+        "DELETE FROM conversation_imports WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("delete channel imports: {e}"))?;
+    for sid in pruned_session_ids {
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])
+            .map_err(|e| format!("delete pruned session {sid}: {e}"))?;
+    }
+    for sid in reset_session_ids {
+        reset_session_tx(conn, sid, reset_status, updated_at)?;
+    }
     Ok(())
 }
 

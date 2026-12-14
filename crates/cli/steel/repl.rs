@@ -31,6 +31,7 @@ const MACRO_COVERAGE: &str =
 type CurrentInputs = Arc<Mutex<BTreeMap<String, String>>>;
 
 struct Workspace {
+    installed: crate::Installed,
     engine: Engine,
     inputs: CurrentInputs,
     results: results::Results,
@@ -48,7 +49,7 @@ impl Workspace {
         inputs: Value,
         bindings: wire::Bindings,
     ) -> SteelResult<Self> {
-        install(&mut engine, &bridge, inputs.clone(), bindings)?;
+        let installed = install(&mut engine, &bridge, inputs.clone(), bindings)?;
         let slot: CurrentInputs = Arc::new(Mutex::new(
             serde_json::from_value(inputs).map_err(|e| json::error(e.to_string()))?,
         ));
@@ -79,8 +80,10 @@ impl Workspace {
         let baseline_slots = engine
             .globals()
             .iter()
-            .enumerate()
-            .map(|(slot, name)| (name.resolve().to_string(), slot))
+            .filter_map(|name| {
+                let slot = engine.symbol_map().get(name).ok()?;
+                Some((name.resolve().to_string(), slot))
+            })
             .collect();
         let baseline = engine
             .readable_globals(0)
@@ -99,6 +102,7 @@ impl Workspace {
             })
             .collect();
         Ok(Self {
+            installed,
             engine,
             inputs: slot,
             results,
@@ -108,6 +112,35 @@ impl Workspace {
             evaluations: 0,
             submitted_bytes: 0,
         })
+    }
+
+    fn extend(&mut self, bridge: &Arc<Mutex<Bridge>>, bindings: wire::Bindings) -> SteelResult<()> {
+        if bindings
+            .api_paths
+            .iter()
+            .all(|path| self.installed.paths.contains(path))
+        {
+            return Ok(());
+        }
+        // Include historical slots: a failed redefinition can erase lookup.
+        // Steel 0.8.3 register_value fills gaps with Void before writing its
+        // assigned index. Never update an unallocated slot or run guest code.
+        let mut taken: std::collections::HashSet<_> =
+            self.engine.globals().iter().copied().collect();
+        taken.extend(self.engine.in_scope_macros().keys().copied());
+        for name in self
+            .installed
+            .extend(&mut self.engine, bridge, bindings, |name| {
+                !taken.contains(&name.into())
+            })?
+        {
+            if let Some(slot) = self.current_slot(&name) {
+                self.baseline_slots.insert(name.clone(), slot);
+                self.baseline
+                    .insert(name.clone(), self.engine.extract_value(&name)?);
+            }
+        }
+        Ok(())
     }
 
     fn execute(
@@ -142,9 +175,8 @@ impl Workspace {
                 // Compatibility global is current for new code. Old explicit captures retain
                 // native Steel semantics; the canonical input callback never reads this slot.
                 let compatibility_inputs = json::from_json(&inputs)?;
-                // Do not append host globals after failed compilation: Steel may have
-                // reserved symbol slots without allocating their runtime values yet.
-                // Appending here could accidentally fill a different pending definition.
+                // update_value requires a populated slot. Failed submissions can
+                // leave symbols reserved without allocating their runtime values.
                 if self.engine.extract_value("inputs").is_ok() {
                     self.engine
                         .update_value("inputs", compatibility_inputs.clone());
@@ -175,10 +207,8 @@ impl Workspace {
     }
 
     fn current_slot(&self, name: &str) -> Option<usize> {
-        self.engine
-            .globals()
-            .iter()
-            .rposition(|s| s.resolve() == name)
+        // GC can recycle slots: the latest definition need not be last.
+        self.engine.symbol_map().get(&name.into()).ok()
     }
 
     fn runtime_origin(&self, name: &str, value: Option<&SteelVal>) -> (&'static str, bool) {
@@ -468,7 +498,7 @@ pub fn run(input: File, output: File) -> io::Result<()> {
     crate::linux_seccomp::install()?;
     wire::write(
         &mut bridge.output,
-        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true}}),
+        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true,"additiveBindings":true}}),
     )?;
     let bridge = Arc::new(Mutex::new(bridge));
     let mut workspace: Option<Workspace> = None;
@@ -500,7 +530,11 @@ pub fn run(input: File, output: File) -> io::Result<()> {
             .map_err(|_| io::Error::other("Protocol lock failed"))?
             .begin_submission(run_id.clone());
         let inputs = serde_json::to_value(inputs)?;
-        if workspace.is_none() {
+        if let Some(current) = workspace.as_mut() {
+            current
+                .extend(&bridge, bindings)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        } else {
             workspace = Some(
                 Workspace::new(
                     engine.take().unwrap(),
@@ -511,7 +545,7 @@ pub fn run(input: File, output: File) -> io::Result<()> {
                 .map_err(|e| io::Error::other(e.to_string()))?,
             );
         }
-        // Binding descriptors are frozen by the parent. Saved host callbacks retain this
+        // Only new names are installed. Saved host callbacks retain this
         // bridge, never the old dispatcher; every request carries its current run_id.
         let workspace = workspace.as_mut().unwrap();
         let result = workspace.execute(&program.repl, &program.source, inputs)?;

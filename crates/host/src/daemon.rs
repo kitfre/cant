@@ -407,6 +407,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => None,
         };
         let mut stop_after = false;
+        let mut reply_socket = None;
         let resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -620,16 +621,28 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 handle,
                 cwd,
+                reply_capabilities,
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                match manager.comms().send_to_target(
-                    &sid,
-                    cwd_path,
-                    handle.as_deref(),
-                    &target,
-                    body,
-                ) {
+                let send = || {
+                    manager
+                        .comms()
+                        .send_to_target(&sid, cwd_path, handle.as_deref(), &target, body)
+                };
+                let sent = if !reply_capabilities.is_empty() {
+                    manager
+                        .sessions()
+                        .reply_routes
+                        .send(reply_capabilities, send)
+                        .map(|(result, socket)| {
+                            reply_socket = Some(socket);
+                            result
+                        })
+                } else {
+                    send()
+                };
+                match sent {
                     Ok(res) => DaemonResponse::ChannelSent {
                         channel_id: res.channel_id,
                         message: res.message,
@@ -839,14 +852,26 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 driver,
                 model,
+                force,
             } => {
                 match manager
                     .sessions()
-                    .set_runtime(&session_id, driver.as_deref(), &model)
+                    .set_runtime_with_options(&session_id, driver.as_deref(), &model, force)
                     .await
                 {
                     Ok((session, mode)) => DaemonResponse::SessionModelSet { session, mode },
                     Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SessionReset { session_id } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || sessions.reset_session(&session_id)).await
+                {
+                    Ok(Ok(session)) => DaemonResponse::SessionReset { session },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Session reset interrupted: {e}"),
+                    },
                 }
             }
             DaemonRequest::ModelsList { refresh } => {
@@ -985,6 +1010,54 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelDelete {
+                session_id,
+                channel_id,
+                expected_name,
+                archived_at,
+            } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    sessions.delete_channel(
+                        &session_id,
+                        &channel_id,
+                        &expected_name,
+                        archived_at,
+                    )?;
+                    Ok::<_, String>(channel_id)
+                })
+                .await
+                {
+                    Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Channel deletion interrupted: {e}"),
+                    },
+                }
+            }
+            DaemonRequest::ChannelReset {
+                session_id,
+                channel_id,
+            } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    sessions.reset_channel(&session_id, &channel_id)
+                })
+                .await
+                {
+                    Ok(Ok((channel, pruned_session_ids, reset_sessions))) => {
+                        DaemonResponse::ChannelReset {
+                            channel,
+                            pruned_session_ids,
+                            reset_sessions,
+                        }
+                    }
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Channel reset interrupted: {e}"),
+                    },
+                }
+            }
             DaemonRequest::ChannelArchive {
                 channel,
                 archived,
@@ -1080,6 +1153,17 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         };
 
         let result = write_response(&mut write_half, &resp).await;
+        if let Some(socket) = reply_socket {
+            if result.is_ok() {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => (),
+                    _ = serve_reply_socket(socket, reader, write_half) => (),
+                }
+            }
+            return;
+        }
         if stop_after {
             shutdown.cancel();
             break;
@@ -1088,6 +1172,76 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             break;
         }
     }
+}
+
+async fn serve_reply_socket(
+    mut socket: crate::sessions::reply_routes::Socket<'_>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+) {
+    // The first caller claims this socket. Its turn also cancels idle reads
+    // between calls, so a completed turn doesn't hold a client slot open.
+    let mut turn = CancellationToken::new();
+    loop {
+        let mut call = tokio::select! {
+            biased;
+            _ = turn.cancelled() => return,
+            _ = reader.fill_buf() => return, // EOF or unsolicited input
+            call = &mut socket.call => match call { Ok(call) => call, Err(_) => return },
+        };
+        turn = call.cancel;
+        let result = tokio::select! {
+            biased;
+            _ = turn.cancelled() => return,
+            _ = call.reply.closed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(20)) => return,
+            result = reply_call(call.caller, call.tool, call.args, &mut reader, &mut writer) => result,
+        };
+        let Some(result) = result else { return };
+        if !socket.complete(call.reply, result) {
+            return;
+        }
+    }
+}
+
+async fn reply_call(
+    caller: String,
+    tool: String,
+    args: serde_json::Value,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Option<crate::sessions::reply_routes::Reply> {
+    use tokio::io::AsyncReadExt;
+    let call_id = uuid::Uuid::new_v4().to_string();
+    let request = DaemonResponse::InvokeCapability {
+        caller_session_id: Some(caller),
+        call_id: call_id.clone(),
+        tool_name: tool,
+        args,
+    };
+    write_response(writer, &request).await.ok()?;
+    let mut line = String::new();
+    reader.take(8192).read_line(&mut line).await.ok()?;
+    if !line.ends_with('\n') {
+        return None;
+    }
+    let DaemonRequest::AdapterResult {
+        call_id: id,
+        ok,
+        value,
+        error,
+    } = serde_json::from_str(&line).ok()?
+    else {
+        return None;
+    };
+    if id != call_id {
+        return None;
+    }
+    Some(if ok {
+        Ok(value.unwrap_or_default())
+    } else {
+        Err(error.unwrap_or_else(|| "Client request failed".into()))
+    })
 }
 
 struct SubscriptionFilter {
@@ -1126,6 +1280,10 @@ async fn run_subscription(
     let mut rx = manager.jobs().subscribe_split();
     let mut sessions_rx = manager.sessions().subscribe_events();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
+    // Only the unscoped local workbench can receive deleted IDs: there is no
+    // longer a channel against which to check scoped viewers' membership.
+    let mut deletions = (include_channel_updates && session_filter.is_none())
+        .then(|| manager.comms().subscribe_deletions());
     let mut channel_updates_rx =
         include_channel_updates.then(|| manager.comms().subscribe_channel_updates());
     let mut env_updates_rx =
@@ -1223,6 +1381,13 @@ async fn run_subscription(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            ev = async { deletions.as_mut().unwrap().recv().await }, if deletions.is_some() => {
+                // Reconnect for a fresh snapshot if a slow client missed a deletion.
+                let Ok(channel_id) = ev else { break };
+                if write_response(&mut write_half, &DaemonResponse::ChannelDeleted { channel_id }).await.is_err() {
+                    break;
                 }
             }
             ev = async { channel_updates_rx.as_mut().unwrap().recv().await }, if channel_updates_rx.is_some() => {
@@ -1924,10 +2089,12 @@ mod tests {
                     DaemonEvent::JobOutput { .. }
                     | DaemonEvent::ChannelMessage { .. }
                     | DaemonEvent::ChannelUpdated { .. }
+                    | DaemonEvent::ChannelReset { .. }
                     | DaemonEvent::RoomEnvUpdated { .. }
                     | DaemonEvent::RoomWatchTriggered { .. }
                     | DaemonEvent::SessionUpdated { .. }
                     | DaemonEvent::SessionRemoved { .. }
+                    | DaemonEvent::SessionReset { .. }
                     | DaemonEvent::SessionDelta { .. }
                     | DaemonEvent::SessionActivity { .. }
                     | DaemonEvent::SessionPermissionRequested { .. }
@@ -3088,6 +3255,7 @@ mod tests {
                 session_id: "sess_dead".into(),
                 driver: None,
                 model: "fixture-switched".into(),
+                force: true,
             },
         )
         .await;

@@ -147,7 +147,6 @@ mod tests {
     use super::*;
     use crate::comms::{CommsHub, OpenChannelOpts};
     use crate::config::PersistenceConfig;
-    use crate::store::StoreOp;
     use std::sync::Arc;
 
     const PATH: &str = "/workspace/demo";
@@ -194,7 +193,7 @@ mod tests {
             store.scoped_skills(None, Some("/workspace/other")).unwrap(),
             Documents::default()
         );
-        store.send(StoreOp::DeleteChannel(id.clone()));
+        store.delete_channel(&id).unwrap();
         let (room, local) = store.scoped_skills(Some(&id), Some(PATH)).unwrap();
         assert!(room.is_empty());
         assert_eq!(local, ["local"]);

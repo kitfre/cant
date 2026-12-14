@@ -53,7 +53,7 @@ struct RunningChild {
     process: RunnerProcess,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    submission_ids: bool,
+    identity: cant_protocol::runner::RunnerIdentity,
 }
 
 pub struct RunnerExecutor {
@@ -84,6 +84,12 @@ impl RunnerExecutor {
 
     pub fn is_alive(&self) -> bool {
         self.child.is_some()
+    }
+
+    pub(crate) fn additive_bindings(&self) -> bool {
+        self.child
+            .as_ref()
+            .is_some_and(|child| child.identity.additive_bindings)
     }
 
     /// Pre-spawn the persistent runner process and complete its `Ready` handshake
@@ -186,11 +192,11 @@ impl RunnerExecutor {
                     });
                 }
             };
-            let submission_ids = match ready {
+            let identity = match ready {
                 ChildMessage::Ready {
                     protocol_version,
                     runner,
-                } if protocol_version == RUNNER_PROTOCOL_VERSION => runner.submission_ids,
+                } if protocol_version == RUNNER_PROTOCOL_VERSION => runner,
                 ChildMessage::Fatal { error } => {
                     process.terminate().await;
                     return Err(ExecutorError::Runtime {
@@ -210,7 +216,7 @@ impl RunnerExecutor {
             };
 
             self.child = Some(RunningChild {
-                submission_ids,
+                identity,
                 process,
                 stdin,
                 stdout: reader,
@@ -229,7 +235,7 @@ impl RunnerExecutor {
 
         let (guest, wall) = (self.guest_timeout, self.wall_timeout);
         let child = self.ensure_started().await?;
-        if !child.submission_ids {
+        if !child.identity.submission_ids {
             if let Some(RunnerReplOp::Eval { submission_id }) = &mut execution.program.repl {
                 *submission_id = None;
             }

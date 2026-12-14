@@ -2147,6 +2147,7 @@ mod tests {
         let _ = send_daemon_request(
             &sock,
             &DaemonRequest::ChannelSend {
+                reply_capabilities: vec![],
                 target: "agy-watch-1".into(),
                 body: "wake up from peer".into(),
                 session_id: Some("peer-sender".into()),

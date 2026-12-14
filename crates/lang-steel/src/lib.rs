@@ -72,6 +72,13 @@ impl GuestLanguage for SteelLanguage {
         serde_json::to_value(projected).unwrap_or(Value::Array(vec![]))
     }
 
+    fn binding_key(&self, path: &[String]) -> String {
+        path.iter()
+            .map(|s| bindings::kebab(s))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     fn binding_name(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String {
         bindings::resolve_steel_bindings(metas)
             .into_iter()

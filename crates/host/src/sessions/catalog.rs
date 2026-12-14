@@ -49,6 +49,16 @@ impl ModelCatalogCache {
         agy_models: Vec<ModelOption>,
         refresh: bool,
     ) -> Vec<CatalogModel> {
+        self.list_models_with_probes(agy_models, refresh, true)
+            .await
+    }
+
+    pub(crate) async fn list_models_with_probes(
+        &self,
+        agy_models: Vec<ModelOption>,
+        refresh: bool,
+        probe_pi: bool,
+    ) -> Vec<CatalogModel> {
         let external = {
             let mut guard = self.external.lock().await;
             let stale = refresh
@@ -56,8 +66,11 @@ impl ModelCatalogCache {
                     .fetched_at
                     .is_none_or(|t| t.elapsed() >= EXTERNAL_CACHE_TTL);
             if stale {
-                let (pi_entries, codex_entries) =
-                    tokio::join!(probe_pi_models(), probe_codex_models());
+                let (pi_entries, codex_entries) = if probe_pi {
+                    tokio::join!(probe_pi_models(), probe_codex_models())
+                } else {
+                    (Vec::new(), probe_codex_models().await)
+                };
                 let mut combined = Vec::with_capacity(pi_entries.len() + codex_entries.len());
                 combined.extend(pi_entries);
                 combined.extend(codex_entries);
@@ -72,6 +85,13 @@ impl ModelCatalogCache {
         all.extend(agy_entries);
         all.extend(external);
         merge_catalog(all)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_external_for_test(&self, entries: Vec<DiscoveredModel>) {
+        let mut guard = self.external.lock().await;
+        guard.entries = entries;
+        guard.fetched_at = Some(Instant::now());
     }
 }
 
@@ -334,6 +354,173 @@ pub(crate) fn merge_catalog(entries: Vec<DiscoveredModel>) -> Vec<CatalogModel> 
     result
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelCheck {
+    /// Matched live available_models or catalog; returns exact driver raw_id.
+    Resolved(String),
+    /// Harness catalog unavailable (e.g. probe empty) or caller set force=true.
+    UnverifiedPassThrough(String),
+    /// Catalog was available for this driver and model did not match (or was ambiguous).
+    Rejected(String),
+}
+
+fn agy_matches_with_thought_suffix(option_id: &str, requested: &str) -> bool {
+    if option_id.eq_ignore_ascii_case(requested) {
+        return true;
+    }
+    let opt_lower = option_id.to_ascii_lowercase();
+    let req_lower = requested.to_ascii_lowercase();
+    let Some(rest) = req_lower.strip_prefix(&opt_lower) else {
+        return false;
+    };
+    matches!(rest, "-minimal" | "-low" | "-medium" | "-high" | "-max")
+}
+
+fn close_suggestions(query: &str, candidates: &[(&str, &str)]) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let mut scored: Vec<(usize, &str)> = candidates
+        .iter()
+        .filter_map(|&(raw_id, label)| {
+            let raw_l = raw_id.to_ascii_lowercase();
+            let lbl_l = label.to_ascii_lowercase();
+            let mut score = 0usize;
+            if raw_l.contains(&q) || lbl_l.contains(&q) {
+                score += 10;
+            }
+            for tok in &tokens {
+                if raw_l.contains(tok) || lbl_l.contains(tok) {
+                    score += 3;
+                }
+            }
+            (score > 0).then_some((score, raw_id))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::new();
+    for (_, raw_id) in scored {
+        if !out.iter().any(|existing| existing == raw_id) {
+            out.push(raw_id.to_string());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Validate and normalize `(driver, requested)` against live `agy` options and the merged catalog.
+pub(crate) fn validate_model_for_driver(
+    driver: &str,
+    requested: &str,
+    live_agy_models: &[ModelOption],
+    catalog: &[CatalogModel],
+    force: bool,
+) -> ModelCheck {
+    let clean = requested.trim();
+    if force {
+        return ModelCheck::UnverifiedPassThrough(clean.to_string());
+    }
+
+    if driver.eq_ignore_ascii_case("agy") {
+        if live_agy_models.is_empty() {
+            // Do not reject against the hardcoded 5-item static fallback when no live agy session has reported models.
+            return ModelCheck::UnverifiedPassThrough(clean.to_string());
+        }
+        if let Some(opt) = live_agy_models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(clean))
+        {
+            return ModelCheck::Resolved(opt.id.clone());
+        }
+        if live_agy_models
+            .iter()
+            .any(|m| agy_matches_with_thought_suffix(&m.id, clean))
+        {
+            return ModelCheck::Resolved(clean.to_string());
+        }
+        let label_matches: Vec<&ModelOption> = live_agy_models
+            .iter()
+            .filter(|m| m.label.eq_ignore_ascii_case(clean))
+            .collect();
+        if label_matches.len() == 1 {
+            return ModelCheck::Resolved(label_matches[0].id.clone());
+        }
+        let cands: Vec<(&str, &str)> = live_agy_models
+            .iter()
+            .map(|m| (m.id.as_str(), m.label.as_str()))
+            .collect();
+        let hints = close_suggestions(clean, &cands);
+        let did_you_mean = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(" Did you mean: {}?", hints.join(", "))
+        };
+        return ModelCheck::Rejected(format!(
+            "Unknown model ID '{clean}' for driver '{driver}'.{did_you_mean} Use raw override to force an unlisted model."
+        ));
+    }
+
+    let driver_entries: Vec<(&CatalogModel, &HarnessModelSupport)> = catalog
+        .iter()
+        .flat_map(|m| {
+            m.harnesses
+                .iter()
+                .filter(|h| h.driver.eq_ignore_ascii_case(driver))
+                .map(move |h| (m, h))
+        })
+        .collect();
+    if driver_entries.is_empty() {
+        return ModelCheck::UnverifiedPassThrough(clean.to_string());
+    }
+
+    // 1. Exact raw_id match (e.g. "anthropic/claude-opus-5-5" or "gpt-6.3-astra").
+    if let Some((_, support)) = driver_entries
+        .iter()
+        .find(|(_, h)| h.raw_id.eq_ignore_ascii_case(clean))
+    {
+        return ModelCheck::Resolved(support.raw_id.clone());
+    }
+
+    // 2. Canonical slug or label match (normalizes e.g. "claude-opus-5-5" -> "anthropic/claude-opus-5-5" if unique).
+    let mut canonical_matches: Vec<&str> = driver_entries
+        .iter()
+        .filter(|(m, _)| {
+            m.canonical_id.eq_ignore_ascii_case(clean) || m.label.eq_ignore_ascii_case(clean)
+        })
+        .map(|(_, h)| h.raw_id.as_str())
+        .collect();
+    canonical_matches.sort_unstable();
+    canonical_matches.dedup();
+    match canonical_matches.len() {
+        1 => return ModelCheck::Resolved(canonical_matches[0].to_string()),
+        n if n > 1 => {
+            return ModelCheck::Rejected(format!(
+                "Model '{clean}' is ambiguous for driver '{driver}'. Specify one of: {}.",
+                canonical_matches.join(", ")
+            ));
+        }
+        _ => {}
+    }
+
+    let cands: Vec<(&str, &str)> = driver_entries
+        .iter()
+        .map(|(m, h)| (h.raw_id.as_str(), m.label.as_str()))
+        .collect();
+    let hints = close_suggestions(clean, &cands);
+    let did_you_mean = if hints.is_empty() {
+        String::new()
+    } else {
+        format!(" Did you mean: {}?", hints.join(", "))
+    };
+    ModelCheck::Rejected(format!(
+        "Unknown model '{clean}' for driver '{driver}'.{did_you_mean} Use raw override to force an unlisted model."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +616,75 @@ openai-codex     gpt-6.2-astra                          272K     128K     yes   
         assert_eq!(astra_drivers, vec!["pi", "codex"]);
         assert_eq!(astra.harnesses[0].raw_id, "openai-codex/gpt-6.2-astra");
         assert_eq!(astra.harnesses[1].raw_id, "gpt-6.2-astra");
+    }
+
+    #[test]
+    fn validate_model_resolves_normalizes_rejects_and_honors_trapdoor() {
+        let mut entries = Vec::new();
+        entries.extend(parse_pi_list_models(
+            "provider model context max-out thinking images\n\
+             anthropic claude-opus-5-5 1M 128K yes yes\n\
+             anthropic claude-sonnet-5-5 1M 128K yes yes\n\
+             openrouter claude-sonnet-5-5 1M 128K yes yes\n",
+        ));
+        entries.extend(parse_codex_models_cache(
+            r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra","visibility":"list"}]}"#, 
+        ));
+        let catalog = merge_catalog(entries);
+        let live_agy = vec![ModelOption {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            description: None,
+        }];
+
+        // Exact raw_id and canonical->raw normalization on pi.
+        assert_eq!(
+            validate_model_for_driver(
+                "pi",
+                "anthropic/claude-opus-5-5",
+                &live_agy,
+                &catalog,
+                false
+            ),
+            ModelCheck::Resolved("anthropic/claude-opus-5-5".into())
+        );
+        assert_eq!(
+            validate_model_for_driver("pi", "claude-opus-5-5", &live_agy, &catalog, false),
+            ModelCheck::Resolved("anthropic/claude-opus-5-5".into())
+        );
+        // Ambiguous canonical slug across two pi providers is rejected with exact choices.
+        let amb = validate_model_for_driver("pi", "claude-sonnet-5-5", &live_agy, &catalog, false);
+        assert!(
+            matches!(amb, ModelCheck::Rejected(ref m) if m.contains("anthropic/claude-sonnet-5-5") && m.contains("openrouter/claude-sonnet-5-5"))
+        );
+
+        // Wrong-harness model rejected with close suggestions.
+        let wrong =
+            validate_model_for_driver("codex", "claude-opus-5-5", &live_agy, &catalog, false);
+        assert!(matches!(wrong, ModelCheck::Rejected(ref m) if m.contains("Unknown model")));
+        let typo = validate_model_for_driver("codex", "gpt-6.3-astr", &live_agy, &catalog, false);
+        assert!(matches!(typo, ModelCheck::Rejected(ref m) if m.contains("gpt-6.3-astra")));
+
+        // Force trapdoor bypasses catalog rejection.
+        assert_eq!(
+            validate_model_for_driver("codex", "gpt-7-preview", &live_agy, &catalog, true),
+            ModelCheck::UnverifiedPassThrough("gpt-7-preview".into())
+        );
+
+        // Empty catalog for a driver passes through rather than hard-locking.
+        let empty_catalog: Vec<CatalogModel> = Vec::new();
+        assert_eq!(
+            validate_model_for_driver("codex", "gpt-6.3-astra", &[], &empty_catalog, false),
+            ModelCheck::UnverifiedPassThrough("gpt-6.3-astra".into())
+        );
+        // Agy supports thought-level suffixes and passes through when live_agy is empty.
+        assert_eq!(
+            validate_model_for_driver("agy", "gemini-4-neon-high", &live_agy, &catalog, false),
+            ModelCheck::Resolved("gemini-4-neon-high".into())
+        );
+        assert_eq!(
+            validate_model_for_driver("agy", "anything-new", &[], &catalog, false),
+            ModelCheck::UnverifiedPassThrough("anything-new".into())
+        );
     }
 }

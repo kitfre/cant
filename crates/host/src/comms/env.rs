@@ -384,6 +384,16 @@ impl RoomEnv {
         self.next_watch_seq
     }
 
+    /// Wipe all bindings, changelog entries, watches and viewer watermarks, bumping rev.
+    pub fn clear_all(&mut self) {
+        self.bindings.clear();
+        self.changelog.clear();
+        self.seen_rev.clear();
+        self.read_sets.clear();
+        self.watches.clear();
+        self.rev = self.rev.saturating_add(1);
+    }
+
     pub fn set(
         &mut self,
         writer_sid: &str,

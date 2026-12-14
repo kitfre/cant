@@ -431,6 +431,7 @@ async fn main() {
             match send_daemon_request(
                 &socket,
                 &DaemonRequest::ChannelSend {
+                    reply_capabilities: vec![],
                     target,
                     body: message,
                     session_id: Some(session),
