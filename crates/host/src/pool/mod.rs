@@ -1,0 +1,199 @@
+//! Durable workspace leases. A repository has one mutation lane; its timer and
+//! renewals remain live while the backend performs work outside the actor.
+mod actor;
+mod command;
+mod root;
+pub use root::SlotIdentity;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    config::{RepoPoolConfig, SccacheMode},
+    store::StateStore,
+};
+use cant_protocol::pool::*;
+pub use command::{Acquire, Claimant, Fence, WorkspacePoolManager, WriterStatus};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, PoolError>;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub struct Repository {
+    pub id: RepoId,
+    pub source: PathBuf,
+    pub vcs: Vcs,
+    pub config: RepoPoolConfig,
+    pub sccache: SccacheMode,
+    bucket: PathBuf,
+    limit: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Anchor {
+    pub identity: SlotIdentity,
+    pub base_ref: String,
+    pub base_rev: Revision,
+    pub expected_head: Revision,
+    pub cursor: String,
+    pub last_owner: LeaseOwner,
+    pub task: String,
+}
+
+/// A successful inspection includes proof of slot identity and lineage. The
+/// fingerprint and cursor describe only this slot's working copy, lineage and
+/// managed overlay. The target ref is compared separately for land/discard.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observed {
+    /// Current, verified destination bookmark or local branch.
+    pub target: Revision,
+    pub head: Revision,
+    pub ahead: u32,
+    pub dirty: Option<DirtyReason>,
+    pub fingerprint: String,
+    pub cursor: String,
+}
+
+pub struct Base {
+    pub name: String,
+    pub rev: Revision,
+}
+
+pub struct Provisioned {
+    /// Capture immediately after verifying the created directory and registration.
+    pub identity: SlotIdentity,
+    pub observed: Observed,
+    pub overlay_manifest: BTreeMap<PathBuf, String>,
+    pub env: BTreeMap<String, String>,
+    pub sccache: SccacheStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Operation {
+    Acquire,
+    Release,
+    Land,
+    Discard,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Reserved,
+    Prepared,
+    Publishing,
+    Published,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Intent {
+    pub op_id: String,
+    pub kind: Operation,
+    pub expected_version: SlotVersion,
+    pub old_head: Option<Revision>,
+    pub target: Option<Revision>,
+    pub candidate: Option<Revision>,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SlotRecord {
+    pub id: SlotId,
+    pub repo: RepoId,
+    pub index: u32,
+    pub path: PathBuf,
+    pub version: SlotVersion,
+    pub state: SlotState,
+    pub anchor: Option<Anchor>,
+    pub observed: Option<Observed>,
+    pub overlay_manifest: BTreeMap<PathBuf, String>,
+    pub pending: Option<Intent>,
+    lease_hash: Option<[u8; 32]>,
+    #[serde(skip)]
+    deadline: Option<tokio::time::Instant>,
+    #[serde(skip)]
+    busy: bool,
+    observed_at_ms: Option<u64>,
+    sccache: SccacheStatus,
+}
+
+/// The backend cannot modify the actor's lease, slot identity or version.
+/// Checkpoint before moving a ref, then again before post-publish cleanup.
+pub struct Journal {
+    store: Arc<StateStore>,
+    slot: SlotRecord,
+}
+
+impl Journal {
+    pub fn slot(&self) -> &SlotRecord {
+        &self.slot
+    }
+
+    pub async fn checkpoint(
+        &mut self,
+        phase: Phase,
+        target: Revision,
+        candidate: Option<Revision>,
+    ) -> Result<()> {
+        let intent = self
+            .slot
+            .pending
+            .as_mut()
+            .ok_or(PoolError::RecoveryRequired)?;
+        if !matches!(
+            (intent.phase, phase),
+            (Phase::Reserved, Phase::Prepared)
+                | (Phase::Prepared, Phase::Publishing)
+                | (Phase::Publishing, Phase::Published)
+        ) || intent.target.as_ref().is_some_and(|old| *old != target)
+            || intent
+                .candidate
+                .as_ref()
+                .is_some_and(|old| Some(old) != candidate.as_ref())
+            || (phase != Phase::Prepared && candidate.is_none())
+        {
+            return Err(PoolError::Unsafe);
+        }
+        intent.phase = phase;
+        intent.target = Some(target);
+        intent.candidate = candidate;
+        self.store.pool_cas(&mut self.slot, None).await
+    }
+}
+
+/// Implementations must verify registration, refuse unknown existing directories,
+/// and bound/reap their subprocesses. `Conflict`/`Unsupported` on land mean no
+/// publication or working-copy change. Ambiguous outcomes require recovery.
+#[async_trait::async_trait]
+pub trait PoolBackend: Send + Sync + 'static {
+    /// The stable ID is the full shared-store identity, not the checkout alias.
+    async fn identify(&self, source: &Path) -> Result<(RepoId, Vcs)>;
+    /// Cheap, read-only registration evidence (no subprocess or WC snapshot).
+    /// May run during a sibling's mutation while the writer is still live.
+    fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()>;
+    /// On a pending land, return a clean candidate only after verifying both
+    /// publication and completed cleanup. Never replay an interrupted operation.
+    async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed>;
+    /// Resolve and pin a literal local ref. No slot creation or other side effects.
+    async fn preflight(&self, repo: &Repository, base_ref: Option<&str>) -> Result<Base>;
+    /// The actor has already journaled Prepared for the pinned base.
+    async fn provision(
+        &self,
+        repo: &Repository,
+        journal: &mut Journal,
+        base: &Base,
+    ) -> Result<Provisioned>;
+    async fn land(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
+    async fn discard(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
+}

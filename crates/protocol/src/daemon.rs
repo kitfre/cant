@@ -3,6 +3,7 @@
 //! Shared by the Antigravity MCP bridge, CLI clients, Pi adapter, and future harness adapters
 //! (Claude Code, Codex, etc.).
 
+pub use crate::pool::*;
 use crate::runner::ReplOrigin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

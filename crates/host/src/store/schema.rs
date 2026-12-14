@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -355,6 +355,23 @@ const MIGRATION_V10: &str = r#"
 ALTER TABLE session_turns ADD COLUMN room_reply INTEGER NOT NULL DEFAULT 0 CHECK(room_reply IN (0, 1));
 "#;
 
+const MIGRATION_V11: &str = r#"
+CREATE TABLE pool_slots (
+    slot_id TEXT PRIMARY KEY NOT NULL,
+    repo_key TEXT NOT NULL,
+    slot_no INTEGER NOT NULL CHECK(slot_no > 0),
+    version INTEGER NOT NULL CHECK(version > 0),
+    record_json TEXT NOT NULL,
+    UNIQUE(repo_key, slot_no)
+);
+-- Provenance outlives the session, including reset, deletion and crash recovery.
+CREATE TABLE pool_bindings (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    slot_id TEXT NOT NULL REFERENCES pool_slots(slot_id),
+    generation INTEGER NOT NULL CHECK(generation > 0)
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -493,6 +510,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v10 migration", e))?;
     }
+    if version < 11 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v11 migration", e))?;
+        tx.execute_batch(MIGRATION_V11)
+            .map_err(|e| classify_migration_error("apply v11 migration", e))?;
+        tx.pragma_update(None, "user_version", 11u32)
+            .map_err(|e| classify_migration_error("set user_version v11", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v11 migration", e))?;
+    }
     Ok(())
 }
 
@@ -590,6 +618,46 @@ mod tests {
     use crate::config::PersistenceConfig;
     use crate::store::{StateStore, StoreOp};
     use cant_protocol::daemon::{ChannelMessage, ReplyPosition};
+
+    #[test]
+    fn migrates_v10_to_pool_schema_without_replacing_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("cant.db")).unwrap();
+        for migration in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO meta(key,value) VALUES ('demo','retained'); PRAGMA user_version=10;",
+        )
+        .unwrap();
+        run_migrations(&mut conn, 10).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            conn.query_row("SELECT value FROM meta WHERE key='demo'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "retained"
+        );
+        conn.execute_batch("INSERT INTO pool_slots VALUES ('slot-a','repo',1,1,'{}'); INSERT INTO pool_bindings VALUES ('demo','slot-a',1);").unwrap();
+        assert!(conn
+            .execute_batch("INSERT INTO pool_slots VALUES ('slot-b','repo',1,1,'{}');")
+            .is_err());
+    }
 
     #[test]
     fn only_the_exact_interrupted_user_turn_can_opt_into_a_room_reply() {

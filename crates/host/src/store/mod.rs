@@ -8,6 +8,7 @@ pub mod blobs;
 mod documents;
 pub mod gc;
 pub(crate) mod import;
+mod pool;
 pub mod schema;
 mod skills;
 
@@ -228,6 +229,7 @@ enum StoreCmd {
         reply: Sender<Result<(), String>>,
     },
     Document(documents::Command),
+    Pool(pool::Command),
     Import(import::Command),
     Skills(skills::Command),
     Write(Box<StoreOp>),
@@ -616,6 +618,10 @@ fn handle_control(
             if let Err(e) = apply_batch(conn, blobs, &[*op]) {
                 eprintln!("cant-store write error: {e}");
             }
+            false
+        }
+        StoreCmd::Pool(command) => {
+            command.execute(conn);
             false
         }
         StoreCmd::Document(command) => {

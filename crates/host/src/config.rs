@@ -1,7 +1,9 @@
 //! Optional user configuration (`~/.config/cant/config.json` or `$CANT_CONFIG`).
 
 use cant_protocol::daemon::AgentProfile;
+use cant_protocol::pool::PoolError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -28,6 +30,169 @@ pub struct CantConfig {
     /// Durable daemon persistence & bounded retention configuration.
     #[serde(default)]
     pub persistence: PersistenceConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub pool: PoolConfig,
+    /// Non-pool consumers still get their historical best-effort settings. Never
+    /// authorize a pool (or write defaults back) after a failed parse.
+    #[serde(skip)]
+    pub pool_parse_error: bool,
+    #[serde(skip)]
+    pub loaded_from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SccacheMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    #[default]
+    Copy,
+    Symlink,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayEntry {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mode: OverlayMode,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepoPoolConfig {
+    pub slots: Option<u32>,
+    pub base_ref: Option<String>,
+    pub overlay: Vec<OverlayEntry>,
+    pub siblings: BTreeMap<String, PathBuf>,
+    pub run_cmd: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PoolConfig {
+    pub slots: u32,
+    pub sccache: SccacheMode,
+    pub repos: BTreeMap<PathBuf, RepoPoolConfig>,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            slots: 3,
+            sccache: SccacheMode::Auto,
+            repos: BTreeMap::new(),
+        }
+    }
+}
+
+/// Only validated, operator-owned configuration can reach the actor.
+#[derive(Debug, Clone)]
+pub struct PoolSettings {
+    pub(crate) root: PathBuf,
+    pub(crate) config: PoolConfig,
+}
+
+fn canonical_dir(path: &Path) -> bool {
+    path.is_dir()
+        && path
+            .canonicalize()
+            .is_ok_and(|p| p.as_os_str() == path.as_os_str())
+}
+
+pub(crate) fn valid_base_ref(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "HEAD"
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && !name.ends_with('.')
+        && name.split('/').all(|s| {
+            !s.is_empty()
+                && !s.starts_with('.')
+                && !s.ends_with(".lock")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+impl PoolConfig {
+    pub fn validate(&self) -> Result<(), PoolError> {
+        const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
+        if !LIMIT.contains(&self.slots) {
+            return Err(PoolError::InvalidConfig);
+        }
+        for (repo, cfg) in &self.repos {
+            if !canonical_dir(repo)
+                || !LIMIT.contains(&cfg.slots.unwrap_or(self.slots))
+                || cfg.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s))
+                || cfg.run_cmd.as_ref().is_some_and(|args| {
+                    args.is_empty()
+                        || args[0].trim().is_empty()
+                        || args.iter().any(|a| a.contains('\0'))
+                })
+            {
+                return Err(PoolError::InvalidConfig);
+            }
+            for (name, target) in &cfg.siblings {
+                if !valid_base_ref(name)
+                    || name.contains('/')
+                    || name.starts_with("slot-")
+                    || target == repo
+                    || !canonical_dir(target)
+                    || target.parent() != repo.parent()
+                {
+                    return Err(PoolError::InvalidConfig);
+                }
+            }
+            for (i, item) in cfg.overlay.iter().enumerate() {
+                let path = &item.path;
+                if path.to_str().is_none_or(|p| {
+                    p.contains(['\\', '\0'])
+                        || p.split('/')
+                            .any(|s| matches!(s, "" | "." | ".." | ".git" | ".jj" | "target"))
+                }) || cfg.overlay[..i]
+                    .iter()
+                    .any(|other| path.starts_with(&other.path) || other.path.starts_with(path))
+                {
+                    return Err(PoolError::InvalidConfig);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve existing aliases even when the final protected directory does not exist yet.
+pub(crate) fn check_separate(root: &Path, protected: &Path) -> Result<(), PoolError> {
+    let path = std::path::absolute(protected).map_err(|_| PoolError::Unsafe)?;
+    let mut parent = path.as_path();
+    let resolved = loop {
+        match parent.canonicalize() {
+            Ok(p) => break p.join(path.strip_prefix(parent).map_err(|_| PoolError::Unsafe)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !parent.is_symlink() => {
+                parent = parent.parent().ok_or(PoolError::Unsafe)?;
+            }
+            _ => return Err(PoolError::Unsafe),
+        }
+    };
+    if resolved
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+        || resolved.starts_with(root)
+        || root.starts_with(resolved)
+    {
+        return Err(PoolError::Unsafe);
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -152,10 +317,85 @@ impl CantConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let mut config = Self::read_config(path);
+        config.loaded_from = Some(path.to_owned());
+        config
+    }
+
+    fn read_config(path: &Path) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                return Self::default()
+            }
+            Err(_) => {
+                return Self {
+                    pool_parse_error: true,
+                    ..Self::default()
+                }
+            }
+        };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            let mut config = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|mut v| {
+                    let fields = v.as_object_mut()?;
+                    fields.remove("pool");
+                    fields.remove("poolDir");
+                    serde_json::from_value::<Self>(v).ok()
+                })
+                .unwrap_or_default();
+            config.pool_parse_error = true;
+            config
+        })
+    }
+
+    pub fn pool_settings(&self) -> Result<PoolSettings, PoolError> {
+        if self.pool_parse_error {
+            return Err(PoolError::InvalidConfig);
+        }
+        self.pool.validate()?;
+        let root = std::env::var_os("CANT_POOL_DIR")
+            .map(PathBuf::from)
+            .or_else(|| self.pool_dir.clone())
+            .or_else(|| {
+                std::env::var_os("XDG_CACHE_HOME")
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+                    .map(|p| p.join("cant/workspaces"))
+            })
+            .ok_or(PoolError::InvalidConfig)?;
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root.to_str().is_none()
+            || root
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || root.ancestors().any(Path::is_symlink)
+        {
+            return Err(PoolError::Unsafe);
+        }
+        if let Some(data) = self.persistence.resolved_data_dir() {
+            check_separate(&root, &data)?;
+        }
+        if let Some(path) = self.loaded_from.clone().or_else(Self::config_path) {
+            check_separate(&root, path.parent().ok_or(PoolError::Unsafe)?)?;
+            if path.is_symlink() {
+                let resolved = path.canonicalize().map_err(|_| PoolError::Unsafe)?;
+                check_separate(&root, resolved.parent().ok_or(PoolError::Unsafe)?)?;
+            }
+        }
+        for (repo, cfg) in &self.pool.repos {
+            check_separate(&root, repo)?;
+            for sibling in cfg.siblings.values() {
+                check_separate(&root, sibling)?;
+            }
+        }
+        Ok(PoolSettings {
+            root,
+            config: self.pool.clone(),
+        })
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -167,6 +407,9 @@ impl CantConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.pool_parse_error {
+            return Err(PoolError::InvalidConfig.to_string());
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("creating config dir {}: {e}", parent.display()))?;
@@ -185,6 +428,87 @@ impl CantConfig {
 mod tests {
     use super::*;
     use cant_protocol::daemon::{AgentRole, WakeMode};
+
+    #[test]
+    fn pool_parse_failures_do_not_enable_defaults_or_drop_non_pool_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for bad in [
+            "{",
+            r#"{"workerDriver":"pi","pool":{"sccache":"always"}}"#,
+            r#"{"pool":{"sltos":1}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let cfg = CantConfig::load_from(&path);
+            assert_eq!(cfg.pool_settings().unwrap_err(), PoolError::InvalidConfig);
+            if bad.contains("workerDriver") {
+                assert_eq!(cfg.worker_driver.as_deref(), Some("pi"));
+            }
+            assert!(cfg.save_to(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn pool_validates_paths_limits_and_operator_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("demo");
+        let sibling = dir.path().join("support");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let value = serde_json::json!({
+            "poolDir":dir.path().join("pool"),
+            "pool":{"sccache":"off", "repos":{(source.to_str().unwrap()):{
+                "slots":2, "baseRef":"trunk", "runCmd":["cargo","run"],
+                "overlay":[{"path":".cargo/config.toml"}], "siblings":{"support":sibling}
+            }}}
+        });
+        let cfg: CantConfig = serde_json::from_value(value).unwrap();
+        cfg.pool_settings().unwrap();
+        let path = dir.path().join("config.json");
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            CantConfig::load_from(&path).pool_settings().unwrap_err(),
+            PoolError::Unsafe
+        );
+        for path in [
+            "../escape",
+            "/etc/demo",
+            "a/../b",
+            "target/demo",
+            ".git/config",
+            "",
+        ] {
+            let mut bad = cfg.clone();
+            bad.pool.repos.get_mut(&source).unwrap().overlay[0].path = path.into();
+            assert_eq!(bad.pool.validate(), Err(PoolError::InvalidConfig));
+        }
+        for name in ["..", "slot-1", "a/b", ".cant.lock"] {
+            let mut bad = cfg.clone();
+            bad.pool
+                .repos
+                .get_mut(&source)
+                .unwrap()
+                .siblings
+                .insert(name.into(), sibling.clone());
+            assert!(bad.pool.validate().is_err());
+        }
+        for n in [0, 65] {
+            let mut bad = cfg.clone();
+            bad.pool.slots = n;
+            assert!(bad.pool.validate().is_err());
+        }
+        let mut bad = cfg.clone();
+        bad.pool.repos.get_mut(&source).unwrap().run_cmd = Some(vec![]);
+        assert!(bad.pool.validate().is_err());
+        let mut bad = cfg.clone();
+        bad.pool_dir = Some(source.join("pool"));
+        assert_eq!(bad.pool_settings().unwrap_err(), PoolError::Unsafe);
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        bad.pool_dir = Some(alias.join("pool"));
+        assert_eq!(bad.pool_settings().unwrap_err(), PoolError::Unsafe);
+        assert!(check_separate(&source, &alias.join("demo/data")).is_err());
+    }
 
     #[test]
     fn saves_and_loads_default_steward_and_profiles_atomically() {

@@ -1,0 +1,957 @@
+use super::{
+    command::{Action, Renewal, Reply, Request},
+    *,
+};
+use std::time::Duration;
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::Instant,
+};
+use uuid::Uuid;
+
+type Latest = watch::Sender<Arc<PoolSnapshot>>;
+
+struct Grant {
+    credential: LeaseGrant,
+    binding: Option<String>,
+}
+
+pub(super) struct Actor {
+    repo: Arc<Repository>,
+    store: Arc<StateStore>,
+    backend: Arc<dyn PoolBackend>,
+    root: Arc<root::RootLock>,
+    slots: Vec<SlotRecord>,
+}
+
+fn ttl(ms: u64) -> Result<Duration> {
+    if !(1..=3_600_000).contains(&ms) {
+        return Err(PoolError::InvalidRequest);
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+fn hash(lease: &LeaseId) -> blake3::Hash {
+    blake3::hash(lease.0.as_bytes())
+}
+
+impl SlotRecord {
+    fn summary(&self) -> SlotSummary {
+        SlotSummary {
+            id: self.id.clone(),
+            version: self.version,
+            path: self.path.clone(),
+            state: self.state.clone(),
+            base_rev: self.anchor.as_ref().map(|a| a.base_rev.clone()),
+            head_rev: self.observed.as_ref().map(|o| o.head.clone()),
+            ahead: self.observed.as_ref().map(|o| o.ahead),
+            observed_at_ms: self.observed_at_ms,
+            busy: self.busy,
+            sccache: self.sccache,
+        }
+    }
+
+    fn quarantined(&self) -> bool {
+        matches!(
+            self.state,
+            SlotState::Dirty {
+                reason: DirtyReason::WriterUnverified | DirtyReason::Incomplete,
+                ..
+            }
+        )
+    }
+
+    fn owner_task(&self) -> (LeaseOwner, String) {
+        match &self.state {
+            SlotState::Leased { owner, task, .. }
+            | SlotState::Dirty {
+                last_owner: owner,
+                task,
+                ..
+            }
+            | SlotState::ReadyToLand {
+                last_owner: owner,
+                task,
+                ..
+            } => (owner.clone(), task.clone()),
+            SlotState::Idle => {
+                let anchor = self.anchor.as_ref().expect("validated idle anchor");
+                (anchor.last_owner.clone(), anchor.task.clone())
+            }
+        }
+    }
+
+    fn dirty(&mut self, reason: DirtyReason) {
+        let (last_owner, task) = self.owner_task();
+        self.state = SlotState::Dirty {
+            last_owner,
+            task,
+            reason,
+        };
+        self.deadline = None;
+    }
+
+    fn observe(&mut self, observed: Observed) {
+        let (last_owner, task) = self.owner_task();
+        let anchor = self.anchor.as_mut().expect("validated anchor");
+        self.state = if let Some(reason) = observed.dirty {
+            SlotState::Dirty {
+                last_owner,
+                task,
+                reason,
+            }
+        } else if observed.ahead > 0 {
+            SlotState::ReadyToLand {
+                last_owner,
+                task,
+                base_ref: anchor.base_ref.clone(),
+                head_rev: observed.head.clone(),
+                commit_count: observed.ahead,
+            }
+        } else {
+            SlotState::Idle
+        };
+        self.observed = Some(observed);
+        self.observed_at_ms = Some(now_ms());
+        self.deadline = None;
+    }
+
+    async fn reconcile_land(&mut self, repo: &Repository, backend: &dyn PoolBackend) -> bool {
+        let Some(intent) = &self.pending else {
+            return false;
+        };
+        if intent.kind != Operation::Land || !matches!(self.state, SlotState::ReadyToLand { .. }) {
+            return false;
+        }
+        let Ok(obs) = backend.inspect(repo, self).await else {
+            return false;
+        };
+        if matches!(intent.phase, Phase::Publishing | Phase::Published)
+            && intent.candidate.as_ref() == Some(&obs.head)
+            && obs.target == obs.head
+            && obs.ahead == 0
+            && obs.dirty.is_none()
+        {
+            let Some(anchor) = self.anchor.as_mut() else {
+                return false;
+            };
+            anchor.expected_head = obs.head.clone();
+            anchor.cursor = obs.cursor.clone();
+        } else if intent.phase == Phase::Published
+            || intent.target.as_ref() != Some(&obs.target)
+            || self.observed.as_ref() != Some(&obs)
+            || intent.old_head.as_ref() != Some(&obs.head)
+        {
+            return false;
+        }
+        self.observe(obs);
+        self.pending = None;
+        true
+    }
+
+    fn verify(
+        &self,
+        root: &root::RootLock,
+        repo: &Repository,
+        backend: &dyn PoolBackend,
+    ) -> Result<()> {
+        root.verify_slot(self)?;
+        backend.verify_registration(repo, self)
+    }
+
+    fn changed(&self, obs: &Observed) -> bool {
+        let Some(old) = &self.observed else {
+            return true;
+        };
+        // A sibling can advance the shared destination while this slot sits
+        // idle. Only a clean, unchanged local stack may ignore that advance.
+        if matches!(self.state, SlotState::Idle) && obs.ahead == 0 && obs.dirty.is_none() {
+            return old.head != obs.head
+                || old.fingerprint != obs.fingerprint
+                || old.cursor != obs.cursor;
+        }
+        old != obs
+    }
+
+    fn undelivered(&mut self) {
+        // No writer received the token and provision proved a clean base. The
+        // next acquire still performs the normal identity + lineage inspection.
+        self.state = SlotState::Idle;
+        self.lease_hash = None;
+        self.deadline = None;
+    }
+
+    fn check(&self, lease: &LeaseId) -> Result<()> {
+        if self.lease_hash.map(blake3::Hash::from_bytes) != Some(hash(lease)) || self.expired() {
+            return Err(PoolError::StaleLease);
+        }
+        if self.pending.is_some() {
+            return Err(PoolError::Busy);
+        }
+        Ok(())
+    }
+
+    fn expiry(&self) -> Option<u64> {
+        match &self.state {
+            SlotState::Leased {
+                owner: LeaseOwner::External { expires_at_ms, .. },
+                ..
+            } => Some(*expires_at_ms),
+            _ => None,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.expiry().is_some_and(|e| e <= now_ms())
+            || self.deadline.is_some_and(|t| t <= Instant::now())
+    }
+}
+
+impl Actor {
+    pub(super) async fn recover(
+        repo: Repository,
+        store: Arc<StateStore>,
+        backend: Arc<dyn PoolBackend>,
+        root: Arc<root::RootLock>,
+        mut slots: Vec<SlotRecord>,
+    ) -> Result<Self> {
+        for slot in &mut slots {
+            if slot.path != repo.bucket.join(format!("slot-{}", slot.index))
+                || (slot.anchor.is_none() && !slot.quarantined())
+            {
+                return Err(PoolError::RecoveryRequired);
+            }
+            if !slot.quarantined()
+                && slot.anchor.is_some()
+                && slot.verify(&root, &repo, backend.as_ref()).is_err()
+            {
+                slot.dirty(DirtyReason::WriterUnverified);
+                store.pool_cas(slot, None).await?;
+                continue;
+            }
+            if slot.pending.is_some() {
+                // Never replay an interrupted checkout, publish or discard. Preserve
+                // the heads and phase for verification/repair by the operator.
+                if slot.quarantined() {
+                    continue;
+                }
+                if slot.reconcile_land(&repo, backend.as_ref()).await {
+                    store.pool_cas(slot, None).await?;
+                    continue;
+                }
+                slot.dirty(if matches!(slot.state, SlotState::Leased { .. }) {
+                    DirtyReason::WriterUnverified
+                } else {
+                    DirtyReason::Incomplete
+                });
+            } else if matches!(slot.state, SlotState::Leased { .. }) {
+                if let Some(ms) = slot
+                    .expiry()
+                    .and_then(|e| e.checked_sub(now_ms()))
+                    .filter(|v| *v > 0)
+                {
+                    slot.deadline =
+                        Some(Instant::now() + ttl(ms).map_err(|_| PoolError::RecoveryRequired)?);
+                    continue;
+                }
+                slot.dirty(DirtyReason::WriterUnverified);
+            } else if slot.quarantined() {
+                continue;
+            } else {
+                match backend.inspect(&repo, slot).await {
+                    Ok(obs) if Some(&obs) == slot.observed.as_ref() => continue,
+                    Ok(obs) if matches!(slot.state, SlotState::Idle) && slot.changed(&obs) => {
+                        slot.observe(obs);
+                        slot.dirty(DirtyReason::Drift);
+                    }
+                    Ok(obs) => slot.observe(obs),
+                    Err(PoolError::NotFound) => slot.dirty(DirtyReason::Missing),
+                    Err(_) => slot.dirty(DirtyReason::Unsafe),
+                }
+            }
+            store.pool_cas(slot, None).await?;
+        }
+        Ok(Self {
+            repo: Arc::new(repo),
+            store,
+            backend,
+            root,
+            slots,
+        })
+    }
+
+    pub(super) fn summary(&self) -> RepoSummary {
+        let r = &self.repo;
+        RepoSummary {
+            id: r.id.clone(),
+            repo: r.source.clone(),
+            vcs: r.vcs,
+            limit: r.limit,
+            overlay: r.config.overlay.iter().map(|e| e.path.clone()).collect(),
+            run_cmd: r.config.run_cmd.clone(),
+            slots: self.slots.iter().map(SlotRecord::summary).collect(),
+        }
+    }
+
+    fn publish(&self, tx: &Latest) {
+        let summary = self.summary();
+        tx.send_modify(|latest| {
+            let latest = Arc::make_mut(latest);
+            let index = latest
+                .repos
+                .binary_search_by(|r| r.id.cmp(&self.repo.id))
+                .expect("registered repository");
+            latest.repos[index] = summary;
+            latest.rev += 1;
+        });
+    }
+
+    fn locate(&self, id: &SlotId) -> Result<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.id == *id)
+            .ok_or(PoolError::NotFound)
+    }
+
+    fn wait(&self) -> Duration {
+        self.slots
+            .iter()
+            .filter(|s| s.pending.is_none())
+            .filter_map(|s| s.deadline)
+            .map(|d| {
+                d.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1))
+            })
+            .min()
+            .unwrap_or(Duration::from_secs(86400))
+    }
+
+    async fn expire(&mut self, tx: &Latest) -> Result<()> {
+        let mut changed = false;
+        for slot in &mut self.slots {
+            if slot.pending.is_none() && slot.expired() {
+                changed = true;
+                slot.dirty(DirtyReason::WriterUnverified);
+                self.store.pool_cas(slot, None).await?;
+            }
+        }
+        if changed {
+            self.publish(tx);
+        }
+        Ok(())
+    }
+
+    async fn renew(&mut self, (id, lease, ms, reply): Renewal, tx: &Latest) {
+        let result = async {
+            let duration = ttl(ms)?;
+            let i = self.locate(&id)?;
+            let mut slot = self.slots[i].clone();
+            slot.check(&lease)?;
+            let SlotState::Leased {
+                owner: LeaseOwner::External { expires_at_ms, .. },
+                ..
+            } = &mut slot.state
+            else {
+                return Err(PoolError::StaleLease);
+            };
+            *expires_at_ms = (*expires_at_ms).max(now_ms() + ms);
+            slot.deadline = slot.deadline.max(Some(Instant::now() + duration));
+            let verified = |s: &SlotRecord| {
+                s.verify(&self.root, &self.repo, self.backend.as_ref())
+                    .is_ok()
+            };
+            let valid = if verified(&slot) {
+                self.store.pool_cas(&mut slot, None).await?;
+                verified(&slot)
+            } else {
+                false
+            };
+            if !valid {
+                slot.dirty(DirtyReason::WriterUnverified);
+                self.store.pool_cas(&mut slot, None).await?;
+            }
+            self.slots[i] = slot;
+            self.publish(tx);
+            if !valid {
+                return Err(PoolError::RecoveryRequired);
+            }
+            Ok(self.slots[i].summary())
+        }
+        .await;
+        let _ = reply.send(result);
+    }
+
+    fn select(&self, action: &Action) -> Result<(SlotRecord, Operation)> {
+        let (id, op) = match action {
+            Action::Acquire(args) => {
+                let owner = args.claimant.owner()?;
+                // Leases in draining slots still count against the reduced cap.
+                if self
+                    .slots
+                    .iter()
+                    .filter(|s| matches!(s.state, SlotState::Leased { .. }))
+                    .count()
+                    >= self.repo.limit as usize
+                {
+                    return Err(PoolError::Exhausted);
+                }
+                if let Some(slot) = self.slots.iter().find(|s| {
+                    s.index <= self.repo.limit
+                        && matches!(s.state, SlotState::Idle)
+                        && s.pending.is_none()
+                }) {
+                    return Ok((slot.clone(), Operation::Acquire));
+                }
+                let index = (1..=self.repo.limit)
+                    .find(|i| !self.slots.iter().any(|s| s.index == *i))
+                    .ok_or(PoolError::Exhausted)?;
+                let slot = SlotRecord {
+                    id: SlotId(Uuid::new_v4().to_string()),
+                    repo: self.repo.id.clone(),
+                    index,
+                    path: self.repo.bucket.join(format!("slot-{index}")),
+                    version: SlotVersion(0),
+                    state: SlotState::Dirty {
+                        last_owner: owner,
+                        task: args.task.clone(),
+                        reason: DirtyReason::Incomplete,
+                    },
+                    anchor: None,
+                    observed: None,
+                    overlay_manifest: BTreeMap::new(),
+                    pending: None,
+                    busy: false,
+                    lease_hash: None,
+                    deadline: None,
+                    observed_at_ms: None,
+                    sccache: SccacheStatus::Off,
+                };
+                return Ok((slot, Operation::Acquire));
+            }
+            Action::Release(id, lease, _) => {
+                let slot = &self.slots[self.locate(id)?];
+                slot.check(lease)?;
+                if !matches!(slot.state, SlotState::Leased { .. }) {
+                    return Err(PoolError::StaleLease);
+                }
+                (id, Operation::Release)
+            }
+            Action::Land(fence, _) | Action::Discard(fence) => {
+                let slot = &self.slots[self.locate(&fence.slot)?];
+                slot.check(&fence.lease)?;
+                if slot.version != fence.version {
+                    return Err(PoolError::Changed);
+                }
+                if slot.quarantined() {
+                    return Err(PoolError::RecoveryRequired);
+                }
+                let op = match (action, &slot.state) {
+                    (Action::Land(_, head), SlotState::ReadyToLand { head_rev, .. })
+                        if head == head_rev =>
+                    {
+                        Operation::Land
+                    }
+                    (
+                        Action::Discard(_),
+                        SlotState::ReadyToLand { .. }
+                        | SlotState::Dirty {
+                            reason: DirtyReason::Edits | DirtyReason::Conflict,
+                            ..
+                        },
+                    ) => Operation::Discard,
+                    _ => return Err(PoolError::Changed),
+                };
+                (&fence.slot, op)
+            }
+            Action::Refresh(id) => {
+                let slot = &self.slots[self.locate(id)?];
+                if slot.quarantined() || slot.pending.is_some() {
+                    return Err(PoolError::RecoveryRequired);
+                }
+                if matches!(slot.state, SlotState::Leased { .. }) {
+                    return Err(PoolError::Busy);
+                }
+                (id, Operation::Refresh)
+            }
+        };
+        Ok((self.slots[self.locate(id)?].clone(), op))
+    }
+
+    async fn reserve(
+        &mut self,
+        action: &Action,
+        base: Option<&Base>,
+        tx: &Latest,
+    ) -> Result<usize> {
+        let (mut slot, kind) = self.select(action)?;
+        slot.busy = true;
+        slot.pending = Some(Intent {
+            op_id: Uuid::new_v4().to_string(),
+            kind,
+            expected_version: slot.version,
+            old_head: slot.observed.as_ref().map(|o| o.head.clone()),
+            target: base.map(|b| b.rev.clone()),
+            candidate: None,
+            phase: if base.is_some() {
+                Phase::Prepared
+            } else {
+                Phase::Reserved
+            },
+        });
+        self.store.pool_cas(&mut slot, None).await?;
+        let i = match self.slots.binary_search_by_key(&slot.index, |s| s.index) {
+            Ok(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            Err(i) => {
+                self.slots.insert(i, slot);
+                i
+            }
+        };
+        self.publish(tx);
+        Ok(i)
+    }
+
+    /// Keep renewals and expiry live during both read-only preflight and VCS work.
+    async fn during<T>(
+        &mut self,
+        worker: impl std::future::Future<Output = T>,
+        renewals: &mut mpsc::Receiver<Renewal>,
+        tx: &Latest,
+    ) -> Result<T> {
+        tokio::pin!(worker);
+        loop {
+            tokio::select! {
+                result = &mut worker => return Ok(result),
+                Some(renewal) = renewals.recv() => self.renew(renewal, tx).await,
+                _ = tokio::time::sleep(self.wait()) => self.expire(tx).await?,
+            }
+        }
+    }
+
+    pub(super) async fn run(
+        mut self,
+        mut requests: mpsc::Receiver<Request>,
+        mut renewals: mpsc::Receiver<Renewal>,
+        tx: Latest,
+    ) {
+        loop {
+            let (action, reply) = tokio::select! {
+                Some(renewal) = renewals.recv() => { self.renew(renewal, &tx).await; continue; }
+                _ = tokio::time::sleep(self.wait()) => { if self.expire(&tx).await.is_err() { break; } continue; }
+                request = requests.recv() => match request { Some(request) => request, None => break },
+            };
+            let backend = self.backend.clone();
+            let repo = self.repo.clone();
+            let root = self.root.clone();
+            let base = if let Action::Acquire(args) = &action {
+                if reply.is_closed() {
+                    continue;
+                }
+                let store = self.store.clone();
+                let preflight = async {
+                    root.verify()?;
+                    if let Claimant::Session {
+                        session_id,
+                        bind_cwd: true,
+                        ..
+                    } = &args.claimant
+                    {
+                        if store.pool_binding(session_id.clone()).await?.is_some() {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                    let requested = args.base_ref.as_deref().or(repo.config.base_ref.as_deref());
+                    let base = backend.preflight(&repo, requested).await?;
+                    if !crate::config::valid_base_ref(&base.name)
+                        || requested.is_some_and(|name| name != base.name)
+                        || base.rev.0.is_empty()
+                        || base.rev.0.len() > 256
+                    {
+                        return Err(PoolError::Unsafe);
+                    }
+                    Ok(base)
+                };
+                match self.during(preflight, &mut renewals, &tx).await {
+                    Ok(Ok(_)) if reply.is_closed() => continue,
+                    Ok(Ok(base)) => Some(base),
+                    Ok(Err(err)) => {
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            let i = match self.reserve(&action, base.as_ref(), &tx).await {
+                Ok(i) => i,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    continue;
+                }
+            };
+            let mut journal = Journal {
+                store: self.store.clone(),
+                slot: self.slots[i].clone(),
+            };
+            let worker = journal.perform(&repo, backend.as_ref(), &root, action, base);
+            let Ok(outcome) = self.during(worker, &mut renewals, &tx).await else {
+                return;
+            };
+            if self
+                .finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    async fn finish(
+        &mut self,
+        i: usize,
+        mut slot: SlotRecord,
+        mut outcome: Result<Option<Grant>>,
+        reply: oneshot::Sender<Result<Reply>>,
+        renewals: &mut mpsc::Receiver<Renewal>,
+        tx: &Latest,
+    ) -> Result<()> {
+        let reserved = self.slots[i]
+            .pending
+            .as_ref()
+            .ok_or(PoolError::RecoveryRequired)?;
+        let intent = slot.pending.take().ok_or(PoolError::RecoveryRequired)?;
+        if intent.op_id != reserved.op_id || intent.expected_version != reserved.expected_version {
+            return Err(PoolError::RecoveryRequired);
+        }
+        slot.busy = false;
+        if let Err(err) = &outcome {
+            let unverified = matches!(
+                slot.state,
+                SlotState::Dirty {
+                    reason: DirtyReason::WriterUnverified,
+                    ..
+                }
+            );
+            let unchanged = matches!(
+                err,
+                PoolError::Changed | PoolError::Conflict | PoolError::Unsupported
+            ) && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
+                && slot.anchor.is_some();
+            if !unverified && !unchanged {
+                slot.dirty(DirtyReason::Incomplete);
+                slot.pending = Some(intent.clone());
+            }
+        } else if matches!(outcome, Ok(Some(_))) && reply.is_closed() {
+            // Provisioning finished but the requester has already gone away.
+            slot.undelivered();
+            outcome = Err(PoolError::StaleLease);
+        }
+        let binding = match &outcome {
+            Ok(Some(grant)) => grant.binding.clone(),
+            _ => None,
+        };
+        // Concurrent repo lanes may race for a SID despite admission checks;
+        // the loser never bound it. Quarantine rejected backend metadata, not
+        // the whole lane: other writers still need renewals and expiry.
+        if let Err(err) = self.store.pool_cas(&mut slot, binding).await {
+            match err {
+                PoolError::StaleLease => slot.undelivered(),
+                PoolError::Unsafe => {
+                    slot = SlotRecord {
+                        version: slot.version,
+                        pending: Some(intent),
+                        busy: false,
+                        ..self.slots[i].clone()
+                    };
+                    slot.dirty(DirtyReason::Incomplete);
+                }
+                _ => {
+                    let _ = reply.send(Err(err));
+                    return Err(err);
+                }
+            }
+            self.store.pool_cas(&mut slot, None).await?;
+            outcome = Err(err);
+        }
+        self.slots[i] = slot;
+        match outcome {
+            Ok(Some(grant)) => self.deliver(i, grant, reply, renewals, tx).await,
+            result => {
+                self.publish(tx);
+                let _ = reply.send(result.map(|_| Reply::Updated(self.slots[i].summary())));
+                Ok(())
+            }
+        }
+    }
+
+    async fn deliver(
+        &mut self,
+        i: usize,
+        grant: Grant,
+        reply: oneshot::Sender<Result<Reply>>,
+        renewals: &mut mpsc::Receiver<Renewal>,
+        tx: &Latest,
+    ) -> Result<()> {
+        let generation = self.slots[i].version;
+        let verified = self.slots[i]
+            .verify(&self.root, &self.repo, self.backend.as_ref())
+            .is_ok();
+        if verified && !self.slots[i].expired() {
+            self.publish(tx);
+            // A successful send can still be cancelled before the receiver
+            // polls. Only its synchronous receipt transfers ownership.
+            let (received, mut receipt) = oneshot::channel();
+            if reply
+                .send(Ok(Reply::Granted(grant.credential, received)))
+                .is_ok()
+            {
+                let delivery = async {
+                    match tokio::time::timeout(Duration::from_secs(5), &mut receipt).await {
+                        Ok(result) => result.is_ok(),
+                        Err(_) => {
+                            receipt.close();
+                            receipt.try_recv().is_ok()
+                        }
+                    }
+                };
+                if self.during(delivery, renewals, tx).await? {
+                    return Ok(());
+                }
+            }
+        } else {
+            let _ = reply.send(Err(PoolError::RecoveryRequired));
+        }
+        // Only retract the exact committed generation. If expiry won,
+        // leave the quarantine in place rather than overriding it.
+        let slot = &mut self.slots[i];
+        if slot.version == generation {
+            slot.undelivered();
+            if !verified
+                || slot
+                    .verify(&self.root, &self.repo, self.backend.as_ref())
+                    .is_err()
+            {
+                slot.dirty(DirtyReason::WriterUnverified);
+            }
+            self.store.pool_retract(slot, grant.binding).await?;
+            self.publish(tx);
+        }
+        Ok(())
+    }
+}
+
+impl Claimant {
+    pub(super) fn validate(&self) -> Result<()> {
+        let valid =
+            |s: &str| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+        match self {
+            Self::Session {
+                session_id,
+                handle,
+                channel_id,
+                ..
+            } if valid(session_id)
+                && handle.as_deref().is_none_or(valid)
+                && channel_id.as_deref().is_none_or(valid) =>
+            {
+                Ok(())
+            }
+            Self::External {
+                client,
+                run_id,
+                ttl_ms,
+            } if valid(client) && valid(run_id) => ttl(*ttl_ms).map(|_| ()),
+            _ => Err(PoolError::InvalidRequest),
+        }
+    }
+
+    fn owner(&self) -> Result<LeaseOwner> {
+        match self {
+            Self::Session {
+                session_id,
+                handle,
+                channel_id,
+                ..
+            } if !session_id.is_empty() => Ok(LeaseOwner::Session {
+                session_id: session_id.clone(),
+                handle: handle.clone(),
+                channel_id: channel_id.clone(),
+            }),
+            Self::External {
+                client,
+                run_id,
+                ttl_ms,
+            } if !client.is_empty() && !run_id.is_empty() => {
+                ttl(*ttl_ms)?;
+                Ok(LeaseOwner::External {
+                    client: client.clone(),
+                    run_id: run_id.clone(),
+                    expires_at_ms: now_ms() + ttl_ms,
+                })
+            }
+            _ => Err(PoolError::InvalidRequest),
+        }
+    }
+}
+
+impl Journal {
+    async fn perform(
+        &mut self,
+        repo: &Repository,
+        backend: &dyn PoolBackend,
+        root: &root::RootLock,
+        action: Action,
+        base: Option<Base>,
+    ) -> Result<Option<Grant>> {
+        if root.verify().is_err()
+            || (self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err())
+        {
+            self.slot.dirty(DirtyReason::WriterUnverified);
+            return Err(PoolError::RecoveryRequired);
+        }
+        if matches!(action, Action::Release(_, _, WriterStatus::Unverified)) {
+            self.slot.dirty(DirtyReason::WriterUnverified);
+            return Ok(None);
+        }
+        if self.slot.anchor.is_some() {
+            let obs = match backend.inspect(repo, &self.slot).await {
+                Ok(obs) => obs,
+                Err(e) => {
+                    self.slot.dirty(if e == PoolError::NotFound {
+                        DirtyReason::Missing
+                    } else {
+                        DirtyReason::Unsafe
+                    });
+                    return Err(PoolError::Changed);
+                }
+            };
+            let changed = self.slot.changed(&obs);
+            let idle = matches!(self.slot.state, SlotState::Idle);
+            self.slot.observe(obs);
+            if changed && idle {
+                self.slot.dirty(DirtyReason::Drift);
+            }
+            if matches!(action, Action::Release(..) | Action::Refresh(_)) {
+                return Ok(None);
+            }
+            if changed {
+                return Err(PoolError::Changed);
+            }
+        }
+        if let Action::Acquire(args) = action {
+            let base = base.ok_or(PoolError::RecoveryRequired)?;
+            let provisioned = backend.provision(repo, self, &base).await?;
+            let obs = provisioned.observed;
+            if obs.dirty.is_some()
+                || obs.ahead != 0
+                || obs.head != base.rev
+                || obs.target != base.rev
+            {
+                return Err(PoolError::Unsafe);
+            }
+            let owner = args.claimant.owner()?;
+            let binding = match args.claimant {
+                Claimant::Session {
+                    session_id,
+                    bind_cwd: true,
+                    ..
+                } => Some(session_id),
+                Claimant::External { ttl_ms, .. } => {
+                    self.slot.deadline = Some(Instant::now() + ttl(ttl_ms)?);
+                    None
+                }
+                _ => None,
+            };
+            let lease_id = LeaseId(Uuid::new_v4().to_string());
+            self.slot.lease_hash = Some(*hash(&lease_id).as_bytes());
+            let replaced = self
+                .slot
+                .anchor
+                .as_ref()
+                .is_some_and(|a| a.identity != provisioned.identity);
+            self.slot.anchor = Some(Anchor {
+                identity: provisioned.identity,
+                base_ref: base.name.clone(),
+                base_rev: obs.head.clone(),
+                expected_head: obs.head.clone(),
+                cursor: obs.cursor.clone(),
+                last_owner: owner.clone(),
+                task: args.task.clone(),
+            });
+            self.slot.state = SlotState::Leased {
+                owner,
+                task: args.task,
+                base_ref: base.name,
+                base_rev: obs.head.clone(),
+                leased_at_ms: now_ms(),
+            };
+            self.slot.sccache = provisioned.sccache;
+            self.slot.overlay_manifest = provisioned.overlay_manifest;
+            self.slot.observed = Some(obs.clone());
+            self.slot.observed_at_ms = Some(now_ms());
+            if replaced || self.slot.verify(root, repo, backend).is_err() {
+                self.slot.dirty(DirtyReason::WriterUnverified);
+                self.slot.lease_hash = None;
+                return Err(PoolError::RecoveryRequired);
+            }
+            return Ok(Some(Grant {
+                credential: LeaseGrant {
+                    slot_id: self.slot.id.clone(),
+                    path: self.slot.path.clone(),
+                    lease_id,
+                    base_rev: obs.head,
+                    env: provisioned.env,
+                    expires_at_ms: self.slot.expiry(),
+                },
+                binding,
+            }));
+        }
+        let observed = match action {
+            Action::Land(..) => {
+                let observed = backend.land(repo, self).await?;
+                if observed.target != observed.head
+                    || !self.slot.pending.as_ref().is_some_and(|intent| {
+                        intent.phase == Phase::Published
+                            && intent.candidate.as_ref() == Some(&observed.head)
+                    })
+                {
+                    return Err(PoolError::RecoveryRequired);
+                }
+                observed
+            }
+            Action::Discard(_) => {
+                let target = self
+                    .slot
+                    .observed
+                    .as_ref()
+                    .ok_or(PoolError::RecoveryRequired)?
+                    .target
+                    .clone();
+                self.checkpoint(Phase::Prepared, target.clone(), None)
+                    .await?;
+                let observed = backend.discard(repo, self).await?;
+                if observed.head != target || observed.target != target {
+                    return Err(PoolError::RecoveryRequired);
+                }
+                observed
+            }
+            _ => return Err(PoolError::RecoveryRequired),
+        };
+        if observed.dirty.is_some() || observed.ahead != 0 {
+            return Err(PoolError::RecoveryRequired);
+        }
+        let anchor = self
+            .slot
+            .anchor
+            .as_mut()
+            .ok_or(PoolError::RecoveryRequired)?;
+        anchor.expected_head = observed.head.clone();
+        anchor.cursor = observed.cursor.clone();
+        self.slot.observe(observed);
+        Ok(None)
+    }
+}

@@ -8,6 +8,7 @@ pub mod executor;
 pub mod jobs;
 pub mod language;
 pub mod mcp;
+pub mod pool;
 pub mod repl;
 pub mod runner_process;
 pub mod sessions;
