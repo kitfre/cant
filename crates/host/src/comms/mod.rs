@@ -940,8 +940,14 @@ impl CommsHub {
         Ok(())
     }
 
-    /// REPL close or driver shutdown must not revoke a durable room invitation.
+    /// A managed driver can detach on shutdown, reset or error. Membership,
+    /// cursors and watches belong to the resumable session, not its process.
     pub(crate) fn detach_peer(&self, session_id: &str) {
+        self.inner.lock().unwrap().peers.remove(session_id);
+    }
+
+    /// Closing an unmanaged REPL still cleans up public channels, not private invitations.
+    pub(crate) fn close_transient_peer(&self, session_id: &str) {
         self.forget_peer(session_id, false);
     }
 
@@ -1299,6 +1305,53 @@ impl CommsHub {
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    /// Older daemons stripped public memberships on driver detach. A leave has
+    /// no separate durable marker, so the binding wins at boot just as on wake.
+    pub(crate) fn restore_session_peer(&self, session: &SessionSummary) -> Result<(), String> {
+        let Some(channel_id) = session.channel_id.as_deref() else {
+            return Ok(());
+        };
+        if matches!(
+            session.status,
+            SessionStatus::Stopped | SessionStatus::Error
+        ) {
+            return Ok(());
+        }
+        if let Some(handle) = &session.handle {
+            let _ = self.claim_handle(
+                &session.id,
+                Path::new(&session.cwd),
+                handle,
+                HandleScope::Room(channel_id),
+            );
+        }
+        if !matches!(
+            session.status,
+            SessionStatus::Hibernated | SessionStatus::Interrupted
+        ) {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.channels.get(channel_id).is_some_and(|ch| {
+            ch.is_open_room()
+                && ch.visibility == ChannelVisibility::Public
+                && !ch.members.contains(&session.id)
+        }) {
+            return Ok(());
+        }
+        admit_members_locked(
+            &mut inner,
+            channel_id,
+            &BTreeSet::from([session.id.clone()]),
+            now_ms(),
+            self.stale_after_ms,
+        )?;
+        if let Some(store) = &self.store {
+            store.send(StoreOp::UpsertChannel(inner.channels[channel_id].to_row()));
+        }
+        Ok(())
     }
 
     pub fn join_channel(

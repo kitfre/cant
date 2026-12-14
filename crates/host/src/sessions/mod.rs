@@ -255,22 +255,8 @@ impl SessionManager {
                 Ok(snap) => {
                     for ps in snap.sessions {
                         let sid = ps.row.summary.id.clone();
-                        if !matches!(
-                            ps.row.summary.status,
-                            SessionStatus::Stopped | SessionStatus::Error
-                        ) && ps.row.summary.channel_id.is_some()
-                        {
-                            if let (Some(handle), Some(ch_id)) =
-                                (&ps.row.summary.handle, &ps.row.summary.channel_id)
-                            {
-                                let cwd_p = PathBuf::from(&ps.row.summary.cwd);
-                                let _ = comms.claim_handle(
-                                    &sid,
-                                    &cwd_p,
-                                    handle,
-                                    HandleScope::Room(ch_id),
-                                );
-                            }
+                        if let Err(e) = comms.restore_session_peer(&ps.row.summary) {
+                            eprintln!("cant session membership restore error for {sid}: {e}");
                         }
                         let mut turns = ps.turns;
                         if turns.len() > MAX_SESSION_TURNS {

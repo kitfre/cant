@@ -1029,7 +1029,10 @@ impl ReplManager {
         }
         let mut resp = ws.run_scoped(request, reply).await;
         if is_close {
-            self.comms.detach_peer(&sid);
+            // A managed peer belongs to its session, not to this REPL workspace.
+            if !self.sessions.has_session(&sid) {
+                self.comms.close_transient_peer(&sid);
+            }
         } else if is_eval {
             if let Some(delta) = self.comms.take_env_delta_for_session(&sid) {
                 if !resp.text.is_empty() {
@@ -1474,6 +1477,38 @@ mod tests {
         assert_eq!(notice.generation, 2);
         assert_eq!(ws.history.len(), 1);
         assert_eq!(ws.history[0].status, "lost");
+    }
+
+    #[tokio::test]
+    async fn closing_unmanaged_repl_still_leaves_public_rooms() {
+        let mgr = make_manager();
+        let key = WorkspaceKey {
+            session_id: "visitor".into(),
+            cwd: "/workspace/demo".into(),
+            language: "steel".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "agy".into(),
+            env: BTreeMap::new(),
+        };
+        let room = mgr
+            .comms
+            .open_channel(
+                &key.session_id,
+                Path::new(&key.cwd),
+                crate::comms::OpenChannelOpts {
+                    name: Some("garden".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        mgr.run(key, ReplRequest::Close).await.unwrap();
+        assert!(mgr
+            .comms
+            .channel_summary(None, &room.id)
+            .unwrap()
+            .member_ids
+            .is_empty());
     }
 
     #[tokio::test]

@@ -2557,6 +2557,165 @@ async fn room_env_primer_filters_before_capping_and_keeps_full_list_available() 
 }
 
 #[tokio::test]
+async fn public_room_membership_survives_driver_shutdown_and_restart() {
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}exec sleep 30"));
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(fixture.dir.path().into()),
+        ..Default::default()
+    };
+    let start = |store: &Arc<StateStore>| {
+        let hub = Arc::new(CommsHub::with_store(store.clone()));
+        let mgr = Arc::new(SessionManager::with_store(
+            hub.clone(),
+            InteractiveLaunchConfig {
+                agy: fixture.launch_config(),
+                ..Default::default()
+            },
+            store.clone(),
+        ));
+        (hub, mgr)
+    };
+    let (sid, room) = {
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let (hub, mgr) = start(&store);
+        let mut events = mgr.subscribe_events();
+        let agent = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: fixture.dir.path().to_string_lossy().into_owned(),
+                channel: Some("#garden".into()),
+                handle: Some("lead".into()),
+                role: AgentRole::Steward,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = agent.id;
+        let room = agent.channel_id.unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        let commands = match &mgr.inner.lock().unwrap().sessions[&sid].runtime {
+            SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
+            SessionRuntime::Detached => panic!("expected live driver"),
+        };
+        mgr.shutdown_all();
+        // Wait for run_session to finish detaching, not merely for cancellation.
+        timeout(Duration::from_secs(5), commands.closed())
+            .await
+            .unwrap();
+        assert!(hub
+            .channel_summary(None, &room)
+            .unwrap()
+            .member_ids
+            .contains(&sid));
+        store.shutdown();
+        (sid, room)
+    };
+
+    // Inspect SQLite before SessionManager can repair the membership on boot.
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let snapshot = store.load_comms_snapshot().unwrap();
+    assert!(snapshot.channels[0].row.members.contains(&sid));
+
+    let (hub, mgr) = start(&store);
+    assert_eq!(
+        mgr.session_history(&sid).unwrap().0.status,
+        SessionStatus::Hibernated
+    );
+    assert_eq!(hub.channel_summary(None, &room).unwrap().members, ["lead"]);
+    let mut events = mgr.subscribe_events();
+    mgr.wake_session(&sid, false).unwrap();
+    wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+    mgr.reset_session(&sid).unwrap();
+    assert!(hub
+        .channel_summary(None, &room)
+        .unwrap()
+        .member_ids
+        .contains(&sid));
+    mgr.stop_session(&sid).unwrap();
+    assert!(hub
+        .channel_summary(None, &room)
+        .unwrap()
+        .member_ids
+        .is_empty());
+    store.shutdown();
+}
+
+#[test]
+fn startup_repairs_only_resumable_sessions_bound_to_open_public_rooms() {
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(store.clone());
+    let open = |opts| hub.open_channel("cli", db.path(), opts).unwrap().channel.id;
+    let public = |name: &str| {
+        open(OpenChannelOpts {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    let room = public("garden");
+    let closed = public("orchard");
+    hub.close_channel("cli", &closed, None).unwrap();
+    let private = hub
+        .open_private_room(
+            "cli",
+            "owner",
+            db.path(),
+            Some("studio"),
+            Default::default(),
+        )
+        .unwrap()
+        .id;
+    hub.peer_me("reader", db.path());
+    let dm = open(OpenChannelOpts {
+        to: Some("reader".into()),
+        ..Default::default()
+    });
+    store.shutdown();
+
+    // Model a legacy database with durable bindings but no corresponding member IDs.
+    {
+        let conn = rusqlite::Connection::open(db.path().join("cant.db")).unwrap();
+        for (sid, channel, status) in [
+            ("sess_idle", &room, "hibernated"),
+            ("sess_busy", &room, "interrupted"),
+            ("sess_stopped", &room, "stopped"),
+            ("sess_failed", &room, "error"),
+            ("sess_closed", &closed, "hibernated"),
+            ("sess_private", &private, "interrupted"),
+            ("sess_dm", &dm, "hibernated"),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions(id, channel_id, driver, cwd, role, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'agy', '/workspace/demo', 'steward', ?3, 1, 1)",
+                (sid, channel, status),
+            )
+            .unwrap();
+        }
+    }
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = SessionManager::with_store(hub.clone(), Default::default(), store.clone());
+    let members = |id: &str| hub.channel_summary(Some("cli"), id).unwrap().member_ids;
+    assert_eq!(members(&room), ["cli", "sess_busy", "sess_idle"]);
+    assert_eq!(members(&closed), ["cli"]);
+    assert_eq!(members(&private), ["cli"]);
+    assert_eq!(members(&dm), ["cli", "reader"]);
+    let key = publish_binding(&hub, &room, "absent", "old");
+    mgr.room_env_del("sess_idle", Some(&room), &key).unwrap();
+    store.flush();
+    let persisted = CommsHub::with_store(store.clone());
+    assert_eq!(
+        persisted.channel_summary(None, &room).unwrap().member_ids,
+        members(&room)
+    );
+    store.shutdown();
+}
+
+#[tokio::test]
 async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurrects() {
     use crate::config::PersistenceConfig;
     use crate::store::{SessionRow, StateStore, StoreOp};
