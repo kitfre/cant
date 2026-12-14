@@ -33,5 +33,10 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
 
+# Room computations cold-start a sandboxed Steel VM inside the five-second
+# deadline. Optimize the VM in tests so parallel CI runs exercise that same limit.
+[profile.test.package.steel-core]
+opt-level = 1
+
 [profile.release]
 strip = true
