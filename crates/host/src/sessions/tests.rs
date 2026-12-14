@@ -3021,12 +3021,14 @@ exec sleep 30
     assert_eq!(req1["params"]["configId"], "model");
     assert_eq!(req1["params"]["value"], "fixture-beta");
 
-    // Combined model-thought_level value is confirmed cleanly.
+    // ACP must receive the catalog spelling and a canonical thought level.
     let (switched2, mode2) = mgr
-        .set_model(&started.id, "fixture-gamma-high")
+        .set_model(&started.id, "Fixture-Gamma-HIGH")
         .await
         .unwrap();
     assert_eq!(mode2, ModelSwitchMode::InPlace);
+    let req2 = fixture.read_json("set_model_2.json");
+    assert_eq!(req2["params"]["value"], "fixture-gamma-high");
     assert_eq!(switched2.model.as_deref(), Some("fixture-gamma-high"));
 
     // Unknown model returns error without mutating model or killing session.

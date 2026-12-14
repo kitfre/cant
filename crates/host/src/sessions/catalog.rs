@@ -364,16 +364,18 @@ pub(crate) enum ModelCheck {
     Rejected(String),
 }
 
-fn agy_matches_with_thought_suffix(option_id: &str, requested: &str) -> bool {
-    if option_id.eq_ignore_ascii_case(requested) {
-        return true;
+fn resolve_agy_model_id(models: &[ModelOption], requested: &str) -> Option<String> {
+    let lookup = |id: &str| models.iter().find(|m| m.id.eq_ignore_ascii_case(id));
+    // A catalog ID can itself end in a thought level. Prefer the full match.
+    if let Some(model) = lookup(requested) {
+        return Some(model.id.clone());
     }
-    let opt_lower = option_id.to_ascii_lowercase();
-    let req_lower = requested.to_ascii_lowercase();
-    let Some(rest) = req_lower.strip_prefix(&opt_lower) else {
-        return false;
-    };
-    matches!(rest, "-minimal" | "-low" | "-medium" | "-high" | "-max")
+    let (base, suffix) = requested.rsplit_once('-')?;
+    let level = ["minimal", "low", "medium", "high", "max"]
+        .into_iter()
+        .find(|level| level.eq_ignore_ascii_case(suffix))?;
+    let model = lookup(base)?;
+    Some(format!("{}-{level}", model.id))
 }
 
 fn close_suggestions(query: &str, candidates: &[(&str, &str)]) -> Vec<String> {
@@ -430,17 +432,8 @@ pub(crate) fn validate_model_for_driver(
             // Do not reject against the hardcoded 5-item static fallback when no live agy session has reported models.
             return ModelCheck::UnverifiedPassThrough(clean.to_string());
         }
-        if let Some(opt) = live_agy_models
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(clean))
-        {
-            return ModelCheck::Resolved(opt.id.clone());
-        }
-        if live_agy_models
-            .iter()
-            .any(|m| agy_matches_with_thought_suffix(&m.id, clean))
-        {
-            return ModelCheck::Resolved(clean.to_string());
+        if let Some(id) = resolve_agy_model_id(live_agy_models, clean) {
+            return ModelCheck::Resolved(id);
         }
         let label_matches: Vec<&ModelOption> = live_agy_models
             .iter()
@@ -616,6 +609,25 @@ openai-codex     gpt-6.2-astra                          272K     128K     yes   
         assert_eq!(astra_drivers, vec!["pi", "codex"]);
         assert_eq!(astra.harnesses[0].raw_id, "openai-codex/gpt-6.2-astra");
         assert_eq!(astra.harnesses[1].raw_id, "gpt-6.2-astra");
+    }
+
+    #[test]
+    fn agy_model_ids_take_precedence_over_thought_levels() {
+        let option = |id: &str| ModelOption {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+        };
+        let models = [option("Demo-Base"), option("Demo-Base-Max")];
+        let resolve = |name| validate_model_for_driver("agy", name, &models, &[], false);
+        assert_eq!(
+            resolve("demo-base-MAX"),
+            ModelCheck::Resolved("Demo-Base-Max".into())
+        );
+        assert_eq!(
+            resolve("demo-base-HIGH"),
+            ModelCheck::Resolved("Demo-Base-high".into())
+        );
     }
 
     #[test]
