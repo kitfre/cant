@@ -10,12 +10,12 @@ use privacy::{install_private_room, stage_private_room, PeerView};
 #[cfg(test)]
 mod tests;
 
-use crate::sessions::skills::WorkbenchSkills;
+use crate::sessions::{skills::WorkbenchSkills, CleanupAuthority};
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
     ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, ReplyPosition,
-    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts, SessionStatus,
+    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts, SessionStatus, SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -2767,55 +2767,76 @@ impl CommsHub {
         channel: Option<&str>,
         opts: env::RoomSetOpts,
     ) -> Result<(String, RoomBinding, RoomEnvChange), String> {
-        let now = now_ms();
-        let (channel_id, channel_name, env_rev, binding, change, watch_hits) = {
-            let mut inner = self.inner.lock().unwrap();
-            let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
-            let handle = inner
-                .peers
-                .get(caller_id)
-                .map(|p| p.handle.clone())
-                .unwrap_or_else(|| caller_id.to_string());
-            let ch = inner
-                .channels
-                .get_mut(&ch_id)
-                .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
-            ch.ensure_access(Some(caller_id))?;
-            if ch.closed {
-                return Err(format!("Channel '{}' is closed.", ch.display_label()));
-            }
-            let (binding, change) = ch.env.set(caller_id, &handle, opts, now)?;
-            let hits = ch.env.evaluate_watches(&change, Some(&binding));
-            let env_rev = ch.env.rev();
-            (ch_id, ch.name.clone(), env_rev, binding, change, hits)
-        };
-        if let Some(ref store) = self.store {
-            store.send(StoreOp::UpsertRoomBinding {
-                channel_id: channel_id.clone(),
-                env_rev,
-                binding: binding.clone(),
-                change: change.clone(),
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let CommsInner {
+            peers, channels, ..
+        } = &mut *inner;
+        let handle = peers.get(caller_id).map_or(caller_id, |p| &p.handle);
+        let ch = channels
+            .get_mut(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        }
+        let (binding, change) = ch.env.set(caller_id, handle, opts, now_ms())?;
+        self.publish_env_change(ch, &change, Some(&binding));
+        Ok((ch_id, binding, change))
+    }
+
+    // Enqueue store writes and broadcasts under the mutation lock, in revision order.
+    // Otherwise a delayed removal could delete a replacement owner's newer write on disk.
+    fn publish_env_change(
+        &self,
+        ch: &mut ChannelRecord,
+        change: &RoomEnvChange,
+        binding: Option<&RoomBinding>,
+    ) {
+        let channel_id = &ch.id;
+        let rev = change.rev;
+        if let Some(store) = &self.store {
+            store.send(match binding {
+                Some(binding) => StoreOp::UpsertRoomBinding {
+                    channel_id: channel_id.clone(),
+                    env_rev: rev,
+                    binding: binding.clone(),
+                    change: change.clone(),
+                },
+                None => StoreOp::DeleteRoomBinding {
+                    channel_id: channel_id.clone(),
+                    env_rev: rev,
+                    key: change.key.clone(),
+                    change: change.clone(),
+                },
             });
         }
         let ev = DaemonEvent::RoomEnvUpdated {
             channel_id: channel_id.clone(),
-            channel_name: channel_name.clone(),
-            rev: binding.rev,
+            channel_name: ch.name.clone(),
+            rev,
             change: Box::new(change.clone()),
-            binding: Some(Box::new(binding.clone())),
+            binding: binding.cloned().map(Box::new),
         };
         let _ = self.env_updates_tx.send((channel_id.clone(), ev));
-        for hit in watch_hits {
+        for hit in ch.env.evaluate_watches(change, binding) {
+            if hit.once {
+                if let Some(store) = &self.store {
+                    store.send(StoreOp::DeleteRoomWatch {
+                        channel_id: channel_id.clone(),
+                        watch_id: hit.watch_id.clone(),
+                    });
+                }
+            }
             let wev = DaemonEvent::RoomWatchTriggered {
                 channel_id: channel_id.clone(),
-                channel_name: channel_name.clone(),
+                channel_name: ch.name.clone(),
                 watch_id: hit.watch_id,
                 change: Box::new(change.clone()),
                 note: hit.note,
             };
             let _ = self.event_tx.send((hit.watcher_session_id, wev));
         }
-        Ok((channel_id, binding, change))
     }
 
     pub fn room_env_get(
@@ -2840,67 +2861,120 @@ impl CommsHub {
         Ok((ch_id, binding))
     }
 
-    pub fn room_env_del(
+    fn env_owner_active(
+        &self,
+        peers: &HashMap<String, PeerRecord>,
+        owner: &str,
+        session: Option<&SessionSummary>,
+        now: u64,
+    ) -> bool {
+        // Workers and external peers may be live without a managed session.
+        !owner.is_empty()
+            && match session {
+                Some(s) => s.status != SessionStatus::Stopped,
+                None => peers
+                    .get(owner)
+                    .is_some_and(|p| !p.is_stale(now, self.stale_after_ms)),
+            }
+    }
+
+    fn cleanup_authority(
+        id: &str,
+        caller: Option<&SessionSummary>,
+        peer: Option<&PeerRecord>,
+        channel: Option<&ChannelRecord>,
+    ) -> CleanupAuthority {
+        let member_of = channel
+            .filter(|ch| ch.members.contains(id))
+            .map(|ch| ch.id.as_str());
+        CleanupAuthority::resolve(id, caller, peer.map(|p| p.harness), member_of)
+    }
+
+    pub(crate) fn can_remove_session(
+        &self,
+        id: &str,
+        caller: Option<&SessionSummary>,
+        target: &SessionSummary,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let channel = match &target.channel_id {
+            Some(room) => match inner.channels.get(room) {
+                Some(ch) if ch.can_access(Some(id)) => Some(ch),
+                _ => return false,
+            },
+            None => None,
+        };
+        id == target.id
+            || target.parent_session_id.as_deref() == Some(id)
+            || matches!(
+                Self::cleanup_authority(id, caller, inner.peers.get(id), channel),
+                CleanupAuthority::Operator | CleanupAuthority::Steward
+            )
+    }
+
+    pub(crate) fn room_env_del<'a>(
         &self,
         caller_id: &str,
         channel: Option<&str>,
         key: &str,
+        session: impl Fn(&str) -> Option<&'a SessionSummary>,
     ) -> Result<(String, RoomEnvChange), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let CommsInner {
+            peers, channels, ..
+        } = &mut *inner;
+        let ch = channels
+            .get_mut(&ch_id)
+            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
+        ch.ensure_access(Some(caller_id))?;
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        }
+        let caller = peers.get(caller_id);
+        let handle = caller.map_or(caller_id, |p| &p.handle);
         let now = now_ms();
-        let (channel_id, channel_name, rev, change, watch_hits) = {
-            let mut inner = self.inner.lock().unwrap();
-            let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
-            let (handle, allow_any_owner) = inner
-                .peers
-                .get(caller_id)
-                .map(|p| {
-                    (
-                        p.handle.clone(),
-                        matches!(p.harness, HarnessKind::Cli | HarnessKind::Unknown),
-                    )
-                })
-                .unwrap_or_else(|| (caller_id.to_string(), false));
-            let ch = inner
-                .channels
-                .get_mut(&ch_id)
-                .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
-            ch.ensure_access(Some(caller_id))?;
-            if ch.closed {
-                return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        let owner_active = |id: &str| self.env_owner_active(peers, id, session(id), now);
+        let scope = Self::cleanup_authority(caller_id, session(caller_id), caller, Some(ch));
+        let change = ch
+            .env
+            .delete(caller_id, handle, key, scope, owner_active, now)?;
+
+        self.publish_env_change(ch, &change, None);
+        Ok((ch_id, change))
+    }
+
+    pub(crate) fn retire_room_bindings(&self, channel_id: &str, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        // Retirement also runs after a channel has been reset or deleted.
+        if let Some(ch) = inner.channels.get_mut(channel_id) {
+            for change in ch.env.retire(session_id, now_ms()) {
+                self.publish_env_change(ch, &change, None);
             }
-            let change = ch
-                .env
-                .delete(caller_id, &handle, key, allow_any_owner, now)?;
-            let hits = ch.env.evaluate_watches(&change, None);
-            (ch_id, ch.name.clone(), ch.env.rev(), change, hits)
-        };
-        if let Some(ref store) = self.store {
-            store.send(StoreOp::DeleteRoomBinding {
-                channel_id: channel_id.clone(),
-                env_rev: rev,
-                key: change.key.clone(),
-                change: change.clone(),
-            });
         }
-        let ev = DaemonEvent::RoomEnvUpdated {
-            channel_id: channel_id.clone(),
-            channel_name: channel_name.clone(),
-            rev,
-            change: Box::new(change.clone()),
-            binding: None,
-        };
-        let _ = self.env_updates_tx.send((channel_id.clone(), ev));
-        for hit in watch_hits {
-            let wev = DaemonEvent::RoomWatchTriggered {
-                channel_id: channel_id.clone(),
-                channel_name: channel_name.clone(),
-                watch_id: hit.watch_id,
-                change: Box::new(change.clone()),
-                note: hit.note,
-            };
-            let _ = self.event_tx.send((hit.watcher_session_id, wev));
-        }
-        Ok((channel_id, change))
+    }
+
+    pub(crate) fn active_room_manifest<'a>(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+        session: impl Fn(&str) -> Option<&'a SessionSummary>,
+    ) -> Option<(u64, Vec<env::RoomBindingManifest>, usize)> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(channel_id)?;
+        ch.ensure_access(Some(viewer)).ok()?;
+        let now = now_ms();
+        let mut omitted = 0;
+        let active = ch.env.manifest(|b| {
+            let owner = &b.owner_session_id;
+            let keep = b.key.starts_with("room/")
+                || self.env_owner_active(&inner.peers, owner, session(owner), now);
+            if !keep {
+                omitted += 1;
+            }
+            keep
+        });
+        Some((ch.env.rev(), active, omitted))
     }
 
     pub fn room_env_list(
@@ -2963,7 +3037,6 @@ impl CommsHub {
             .env
             .add_watch(caller_id, &handle, pattern, filter, once, note)?;
         let next_watch_seq = ch.env.next_watch_seq();
-        drop(inner);
         if let Some(ref store) = self.store {
             if let (Ok(pattern_json), Ok(filter_json)) = (
                 serde_json::to_string(&watch.pattern),

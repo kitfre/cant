@@ -1,6 +1,6 @@
 //! Steel capabilities for `sessions/*`.
 
-use super::{SessionAdmission, StartSessionOpts};
+use super::{RemovalCaller, SessionAdmission, StartSessionOpts};
 use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
@@ -204,9 +204,8 @@ impl Capability for SessionsRemove {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/remove")?;
-        authorize(ctx, session_id)?;
         ctx.sessions
-            .remove_session(session_id)
+            .remove_session_as(RemovalCaller::Capability(&ctx.session_id), session_id)
             .map_err(|e| CapabilityError::exec("SessionError", e))?;
         Ok(json!({ "removed": true, "sessionId": session_id }))
     }
@@ -339,7 +338,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_sessions_remove".into(),
             api_path: vec!["sessions".into(), "remove".into()],
-            description: "Stop (if live) and permanently remove an interactive protocol session."
+            description: "Permanently remove a session, stopping it if live. Requires self, parent, the bound room's current steward, or a local operator."
                 .into(),
             params_schema: json!({
                 "type": "object",

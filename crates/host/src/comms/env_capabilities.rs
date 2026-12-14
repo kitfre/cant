@@ -320,7 +320,7 @@ impl Capability for RoomDel {
         let channel = resolve_channel(ctx, &args);
 
         let (channel_id, change) = ctx
-            .comms
+            .sessions
             .room_env_del(&ctx.session_id, channel.as_deref(), key)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
@@ -624,7 +624,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_del".into(),
             api_path: vec!["room".into(), "del".into()],
-            description: "Remove a binding from the room environment (owner, shared 'room/' binding, or human peer).".into(),
+            description: "Remove your binding or a shared room/* binding. Room stewards can also remove stopped or missing peers' bindings; human peers can remove any binding.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
