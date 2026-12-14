@@ -1,4 +1,5 @@
 mod hook;
+mod pool_cli;
 
 use cant_host::adapter::{AdapterHub, AdapterWorkerDriver};
 use cant_host::capabilities::register_builtin_capabilities;
@@ -140,6 +141,14 @@ enum Commands {
     Shutdown,
     /// Restart the daemon (or start it if idle) and wait until ready
     Restart,
+    /// Inspect and configure pooled workspaces
+    #[command(args_conflicts_with_subcommands = true)]
+    Pool {
+        #[command(subcommand)]
+        action: Option<pool_cli::PoolCommand>,
+        #[command(flatten)]
+        status: pool_cli::Status,
+    },
     /// Inspect or garbage-collect Cant's durable state store
     Storage {
         #[command(subcommand)]
@@ -452,6 +461,10 @@ async fn main() {
                 Ok(_) => Err("Unexpected daemon response.".into()),
                 Err(e) => Err(e),
             }
+        }
+        Commands::Pool { action, status } => {
+            let action = action.unwrap_or(pool_cli::PoolCommand::Status(status));
+            pool_cli::run(&socket, cfg, action).await
         }
         Commands::Storage { action } => match action.unwrap_or(StorageCommand::Status) {
             StorageCommand::Status => {

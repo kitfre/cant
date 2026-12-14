@@ -27,6 +27,33 @@ Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise 
 
 Use literal local branches/bookmarks. Without a configured base, Cant tries `trunk`, `main`, then `master`. Optional overlays are ignored files at the same relative location. `symlink` overlays and explicitly approved adjacent siblings **write through**. Keep `target/` disposable. Auto sccache injects only `RUSTC_WRAPPER` when an executable is available and no wrapper was specified, even an empty one. Set `sccache` to `off` to opt out.
 
+## `cant pool` CLI
+
+Configure the pool offline, then restart once to apply changes:
+
+```sh
+cant pool set --pool-dir /workspace/cache/pool --slots 3 --sccache auto
+cant pool add /workspace/demo --base-ref trunk --slots 2 \
+  --overlay .cargo/config.toml:copy --sibling library=/workspace/library \
+  --run-cmd cargo run --release
+cant pool config --json
+cant restart
+```
+
+`--run-cmd` consumes all remaining arguments. `add` refuses duplicate repositories. `config` validates the file and shows the resolved root and pool settings only. `set --clear-pool-dir` removes the stored override. `cant pool remove /workspace/demo` edits configuration only, leaving checkouts **and slot records** intact. Changing an initialized root or removing a repo with recorded slots can prevent pool startup; restore the original root or repo entry for recovery.
+
+Live commands never start a daemon or return lease credentials:
+
+```sh
+cant pool                            # same as status or list
+cant pool status --repo /workspace/demo --json
+cant pool refresh "$slot"
+cant pool land "$slot" --version "$version" --session-id "$session"
+cant pool discard "$slot" --version "$version" --lease-id-stdin --confirm < "$lease_file"
+```
+
+Review the latest slot version before **either** land or discard. Use `--session-id` for bound sessions. For external leases, prefer piping one line to `--lease-id-stdin` over `--lease-id`, which can expose credentials in process listings and shell history.
+
 ## Lease lifecycle
 
 Prefer `sessions/start` with `#:workspace` ([Steel examples](../skills/steel/references/channels.md#pooled-workspaces)). A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. A released session cannot wake against a reused cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.

@@ -207,6 +207,323 @@ fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
     );
 }
 
+fn pool_command(root: &Path) -> Command {
+    let mut cmd = cli_command(&root.join("cant.sock"));
+    cmd.current_dir(root)
+        .env("CANT_CONFIG", root.join("config/config.json"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env_remove("CANT_POOL_DIR");
+    cmd
+}
+
+fn pool_ok(root: &Path, args: &[&str]) -> String {
+    let out = pool_command(root).arg("pool").args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn pool_config_round_trip_is_offline_and_preserves_other_settings() {
+    let dir = TestDir::new("pool-config");
+    let root = dir.0.canonicalize().unwrap();
+    let path = root.join("config/config.json");
+    let repo = root.join("demo");
+    for name in ["demo", "library", "config"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    let steward =
+        json!({"id":"helper", "handle":"helper", "driver":"pi", "role":"steward", "wake":"lazy"});
+    let original = json!({"defaultSteward":steward, "persistence":{"maxTotalMb":48,"enabled":false}, "strict":true});
+    std::fs::write(&path, original.to_string()).unwrap();
+    let stored = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let run = |args: &[&str]| pool_ok(&root, args);
+    let pool_dir = root.join("pool");
+    let path_arg = pool_dir.to_str().unwrap();
+    let saved = run(&[
+        "set",
+        "--pool-dir",
+        path_arg,
+        "--slots",
+        "4",
+        "--sccache",
+        "off",
+    ]);
+    assert!(saved.contains("cant restart"));
+    let add = "add ./demo --slots 2 --base-ref trunk --overlay .env --overlay assets:symlink \
+               --sibling lib=./library --run-cmd cargo run --release";
+    assert!(run(&add.split_whitespace().collect::<Vec<_>>()).contains("cant restart"));
+
+    let cfg = stored();
+    let shown: Value = serde_json::from_str(&run(&["config", "--json"])).unwrap();
+    assert_eq!(shown, json!({"poolDir":pool_dir,"pool":cfg["pool"]}));
+    assert_eq!(shown["pool"]["slots"], 4);
+    assert_eq!(shown["pool"]["sccache"], "off");
+    assert_eq!(
+        shown["pool"]["repos"][repo.to_str().unwrap()],
+        json!({
+            "slots":2, "baseRef":"trunk", "siblings":{"lib":root.join("library")},
+            "overlay":[{"path":".env","mode":"copy"},{"path":"assets","mode":"symlink"}],
+            "runCmd":["cargo","run","--release"]
+        })
+    );
+    assert!(run(&["config"]).contains("symlink"));
+    let override_dir = root.join("other");
+    let out = pool_command(&root)
+        .env("CANT_POOL_DIR", &override_dir)
+        .args(["pool", "config", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["poolDir"],
+        json!(override_dir)
+    );
+    assert_eq!(stored(), cfg);
+    assert!(run(&["remove", "demo"]).contains("cant restart"));
+    assert!(repo.is_dir());
+    run(&["add", "demo"]);
+    std::fs::remove_dir(&repo).unwrap();
+    run(&["remove", repo.to_str().unwrap()]);
+    run(&["set", "--clear-pool-dir"]);
+    let cfg = stored();
+    assert!(cfg.get("poolDir").is_none());
+    assert_eq!(cfg["pool"]["repos"], json!({}));
+    assert_eq!(cfg["defaultSteward"], steward);
+    assert_eq!(cfg["persistence"]["maxTotalMb"], 48);
+    assert_eq!(cfg["persistence"]["enabled"], false);
+    assert_eq!(cfg["strict"], true);
+    assert!(!root.join("cant.sock").exists() && !pool_dir.exists());
+}
+
+#[test]
+fn pool_config_rejects_invalid_edits_without_writing() {
+    let dir = TestDir::new("pool-invalid");
+    let root = dir.0.canonicalize().unwrap();
+    let path = root.join("config/config.json");
+    for name in ["demo", "other", "library"] {
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+    pool_ok(&root, &["add", "demo", "--overlay", ".env"]);
+    let reject = |args: &[&str]| {
+        let before = std::fs::read(&path).unwrap();
+        let out = pool_command(&root)
+            .env("CANT_POOL_DIR", root.join("override"))
+            .arg("pool")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && !out.stderr.is_empty(), "{args:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    };
+    reject(&["add", "./demo"]);
+    reject(&["add", "missing"]);
+    reject(&["add", "other", "--overlay", "../out"]);
+    reject(&["add", "other", "--overlay", "local:unknown"]);
+    reject(&["add", "other", "--sibling", "slot-1=library"]);
+    reject(&[
+        "add",
+        "other",
+        "--sibling",
+        "lib=library",
+        "--sibling",
+        "lib=demo",
+    ]);
+    reject(&["add", "other", "--slots", "0"]);
+    reject(&[
+        "set",
+        "--pool-dir",
+        root.join("cache").to_str().unwrap(),
+        "--clear-pool-dir",
+    ]);
+    reject(&["set", "--slots", "65"]);
+    reject(&[
+        "set",
+        "--pool-dir",
+        root.join("demo/pool").to_str().unwrap(),
+    ]);
+    reject(&["set", "--pool-dir", "relative"]);
+    for text in ["{", r#"{"pool":{"slots":"many"}}"#] {
+        std::fs::write(&path, text).unwrap();
+        reject(&["config", "--json"]);
+        reject(&["set", "--slots", "3"]);
+        reject(&["add", "other"]);
+        reject(&["remove", "demo"]);
+    }
+}
+
+#[test]
+fn pool_live_status_refresh_land_and_confirmed_discard() {
+    use std::process::Stdio;
+    let dir = TestDir::new("pool-live");
+    let root = dir.0.canonicalize().unwrap();
+    let socket = root.join("cant.sock");
+    let repo = root.join("demo");
+    std::fs::create_dir(&repo).unwrap();
+    init_pool_repo(&repo);
+    let run = |args: &[&str]| pool_ok(&root, args);
+    let unavailable = || {
+        let out = pool_command(&root).arg("pool").output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(unavailable().contains("not running"));
+    assert!(!socket.exists());
+    assert!(pool_command(&root)
+        .arg("ping")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(unavailable().contains("No workspace pool"));
+    run(&["set", "--sccache", "off"]);
+    run(&[
+        "add",
+        "demo",
+        "--base-ref",
+        "trunk",
+        "--run-cmd",
+        "cargo",
+        "run",
+    ]);
+
+    assert!(pool_command(&root)
+        .arg("restart")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    // A pending local edit must not be mistaken for the live configuration.
+    run(&["set", "--sccache", "auto"]);
+    let rpc = |request| {
+        exchange(&socket, json!({"type":"workspace_pool", "request":request})).0["reply"].clone()
+    };
+    for action in ["land", "discard"] {
+        let reply = rpc(
+            json!({"op":"acquire","repo":repo,"task":"check demo","client":"tester","runId":"run-1"}),
+        );
+        assert_eq!(reply["kind"], "granted");
+        let grant = &reply["grant"];
+        let slot = grant["slotId"].as_str().unwrap();
+        let token = grant["leaseId"].as_str().unwrap();
+        let checkout = Path::new(grant["path"].as_str().unwrap());
+        let status = run(&[]);
+        for text in [
+            slot,
+            "leased",
+            "tester/run-1",
+            "check demo",
+            "baseRef: trunk",
+            "sccache: off",
+        ] {
+            assert!(status.contains(text), "missing {text}");
+        }
+        let snapshot = run(&["list", "--repo", "./demo", "--json"]);
+        for text in [&status, &snapshot] {
+            assert!(!text.contains(token) && !text.contains("leaseId"));
+        }
+        let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+        let summary = &snapshot["repos"][0];
+        assert_eq!(summary["baseRef"], "trunk");
+        assert_eq!(summary["sccache"], "off");
+        assert_eq!(summary["slots"][0]["sccache"], "off");
+        assert_eq!(summary["runCmd"], json!(["cargo", "run"]));
+        assert_eq!(summary["slots"][0]["id"], slot);
+        std::fs::write(checkout.join(action), "demo").unwrap();
+        if action == "land" {
+            pool_git(checkout, "add land");
+            pool_git(checkout, "commit -m update");
+        }
+        let released = rpc(json!({"op":"release","slotId":slot,"leaseId":token}));
+        assert_eq!(released["kind"], "updated");
+        let refreshed = run(&["refresh", slot]);
+        assert!(refreshed.contains(if action == "land" {
+            "ready_to_land"
+        } else {
+            "dirty"
+        }));
+        let snapshot: Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
+        let version = snapshot["repos"][0]["slots"][0]["version"].to_string();
+        if action == "land" {
+            let attempt = |args: &[&str]| {
+                pool_command(&root)
+                    .args(["pool", action, slot, "--version", &version])
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            assert_eq!(attempt(&[]).status.code(), Some(2));
+            assert_eq!(
+                attempt(&["--lease-id-stdin", "--session-id", "demo"])
+                    .status
+                    .code(),
+                Some(2)
+            );
+            // A session ID cannot authorize an external lease. No automatic retry.
+            assert_eq!(attempt(&["--session-id", "demo"]).status.code(), Some(1));
+            let denied = attempt(&["--lease-id", "not-the-credential"]);
+            assert_eq!(denied.status.code(), Some(1));
+            assert!(!String::from_utf8_lossy(&denied.stderr).contains("not-the-credential"));
+            assert!(!repo.join(action).exists());
+        }
+        let mut cmd = pool_command(&root);
+        cmd.args([
+            "pool",
+            action,
+            slot,
+            "--version",
+            &version,
+            "--lease-id-stdin",
+        ]);
+
+        if action == "discard" {
+            assert_eq!(cmd.output().unwrap().status.code(), Some(2));
+            assert!(checkout.join(action).exists());
+            cmd.arg("--confirm");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{token}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("idle"));
+        assert_eq!(checkout.join(action).exists(), action == "land");
+        assert_eq!(repo.join(action).exists(), action == "land");
+    }
+    cli(&socket, "shutdown");
+}
+
+fn init_pool_repo(repo: &Path) {
+    pool_git(repo, "init -b trunk");
+    pool_git(repo, "commit --allow-empty -m base");
+}
+
+fn pool_git(repo: &Path, args: &str) {
+    assert!(Command::new("git")
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=Demo", "-c", "user.email=demo@example.com"])
+        .args(args.split_whitespace())
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
 #[test]
 fn workspace_pool_steel_keywords_and_durable_config() {
     let dir = TestDir::new("steel-pool");
@@ -222,21 +539,8 @@ fn workspace_pool_steel_keywords_and_durable_config() {
             .to_string(),
     )
     .unwrap();
-    for args in [
-        "init -b trunk",
-        "-c user.name=Demo -c user.email=demo@example.com commit --allow-empty -m base",
-    ] {
-        assert!(Command::new("git")
-            .current_dir(&repo)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args(args.split_whitespace())
-            .output()
-            .unwrap()
-            .status
-            .success());
-    }
+    init_pool_repo(&repo);
+
     use std::os::unix::fs::PermissionsExt;
     let pi = root.join("pi");
     std::fs::write(

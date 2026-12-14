@@ -586,7 +586,7 @@ pub(super) fn has_credential(text: &str) -> bool {
     text.contains("cant_lease_") || text.contains("cant_handle_")
 }
 
-pub(crate) fn redact(text: String) -> String {
+pub fn redact(text: String) -> String {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
     if !has_credential(&text) {
         return text;

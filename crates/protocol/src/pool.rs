@@ -80,6 +80,14 @@ pub enum DirtyReason {
     Unsafe,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SccacheMode {
+    #[default]
+    Auto,
+    Off,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SccacheStatus {
@@ -110,6 +118,11 @@ pub struct RepoSummary {
     pub repo: PathBuf,
     pub vcs: Vcs,
     pub limit: u32,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Configured mode, not the observed status of any individual slot.
+    #[serde(default)]
+    pub sccache: Option<SccacheMode>,
     pub overlay: Vec<PathBuf>,
     pub run_cmd: Option<Vec<String>>,
     pub slots: Vec<SlotSummary>,

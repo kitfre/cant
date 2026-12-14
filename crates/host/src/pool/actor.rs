@@ -307,6 +307,8 @@ impl Actor {
             repo: r.source.clone(),
             vcs: r.vcs,
             limit: r.limit,
+            base_ref: r.config.base_ref.clone(),
+            sccache: Some(r.sccache),
             overlay: r.config.overlay.iter().map(|e| e.path.clone()).collect(),
             run_cmd: r.config.run_cmd.clone(),
             slots: self.slots.iter().map(SlotRecord::summary).collect(),

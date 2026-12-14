@@ -2,6 +2,7 @@
 
 use cant_protocol::daemon::AgentProfile;
 use cant_protocol::pool::PoolError;
+pub use cant_protocol::pool::SccacheMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,14 +41,6 @@ pub struct CantConfig {
     pub pool_parse_error: bool,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SccacheMode {
-    #[default]
-    Auto,
-    Off,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,42 +123,67 @@ pub(crate) fn valid_base_ref(name: &str) -> bool {
 pub(crate) const MAX_POOL_SLOTS: usize = 256;
 impl PoolConfig {
     pub fn validate(&self) -> Result<(), PoolError> {
+        self.validate_detailed()
+            .map_err(|_| PoolError::InvalidConfig)
+    }
+
+    /// Operator diagnostics only. Keep local paths out of daemon errors.
+    pub fn validate_detailed(&self) -> Result<(), String> {
         const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
-        if !LIMIT.contains(&self.slots)
-            || self
-                .repos
-                .values()
-                .map(|cfg| cfg.slots.unwrap_or(self.slots) as usize)
-                .sum::<usize>()
-                > MAX_POOL_SLOTS
-            || serde_json::to_vec(self)
-                .map_err(|_| PoolError::InvalidConfig)?
-                .len()
-                > 128 * 1024
+        if !LIMIT.contains(&self.slots) {
+            return Err("default slots must be in 1..=64".into());
+        }
+        let total = self
+            .repos
+            .values()
+            .map(|cfg| cfg.slots.unwrap_or(self.slots) as u64)
+            .sum::<u64>();
+        if total > MAX_POOL_SLOTS as u64 {
+            return Err(format!("more than {MAX_POOL_SLOTS} total slots"));
+        }
+        if serde_json::to_vec(self)
+            .map_err(|_| "pool paths must be UTF-8")?
+            .len()
+            > 128 * 1024
         {
-            return Err(PoolError::InvalidConfig);
+            return Err("pool configuration exceeds 128 KiB".into());
         }
         for (repo, cfg) in &self.repos {
-            if !canonical_dir(repo)
-                || !LIMIT.contains(&cfg.slots.unwrap_or(self.slots))
-                || cfg.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s))
-                || cfg.run_cmd.as_ref().is_some_and(|args| {
-                    args.is_empty()
-                        || args[0].trim().is_empty()
-                        || args.iter().any(|a| a.contains('\0'))
-                })
-            {
-                return Err(PoolError::InvalidConfig);
+            if !canonical_dir(repo) {
+                return Err(format!(
+                    "expected an existing canonical repo directory: {}",
+                    repo.display()
+                ));
             }
+            if !LIMIT.contains(&cfg.slots.unwrap_or(self.slots)) {
+                return Err(format!("{}: slots must be in 1..=64", repo.display()));
+            }
+            if cfg.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s)) {
+                return Err(format!(
+                    "{}: baseRef must be a literal branch or bookmark",
+                    repo.display()
+                ));
+            }
+            if cfg.run_cmd.as_ref().is_some_and(|args| {
+                args.is_empty()
+                    || args[0].trim().is_empty()
+                    || args.iter().any(|a| a.contains('\0'))
+            }) {
+                return Err(format!(
+                    "{}: expected a nonempty runCmd with no NUL bytes",
+                    repo.display()
+                ));
+            }
+
             for (name, target) in &cfg.siblings {
-                if !valid_base_ref(name)
-                    || name.contains('/')
-                    || name.starts_with("slot-")
-                    || target == repo
-                    || !canonical_dir(target)
-                    || target.parent() != repo.parent()
-                {
-                    return Err(PoolError::InvalidConfig);
+                if !valid_base_ref(name) || name.contains('/') || name.starts_with("slot-") {
+                    return Err(format!("{}: invalid sibling name {name:?}", repo.display()));
+                }
+                if target == repo || !canonical_dir(target) || target.parent() != repo.parent() {
+                    return Err(format!(
+                        "{}: sibling {name:?} must target an adjacent directory",
+                        repo.display()
+                    ));
                 }
             }
             for (i, item) in cfg.overlay.iter().enumerate() {
@@ -178,7 +196,10 @@ impl PoolConfig {
                     .iter()
                     .any(|other| path.starts_with(&other.path) || other.path.starts_with(path))
                 {
-                    return Err(PoolError::InvalidConfig);
+                    return Err(format!(
+                        "{}: invalid or overlapping overlay {path:?}; use relative paths without .., .git, .jj or target",
+                        repo.display()
+                    ));
                 }
             }
         }
@@ -366,6 +387,14 @@ impl CantConfig {
     }
 
     pub fn pool_settings(&self) -> Result<PoolSettings, PoolError> {
+        Ok(PoolSettings {
+            root: self.validated_pool_root()?,
+            config: self.pool.clone(),
+        })
+    }
+
+    /// Validate without creating the pool or acquiring its runtime lock.
+    pub fn validated_pool_root(&self) -> Result<PathBuf, PoolError> {
         if self.pool_parse_error {
             return Err(PoolError::InvalidConfig);
         }
@@ -381,7 +410,18 @@ impl CantConfig {
                     .map(|p| p.join("cant/workspaces"))
             })
             .ok_or(PoolError::InvalidConfig)?;
-        if serde_json::to_vec(&root)
+        // A transient override must not mask an unsafe persisted path when editing.
+        if let Some(stored) = &self.pool_dir {
+            if stored.as_os_str() != root.as_os_str() {
+                self.validate_pool_root(stored)?;
+            }
+        }
+        self.validate_pool_root(&root)?;
+        Ok(root)
+    }
+
+    fn validate_pool_root(&self, root: &Path) -> Result<(), PoolError> {
+        if serde_json::to_vec(root)
             .map_err(|_| PoolError::InvalidConfig)?
             .len()
             > 1024
@@ -390,34 +430,33 @@ impl CantConfig {
         }
         if !root.is_absolute()
             || root.parent().is_none()
-            || root.to_str().is_none()
+            || root.to_str().is_none_or(|s| s.contains('\0'))
             || root
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
-            || root.ancestors().any(Path::is_symlink)
+            || root
+                .ancestors()
+                .any(|p| p.is_symlink() || (p.exists() && !p.is_dir()))
         {
             return Err(PoolError::Unsafe);
         }
         if let Some(data) = self.persistence.resolved_data_dir() {
-            check_separate(&root, &data)?;
+            check_separate(root, &data)?;
         }
         if let Some(path) = self.loaded_from.clone().or_else(Self::config_path) {
-            check_separate(&root, path.parent().ok_or(PoolError::Unsafe)?)?;
+            check_separate(root, path.parent().ok_or(PoolError::Unsafe)?)?;
             if path.is_symlink() {
                 let resolved = path.canonicalize().map_err(|_| PoolError::Unsafe)?;
-                check_separate(&root, resolved.parent().ok_or(PoolError::Unsafe)?)?;
+                check_separate(root, resolved.parent().ok_or(PoolError::Unsafe)?)?;
             }
         }
         for (repo, cfg) in &self.pool.repos {
-            check_separate(&root, repo)?;
+            check_separate(root, repo)?;
             for sibling in cfg.siblings.values() {
-                check_separate(&root, sibling)?;
+                check_separate(root, sibling)?;
             }
         }
-        Ok(PoolSettings {
-            root,
-            config: self.pool.clone(),
-        })
+        Ok(())
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
