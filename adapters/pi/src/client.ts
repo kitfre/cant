@@ -151,6 +151,7 @@ export interface AdapterHandle {
 
 export interface SubscribeOptions {
 	timeoutMs?: number;
+	/** Unexpected disconnects only. A failed handshake rejects subscribe() instead. */
 	onClose?: () => void;
 	includeChannelUpdates?: boolean;
 }
@@ -367,57 +368,38 @@ export class CantClient {
 		const onClose = typeof options === "number" ? undefined : options.onClose;
 		const includeChannelUpdates = typeof options === "number" ? true : (options.includeChannelUpdates ?? true);
 		const socket = await this.connectOrSpawn();
-		let closed = false;
-		let closeNotified = false;
+		let state: "pending" | "live" | "closed" = "pending";
 		await new Promise<void>((resolveSub, rejectSub) => {
-			let acked = false;
-			const notifyClose = () => {
-				if (closed || closeNotified || !acked) return;
-				closeNotified = true;
-				onClose?.();
+			const finish = (err?: Error) => {
+				if (state === "closed") return;
+				const pending = state === "pending";
+				state = "closed";
+				clearTimeout(timer);
+				socket.destroy();
+				if (pending) rejectSub(err ?? new Error("Cant daemon closed before Subscribe ack."));
+				else onClose?.();
 			};
 			const timer = setTimeout(() => {
-				if (acked) return;
-				acked = true;
-				socket.destroy();
-				rejectSub(new Error("Timed out waiting for cant daemon Subscribe ack."));
+				finish(new Error("Timed out waiting for cant daemon Subscribe ack."));
 			}, timeoutMs);
 			timer.unref();
-			socket.once("error", (err) => {
-				clearTimeout(timer);
-				if (!acked) {
-					acked = true;
-					socket.destroy();
-					rejectSub(err);
-				} else {
-					notifyClose();
-				}
-			});
-			socket.once("close", () => {
-				clearTimeout(timer);
-				if (!acked) {
-					acked = true;
-					rejectSub(new Error("Cant daemon closed before Subscribe ack."));
-				} else {
-					notifyClose();
-				}
-			});
+			socket.once("error", finish);
+			socket.once("close", () => finish());
 			readLines(socket, (line) => {
 				try {
 					const msg = JSON.parse(line);
-					if (!acked) {
-						clearTimeout(timer);
-						acked = true;
+					if (state === "pending") {
 						if (msg?.type === "error") {
-							socket.destroy();
-							rejectSub(new Error(msg.message ?? "Subscribe rejected by cant daemon."));
+							finish(new Error(msg.message ?? "Subscribe rejected by cant daemon."));
 						} else {
+							clearTimeout(timer);
+							state = "live";
 							socket.unref();
 							resolveSub();
 						}
 						return;
 					}
-					if (msg?.type === "event" && msg.event) {
+					if (state === "live" && msg?.type === "event" && msg.event) {
 						onEvent(msg as DaemonEvent);
 					}
 				} catch {
@@ -427,10 +409,8 @@ export class CantClient {
 			socket.write(`${JSON.stringify({ type: "subscribe", session_id: sessionId, include_channel_updates: includeChannelUpdates })}\n`);
 		});
 		return () => {
-			if (!closed) {
-				closed = true;
-				socket.destroy();
-			}
+			state = "closed";
+			socket.destroy();
 		};
 	}
 
