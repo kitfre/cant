@@ -3754,6 +3754,8 @@ async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() 
         })
         .await
         .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
     let peer = mgr
         .start_session(StartSessionOpts {
             driver: "agy".into(),
@@ -3765,7 +3767,6 @@ async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() 
         })
         .await
         .unwrap();
-    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
     wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
 
     // Non-local-kea caller is rejected.
