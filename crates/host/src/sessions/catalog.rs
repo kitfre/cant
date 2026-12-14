@@ -477,33 +477,42 @@ pub(crate) fn validate_model_for_driver(
         return ModelCheck::UnverifiedPassThrough(clean.to_string());
     }
 
-    // 1. Exact raw_id match (e.g. "anthropic/claude-opus-5-5" or "gpt-6.3-astra").
-    if let Some((_, support)) = driver_entries
-        .iter()
-        .find(|(_, h)| h.raw_id.eq_ignore_ascii_case(clean))
-    {
-        return ModelCheck::Resolved(support.raw_id.clone());
-    }
+    // Pi tries the complete model ID before interpreting a final :thinking level.
+    let pi_base = match clean.rsplit_once(':') {
+        Some((base, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"))
+            if driver.eq_ignore_ascii_case("pi") =>
+        {
+            Some(base)
+        }
+        _ => None,
+    };
+    for query in std::iter::once(clean).chain(pi_base) {
+        let suffix = &clean[query.len()..];
+        if let Some((_, support)) = driver_entries
+            .iter()
+            .find(|(_, h)| h.raw_id.eq_ignore_ascii_case(query))
+        {
+            return ModelCheck::Resolved(format!("{}{suffix}", support.raw_id));
+        }
 
-    // 2. Canonical slug or label match (normalizes e.g. "claude-opus-5-5" -> "anthropic/claude-opus-5-5" if unique).
-    let mut canonical_matches: Vec<&str> = driver_entries
-        .iter()
-        .filter(|(m, _)| {
-            m.canonical_id.eq_ignore_ascii_case(clean) || m.label.eq_ignore_ascii_case(clean)
-        })
-        .map(|(_, h)| h.raw_id.as_str())
-        .collect();
-    canonical_matches.sort_unstable();
-    canonical_matches.dedup();
-    match canonical_matches.len() {
-        1 => return ModelCheck::Resolved(canonical_matches[0].to_string()),
-        n if n > 1 => {
+        let mut ids: Vec<_> = driver_entries
+            .iter()
+            .filter(|(m, _)| {
+                m.canonical_id.eq_ignore_ascii_case(query) || m.label.eq_ignore_ascii_case(query)
+            })
+            .map(|(_, h)| format!("{}{suffix}", h.raw_id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > 1 {
             return ModelCheck::Rejected(format!(
                 "Model '{clean}' is ambiguous for driver '{driver}'. Specify one of: {}.",
-                canonical_matches.join(", ")
+                ids.join(", ")
             ));
         }
-        _ => {}
+        if let Some(id) = ids.pop() {
+            return ModelCheck::Resolved(id);
+        }
     }
 
     let cands: Vec<(&str, &str)> = driver_entries
@@ -616,6 +625,35 @@ openai-codex     gpt-6.2-astra                          272K     128K     yes   
         assert_eq!(astra_drivers, vec!["pi", "codex"]);
         assert_eq!(astra.harnesses[0].raw_id, "openai-codex/gpt-6.2-astra");
         assert_eq!(astra.harnesses[1].raw_id, "gpt-6.2-astra");
+    }
+
+    #[test]
+    fn pi_thinking_suffix_respects_catalog_ids_and_ambiguity() {
+        let catalog = merge_catalog(parse_pi_list_models(
+            "provider model context max-out thinking images\n\
+             demo Atlas 32K 8K yes yes\n\
+             other Atlas:low 32K 8K yes yes\n\
+             demo shared 32K 8K yes yes\n\
+             other shared 32K 8K yes yes\n",
+        ));
+        let check = |model| validate_model_for_driver("pi", model, &[], &catalog, false);
+        assert_eq!(
+            check("demo/atlas:max"),
+            ModelCheck::Resolved("demo/Atlas:max".into())
+        );
+        assert_eq!(
+            check("atlas:low"),
+            ModelCheck::Resolved("other/Atlas:low".into())
+        );
+        assert_eq!(
+            check("atlas:low:high"),
+            ModelCheck::Resolved("other/Atlas:low:high".into())
+        );
+        assert!(
+            matches!(check("shared:high"), ModelCheck::Rejected(err) if err.contains("demo/shared:high, other/shared:high"))
+        );
+        assert!(matches!(check("atlas:typo"), ModelCheck::Rejected(_)));
+        assert!(matches!(check("unknown:high"), ModelCheck::Rejected(_)));
     }
 
     #[test]
