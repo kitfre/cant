@@ -165,6 +165,7 @@ fn timestamp(text: &str) -> Option<u64> {
 
 fn adapter_env() -> InteractiveSpawnEnv {
     InteractiveSpawnEnv {
+        slot_env: Default::default(),
         session_id: format!("preview-{}", uuid::Uuid::new_v4()),
         room_channel: None,
         model: None,

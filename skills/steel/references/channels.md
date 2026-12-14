@@ -114,6 +114,20 @@ When you are running as a managed session attached to a collaborative room:
 - **Shared Room Env (`room/*`):** Keep chat concise and human-readable; publish reusable lists, parsed data, and verification helpers into the Room Env instead of pasting big tables into chat. See [Shared room environment](room-env.md).
 - **Workbench UI (`ui/*`, when attached):** When a workbench adapter is connected, you can arrange panes with `(ui/split #:kind "diff" #:axis "horizontal")`, `(ui/float #:kind "inspector")`, or `(ui/focus #:direction "right")`.
 
+## Pooled workspaces
+
+With a [configured pool](../../../docs/workspace-pool.md), pass the **source repo** to `sessions/start`:
+
+```scheme
+(workspaces/list #:repo "/workspace/demo")
+(sessions/start "pi" "/workspace/demo" #:channel room-id #:handle "review"
+  #:workspace (obj (task "review") (baseRef "trunk")))
+```
+
+Use an existing authorized room and mounted repo. Stop the session to release its cwd; never start a session or delegate directly in a slot. After reviewing a released bound slot, a local operator or its room steward can use `(workspaces/land slot #:session-id sid #:expected-version version)`. Discard requires `#:confirm #t` as well. `(workspaces/refresh slot)` re-inspects manual cleanup.
+
+Standalone `workspaces/acquire` does not change your cwd. Keep its result in a private definition; managed sessions get a session-local handle in `leaseId`, not the actual credential. Use `#:lease-id` for release and any subsequent land/discard. Never share the value. Only external operators can set `#:ttl-ms` or use `workspaces/renew`.
+
 ## CLI Inspection
 
 From any terminal, humans can inspect peers, read channels, or chime in directly. Pass `--session <id>` to inspect a session's direct threads (CLI reads peek without consuming the session's unread or notification cursors):

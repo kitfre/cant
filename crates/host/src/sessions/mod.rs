@@ -14,7 +14,7 @@ pub(crate) mod reply_routes;
 pub mod skills;
 pub(crate) mod sources;
 #[cfg(all(test, unix))]
-mod tests;
+pub(crate) mod tests;
 
 use self::agy_acp::AgyLaunchConfig;
 use self::catalog::{ModelCatalogCache, ModelCheck};
@@ -24,6 +24,7 @@ use self::driver::{
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
 use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
+use crate::pool::runtime::{redact, PoolRuntime};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelNotice, ChannelSummary, DaemonEvent, HarnessKind, ModelOption,
@@ -212,7 +213,40 @@ impl SessionsInner {
 
 type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
 
+struct RuntimeExit {
+    sessions: Arc<SessionManager>,
+    id: String,
+    generation: u64,
+    _writer: crate::pool::runtime::Writer,
+}
+impl Drop for RuntimeExit {
+    fn drop(&mut self) {
+        let mut inner = self
+            .sessions
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = inner
+            .sessions
+            .get_mut(&self.id)
+            .filter(|e| e.runtime_gen == self.generation)
+        else {
+            return;
+        };
+        // Normal completion has already detached. A panic/aborted task must
+        // revoke admission just as atomically, before any re-wake can race it.
+        if let SessionRuntime::Live { stop, .. } = &entry.runtime {
+            stop.cancel();
+            entry.runtime = SessionRuntime::Detached;
+            entry.summary.status = SessionStatus::Error;
+            entry.summary.last_error = Some("Session supervisor exited unexpectedly".into());
+        }
+        self.sessions.pool.close_session(&self.id);
+    }
+}
+
 pub struct SessionManager {
+    pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
     imports: import::Imports,
     wake_lock: Mutex<()>,
@@ -305,6 +339,7 @@ impl SessionManager {
         }
         let (event_tx, _) = broadcast::channel(512);
         Self {
+            pool: Default::default(),
             imports: import::Imports::default(),
             reply_routes: Default::default(),
             wake_lock: Mutex::new(()),
@@ -550,7 +585,7 @@ impl SessionManager {
                     let updated = {
                         let mut inner = self.inner.lock().unwrap();
                         inner.sessions.get_mut(&sid).map(|entry| {
-                            entry.summary.last_error = Some(err);
+                            entry.summary.last_error = Some(redact(err));
                             if let Some(ref store) = self.store {
                                 let epoch = Some(store.daemon_epoch_id().to_string());
                                 store.send(StoreOp::UpsertSession(entry.to_store_row(epoch)));
@@ -966,6 +1001,107 @@ impl SessionManager {
         });
     }
 
+    pub(crate) fn pool(&self) -> &Arc<PoolRuntime> {
+        &self.pool
+    }
+
+    pub(crate) fn live_summary(&self, id: &str) -> Option<(SessionSummary, u64)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .sessions
+            .get(id)
+            .filter(|e| matches!(&e.runtime,SessionRuntime::Live{stop,..} if !stop.is_cancelled()))
+            .map(|e| (e.summary.clone(), e.runtime_gen))
+    }
+
+    pub(crate) async fn start_pooled(
+        self: &Arc<Self>,
+        mut opts: StartSessionOpts,
+        workspace: cant_protocol::pool::WorkspaceOptions,
+        admission: SessionAdmission,
+    ) -> Result<SessionSummary, String> {
+        use crate::capabilities::workspaces::Caller;
+        use crate::pool::{Acquire, Claimant};
+        Self::validate_driver(&opts.driver)?;
+        let caller = || match admission {
+            SessionAdmission::LocalAdmin => Ok(Caller::Admin),
+            SessionAdmission::Agent => Caller::resolve(
+                self,
+                &self.comms,
+                opts.parent_session_id.as_deref().unwrap_or_default(),
+            )
+            .map_err(|e| e.to_string()),
+        };
+        let manager = self.pool.manager().map_err(|e| e.to_string())?;
+        let snapshot = manager.snapshot();
+        let original = caller()?;
+        let repo = original
+            .repo(&snapshot, Path::new(opts.cwd.trim()))
+            .map_err(|e| e.to_string())?;
+        if let Some(channel) = &opts.channel {
+            let room = self
+                .comms
+                .list_channels(None, true)
+                .into_iter()
+                .find(|r| {
+                    r.id == *channel || r.name.as_ref().is_some_and(|n| format!("#{n}") == *channel)
+                })
+                .ok_or("Unknown or inaccessible room")?;
+            if !original.can_start_in(&room.id)
+                || (admission == SessionAdmission::Agent && self.comms.is_private_room(&room.id))
+            {
+                return Err("Unknown or inaccessible room".into());
+            }
+            opts.channel = Some(room.id);
+        }
+        let sid = format!("sess_{}", Uuid::new_v4().simple());
+        if opts.channel.is_some() {
+            opts.handle = Some(
+                opts.handle
+                    .as_deref()
+                    .map(crate::comms::sanitize_slug)
+                    .unwrap_or_else(|| format!("worker-{}", &sid[5..13])),
+            );
+        }
+        let grant = manager
+            .acquire(Acquire {
+                repo: repo.id.clone(),
+                claimant: Claimant::Session {
+                    session_id: sid.clone(),
+                    handle: opts.handle.clone(),
+                    channel_id: opts.channel.clone(),
+                    bind_cwd: true,
+                },
+                task: workspace
+                    .task
+                    .unwrap_or_else(|| "Interactive session".into()),
+                base_ref: workspace.base_ref,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let grant = self
+            .pool
+            .register(&sid, grant, true)
+            .map_err(|e| e.to_string())?;
+        let result = caller()
+            .and_then(|c| {
+                if !original.same_runtime(&c) {
+                    return Err("Stale session admission".into());
+                }
+                c.repo(&snapshot, &repo.repo)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|_| {
+                opts.cwd = grant.path.to_string_lossy().into_owned();
+                self.start_prepared(opts, admission, sid.clone())
+            });
+        if result.is_err() {
+            self.pool.close_session(&sid);
+        }
+        result
+    }
+
     pub async fn start_session(
         self: &Arc<Self>,
         opts: StartSessionOpts,
@@ -978,12 +1114,31 @@ impl SessionManager {
         opts: StartSessionOpts,
         admission: SessionAdmission,
     ) -> Result<SessionSummary, String> {
-        let driver = opts.driver.trim().to_ascii_lowercase();
+        self.pool.reject_bare(Path::new(opts.cwd.trim()))?;
+        self.start_prepared(
+            opts,
+            admission,
+            format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
+        )
+    }
+
+    fn validate_driver(driver: &str) -> Result<String, String> {
+        let driver = driver.trim().to_ascii_lowercase();
         if !matches!(driver.as_str(), "agy" | "pi" | "codex") {
             return Err(format!(
                 "Unsupported interactive session driver '{driver}'. Supported drivers: agy, pi, codex."
             ));
         }
+        Ok(driver)
+    }
+
+    fn start_prepared(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        admission: SessionAdmission,
+        session_id: String,
+    ) -> Result<SessionSummary, String> {
+        let driver = Self::validate_driver(&opts.driver)?;
         let cwd_trimmed = opts.cwd.trim();
         if cwd_trimmed.is_empty() {
             return Err("Session working directory (cwd) cannot be empty.".into());
@@ -1025,7 +1180,11 @@ impl SessionManager {
             None => None,
         };
 
-        let session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let mut slot_env = Default::default();
+        let writer = self
+            .pool
+            .writer(&session_id, &cwd_path, true, &mut slot_env)
+            .map_err(|e| e.to_string())?;
 
         let mut channel_id = None;
         let mut resolved_handle = requested_handle.clone();
@@ -1086,7 +1245,11 @@ impl SessionManager {
                     .and_then(|s| s.pi_session_path(&session_id))
             })
             .flatten();
+        if let Some(wrapper) = slot_env.get("RUSTC_WRAPPER").cloned() {
+            slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
+        }
         let spawn_env = InteractiveSpawnEnv {
+            slot_env,
             session_id: session_id.clone(),
             room_channel: inherited_room_channel,
             workbench_skills: self.launch_skills(
@@ -1101,7 +1264,8 @@ impl SessionManager {
             resume_handle: None,
             strict_native: false,
         };
-        let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
+        let mut proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env)
+        {
             Ok(p) => p,
             Err(e) => {
                 drop(push_guard);
@@ -1171,6 +1335,14 @@ impl SessionManager {
         }
         drop(admission_guard);
 
+        let mgr = Arc::clone(self);
+        proc.child().supervise(&writer);
+        let exit = RuntimeExit {
+            sessions: mgr.clone(),
+            id: session_id.clone(),
+            generation: 1,
+            _writer: writer,
+        };
         self.emit(
             &session_id,
             DaemonEvent::SessionUpdated {
@@ -1179,8 +1351,8 @@ impl SessionManager {
         );
         self.fire_session_boot(&summary);
 
-        let mgr = Arc::clone(self);
         tokio::spawn(async move {
+            let _exit = exit;
             mgr.run_session(
                 session_id,
                 cwd_path,
@@ -1305,7 +1477,19 @@ impl SessionManager {
         if strict_native && (!Path::new(&cwd).is_dir() || resume_handle.is_none()) {
             return Err("Native fork or its original working directory is unavailable".into());
         }
-        let effective_cwd = self.resolve_wake_cwd(session_id, &cwd, channel_id.as_deref());
+        // A durable binding is immutable. Never substitute a room mount, even
+        // when the old cache directory is missing or a new pool is disabled.
+        let effective_cwd = if self.pool.is_bound(session_id) {
+            cwd
+        } else {
+            self.pool.reject_bare(Path::new(&cwd))?;
+            self.resolve_wake_cwd(session_id, &cwd, channel_id.as_deref())
+        };
+        let mut slot_env = Default::default();
+        let writer = self
+            .pool
+            .writer(session_id, Path::new(&effective_cwd), true, &mut slot_env)
+            .map_err(|e| e.to_string())?;
         let cwd_path = PathBuf::from(&effective_cwd);
         let mut push_guard: Option<PushGuard> = None;
         if let Some(ref ch_id) = channel_id {
@@ -1345,7 +1529,11 @@ impl SessionManager {
                     .and_then(|s| s.pi_session_path(session_id))
             })
             .flatten();
+        if let Some(wrapper) = slot_env.get("RUSTC_WRAPPER").cloned() {
+            slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
+        }
         let spawn_env = InteractiveSpawnEnv {
+            slot_env,
             session_id: session_id.to_string(),
             room_channel: inherited_room_channel,
             workbench_skills: self.launch_skills(
@@ -1360,7 +1548,8 @@ impl SessionManager {
             resume_handle,
             strict_native,
         };
-        let proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env) {
+        let mut proc = match InteractiveBackend::spawn(&driver, &self.launch, &cwd_path, &spawn_env)
+        {
             Ok(p) => p,
             Err(e) => {
                 drop(push_guard);
@@ -1399,6 +1588,15 @@ impl SessionManager {
             (entry.summary.clone(), runtime_gen)
         };
 
+        let mgr = Arc::clone(self);
+        let sid = session_id.to_string();
+        proc.child().supervise(&writer);
+        let exit = RuntimeExit {
+            sessions: mgr.clone(),
+            id: sid.clone(),
+            generation: runtime_gen,
+            _writer: writer,
+        };
         self.emit(
             session_id,
             DaemonEvent::SessionUpdated {
@@ -1411,9 +1609,8 @@ impl SessionManager {
             let _ = cmd_tx.try_send(command);
         }
 
-        let mgr = Arc::clone(self);
-        let sid = session_id.to_string();
         tokio::spawn(async move {
+            let _exit = exit;
             mgr.run_session(
                 sid,
                 cwd_path,
@@ -1569,6 +1766,15 @@ impl SessionManager {
             let cmd = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                _ = proc.child().wait(), if self.pool.subscribe().is_ok() => {
+                    let stderr = proc.shutdown().await;
+                    drop(push_guard);
+                    if channel_id.is_some() && self.is_current_runtime(&session_id, runtime_gen) {
+                        self.comms.detach_peer(&session_id);
+                    }
+                    self.finish_error(&session_id, runtime_gen, enrich_error("Session process exited".into(), &stderr));
+                    return;
+                }
                 maybe_cmd = cmd_rx.recv() => match maybe_cmd {
                     Some(c) => c,
                     None => break,
@@ -1679,6 +1885,8 @@ impl SessionManager {
                                     language,
                                     output,
                                 } => {
+                                    let (summary, code, output) =
+                                        (redact(summary), code.map(redact), output.map(redact));
                                     timing.on_activity(
                                         Instant::now(),
                                         call_id.as_deref(),
@@ -1735,7 +1943,11 @@ impl SessionManager {
                                     stop_reason,
                                     error,
                                 } => {
-                                    turn_outcome = Some((assistant_text, stop_reason, error));
+                                    turn_outcome = Some((
+                                        redact(assistant_text),
+                                        stop_reason,
+                                        error.map(redact),
+                                    ));
                                 }
                             },
                         )
@@ -1819,7 +2031,7 @@ impl SessionManager {
                             if stop.is_cancelled() {
                                 self.finish_stopped(&session_id, runtime_gen);
                             } else {
-                                let enriched = enrich_error(err, &stderr);
+                                let enriched = redact(enrich_error(err, &stderr));
                                 self.finish_error(&session_id, runtime_gen, enriched.clone());
                                 if !self.shutting_down.load(Ordering::SeqCst) {
                                     if let (Some(ref ch_id), Some(before_rev)) =
@@ -1898,7 +2110,7 @@ impl SessionManager {
                                 {
                                     self.comms.detach_peer(&session_id);
                                 }
-                                let enriched = enrich_error(err, &stderr);
+                                let enriched = redact(enrich_error(err, &stderr));
                                 if stop.is_cancelled() {
                                     self.finish_stopped(&session_id, runtime_gen);
                                 } else {
@@ -1917,6 +2129,13 @@ impl SessionManager {
                                 let _ = reply.send(Err(format!("Unknown session '{session_id}'.")));
                                 return;
                             };
+                            if entry.runtime_gen != runtime_gen
+                                || stop.is_cancelled()
+                                || entry.summary.status == SessionStatus::Stopped
+                            {
+                                let _ = reply.send(Err("Session stopped".into()));
+                                return;
+                            }
                             entry.runtime = SessionRuntime::Detached;
                             entry.summary.status = SessionStatus::Hibernated;
                             if let Some(ref next_driver) = switched_driver {
@@ -2462,6 +2681,7 @@ impl SessionManager {
                 SessionRuntime::Live { stop, .. } => Some(stop.clone()),
                 SessionRuntime::Detached => None,
             };
+            self.pool.close_session(session_id);
             entry.runtime = SessionRuntime::Detached;
             (stop, entry.summary.channel_id.is_some(), resolved, updated)
         };
@@ -2528,6 +2748,7 @@ impl SessionManager {
             SessionRuntime::Live { stop, .. } => Some(stop),
             SessionRuntime::Detached => None,
         };
+        self.pool.close_session(session_id);
         entry.runtime_gen = entry.runtime_gen.saturating_add(1);
         entry.imported_through = None;
         entry.driver_handle_json = None;
@@ -2771,6 +2992,7 @@ impl SessionManager {
 
     fn finish_removal(&self, entry: SessionEntry) {
         let session_id = entry.summary.id.as_str();
+        self.pool.close_session(session_id);
         if let SessionRuntime::Live { stop, .. } = entry.runtime {
             stop.cancel();
         }
@@ -2820,6 +3042,7 @@ impl SessionManager {
         language: Option<String>,
         output: Option<String>,
     ) {
+        let (summary, code, output) = (redact(summary), code.map(redact), output.map(redact));
         if !active || output.is_some() {
             let turn_seq = self
                 .inner
@@ -2935,6 +3158,7 @@ impl SessionManager {
         // Mark shutting down so live backends cancel cleanly without flipping persisted sessions
         // to `Stopped` (next boot reconciles idle -> Hibernated and in-flight -> Interrupted).
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.pool.stop_admission();
         let stops: Vec<CancellationToken> = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -2961,7 +3185,7 @@ impl SessionManager {
                 return;
             }
             entry.summary.status = status;
-            entry.summary.last_error = last_error;
+            entry.summary.last_error = last_error.map(redact);
             if !self.shutting_down.load(Ordering::SeqCst) {
                 if let Some(ref store) = self.store {
                     let epoch = Some(store.daemon_epoch_id().to_string());
@@ -2998,6 +3222,7 @@ impl SessionManager {
             }
             inner.previews.remove_session(session_id);
             let entry = inner.sessions.get_mut(session_id).unwrap();
+            self.pool.close_session(session_id);
             entry.runtime = SessionRuntime::Detached;
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
@@ -3029,9 +3254,10 @@ impl SessionManager {
             if entry.runtime_gen != runtime_gen || entry.summary.status == SessionStatus::Stopped {
                 return;
             }
+            self.pool.close_session(session_id);
             entry.runtime = SessionRuntime::Detached;
             entry.summary.status = SessionStatus::Error;
-            entry.summary.last_error = Some(error);
+            entry.summary.last_error = Some(redact(error));
             entry.in_flight_turn_seq = None;
             if !self.shutting_down.load(Ordering::SeqCst) {
                 if let Some(ref store) = self.store {
@@ -3164,7 +3390,7 @@ impl SessionManager {
         let turn = SessionTurn {
             seq: entry.next_turn_seq,
             role: role.to_string(),
-            text,
+            text: redact(text),
             timestamp_ms: now_ms(),
         };
         let seq = turn.seq;

@@ -1,5 +1,7 @@
 //! Real CLI tests use disposable repositories and the public manager fences.
 use super::*;
+#[path = "runtime_tests.rs"]
+mod runtime_tests;
 use crate::config::{OverlayEntry, OverlayMode};
 use std::{os::unix::fs::symlink, process::Command};
 

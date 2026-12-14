@@ -37,12 +37,33 @@ pub enum WriterStatus {
     Unverified,
 }
 
+pub(super) enum Credential {
+    Lease(LeaseId),
+    BoundSession(String),
+}
+
+pub(super) struct Cleanup {
+    pub slot: SlotId,
+    pub credential: Credential,
+    pub version: SlotVersion,
+}
+
+impl From<Fence> for Cleanup {
+    fn from(f: Fence) -> Self {
+        Self {
+            slot: f.slot,
+            credential: Credential::Lease(f.lease),
+            version: f.version,
+        }
+    }
+}
+
 pub(super) enum Action {
     Acquire(Acquire),
     Release(SlotId, LeaseId, WriterStatus),
-    Land(Fence, Revision),
-    Discard(Fence),
-    Refresh(SlotId),
+    Land(Cleanup, Revision),
+    Discard(Cleanup),
+    Refresh(SlotId, Option<SlotVersion>),
 }
 
 pub(super) enum Reply {
@@ -89,6 +110,7 @@ impl WorkspacePoolManager {
         }
         let mut buckets = BTreeSet::new();
         let mut actors = BTreeMap::new();
+        let mut capacity = 0;
         for (source, config) in settings.config.repos {
             let (id, vcs) = backend.identify(&source).await?;
             let slug: String = source
@@ -114,6 +136,10 @@ impl WorkspacePoolManager {
                 bucket,
             };
             let slots = records.remove(&id).unwrap_or_default();
+            capacity += repo.limit as usize + slots.iter().filter(|s| s.index > repo.limit).count();
+            if capacity > crate::config::MAX_POOL_SLOTS {
+                return Err(PoolError::InvalidConfig);
+            }
             let actor =
                 actor::Actor::recover(repo, store.clone(), backend.clone(), root.clone(), slots)
                     .await?;
@@ -171,7 +197,11 @@ impl WorkspacePoolManager {
     pub async fn acquire(&self, args: Acquire) -> Result<LeaseGrant> {
         if args.task.trim().is_empty()
             || args.task.len() > 4096
-            || args.base_ref.as_deref().is_some_and(|s| !valid_base_ref(s))
+            || runtime::has_credential(&args.task)
+            || args
+                .base_ref
+                .as_deref()
+                .is_some_and(|s| !valid_base_ref(s) || runtime::has_credential(s))
         {
             return Err(PoolError::InvalidRequest);
         }
@@ -198,7 +228,7 @@ impl WorkspacePoolManager {
 
     async fn update(&self, action: Action) -> Result<SlotSummary> {
         let slot = match &action {
-            Action::Release(id, ..) | Action::Refresh(id) => id,
+            Action::Release(id, ..) | Action::Refresh(id, _) => id,
             Action::Land(fence, _) | Action::Discard(fence) => &fence.slot,
             Action::Acquire(_) => unreachable!(),
         };
@@ -218,18 +248,47 @@ impl WorkspacePoolManager {
     }
 
     pub async fn land(&self, fence: Fence, head: Revision) -> Result<SlotSummary> {
-        self.update(Action::Land(fence, head)).await
+        self.update(Action::Land(fence.into(), head)).await
     }
 
     pub async fn discard(&self, fence: Fence, confirmed: bool) -> Result<SlotSummary> {
         if !confirmed {
             return Err(PoolError::InvalidRequest);
         }
-        self.update(Action::Discard(fence)).await
+        self.update(Action::Discard(fence.into())).await
     }
 
     pub async fn refresh(&self, slot: SlotId) -> Result<SlotSummary> {
-        self.update(Action::Refresh(slot)).await
+        self.update(Action::Refresh(slot, None)).await
+    }
+
+    pub(crate) async fn refresh_at(
+        &self,
+        slot: SlotId,
+        version: SlotVersion,
+    ) -> Result<SlotSummary> {
+        self.update(Action::Refresh(slot, Some(version))).await
+    }
+
+    /// Only for an authorized workbench or bound-room steward. The actor
+    /// checks provenance and the exact owner again in the mutation lane.
+    pub(crate) async fn cleanup_bound(
+        &self,
+        slot: SlotId,
+        session: String,
+        version: SlotVersion,
+        land: Option<Revision>,
+    ) -> Result<SlotSummary> {
+        let f = Cleanup {
+            slot,
+            credential: Credential::BoundSession(session),
+            version,
+        };
+        self.update(match land {
+            Some(head) => Action::Land(f, head),
+            None => Action::Discard(f),
+        })
+        .await
     }
 
     /// Close admission and wait for pending durable operations after all handles

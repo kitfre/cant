@@ -204,6 +204,14 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 	}
 });
 
+test("collectForwardedEnv omits slot defaults but preserves empty and custom wrappers", () => {
+	const auto = { CANT_POOL_RUSTC_WRAPPER: "/bin/demo" };
+	assert.deepEqual(collectForwardedEnv({ ...auto, RUSTC_WRAPPER: "/bin/demo" }), {});
+	for (const wrapper of ["", "/bin/custom"]) {
+		assert.deepEqual(collectForwardedEnv({ ...auto, RUSTC_WRAPPER: wrapper }), { RUSTC_WRAPPER: wrapper });
+	}
+});
+
 test("collectForwardedEnv forwards cache/beaver and explicit CANT_FORWARD_ENV vars only", () => {
 	const env = collectForwardedEnv({
 		CARGO_TARGET_DIR: "/cache/target",

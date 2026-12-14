@@ -43,7 +43,6 @@ pub struct ScriptJob {
     pub settled: bool,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
-    pub pid: Option<u32>,
     pub timing: JobTiming,
     pub buffer: String,
     /// Total bytes ever appended (monotonic offset for cursor tracking).
@@ -109,24 +108,12 @@ impl ScriptJob {
     }
 }
 
-fn kill_pg(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
 pub fn cancel_script_job(job: &Arc<Mutex<ScriptJob>>) {
     let mut g = job.lock().unwrap();
     g.cancelled_explicitly = true;
     if !g.settled {
         g.status = ScriptStatus::Cancelled;
         g.timing.finish();
-        if let Some(pid) = g.pid {
-            kill_pg(pid);
-        }
         g.cancel_token.cancel();
     }
 }
@@ -143,13 +130,15 @@ fn resolve_script_command(cwd: &Path, script: &str) -> String {
     script.to_string()
 }
 
-pub fn start_script_job(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_script_job(
+    sessions: &crate::sessions::SessionManager,
     jobs: &Arc<JobManager>,
     session_id: String,
     cwd: PathBuf,
     script: String,
     argv: Vec<String>,
-    env: BTreeMap<String, String>,
+    mut env: BTreeMap<String, String>,
     notify: NotifyMode,
 ) -> Result<(JobSummary, Option<u32>), CapabilityError> {
     if script.trim().is_empty() {
@@ -172,6 +161,7 @@ pub fn start_script_job(
         }
     }
 
+    let writer = sessions.pool().command(&session_id, &cwd, &mut env)?;
     let resolved_cmd = resolve_script_command(&cwd, &script);
     let mut cmd = Command::new(&resolved_cmd);
     cmd.args(&argv)
@@ -182,12 +172,7 @@ pub fn start_script_job(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
@@ -207,7 +192,6 @@ pub fn start_script_job(
         settled: false,
         exit_code: None,
         signal: None,
-        pid,
         timing: JobTiming::start(),
         buffer: String::new(),
         total_written: 0,
@@ -231,6 +215,8 @@ pub fn start_script_job(
     );
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let mut child = crate::pool::runtime::GroupChild::from(child);
+    child.supervise(&writer);
     let job_out = Arc::clone(&job);
     let jobs_ev_out = Arc::clone(jobs);
     let sid_out = session_id.clone();
@@ -282,10 +268,7 @@ pub fn start_script_job(
         let status_res = tokio::select! {
             res = child.wait() => res.ok(),
             _ = cancel_token.cancelled() => {
-                if let Some(p) = pid {
-                    kill_pg(p);
-                }
-                let _ = child.start_kill();
+                child.start_kill();
                 child.wait().await.ok()
             }
         };
@@ -418,6 +401,7 @@ impl Capability for BackgroundStart {
             .map_err(|e| CapabilityError::invalid_args("background.start", e))?;
 
         let (summary, pid) = start_script_job(
+            &ctx.sessions,
             &ctx.jobs,
             ctx.session_id.clone(),
             cwd,

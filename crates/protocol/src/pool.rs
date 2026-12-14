@@ -96,6 +96,7 @@ pub enum Vcs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PoolSnapshot {
     pub epoch: String,
     pub rev: u64,
@@ -103,6 +104,7 @@ pub struct PoolSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoSummary {
     pub id: RepoId,
     pub repo: PathBuf,
@@ -114,6 +116,7 @@ pub struct RepoSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SlotSummary {
     pub id: SlotId,
     pub path: PathBuf,
@@ -128,6 +131,7 @@ pub struct SlotSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeaseGrant {
     pub slot_id: SlotId,
     pub path: PathBuf,
@@ -173,3 +177,65 @@ impl fmt::Display for PoolError {
     }
 }
 impl std::error::Error for PoolError {}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceOptions {
+    pub task: Option<String>,
+    pub base_ref: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PoolRequest {
+    List {
+        repo: Option<PathBuf>,
+    },
+    Acquire {
+        repo: PathBuf,
+        task: Option<String>,
+        base_ref: Option<String>,
+        client: Option<String>,
+        run_id: Option<String>,
+        ttl_ms: Option<u64>,
+    },
+    Renew {
+        slot_id: SlotId,
+        lease_id: LeaseId,
+        ttl_ms: u64,
+    },
+    Release {
+        slot_id: SlotId,
+        lease_id: LeaseId,
+    },
+    Land {
+        slot_id: SlotId,
+        lease_id: Option<LeaseId>,
+        session_id: Option<String>,
+        expected_version: SlotVersion,
+    },
+    Discard {
+        slot_id: SlotId,
+        lease_id: Option<LeaseId>,
+        session_id: Option<String>,
+        expected_version: SlotVersion,
+        confirm: bool,
+    },
+    Refresh {
+        slot_id: SlotId,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PoolReply {
+    Snapshot { snapshot: PoolSnapshot },
+    Granted { grant: LeaseGrant },
+    Updated { slot: SlotSummary },
+    Failed { code: PoolError, message: String },
+}

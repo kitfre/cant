@@ -52,7 +52,7 @@ read -r new_line
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-1","configOptions":[{"id":"mode","currentValue":"default"}]}}'
 "#;
 
-pub(super) async fn wait_for_status(
+pub(crate) async fn wait_for_status(
     rx: &mut broadcast::Receiver<(String, DaemonEvent)>,
     session_id: &str,
     want: SessionStatus,
@@ -1008,7 +1008,7 @@ done
     mgr.shutdown_all();
 }
 
-struct DummyLang;
+pub(crate) struct DummyLang;
 impl GuestLanguage for DummyLang {
     fn identity(&self) -> LanguageIdentity {
         LanguageIdentity {

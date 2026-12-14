@@ -252,13 +252,10 @@ fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
         eprintln!("[cantd] {msg}");
     }
     let store = Arc::new(st);
-    Ok(Arc::new(ReplManager::with_store(
-        Arc::new(languages),
-        catalog,
-        adapters,
-        jobs,
-        store,
-    )))
+    Ok(Arc::new(
+        ReplManager::with_store(Arc::new(languages), catalog, adapters, jobs, store)
+            .with_pool_config(cfg.clone()),
+    ))
 }
 
 fn merge_disabled(cfg: &CantConfig, cli_disable: Vec<String>) -> Vec<String> {

@@ -277,7 +277,7 @@ impl RunnerExecutor {
         let mut console = Vec::new();
         let mut console_bytes = 0usize;
         // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
-        let mut calls = JoinSet::<ParentMessage>::new();
+        let mut calls = JoinSet::<(ParentMessage, PendingDelivery)>::new();
         let mut line = Vec::new();
         budget
             .write_frame(&mut child.stdin, frame, &console)
@@ -295,13 +295,14 @@ impl RunnerExecutor {
                     if calls.is_empty() {
                         budget.resume(Instant::now());
                     }
-                    let reply_msg = result.map_err(|_| ExecutorError::Runtime {
+                    let (reply_msg, mut pending) = result.map_err(|_| ExecutorError::Runtime {
                         name: "HostCallError".into(),
                         message: "Host capability task aborted unexpectedly.".into(),
                         console: console.clone(),
                     })?;
                     let encoded = cant_protocol::runner::encode_frame(&reply_msg, DEFAULT_MAX_PROTOCOL_BYTES)
                         .unwrap_or_else(|e| {
+                            pending.rollback();
                             let fallback = match reply_msg {
                                 ParentMessage::ToolResult { run_id, call_id, .. } => ParentMessage::ToolResult {
                                     run_id,
@@ -319,6 +320,7 @@ impl RunnerExecutor {
                             cant_protocol::runner::encode_frame(&fallback, DEFAULT_MAX_PROTOCOL_BYTES).unwrap()
                         });
                     budget.write_frame(&mut child.stdin, &encoded, &console).await?;
+                    pending.0 = None;
                 }
                 read_res = reader.read_until(b'\n', &mut line) => {
                     // A continuously readable stream must not outrun the timer driver.
@@ -367,27 +369,22 @@ impl RunnerExecutor {
                             budget.pause(Instant::now());
                             let ctx_clone = ctx.clone();
                             calls.spawn(async move {
-                                let reply = dispatch_host_call(&ctx_clone, request).await;
-                                match reply {
-                                    Ok(value) => ParentMessage::ToolResult {
-                                        run_id: rid,
-                                        call_id,
-                                        ok: true,
-                                        value: Some(value),
-                                        error: None,
-                                    },
-                                    Err(err) => ParentMessage::ToolResult {
-                                        run_id: rid,
-                                        call_id,
-                                        ok: false,
-                                        value: None,
-                                        error: Some(SerializedError {
-                                            name: err.name().to_string(),
-                                            message: err.message(),
-                                            stack: None,
-                                        }),
-                                    },
-                                }
+                                let (value, error, pending) = match dispatch_host_call(&ctx_clone, request).await {
+                                    Ok((value, pending)) => (Some(value), None, pending),
+                                    Err(err) => (None, Some(SerializedError {
+                                        name: err.name().to_string(),
+                                        message: err.message(),
+                                        stack: None,
+                                    }), PendingDelivery(None)),
+                                };
+                                let result = ParentMessage::ToolResult {
+                                    run_id: rid,
+                                    call_id,
+                                    ok: error.is_none(),
+                                    value,
+                                    error,
+                                };
+                                (result, pending)
                             });
                         }
                         ChildMessage::Complete { run_id: rid, ok, value, error } if rid == run_id && calls.is_empty() => {
@@ -514,10 +511,26 @@ impl RunBudget {
     }
 }
 
+// Travels with the result through the JoinSet and the frame write. Dropping
+// a ready but uncollected result must also unwind the allocation.
+struct PendingDelivery(Option<crate::capability::DeliveryRollback>);
+impl PendingDelivery {
+    fn rollback(&mut self) {
+        if let Some(undo) = self.0.take() {
+            undo()
+        }
+    }
+}
+impl Drop for PendingDelivery {
+    fn drop(&mut self) {
+        self.rollback()
+    }
+}
+
 async fn dispatch_host_call(
     ctx: &CallContext,
     request: HostCallRequest,
-) -> Result<Value, CapabilityError> {
+) -> Result<(Value, PendingDelivery), CapabilityError> {
     let (capability, args, raw) = match request {
         HostCallRequest::Path { path, args } => {
             if crate::capability::is_path_disabled(&path, &ctx.disabled_namespaces) {
@@ -551,15 +564,17 @@ async fn dispatch_host_call(
         }
     };
     let result = capability.call(ctx, args).await?;
-    if raw {
-        Ok(serde_json::json!({
+    let pending = PendingDelivery(capability.delivery_rollback(ctx, &result));
+    let result = if raw {
+        serde_json::json!({
             "text": serde_json::to_string(&result).unwrap_or_default(),
             "details": result,
             "isError": false,
-        }))
+        })
     } else {
-        Ok(result)
-    }
+        result
+    };
+    Ok((result, pending))
 }
 
 fn resolve_by_name(

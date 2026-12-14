@@ -170,6 +170,7 @@ impl JobManager {
 
     pub fn emit_event(&self, session_id: &str, event: DaemonEvent) {
         match event {
+            DaemonEvent::WorkspacePoolUpdated { .. } => unreachable!("pool has its own watch"),
             DaemonEvent::JobOutput { .. } => {
                 let _ = self.output_tx.send((session_id.to_string(), event));
             }
@@ -484,7 +485,6 @@ mod unified_tests {
                 settled: false,
                 exit_code: None,
                 signal: None,
-                pid: None,
                 timing: JobTiming::start(),
                 buffer: "running 10 tests\n".into(),
                 total_written: 17,

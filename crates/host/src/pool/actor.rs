@@ -37,11 +37,28 @@ fn hash(lease: &LeaseId) -> blake3::Hash {
 
 impl SlotRecord {
     fn summary(&self) -> SlotSummary {
+        let mut state = self.state.clone();
+        if let SlotState::Leased { task, .. }
+        | SlotState::ReadyToLand { task, .. }
+        | SlotState::Dirty { task, .. } = &mut state
+        {
+            // Keep the full task in the journal, never an unbounded/escaped
+            // control string in a live snapshot.
+            if task.len() > 256 {
+                let mut end = 253;
+                while !task.is_char_boundary(end) {
+                    end -= 1;
+                }
+                task.truncate(end);
+                task.push('…');
+            }
+            *task = task.replace(char::is_control, " ");
+        }
         SlotSummary {
             id: self.id.clone(),
             version: self.version,
             path: self.path.clone(),
-            state: self.state.clone(),
+            state,
             base_rev: self.anchor.as_ref().map(|a| a.base_rev.clone()),
             head_rev: self.observed.as_ref().map(|o| o.head.clone()),
             ahead: self.observed.as_ref().map(|o| o.ahead),
@@ -441,7 +458,17 @@ impl Actor {
             }
             Action::Land(fence, _) | Action::Discard(fence) => {
                 let slot = &self.slots[self.locate(&fence.slot)?];
-                slot.check(&fence.lease)?;
+                match &fence.credential {
+                    command::Credential::Lease(lease) => slot.check(lease)?,
+                    command::Credential::BoundSession(expected) => {
+                        if slot.pending.is_some()
+                            || !slot.anchor.as_ref().is_some_and(|a| a.bound_session)
+                            || !matches!(slot.owner_task().0, LeaseOwner::Session {session_id,..} if session_id == *expected)
+                        {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                }
                 if slot.version != fence.version {
                     return Err(PoolError::Changed);
                 }
@@ -466,8 +493,11 @@ impl Actor {
                 };
                 (&fence.slot, op)
             }
-            Action::Refresh(id) => {
+            Action::Refresh(id, version) => {
                 let slot = &self.slots[self.locate(id)?];
+                if version.is_some_and(|v| v != slot.version) {
+                    return Err(PoolError::Changed);
+                }
                 if slot.quarantined() || slot.pending.is_some() {
                     return Err(PoolError::RecoveryRequired);
                 }
@@ -752,8 +782,12 @@ impl Actor {
 
 impl Claimant {
     pub(super) fn validate(&self) -> Result<()> {
-        let valid =
-            |s: &str| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
+        let valid = |s: &str| {
+            !s.trim().is_empty()
+                && !runtime::has_credential(s)
+                && s.len() <= 256
+                && !s.chars().any(char::is_control)
+        };
         match self {
             Self::Session {
                 session_id,
@@ -841,7 +875,7 @@ impl Journal {
             if changed && idle {
                 self.slot.dirty(DirtyReason::Drift);
             }
-            if matches!(action, Action::Release(..) | Action::Refresh(_)) {
+            if matches!(action, Action::Release(..) | Action::Refresh(..)) {
                 return Ok(None);
             }
             if changed {
@@ -872,7 +906,7 @@ impl Journal {
                 }
                 _ => None,
             };
-            let lease_id = LeaseId(Uuid::new_v4().to_string());
+            let lease_id = LeaseId(format!("cant_lease_{}", Uuid::new_v4().simple()));
             self.slot.lease_hash = Some(*hash(&lease_id).as_bytes());
             let replaced = self
                 .slot
@@ -880,6 +914,7 @@ impl Journal {
                 .as_ref()
                 .is_some_and(|a| a.identity != provisioned.identity);
             self.slot.anchor = Some(Anchor {
+                bound_session: binding.is_some(),
                 identity: provisioned.identity,
                 base_ref: base.name.clone(),
                 base_rev: obs.head.clone(),

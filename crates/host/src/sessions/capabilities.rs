@@ -52,6 +52,20 @@ struct SessionsStart {
 }
 #[async_trait]
 impl Capability for SessionsStart {
+    fn delivery_rollback(
+        &self,
+        ctx: &CallContext,
+        result: &Value,
+    ) -> Option<crate::capability::DeliveryRollback> {
+        let sid = result["id"].as_str()?.to_owned();
+        if !ctx.sessions.pool().is_bound(&sid) {
+            return None;
+        }
+        let sessions = ctx.sessions.clone();
+        Some(Box::new(move || {
+            let _ = sessions.stop_session(&sid);
+        }))
+    }
     fn meta(&self) -> &CapabilityMeta {
         &self.meta
     }
@@ -73,10 +87,27 @@ impl Capability for SessionsStart {
             system_prompt: opt_str(&args, "systemPrompt").map(ToString::to_string),
             role,
         };
-        let summary = ctx
-            .sessions
-            .start_with_admission(opts, SessionAdmission::Agent)
-            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        let summary = if let Some(workspace) = args.get("workspace") {
+            if crate::capability::is_path_disabled(
+                &["workspaces".into(), "acquire".into()],
+                &ctx.disabled_namespaces,
+            ) {
+                return Err(CapabilityError::exec(
+                    "WorkspaceError",
+                    "Workspace acquisition disabled",
+                ));
+            }
+            let options = serde_json::from_value(workspace.clone()).map_err(|_| {
+                CapabilityError::invalid_args("sessions/start", "Invalid workspace options")
+            })?;
+            ctx.sessions
+                .start_pooled(opts, options, SessionAdmission::Agent)
+                .await
+        } else {
+            ctx.sessions
+                .start_with_admission(opts, SessionAdmission::Agent)
+        }
+        .map_err(|e| CapabilityError::exec("SessionError", e))?;
         serde_json::to_value(summary)
             .map_err(|e| CapabilityError::exec("SessionError", e.to_string()))
     }
@@ -223,6 +254,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "required": ["driver", "cwd"],
                 "properties": {
                     "driver": { "type": "string", "description": "Interactive protocol driver ('agy', 'pi', or 'codex')." },
+                    "workspace":{"type":"object","properties":{"baseRef":{"type":"string"},"task":{"type":"string"}},"additionalProperties":false},
                     "cwd": { "type": "string", "description": "Working directory for the session." },
                     "model": { "type": "string", "description": "Optional model override." },
                     "channel": { "type": "string", "description": "Optional channel ID or #room name to bind this session to (omit for headless worker)." },

@@ -207,6 +207,133 @@ fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
     );
 }
 
+#[test]
+fn workspace_pool_steel_keywords_and_durable_config() {
+    let dir = TestDir::new("steel-pool");
+    let socket = dir.0.join("cant.sock");
+    let root = dir.0.canonicalize().unwrap();
+    let repo = root.join("demo");
+    let cfg = root.join("config/config.json");
+    std::fs::create_dir(cfg.parent().unwrap()).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(
+        &cfg,
+        json!({"poolDir":root.join("pool"),"pool":{"repos":{(repo.to_str().unwrap()):{}}}})
+            .to_string(),
+    )
+    .unwrap();
+    for args in [
+        "init -b trunk",
+        "-c user.name=Demo -c user.email=demo@example.com commit --allow-empty -m base",
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args.split_whitespace())
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let pi = root.join("pi");
+    std::fs::write(
+        &pi,
+        r#"#!/bin/sh
+read -r init
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+read -r done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(cli_command(&socket)
+        .env("CANT_PI_BIN", pi)
+        .env("CANT_CONFIG", cfg)
+        .env_remove("CANT_POOL_DIR")
+        .arg("ping")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let rpc = |msg| exchange(&socket, msg).0;
+    let room =
+        rpc(json!({"type":"channel_open","name":"garden","cwd":repo,"workspaces":[{"path":repo}]}));
+    let channel = &room["channel"]["id"];
+    let started = rpc(json!({"type":"session_start","driver":"pi","channel":channel,"cwd":repo}));
+    let sid = &started["session"]["id"];
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while !rpc(json!({"type":"list_workspaces"}))["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["sessionId"] == *sid && w["active"] == true)
+    {
+        assert!(std::time::Instant::now() < until, "not warmed: {started}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let restricted = |code: String, env: Value| {
+        rpc(
+            json!({"type":"repl","key":{"sessionId":sid,"cwd":repo,"disabledNamespaces":["workspaces.acquire"],"env":env},"request":{"op":"eval","code":code}}),
+        )
+    };
+    let src = json!(repo);
+    assert_eval(
+        restricted("(length (get (workspaces/list) 'repos))".into(), json!({})),
+        1,
+        "1",
+    );
+    assert_eq!(
+        restricted(format!("(workspaces/acquire {src})"), json!({}))["status"],
+        "error"
+    );
+    assert_eq!(
+        restricted(
+            format!(r#"(sessions/start "pi" {src} #:workspace (obj (task "demo")))"#),
+            json!({})
+        )["status"],
+        "error"
+    );
+    let list = rpc(json!({"type":"workspace_pool","request":{"op":"list"}}));
+    assert_eq!(list["reply"]["snapshot"]["repos"][0]["slots"], json!([]));
+    let check = r#"(get (system/exec "/bin/sh" '("-c" "printf %s $CANT_TEST_VALUE")) 'stdout)"#;
+    assert_eval(
+        restricted(check.into(), json!({"CANT_TEST_VALUE":"sample"})),
+        1,
+        "sample",
+    );
+    assert_eval(restricted(check.into(), json!({})), 1, "");
+    let secret = "cant_lease_0123456789abcdef0123456789abcdef";
+    for code in [
+        format!(r#"(print "{secret}") "{secret}""#),
+        format!(r#"(error "{secret}")"#),
+    ] {
+        let result = restricted(code, json!({})).to_string();
+        assert!(!result.contains(secret) && result.contains("[redacted]"));
+    }
+    let malformed =
+        rpc(json!({"type":"workspace_pool","request":{"op":"acquire","repo":repo,"ttlMs":secret}}));
+    assert_eq!(malformed["type"], "error");
+    assert!(!malformed.to_string().contains(secret));
+    let reply = eval_for(
+        &socket,
+        "cli-demo",
+        r#"
+        (define source (get (car (get (workspaces/list) 'repos)) 'repo))
+        (define grant (workspaces/acquire source #:task "demo" #:base-ref "trunk" #:ttl-ms 60000))
+        (define slot (get grant 'slotId))
+        (define token (get grant 'leaseId))
+        (workspaces/renew slot #:lease-id token #:ttl-ms 120000)
+        (workspaces/release slot #:lease-id token)
+        (equal? (get-in (workspaces/refresh slot) '(state kind)) "idle")
+    "#,
+    );
+    assert_eval(reply, 1, "#t");
+    cli(&socket, "shutdown");
+}
+
 fn eval(socket: &Path, code: &str) -> Value {
     eval_for(socket, "session-a", code)
 }

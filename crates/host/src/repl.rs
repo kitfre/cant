@@ -82,6 +82,7 @@ impl WorkspaceMeta {
 }
 
 struct WorkspaceCatalog {
+    disabled_namespaces: Vec<String>,
     builtin_version: u64,
     adapters: Vec<CapabilityMeta>,
 }
@@ -328,6 +329,19 @@ impl ReplWorkspace {
         request: ReplRequest,
         reply: crate::sessions::reply_routes::Snapshot,
     ) -> ReplToolResponse {
+        let mut response = self.run_inner(request, reply).await;
+        response.text = crate::pool::runtime::redact(response.text);
+        if let Some(value) = &mut response.raw_value {
+            redact_value(value);
+        }
+        response
+    }
+
+    async fn run_inner(
+        &mut self,
+        request: ReplRequest,
+        reply: crate::sessions::reply_routes::Snapshot,
+    ) -> ReplToolResponse {
         match request {
             ReplRequest::Reset => {
                 let (from, to) = self.clear_workspace().await;
@@ -390,7 +404,8 @@ impl ReplWorkspace {
         let cancelled = self.installed_catalog.is_some() && self.executor.is_none();
         if cancelled
             || self.installed_catalog.as_ref().is_some_and(|prev| {
-                prev.builtin_version != builtin_version
+                prev.disabled_namespaces != self.disabled_namespaces
+                    || prev.builtin_version != builtin_version
                     || prev.adapters.as_slice() != &metas[builtin_count..]
             })
         {
@@ -503,6 +518,7 @@ impl ReplWorkspace {
         }
         self.installed_catalog
             .get_or_insert_with(|| WorkspaceCatalog {
+                disabled_namespaces: self.disabled_namespaces.clone(),
                 builtin_version,
                 adapters: metas[builtin_count..].to_vec(),
             });
@@ -562,7 +578,7 @@ impl ReplWorkspace {
             self.remember(Submission {
                 id,
                 generation: self.generation,
-                source: execution.program.source.clone(),
+                source: crate::pool::runtime::redact(execution.program.source.clone()),
                 status: "lost",
                 duration_ms: 0,
             });
@@ -737,6 +753,21 @@ impl ReplWorkspace {
     }
 }
 
+fn redact_value(value: &mut Value) {
+    use crate::pool::runtime::redact;
+    match value {
+        Value::String(s) => *s = redact(std::mem::take(s)),
+        Value::Array(a) => a.iter_mut().for_each(redact_value),
+        Value::Object(map) => {
+            for (key, mut v) in std::mem::take(map) {
+                redact_value(&mut v);
+                map.insert(redact(key), v);
+            }
+        }
+        _ => (),
+    }
+}
+
 fn format_console(entries: &[ConsoleEntry], prefix: &str) -> Vec<String> {
     entries
         .iter()
@@ -826,6 +857,7 @@ struct WorkspaceSlot {
 
 /// Manages isolated `ReplWorkspace` instances keyed by `(session_id, cwd, language)`.
 pub struct ReplManager {
+    pub(crate) pool_config: crate::config::CantConfig,
     languages: Arc<LanguageRegistry>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
@@ -859,13 +891,32 @@ impl ReplManager {
         jobs: Arc<JobManager>,
         store: Arc<StateStore>,
     ) -> Self {
+        Self::with_launch(
+            languages,
+            catalog,
+            adapters,
+            jobs,
+            store,
+            InteractiveLaunchConfig::default(),
+        )
+    }
+
+    pub(crate) fn with_launch(
+        languages: Arc<LanguageRegistry>,
+        catalog: Arc<CapabilityCatalog>,
+        adapters: Arc<AdapterHub>,
+        jobs: Arc<JobManager>,
+        store: Arc<StateStore>,
+        launch: InteractiveLaunchConfig,
+    ) -> Self {
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
         let sessions = Arc::new(SessionManager::with_store(
             Arc::clone(&comms),
-            InteractiveLaunchConfig::default(),
+            launch,
             Arc::clone(&store),
         ));
         Self {
+            pool_config: Default::default(),
             languages,
             catalog,
             adapters,
@@ -874,6 +925,24 @@ impl ReplManager {
             comms,
             sessions,
             workspaces: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_pool_config(mut self, cfg: crate::config::CantConfig) -> Self {
+        self.pool_config = cfg;
+        self
+    }
+
+    pub(crate) async fn drain_session(&self, sid: &str) {
+        let workspaces = {
+            let mut all = self.workspaces.lock().await;
+            let keys: Vec<_> = all.keys().filter(|(id, _, _)| id == sid).cloned().collect();
+            keys.into_iter()
+                .filter_map(|k| all.remove(&k))
+                .collect::<Vec<_>>()
+        };
+        for slot in workspaces {
+            slot.workspace.lock().await.clear_workspace().await;
         }
     }
 
@@ -912,12 +981,15 @@ impl ReplManager {
             .languages
             .get(&key.language)
             .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
+        let _writer = self
+            .sessions
+            .pool()
+            .guard_repl(&key.session_id, Path::new(&key.cwd))?;
         let map_key = (
             key.session_id.clone(),
             key.cwd.clone(),
             key.language.clone(),
         );
-        let incoming_env = key.env.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
             guard
@@ -942,9 +1014,6 @@ impl ReplManager {
                 .clone()
         };
         let mut ws = workspace.lock().await;
-        if !incoming_env.is_empty() {
-            ws.env = incoming_env;
-        }
         ws.warm().await
     }
 
@@ -988,12 +1057,18 @@ impl ReplManager {
         let reply = self.sessions.reply_routes.snapshot(&sid);
         let cwd_path = PathBuf::from(&key.cwd);
         let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
+        let _writer = self
+            .sessions
+            .pool()
+            .guard_repl(&key.session_id, Path::new(&key.cwd))?;
         let map_key = (
             key.session_id.clone(),
             key.cwd.clone(),
             key.language.clone(),
         );
         let incoming_env = key.env.clone();
+        let disabled_namespaces = key.disabled_namespaces.clone();
+        let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
             guard
@@ -1024,9 +1099,11 @@ impl ReplManager {
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         let mut ws = workspace.lock().await;
-        if !incoming_env.is_empty() {
-            ws.env = incoming_env;
-        }
+        // A warm runner is not a policy grant. Every invocation supplies its
+        // own context; changing the installed namespace set invalidates bindings.
+        ws.env = incoming_env;
+        ws.disabled_namespaces = disabled_namespaces;
+        ws.worker_driver = driver;
         let mut resp = ws.run_scoped(request, reply).await;
         if is_close {
             // A managed peer belongs to its session, not to this REPL workspace.
@@ -1175,6 +1252,9 @@ impl ReplManager {
     pub async fn shutdown(&self) {
         self.sessions.shutdown_all();
         self.jobs.shutdown_all();
+        if let Err(e) = self.sessions.pool().shutdown().await {
+            eprintln!("[cantd] workspace shutdown: {e}");
+        }
         let list: Vec<Arc<Mutex<ReplWorkspace>>> = {
             let mut guard = self.workspaces.lock().await;
             guard.drain().map(|(_, v)| v.workspace).collect()

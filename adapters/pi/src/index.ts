@@ -45,7 +45,11 @@ export function collectForwardedEnv(source: NodeJS.ProcessEnv = process.env): Re
 	);
 	const forwarded: Record<string, string> = {};
 	for (const [key, value] of Object.entries(source)) {
-		if (!value) continue;
+		if (key === "RUSTC_WRAPPER" && value !== undefined) {
+			if (value === "" || value !== source.CANT_POOL_RUSTC_WRAPPER) forwarded[key] = value;
+			continue;
+		}
+		if (!value || key === "CANT_POOL_RUSTC_WRAPPER") continue;
 		if (
 			FORWARDED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
 			FORWARDED_ENV_KEYS.has(key) ||

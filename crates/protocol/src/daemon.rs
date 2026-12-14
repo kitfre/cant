@@ -115,9 +115,14 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    let auto_wrapper = all.get("CANT_POOL_RUSTC_WRAPPER").cloned();
     all.into_iter()
         .filter(|(key, value)| {
-            !value.is_empty()
+            if key == "RUSTC_WRAPPER" {
+                return value.is_empty() || auto_wrapper.as_ref() != Some(value);
+            }
+            key != "CANT_POOL_RUSTC_WRAPPER"
+                && !value.is_empty()
                 && (FORWARDED_ENV_PREFIXES
                     .iter()
                     .any(|prefix| key.starts_with(prefix))
@@ -979,6 +984,29 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workbench_skills: Option<Vec<String>>,
     },
+    SessionStartPooled {
+        workspace: crate::pool::WorkspaceOptions,
+        driver: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        role: AgentRole,
+        /// Trusted workbench snapshot for this room. Omit to reuse, send [] to clear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workbench_skills: Option<Vec<String>>,
+    },
+    WorkspacePool {
+        request: crate::pool::PoolRequest,
+    },
     GetAgentProfiles,
     SetDefaultSteward {
         profile: AgentProfile,
@@ -1087,6 +1115,8 @@ pub enum DaemonRequest {
         include_channels: bool,
         #[serde(default)]
         include_channel_updates: bool,
+        #[serde(default)]
+        include_workspace_pool: bool,
         #[serde(default = "default_true")]
         include_output: bool,
     },
@@ -1187,6 +1217,9 @@ pub struct CompletionNotice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    WorkspacePoolUpdated {
+        snapshot: crate::pool::PoolSnapshot,
+    },
     JobUpdated {
         job: JobSummary,
     },
@@ -1298,6 +1331,9 @@ pub struct RejectedCapability {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    WorkspacePool {
+        reply: crate::pool::PoolReply,
+    },
     ChannelDeleted {
         channel_id: String,
     },
@@ -1516,6 +1552,21 @@ mod tests {
                 "session_id":"agent","call_id":"repl-1","revision":1,"view":view
             }]})
         );
+    }
+
+    #[test]
+    fn auto_wrapper_does_not_escape_into_mcp_workspace_key() {
+        for (wrapper, expected) in [
+            ("", Some("")),
+            ("/bin/demo", None),
+            ("/bin/custom", Some("/bin/custom")),
+        ] {
+            let env = collect_forwarded_env([
+                ("CANT_POOL_RUSTC_WRAPPER", "/bin/demo"),
+                ("RUSTC_WRAPPER", wrapper),
+            ]);
+            assert_eq!(env.get("RUSTC_WRAPPER").map(String::as_str), expected);
+        }
     }
 
     #[test]

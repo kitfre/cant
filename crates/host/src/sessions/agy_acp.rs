@@ -1,7 +1,7 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
 use super::driver::{
-    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
+    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
     ThoughtBurstTracker, MAX_FRAME,
 };
 use cant_protocol::daemon::{ModelOption, PermissionOption, PermissionRequest};
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,7 @@ impl Default for AgyLaunchConfig {
 }
 
 pub struct AgyInteractiveProcess {
-    child: Child,
+    pub(super) child: crate::pool::runtime::GroupChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
@@ -48,9 +48,6 @@ pub struct AgyInteractiveProcess {
 
 impl Drop for AgyInteractiveProcess {
     fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
-            kill_pg(pid);
-        }
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -73,6 +70,7 @@ impl AgyInteractiveProcess {
         cmd.args(&launch.prefix_args)
             .args(["acp", "--stdio"])
             .current_dir(cwd_str)
+            .envs(&env.slot_env)
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
@@ -111,7 +109,7 @@ impl AgyInteractiveProcess {
         });
 
         Ok(Self {
-            child,
+            child: child.into(),
             stdin,
             stdout,
             stderr_task: Some(stderr_task),
@@ -662,10 +660,8 @@ impl AgyInteractiveProcess {
     }
 
     pub async fn shutdown(mut self) -> String {
-        if let Some(pid) = self.child.id() {
-            kill_pg(pid);
-        }
-        let _ = self.child.kill().await;
+        self.child.start_kill();
+        let _ = self.child.wait().await;
         if let Some(mut task) = self.stderr_task.take() {
             match timeout(Duration::from_millis(250), &mut task).await {
                 Ok(Ok(log)) => log,

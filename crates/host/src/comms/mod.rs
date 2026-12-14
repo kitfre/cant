@@ -2795,7 +2795,7 @@ fn disambiguate_handle(peers: &HashMap<String, PeerRecord>, base: &str) -> Strin
     format!("{base}-{}", now_ms() % 10_000)
 }
 
-fn sanitize_slug(raw: &str) -> String {
+pub(crate) fn sanitize_slug(raw: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
     for ch in raw.trim().chars() {

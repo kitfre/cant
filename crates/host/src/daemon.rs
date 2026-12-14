@@ -259,6 +259,12 @@ pub async fn run_daemon_with_guard(
     manager: Arc<ReplManager>,
 ) -> Result<(), String> {
     let shutdown = CancellationToken::new();
+    manager
+        .sessions()
+        .pool()
+        .boot(&manager, &manager.pool_config)
+        .await
+        .map_err(|e| e.to_string())?;
     // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
     manager.sessions().start_channel_router();
     // Pre-warm each session's Steel runner in parallel with driver boot.
@@ -358,6 +364,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 include_channels,
                 include_channel_updates,
+                include_workspace_pool,
                 include_output,
             } => {
                 run_subscription(
@@ -365,6 +372,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         session_id,
                         include_channels,
                         include_channel_updates,
+                        include_workspace_pool,
                         include_output,
                     },
                     reader,
@@ -406,6 +414,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
             _ => None,
         };
+        let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
         let mut stop_after = false;
         let mut reply_socket = None;
         let resp = match req {
@@ -535,6 +544,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         crate::comms::infer_harness(&session_id),
                     );
                     match crate::jobs::background::start_script_job(
+                        manager.sessions(),
                         manager.jobs(),
                         session_id,
                         cwd_path,
@@ -825,6 +835,49 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(session) => DaemonResponse::SessionStarted { session },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::SessionStartPooled {
+                workspace,
+                driver,
+                cwd,
+                model,
+                channel,
+                handle,
+                parent_session_id,
+                system_prompt,
+                role,
+                workbench_skills,
+            } => match manager
+                .sessions()
+                .start_pooled(
+                    crate::sessions::StartSessionOpts {
+                        workbench_skills,
+                        driver,
+                        cwd,
+                        model,
+                        channel,
+                        handle,
+                        parent_session_id,
+                        system_prompt,
+                        role,
+                    },
+                    workspace,
+                    crate::comms::SessionAdmission::LocalAdmin,
+                )
+                .await
+            {
+                Ok(session) => DaemonResponse::SessionStarted { session },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            DaemonRequest::WorkspacePool { request } => {
+                use crate::capabilities::workspaces::{dispatch, Caller};
+                let reply = dispatch(manager.sessions(), manager.comms(), Caller::Admin, request)
+                    .await
+                    .unwrap_or_else(|code| cant_protocol::pool::PoolReply::Failed {
+                        code,
+                        message: code.to_string(),
+                    });
+                DaemonResponse::WorkspacePool { reply }
+            }
             DaemonRequest::GetAgentProfiles => {
                 let cfg = crate::config::CantConfig::load();
                 DaemonResponse::AgentProfiles {
@@ -1177,6 +1230,27 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         };
 
         let result = write_response(&mut write_half, &resp).await;
+        if result.is_err() {
+            match &resp {
+                DaemonResponse::SessionStarted { session } if pooled_start => {
+                    let _ = manager.sessions().stop_session(&session.id);
+                }
+                DaemonResponse::WorkspacePool {
+                    reply: cant_protocol::pool::PoolReply::Granted { grant },
+                } => {
+                    if let Ok(pool) = manager.sessions().pool().manager() {
+                        let _ = pool
+                            .release(
+                                grant.slot_id.clone(),
+                                grant.lease_id.clone(),
+                                crate::pool::WriterStatus::Quiescent,
+                            )
+                            .await;
+                    }
+                }
+                _ => (),
+            }
+        }
         if let Some(socket) = reply_socket {
             if result.is_ok() {
                 tokio::select! {
@@ -1272,6 +1346,7 @@ struct SubscriptionFilter {
     session_id: Option<String>,
     include_channels: bool,
     include_channel_updates: bool,
+    include_workspace_pool: bool,
     include_output: bool,
 }
 
@@ -1282,6 +1357,7 @@ impl SubscriptionFilter {
             session_id,
             include_channels: true,
             include_channel_updates: false,
+            include_workspace_pool: false,
             include_output: true,
         }
     }
@@ -1298,9 +1374,15 @@ async fn run_subscription(
         session_id: session_filter,
         include_channels,
         include_channel_updates,
+        include_workspace_pool,
         include_output,
     } = filter;
     // Subscribe before acknowledging so events emitted right after Ok cannot be missed.
+    let mut pool_rx = if include_workspace_pool && session_filter.is_none() {
+        manager.sessions().pool().subscribe().ok()
+    } else {
+        None
+    };
     let mut rx = manager.jobs().subscribe_split();
     let mut sessions_rx = manager.sessions().subscribe_events();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
@@ -1325,6 +1407,20 @@ async fn run_subscription(
     {
         return;
     }
+    if let Some(rx) = &mut pool_rx {
+        let snapshot = (**rx.borrow_and_update()).clone();
+        if write_response(
+            &mut write_half,
+            &DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
+                snapshot,
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return;
+        }
+    }
     if include_channels {
         if let Some(ref sid) = session_filter {
             for notice in manager.comms().drain_notices(sid) {
@@ -1348,6 +1444,17 @@ async fn run_subscription(
                     break;
                 }
                 dummy.clear();
+            }
+            changed = async { pool_rx.as_mut().unwrap().changed().await }, if pool_rx.is_some() => {
+                if changed.is_err() {
+                    pool_rx = None;
+                    continue;
+                }
+                let snapshot = (**pool_rx.as_mut().unwrap().borrow_and_update()).clone();
+                let event = cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot };
+                if write_response(&mut write_half, &DaemonResponse::Event(event)).await.is_err() {
+                    break;
+                }
             }
             ev = rx.lifecycle.recv() => {
                 match ev {
@@ -1640,6 +1747,16 @@ async fn write_response(
     resp: &DaemonResponse,
 ) -> Result<(), String> {
     let frame = encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES)?;
+    // Keep direct grant replies intact. Activity is redacted before persistence;
+    // cover echoed credentials in other subscription streams (e.g. job output).
+    let frame = if matches!(
+        resp,
+        DaemonResponse::Event(_) | DaemonResponse::Error { .. }
+    ) {
+        crate::pool::runtime::redact(frame)
+    } else {
+        frame
+    };
     writer
         .write_all(frame.as_bytes())
         .await
@@ -1803,6 +1920,7 @@ pub async fn open_subscription(
         session_id,
         include_channels,
         include_channel_updates: false,
+        include_workspace_pool: false,
         include_output,
     };
     let frame = encode_frame(&req, DEFAULT_MAX_PROTOCOL_BYTES).map_err(|e| e.to_string())?;
@@ -1874,6 +1992,12 @@ fn should_strip_daemon_env(name: &str) -> bool {
 }
 
 fn strip_ephemeral_daemon_env(cmd: &mut std::process::Command) {
+    if let Some(auto) = std::env::var_os("CANT_POOL_RUSTC_WRAPPER") {
+        cmd.env_remove("CANT_POOL_RUSTC_WRAPPER");
+        if !auto.is_empty() && std::env::var_os("RUSTC_WRAPPER") == Some(auto) {
+            cmd.env_remove("RUSTC_WRAPPER");
+        }
+    }
     for key in STRIPPED_DAEMON_ENV_KEYS {
         cmd.env_remove(key);
     }
@@ -2123,6 +2247,7 @@ mod tests {
                     | DaemonEvent::SessionActivity { .. }
                     | DaemonEvent::SessionPermissionRequested { .. }
                     | DaemonEvent::SessionPermissionResolved { .. }
+                    | DaemonEvent::WorkspacePoolUpdated { .. }
                     | DaemonEvent::SessionTurnCompleted { .. } => {}
                 }
             }
@@ -2333,6 +2458,7 @@ mod tests {
                 session_id: Some("pi-2".into()),
                 include_channels: false,
                 include_channel_updates: false,
+                include_workspace_pool: false,
                 include_output: false,
             },
         )
@@ -2598,6 +2724,7 @@ mod tests {
                 session_id: None,
                 include_channels: false,
                 include_channel_updates: true,
+                include_workspace_pool: false,
                 include_output: false,
             },
             BufReader::new(srv_r),
@@ -2993,6 +3120,7 @@ mod tests {
                 session_id: Some("carol".into()),
                 include_channels: false,
                 include_channel_updates: true,
+                include_workspace_pool: false,
                 include_output: false,
             },
             BufReader::new(srv_r),
@@ -3294,6 +3422,7 @@ mod tests {
                 session_id: None,
                 include_channels: false,
                 include_channel_updates: false,
+                include_workspace_pool: false,
                 include_output: false,
             },
             BufReader::new(srv_r),

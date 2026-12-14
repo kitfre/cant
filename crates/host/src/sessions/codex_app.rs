@@ -1,7 +1,7 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
 use super::driver::{
-    enrich_error, kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
+    enrich_error, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
     ThoughtBurstTracker, MAX_FRAME,
 };
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ impl Default for CodexLaunchConfig {
 }
 
 pub struct CodexAppProcess {
-    child: Child,
+    pub(super) child: crate::pool::runtime::GroupChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
@@ -47,9 +47,6 @@ pub struct CodexAppProcess {
 
 impl Drop for CodexAppProcess {
     fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
-            kill_pg(pid);
-        }
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -72,6 +69,7 @@ impl CodexAppProcess {
         cmd.args(&launch.prefix_args)
             .arg("app-server")
             .current_dir(cwd_str)
+            .envs(&env.slot_env)
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
@@ -110,7 +108,7 @@ impl CodexAppProcess {
         });
 
         Ok(Self {
-            child,
+            child: child.into(),
             stdin,
             stdout,
             stderr_task: Some(stderr_task),
@@ -578,9 +576,7 @@ impl CodexAppProcess {
             .await
             .is_err()
         {
-            if let Some(pid) = self.child.id() {
-                kill_pg(pid);
-            }
+            self.child.start_kill();
             let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
         }
         if let Some(task) = self.stderr_task.take() {

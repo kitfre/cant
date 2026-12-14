@@ -399,6 +399,7 @@ done
         ),
     ] {
         let env = InteractiveSpawnEnv {
+            slot_env: Default::default(),
             session_id: "example".into(),
             room_channel: None,
             model: None,

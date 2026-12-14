@@ -209,10 +209,17 @@ impl CallContext {
     }
 }
 
+pub type DeliveryRollback = Box<dyn FnOnce() + Send>;
+
 #[async_trait]
 pub trait Capability: Send + Sync {
     fn meta(&self) -> &CapabilityMeta;
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError>;
+    /// Undo a successful allocation only if the runner never received the
+    /// tool result. An error in a later guest expression is not a rollback.
+    fn delivery_rollback(&self, _ctx: &CallContext, _result: &Value) -> Option<DeliveryRollback> {
+        None
+    }
 }
 
 #[derive(Default)]

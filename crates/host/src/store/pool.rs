@@ -180,6 +180,42 @@ impl StateStore {
         Ok(())
     }
 
+    // Bindings are immutable for a published session. Load provenance even
+    // with a disabled/moved pool so wake can never fall back to a mount.
+    pub(crate) async fn pool_provenance(
+        &self,
+    ) -> Result<
+        (
+            std::collections::HashMap<String, (SlotId, SlotVersion)>,
+            Vec<std::path::PathBuf>,
+        ),
+        PoolError,
+    > {
+        self.pool(|conn| {
+            // Boot only, before admission: expired sessions, failed spawns and
+            // removed rows no longer need provenance. Never delete slot history.
+            conn.execute("DELETE FROM pool_bindings WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=pool_bindings.session_id)",[]).map_err(unavailable)?;
+            let bindings = conn
+                .prepare("SELECT session_id,slot_id,generation FROM pool_bindings")
+                .map_err(unavailable)?
+                .query_map([], |r| {
+                    Ok((r.get(0)?, (SlotId(r.get(1)?), SlotVersion(r.get(2)?))))
+                })
+                .map_err(unavailable)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(unavailable)?;
+            let paths = conn
+                .prepare("SELECT json_extract(record_json, '$.path') FROM pool_slots")
+                .map_err(unavailable)?
+                .query_map([], |r| r.get::<_, String>(0).map(Into::into))
+                .map_err(unavailable)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(unavailable)?;
+            Ok((bindings, paths))
+        })
+        .await
+    }
+
     pub async fn pool_binding(
         &self,
         session_id: String,

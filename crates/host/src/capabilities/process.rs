@@ -136,24 +136,9 @@ async fn capture_stream<R: AsyncRead + Unpin>(
     })
 }
 
-fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        let pgid = -(pid as libc::pid_t);
-        libc::kill(pgid, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
 fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
-    }
+    cmd.process_group(0);
 }
 
 fn parse_env(val: Option<&Value>) -> Result<BTreeMap<String, String>, CapabilityError> {
@@ -277,7 +262,9 @@ fn prepare_script(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_single_command(
+    writer: crate::pool::runtime::Writer,
     command: &str,
     args: &[String],
     cwd: &Path,
@@ -304,7 +291,6 @@ async fn run_single_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| CapabilityError::exec("ProcessSpawnError", format!("{command}: {e}")))?;
-    let pid = child.id();
 
     if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
         let bytes = data.as_bytes().to_vec();
@@ -316,6 +302,8 @@ async fn run_single_command(
 
     let stdout_pipe = child.stdout.take().unwrap();
     let stderr_pipe = child.stderr.take().unwrap();
+    let mut child = crate::pool::runtime::GroupChild::from(child);
+    child.supervise(&writer);
     let capture = output.store.is_some();
     let stdout_task = tokio::spawn(capture_stream(stdout_pipe, output.max_inline, capture));
     let stderr_task = tokio::spawn(capture_stream(stderr_pipe, output.max_inline, capture));
@@ -327,10 +315,7 @@ async fn run_single_command(
             return Err(CapabilityError::exec("ProcessError", e.to_string()));
         }
         Err(_) => {
-            if let Some(p) = pid {
-                kill_process_group(p);
-            }
-            let _ = child.start_kill();
+            child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             (None, true)
         }
@@ -400,14 +385,18 @@ impl Capability for SystemExec {
             .ok_or_else(|| CapabilityError::invalid_args("system.exec", "Missing 'command'."))?;
         let argv = parse_string_array(args.get("args"), "system.exec")?;
         let cwd = resolve_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
-        let env = ctx.merged_env(parse_env(args.get("env"))?);
+        let mut env = ctx.merged_env(parse_env(args.get("env"))?);
+        let writer = ctx
+            .sessions
+            .pool()
+            .command(&ctx.session_id, &cwd, &mut env)?;
         let stdin = args.get("stdin").and_then(Value::as_str);
         let timeout = args
             .get("timeoutSeconds")
             .and_then(Value::as_f64)
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
         let output = OutputOptions::parse(ctx, &args, "system.exec")?;
-        run_single_command(command, &argv, &cwd, &env, stdin, timeout, output).await
+        run_single_command(writer, command, &argv, &cwd, &env, stdin, timeout, output).await
     }
 }
 
@@ -423,7 +412,11 @@ impl Capability for ScriptsRun {
             .ok_or_else(|| CapabilityError::invalid_args("scripts.run", "Missing 'script'."))?;
         let extra_args = parse_string_array(args.get("args"), "scripts.run")?;
         let cwd = resolve_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
-        let env = ctx.merged_env(parse_env(args.get("env"))?);
+        let mut env = ctx.merged_env(parse_env(args.get("env"))?);
+        let writer = ctx
+            .sessions
+            .pool()
+            .command(&ctx.session_id, &cwd, &mut env)?;
         let stdin = args.get("stdin").and_then(Value::as_str);
         let timeout = args
             .get("timeoutSeconds")
@@ -433,6 +426,7 @@ impl Capability for ScriptsRun {
 
         let prepared = prepare_script(&cwd, script, extra_args)?;
         run_single_command(
+            writer,
             &prepared.command,
             &prepared.args,
             &cwd,
@@ -508,15 +502,20 @@ impl Capability for SystemPipeline {
         }
 
         let started = Instant::now();
+        let mut last_stdout = None;
         let mut children = Vec::with_capacity(step_specs.len());
         let mut stderr_tasks = Vec::with_capacity(step_specs.len());
         let mut prev_stdout: Option<Stdio> = None;
 
-        for (idx, (command, argv, step_cwd, step_env)) in step_specs.iter().enumerate() {
-            let mut cmd = Command::new(command);
-            cmd.args(argv)
+        for (idx, (command, argv, step_cwd, step_env)) in step_specs.iter_mut().enumerate() {
+            let writer = ctx
+                .sessions
+                .pool()
+                .command(&ctx.session_id, step_cwd, step_env)?;
+            let mut cmd = Command::new(&*command);
+            cmd.args(&*argv)
                 .current_dir(step_cwd)
-                .envs(step_env)
+                .envs(&*step_env)
                 .stderr(Stdio::piped())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);
@@ -546,28 +545,31 @@ impl Capability for SystemPipeline {
             let stderr_pipe = child.stderr.take().unwrap();
             stderr_tasks.push(tokio::spawn(capture_stream(stderr_pipe, max_out, false)));
 
-            if idx + 1 < step_specs.len() {
-                let stdout_pipe = child.stdout.take().unwrap();
+            let stdout_pipe = child.stdout.take().unwrap();
+            let mut child = crate::pool::runtime::GroupChild::from(child);
+            child.supervise(&writer);
+            if idx + 1 < steps.len() {
                 let std_stdout = stdout_pipe
                     .into_owned_fd()
                     .map_err(|e| CapabilityError::exec("ProcessError", e.to_string()))?;
                 prev_stdout = Some(Stdio::from(std_stdout));
+            } else {
+                last_stdout = Some(stdout_pipe);
             }
             children.push(child);
         }
 
-        let last_stdout = children.last_mut().unwrap().stdout.take().unwrap();
+        let last_stdout = last_stdout.unwrap();
         let stdout_task = tokio::spawn(capture_stream(last_stdout, max_out, false));
 
-        let pids: Vec<Option<u32>> = children.iter().map(|c| c.id()).collect();
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs_f64(timeout_secs.clamp(0.01, MAX_TIMEOUT_SECS));
 
         let mut timed_out = false;
         let mut statuses = Vec::with_capacity(children.len());
-        for child in &mut children {
+        while let Some((child, rest)) = children[statuses.len()..].split_first_mut() {
             if timed_out {
-                let _ = child.start_kill();
+                child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
                 statuses.push(None);
                 continue;
@@ -577,10 +579,10 @@ impl Capability for SystemPipeline {
                 Ok(Err(e)) => return Err(CapabilityError::exec("ProcessError", e.to_string())),
                 Err(_) => {
                     timed_out = true;
-                    for p in pids.iter().flatten() {
-                        kill_process_group(*p);
+                    for pending in rest {
+                        pending.start_kill();
                     }
-                    let _ = child.start_kill();
+                    child.start_kill();
                     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
                     statuses.push(None);
                 }
@@ -736,6 +738,7 @@ mod tests {
         let store = OutputStore::default();
         for capture in [false, true] {
             let result = run_single_command(
+                Default::default(),
                 "sh",
                 &[
                     "-c".into(),

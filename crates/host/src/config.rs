@@ -124,10 +124,25 @@ pub(crate) fn valid_base_ref(name: &str) -> bool {
         })
 }
 
+// The socket budget is 2 MiB for a complete snapshot (not per repo). Reserve
+// 128 KiB for configured paths/overlay/argv, 6 KiB per slot including escaped
+// owner, task and root, and the remainder for repo metadata and framing.
+pub(crate) const MAX_POOL_SLOTS: usize = 256;
 impl PoolConfig {
     pub fn validate(&self) -> Result<(), PoolError> {
         const LIMIT: std::ops::RangeInclusive<u32> = 1..=64;
-        if !LIMIT.contains(&self.slots) {
+        if !LIMIT.contains(&self.slots)
+            || self
+                .repos
+                .values()
+                .map(|cfg| cfg.slots.unwrap_or(self.slots) as usize)
+                .sum::<usize>()
+                > MAX_POOL_SLOTS
+            || serde_json::to_vec(self)
+                .map_err(|_| PoolError::InvalidConfig)?
+                .len()
+                > 128 * 1024
+        {
             return Err(PoolError::InvalidConfig);
         }
         for (repo, cfg) in &self.repos {
@@ -366,6 +381,13 @@ impl CantConfig {
                     .map(|p| p.join("cant/workspaces"))
             })
             .ok_or(PoolError::InvalidConfig)?;
+        if serde_json::to_vec(&root)
+            .map_err(|_| PoolError::InvalidConfig)?
+            .len()
+            > 1024
+        {
+            return Err(PoolError::InvalidConfig);
+        }
         if !root.is_absolute()
             || root.parent().is_none()
             || root.to_str().is_none()
@@ -464,6 +486,9 @@ mod tests {
         });
         let cfg: CantConfig = serde_json::from_value(value).unwrap();
         cfg.pool_settings().unwrap();
+        let mut too_large = cfg.clone();
+        too_large.pool.repos.get_mut(&source).unwrap().run_cmd = Some(vec!["x".repeat(128 * 1024)]);
+        assert_eq!(too_large.pool.validate(), Err(PoolError::InvalidConfig));
         let path = dir.path().join("config.json");
         cfg.save_to(&path).unwrap();
         assert_eq!(

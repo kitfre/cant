@@ -6,6 +6,7 @@ mod git;
 mod jj;
 mod overlay;
 mod root;
+pub(crate) mod runtime;
 mod vcs;
 pub use root::SlotIdentity;
 pub use vcs::{slot_sccache, VcsBackend};
@@ -52,6 +53,8 @@ pub struct Anchor {
     pub base_rev: Revision,
     pub expected_head: Revision,
     pub cursor: String,
+    #[serde(default)]
+    pub bound_session: bool,
     pub last_owner: LeaseOwner,
     pub task: String,
 }

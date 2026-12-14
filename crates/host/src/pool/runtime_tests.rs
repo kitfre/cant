@@ -1,0 +1,917 @@
+use super::*;
+use crate::{
+    adapter::AdapterHub,
+    capabilities::register_builtin_capabilities,
+    capability::{CallContext, CapabilityCatalog},
+    comms::SessionAdmission,
+    daemon::{run_daemon_with_guard, send_daemon_request_if_running, DaemonSocketGuard},
+    jobs::{driver::WorkerDriverRegistry, JobManager},
+    language::LanguageRegistry,
+    repl::ReplManager,
+    sessions::{
+        driver::InteractiveLaunchConfig,
+        tests::{wait_for_status, DummyLang},
+        StartSessionOpts,
+    },
+};
+use cant_protocol::daemon::{DaemonRequest, DaemonResponse, SessionStatus, WorkspaceKey};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    time::timeout,
+};
+
+fn manager(f: &Fixture) -> (Arc<ReplManager>, CallContext) {
+    let mut launch = InteractiveLaunchConfig::default();
+    let script = f.dir.path().join("driver.sh");
+    put(
+        f.dir.path(),
+        "driver.sh",
+        r#"read -r request
+printf '%s' "${RUSTC_WRAPPER-}" > "$1"
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+case "$*" in *crash*) exit 2;; esac
+read -r done
+"#,
+    );
+    launch.pi.program = "/bin/sh".into();
+    launch.pi.prefix_args = vec![
+        script.into_os_string(),
+        f.dir.path().join("wrapper").into_os_string(),
+    ];
+    launch.agy.program = f.dir.path().join("missing-driver").into_os_string();
+    let mut languages = LanguageRegistry::new();
+    languages.register(Arc::new(DummyLang));
+    let catalog = Arc::new(CapabilityCatalog::new());
+    register_builtin_capabilities(&catalog);
+    let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+    let mgr = Arc::new(
+        ReplManager::with_launch(
+            Arc::new(languages),
+            catalog.clone(),
+            Arc::new(AdapterHub::new()),
+            jobs.clone(),
+            f.store.clone(),
+            launch,
+        )
+        .with_pool_config(f.config.clone()),
+    );
+    let ctx = CallContext {
+        session_id: "cli-demo".into(),
+        cwd: f.dir.path().join("demo"),
+        language_id: "steel".into(),
+        worker_driver: "pi".into(),
+        disabled_namespaces: vec![],
+        env: Default::default(),
+        file_coverage: Default::default(),
+        outputs: Default::default(),
+        pins: Default::default(),
+        catalog,
+        extra_capabilities: vec![],
+        language: Arc::new(DummyLang),
+        jobs,
+        comms: mgr.comms().clone(),
+        sessions: mgr.sessions().clone(),
+    };
+    (mgr, ctx)
+}
+
+async fn call(ctx: &CallContext, name: &str, args: Value) -> Value {
+    ctx.catalog
+        .get_by_tool_name(&format!("__cant_{name}"))
+        .unwrap()
+        .call(ctx, args)
+        .await
+        .unwrap()
+}
+
+async fn released(mgr: &ReplManager) -> SlotSummary {
+    let mut rx = mgr.sessions().pool().subscribe().unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let s = rx.borrow_and_update().repos[0].slots[0].clone();
+            if !s.busy && !matches!(s.state, SlotState::Leased { .. }) {
+                return s;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
+    let (mut f, r) = init("git");
+    f.config.pool.slots = 1;
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let start = |driver: &str, model: &str| {
+        sessions.start_pooled(
+            StartSessionOpts {
+                driver: driver.into(),
+                cwd: r.to_str().unwrap().into(),
+                model: Some(model.into()),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+    };
+    assert!(start("agy", "demo").await.is_err());
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    let s = start("pi", "demo").await.unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    let expected = std::env::var("RUSTC_WRAPPER")
+        .ok()
+        .or_else(|| {
+            slot_sccache(SccacheMode::Auto, &[])
+                .1
+                .remove("RUSTC_WRAPPER")
+        })
+        .unwrap_or_default();
+    assert_eq!(get(f.dir.path(), "wrapper"), expected);
+    assert!(sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: s.cwd.clone(),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    sessions
+        .set_runtime_with_options(&s.id, None, "second", true)
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    assert_eq!(get(f.dir.path(), "wrapper"), expected);
+    ctx.session_id = s.id.clone();
+    ctx.cwd = PathBuf::from(&s.cwd);
+    put(f.dir.path(), "sccache", "#!/bin/sh\nexit 0\n");
+    let fake = f.dir.path().join("sccache");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    ctx.env
+        .insert("PATH".into(), f.dir.path().to_string_lossy().into_owned());
+    let wrapper = std::env::var("RUSTC_WRAPPER").unwrap_or_else(|_| fake.to_str().unwrap().into());
+    let show = r#"printf '%s' "$RUSTC_WRAPPER""#;
+    let exec = json!({"command":"/bin/sh","args":["-c",show]});
+    assert_eq!(
+        call(&ctx, "system_exec", exec.clone()).await["stdout"],
+        wrapper
+    );
+    let mut outside = exec.clone();
+    outside["cwd"] = json!(r);
+    assert_eq!(
+        call(&ctx, "system_exec", outside).await["stdout"],
+        std::env::var("RUSTC_WRAPPER").unwrap_or_default()
+    );
+    let mut disabled = exec.clone();
+    disabled["env"] = json!({"RUSTC_WRAPPER":""});
+    assert_eq!(call(&ctx, "system_exec", disabled).await["stdout"], "");
+    assert_eq!(
+        call(
+            &ctx,
+            "scripts_run",
+            json!({"script":{"kind":"inline","interpreter":"/bin/sh","content":show}})
+        )
+        .await["stdout"],
+        wrapper
+    );
+    assert_eq!(
+        call(
+            &ctx,
+            "system_pipeline",
+            json!({"steps":[exec,{"command":"/bin/sh","args":["-c",format!("/bin/cat; {show}")]}]})
+        )
+        .await["stdout"],
+        wrapper.repeat(2)
+    );
+    assert!(ctx
+        .catalog
+        .get_by_tool_name("__cant_delegate_start")
+        .unwrap()
+        .call(&ctx, json!({"task":"demo"}))
+        .await
+        .is_err());
+    let output = f.dir.path().join("started");
+    let job=call(&ctx,"background_start",json!({"script":"/bin/sh","args":["-c",format!("{show} > \"$1\"; exec /bin/sleep 30"),"demo",output]})).await;
+    timeout(Duration::from_secs(5), async {
+        while fs::read_to_string(&output).ok().as_ref() != Some(&wrapper) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let guard = sessions
+        .pool()
+        .command(&s.id, &ctx.cwd, &mut Default::default())
+        .unwrap();
+    sessions.reset_session(&s.id).unwrap();
+    assert!(sessions
+        .pool()
+        .command(&s.id, &ctx.cwd, &mut Default::default())
+        .is_err());
+    assert!(matches!(
+        sessions.pool().subscribe().unwrap().borrow().repos[0].slots[0].state,
+        SlotState::Leased { .. }
+    ));
+    drop(guard);
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    assert_eq!(
+        unsafe { libc::kill(job["pid"].as_i64().unwrap() as i32, 0) },
+        -1
+    );
+    let next = start("pi", "next").await.unwrap();
+    wait_for_status(&mut events, &next.id, SessionStatus::Idle).await;
+    assert_eq!(next.cwd, s.cwd);
+    assert!(sessions
+        .wake_session(&s.id, false)
+        .unwrap_err()
+        .contains("stale"));
+    let key: WorkspaceKey = serde_json::from_value(json!({"sessionId":s.id,"cwd":s.cwd})).unwrap();
+    assert!(mgr.warm_workspace(key).await.unwrap_err().contains("stale"));
+    sessions.remove_session(&next.id).unwrap();
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    let crash = start("pi", "crash").await.unwrap();
+    wait_for_status(&mut events, &crash.id, SessionStatus::Error).await;
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    let stop = start("pi", "demo").await.unwrap();
+    wait_for_status(&mut events, &stop.id, SessionStatus::Idle).await;
+    put(Path::new(&stop.cwd), "base", "pending");
+    sessions.stop_session(&stop.id).unwrap();
+    let dirty = released(&mgr).await;
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    ctx.session_id = "cli-demo".into();
+    let args = json!({"slotId":dirty.id,"sessionId":stop.id,"expectedVersion":dirty.version,"confirm":true});
+    assert_eq!(
+        call(&ctx, "workspaces_discard", args).await["state"]["kind"],
+        "idle"
+    );
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
+    use crate::comms::OpenChannelOpts;
+    use cant_protocol::daemon::{AgentRole, ChannelWorkspace, DaemonEvent};
+    let (f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let mut callers = Vec::new();
+    for name in ["north", "south"] {
+        let room = ctx
+            .comms
+            .open_channel(
+                "cli-demo",
+                &r,
+                OpenChannelOpts {
+                    name: Some(name.into()),
+                    workspaces: vec![ChannelWorkspace {
+                        path: r.to_str().unwrap().into(),
+                        label: None,
+                        added_by: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        let s = sessions
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                role: AgentRole::Steward,
+                channel: Some(room.id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+        callers.push(s);
+    }
+    ctx.session_id = callers[0].id.clone();
+    let mut outsider = ctx.clone();
+    outsider.session_id = callers[1].id.clone();
+    let grant = call(&ctx, "workspaces_acquire", json!({"repo":r})).await;
+    assert!(grant["leaseId"]
+        .as_str()
+        .unwrap()
+        .starts_with("cant_handle_"));
+    let listed = call(&outsider, "workspaces_list", json!({})).await;
+    assert_eq!(listed["repos"][0]["slots"], json!([]));
+    let release = json!({"slotId":grant["slotId"],"leaseId":grant["leaseId"]});
+    assert!(ctx
+        .catalog
+        .get_by_tool_name("__cant_workspaces_release")
+        .unwrap()
+        .call(&outsider, release.clone())
+        .await
+        .is_err());
+    sessions.emit_repl_activity(
+        &ctx.session_id,
+        "demo".into(),
+        "repl".into(),
+        "done".into(),
+        false,
+        None,
+        None,
+        Some(grant.to_string()),
+    );
+    loop {
+        if let (
+            _,
+            DaemonEvent::SessionActivity {
+                output: Some(text), ..
+            },
+        ) = events.recv().await.unwrap()
+        {
+            assert!(!text.contains("cant_handle_") && !text.contains("cant_lease_"));
+            break;
+        }
+    }
+    let path = Path::new(grant["path"].as_str().unwrap());
+    put(path, "base", "local");
+    let dirty = call(&ctx, "workspaces_release", release.clone()).await;
+    let mut discard = json!({"slotId":dirty["id"],"expectedVersion":dirty["version"],"confirm":true,"sessionId":ctx.session_id});
+    let cap = ctx
+        .catalog
+        .get_by_tool_name("__cant_workspaces_discard")
+        .unwrap();
+    assert!(
+        cap.call(&ctx, discard.clone()).await.is_err(),
+        "a standalone owner is not a bound session"
+    );
+    discard.as_object_mut().unwrap().remove("sessionId");
+    discard["leaseId"] = grant["leaseId"].clone();
+    assert_eq!(
+        cap.call(&ctx, discard).await.unwrap()["state"]["kind"],
+        "idle"
+    );
+    assert!(sessions
+        .pool()
+        .credential(
+            &ctx.session_id,
+            &SlotId(grant["slotId"].as_str().unwrap().into()),
+            &LeaseId(grant["leaseId"].as_str().unwrap().into())
+        )
+        .is_err());
+    let peer=call(&ctx,"sessions_start",json!({"driver":"pi","cwd":r,"channel":callers[0].channel_id,"workspace":{"task":"example"}})).await;
+    let id = peer["id"].as_str().unwrap();
+    wait_for_status(&mut events, id, SessionStatus::Idle).await;
+    assert!(!peer.to_string().contains("leaseId"));
+    put(path, "base", "peer");
+    sessions.stop_session(id).unwrap();
+    let dirty = released(&mgr).await;
+    let args =
+        json!({"slotId":dirty.id,"expectedVersion":dirty.version,"sessionId":id,"confirm":true});
+    assert!(cap.call(&outsider, args.clone()).await.is_err());
+    assert_eq!(cap.call(&ctx, args).await.unwrap()["state"]["kind"], "idle");
+    use crate::capabilities::workspaces::Caller;
+    let old = Caller::resolve(sessions, &ctx.comms, &ctx.session_id).unwrap();
+    sessions.reset_session(&ctx.session_id).unwrap();
+    sessions.wake_session(&ctx.session_id, false).unwrap();
+    wait_for_status(&mut events, &ctx.session_id, SessionStatus::Idle).await;
+    let new = Caller::resolve(sessions, &ctx.comms, &ctx.session_id).unwrap();
+    assert!(!old.same_runtime(&new));
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn clean_restart_retains_bound_provenance_and_only_exact_cleanup_authority() {
+    let (mut f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let s = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    put(Path::new(&s.cwd), "base", "reviewed");
+    cmd(Path::new(&s.cwd), "git commit -am update");
+    mgr.shutdown().await;
+    f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+    let (mgr, ctx) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    assert!(mgr
+        .sessions()
+        .wake_session(&s.id, false)
+        .unwrap_err()
+        .contains("stale"));
+    let slot = released(&mgr).await;
+    ready(&slot);
+    let cap = ctx
+        .catalog
+        .get_by_tool_name("__cant_workspaces_land")
+        .unwrap();
+    let mut args =
+        json!({"slotId":slot.id,"expectedVersion":slot.version,"sessionId":"sess_other"});
+    assert!(cap.call(&ctx, args.clone()).await.is_err());
+    args["sessionId"] = json!(s.id);
+    let mut stale = args.clone();
+    stale["expectedVersion"] = json!(slot.version.0 - 1);
+    assert!(cap.call(&ctx, stale).await.is_err());
+    assert_eq!(cap.call(&ctx, args).await.unwrap()["state"]["kind"], "idle");
+    assert_eq!(get(&r, "base"), "reviewed");
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn jj_pooled_socket_start_and_bound_landing() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let (mgr, _) = manager(&f);
+    let socket = f.dir.path().join("daemon.sock");
+    let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
+    let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+    let mut events = mgr.sessions().subscribe_events();
+    let request=serde_json::from_value(json!({"type":"session_start_pooled","driver":"pi","cwd":r,"workspace":{"baseRef":"trunk"}})).unwrap();
+    let reply = send_daemon_request_if_running(&socket, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    let DaemonResponse::SessionStarted { session } = reply else {
+        panic!("pooled start failed: {reply:?}")
+    };
+    wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+    let path = Path::new(&session.cwd);
+    assert_ne!(path, r);
+    put(path, "base", "pending");
+    cmd(path, "jj commit -m update");
+    mgr.sessions().stop_session(&session.id).unwrap();
+    let slot = released(&mgr).await;
+    ready(&slot);
+    let result = rpc(
+        &socket,
+        json!({"op":"land","slotId":slot.id,"expectedVersion":slot.version,"sessionId":session.id}),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        PoolReply::Updated {
+            slot: SlotSummary {
+                state: SlotState::Idle,
+                ..
+            }
+        }
+    ));
+    crate::daemon::shutdown_daemon(&socket).await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_config_disables_pool_not_ordinary_sessions() {
+    let mut f = Fixture::new();
+    f.config.pool_parse_error = true;
+    let (mgr, ctx) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    assert!(matches!(
+        mgr.sessions().pool().manager(),
+        Err(PoolError::InvalidConfig)
+    ));
+    assert!(!f.config.pool_dir.unwrap().exists());
+    let s = mgr
+        .sessions()
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: ctx.cwd.to_str().unwrap().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    mgr.sessions().stop_session(&s.id).unwrap();
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocking_mutations_outlive_aborted_calls_and_reject_reassigned_paths() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let start = || {
+        sessions.start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+    };
+    let first = start().await.unwrap();
+    wait_for_status(&mut events, &first.id, SessionStatus::Idle).await;
+    // Source cwd, absolute path, with the final parent behind a symlink.
+    ctx.session_id = first.id.clone();
+    let alias = f.dir.path().join("alias");
+    symlink(&first.cwd, &alias).unwrap();
+    cmd(&alias, "mkfifo gate");
+    let gate = alias.join("gate");
+    let writer = ctx.clone();
+    let args = json!({"path":gate,"edits":[{"oldText":"original","newText":"original"}]});
+    let edit = ctx.catalog.get_by_tool_name("edit").unwrap();
+    let handle = tokio::spawn(async move { edit.call(&writer, args).await });
+    // Opening the other end proves the blocking closure is already running.
+    let mut fifo = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(file) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+            {
+                break file;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    fs::remove_file(&gate).unwrap();
+    // Force a no-op edit to complete only after stop, without leaving edits.
+    sessions.stop_session(&first.id).unwrap();
+    let denied = ctx.catalog.get_by_tool_name("write").unwrap();
+    let create = json!({"path":alias.join("new/note"),"content":"late"});
+    assert!(denied.call(&ctx, create.clone()).await.is_err());
+    assert!(timeout(Duration::from_millis(200), released(&mgr))
+        .await
+        .is_err());
+    std::io::Write::write_all(&mut fifo, b"original").unwrap();
+    drop(fifo);
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    let next = start().await.unwrap();
+    assert_eq!(first.cwd, next.cwd);
+    assert!(denied.call(&ctx, create.clone()).await.is_err());
+    assert!(!alias.join("new").exists());
+    ctx.session_id = next.id;
+    denied.call(&ctx, create).await.unwrap();
+    assert_eq!(get(&alias, "new/note"), "late");
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn broken_runner_pipe_rolls_back_only_undelivered_results() {
+    use crate::{executor::RunnerExecutor, runner_process::RunnerCommand};
+    use cant_protocol::runner::{Bindings, Program, RunnerExecution};
+    let (f, r) = init("git");
+    let (mgr, ctx) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    for (path, args, delivered) in [
+        ("workspaces/acquire", json!({"repo":r}), false),
+        (
+            "sessions/start",
+            json!({"cwd":r,"driver":"pi","workspace":{}}),
+            false,
+        ),
+        (
+            "sessions/start",
+            json!({"cwd":r,"driver":"pi","workspace":{}}),
+            true,
+        ),
+    ] {
+        let request = json!({"type":"tool_call","runId":"r1","callId":"c1","request":{"kind":"path","path":path.split('/').collect::<Vec<_>>(),"args":args}});
+        let script = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"scheme"}}'
+read -r frame
+if [ "$2" = false ]; then exec 0<&-; fi
+printf '%s\n' "$1"
+if [ "$2" = false ]; then exec sleep 15; fi
+read -r reply
+echo '{"type":"complete","runId":"r1","ok":false}'"#;
+        let mut executor = RunnerExecutor::new(RunnerCommand {
+            executable: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                "demo".into(),
+                request.to_string().into(),
+                delivered.to_string().into(),
+            ],
+        })
+        .with_timeouts(Duration::from_secs(3), Duration::from_secs(8));
+        let execution = RunnerExecution {
+            program: Program {
+                format: "scheme".into(),
+                source: "demo".into(),
+                repl: None,
+            },
+            inputs: Default::default(),
+            bindings: Bindings {
+                api_paths: vec![],
+                spread_api_paths: vec![],
+                language_bindings: Value::Null,
+            },
+        };
+        let result = executor.execute(execution, ctx.clone()).await;
+        if delivered {
+            assert!(matches!(
+                result,
+                Err(crate::executor::ExecutorError::Guest { .. })
+            ));
+            assert!(matches!(
+                mgr.sessions().pool().subscribe().unwrap().borrow().repos[0].slots[0].state,
+                SlotState::Leased { .. }
+            ));
+        } else {
+            assert!(
+                matches!(result,Err(crate::executor::ExecutorError::Runtime{ref message,..}) if message.contains("writing runner frame"))
+            );
+            assert_eq!(released(&mgr).await.state, SlotState::Idle);
+        }
+    }
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn leader_exit_terminates_lingering_group_even_if_wait_is_cancelled() {
+    let (f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let s = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    let writer = sessions
+        .pool()
+        .command(&s.id, Path::new(&s.cwd), &mut Default::default())
+        .unwrap();
+    let child = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "(sleep 1; echo late > escaped) & exit 0"])
+        .current_dir(f.dir.path())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut group = runtime::GroupChild::from(child);
+    group.supervise(&writer);
+    drop(writer);
+    // Give the leader time to exit before dropping the waiter. The owner,
+    // not this cancelled future, must signal descendants and finish reaping.
+    let _ = timeout(Duration::from_millis(200), group.wait()).await;
+    drop(group);
+    sessions.stop_session(&s.id).unwrap();
+    let slot = released(&mgr).await;
+    assert!(matches!(
+        slot.state,
+        SlotState::Idle
+            | SlotState::Dirty {
+                reason: DirtyReason::WriterUnverified,
+                ..
+            }
+    ));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!f.dir.path().join("escaped").exists());
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn panic_before_supervisor_spawn_revokes_admission_and_releases() {
+    let (f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    let sessions = mgr.sessions().clone();
+    let mut events = sessions.subscribe_events();
+    sessions.set_on_session_boot(Arc::new(|_| panic!("test boot hook")));
+    let task = tokio::spawn(async move {
+        sessions
+            .start_pooled(
+                StartSessionOpts {
+                    driver: "pi".into(),
+                    cwd: r.to_str().unwrap().into(),
+                    ..Default::default()
+                },
+                WorkspaceOptions::default(),
+                SessionAdmission::LocalAdmin,
+            )
+            .await
+    });
+    let (id, _) = events.recv().await.unwrap();
+    assert!(task.await.unwrap_err().is_panic());
+    assert!(mgr.sessions().live_summary(&id).is_none());
+    assert!(mgr.sessions().wake_session(&id, false).is_err());
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    mgr.shutdown().await;
+}
+
+async fn rpc(socket: &Path, args: Value) -> PoolReply {
+    let req = DaemonRequest::WorkspacePool {
+        request: serde_json::from_value(args).unwrap(),
+    };
+    let resp = send_daemon_request_if_running(socket, &req)
+        .await
+        .unwrap()
+        .unwrap();
+    let DaemonResponse::WorkspacePool { reply } = resp else {
+        panic!("expected workspace reply")
+    };
+    reply
+}
+
+#[tokio::test]
+async fn pool_socket_steel_parity_and_opt_in_snapshots() {
+    let (f, r) = init("git");
+    let (mgr, ctx) = manager(&f);
+    let socket = f.dir.path().join("daemon.sock");
+    let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
+    let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+    let mut legacy = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    legacy
+        .get_mut()
+        .write_all(b"{\"type\":\"subscribe\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    legacy.read_line(&mut line).await.unwrap();
+    assert!(line.contains("ok"));
+    let mut events = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+    events
+        .get_mut()
+        .write_all(b"{\"type\":\"subscribe\",\"include_workspace_pool\":true}\n")
+        .await
+        .unwrap();
+    let mut stream = events.lines();
+    assert!(stream.next_line().await.unwrap().unwrap().contains("ok"));
+    assert!(stream
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap()
+        .contains("workspace_pool_updated"));
+    for steel_acquire in [false, true] {
+        let grant = if steel_acquire {
+            serde_json::from_value(call(&ctx, "workspaces_acquire", json!({"repo":r})).await)
+                .unwrap()
+        } else {
+            let PoolReply::Granted { grant } = rpc(
+                &socket,
+                json!({"op":"acquire","repo":r,"task":"é".repeat(2048)}),
+            )
+            .await
+            else {
+                panic!()
+            };
+            grant
+        };
+        let listed = call(&ctx, "workspaces_list", json!({})).await;
+        let PoolReply::Snapshot { snapshot } = rpc(&socket, json!({"op":"list"})).await else {
+            panic!()
+        };
+        assert_eq!(json!(snapshot), listed);
+        if let SlotState::Leased { task, .. } = &snapshot.repos[0].slots[0].state {
+            assert!(task.len() <= 256);
+        }
+        let mut full = snapshot.clone();
+        full.repos[0].slots = vec![snapshot.repos[0].slots[0].clone(); 64];
+        full.repos = vec![full.repos[0].clone(); crate::config::MAX_POOL_SLOTS / 64];
+        cant_protocol::runner::encode_frame(
+            &DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
+                snapshot: full,
+            }),
+            cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES,
+        )
+        .unwrap();
+        assert!(!listed.to_string().contains(&grant.lease_id.0));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let event = stream.next_line().await.unwrap().unwrap();
+                assert!(!event.contains("leaseId") && !event.contains(&grant.lease_id.0));
+                if event.contains("leased") {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if !steel_acquire {
+            // Don't read while updates accumulate. An existing watcher can skip
+            // revisions and a reconnect must immediately see the latest one.
+            let pool = mgr.sessions().pool().manager().unwrap();
+            let mut lagged = pool.subscribe();
+            for _ in 0..32 {
+                pool.renew(grant.slot_id.clone(), grant.lease_id.clone(), 300000)
+                    .await
+                    .unwrap();
+            }
+            let latest = pool.snapshot();
+            lagged.changed().await.unwrap();
+            assert_eq!(*lagged.borrow_and_update(), latest);
+            let mut second = UnixStream::connect(&socket).await.unwrap();
+            second
+                .write_all(b"{\"type\":\"subscribe\",\"include_workspace_pool\":true}\n")
+                .await
+                .unwrap();
+            let mut second = BufReader::new(second).lines();
+            second.next_line().await.unwrap().unwrap();
+            let frame = second.next_line().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap()["snapshot"],
+                json!(*latest)
+            );
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = stream.next_line().await.unwrap().unwrap();
+                    let event: Value = serde_json::from_str(&frame).unwrap();
+                    if event["snapshot"]["rev"] == latest.rev {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let mut args = json!({"slotId":grant.slot_id,"leaseId":grant.lease_id,"ttlMs":450000});
+        if steel_acquire {
+            args["op"] = json!("renew");
+            assert!(matches!(
+                rpc(&socket, args).await,
+                PoolReply::Updated { .. }
+            ))
+        } else {
+            call(&ctx, "workspaces_renew", args).await;
+        }
+        put(
+            &grant.path,
+            "base",
+            if steel_acquire { "committed" } else { "edits" },
+        );
+        if steel_acquire {
+            cmd(&grant.path, "git commit -am change");
+        }
+        let mut args = json!({"slotId":grant.slot_id,"leaseId":grant.lease_id});
+        let slot: SlotSummary = if steel_acquire {
+            args["op"] = json!("release");
+            let PoolReply::Updated { slot } = rpc(&socket, args).await else {
+                panic!()
+            };
+            slot
+        } else {
+            serde_json::from_value(call(&ctx, "workspaces_release", args).await).unwrap()
+        };
+        let mut fence =
+            json!({"slotId":grant.slot_id,"leaseId":grant.lease_id,"expectedVersion":slot.version});
+        if steel_acquire {
+            assert_eq!(
+                call(&ctx, "workspaces_land", fence).await["state"]["kind"],
+                "idle"
+            );
+            assert_eq!(get(&r, "base"), "committed");
+        } else {
+            fence["op"] = json!("discard");
+            fence["confirm"] = json!(true);
+            let mut bypass = fence.clone();
+            bypass["leaseId"] = Value::Null;
+            bypass["sessionId"] = json!("sess_demo");
+            assert!(matches!(
+                rpc(&socket, bypass).await,
+                PoolReply::Failed { .. }
+            ));
+            assert!(matches!(
+                rpc(&socket, fence).await,
+                PoolReply::Updated { .. }
+            ));
+        }
+    }
+    assert!(
+        timeout(Duration::from_millis(50), legacy.read_line(&mut line))
+            .await
+            .is_err()
+    );
+    crate::daemon::shutdown_daemon(&socket).await.unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -1,0 +1,48 @@
+# Pooled workspaces
+
+Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**. This is not a sandbox: the history, build cache, and explicitly linked paths are shared. Do not use it for untrusted changes. `workspaces/*` leases are separate from room mounts and Steel `workspace/*` pins.
+
+## Configure the daemon
+
+Use operator-owned JSON (`CANT_CONFIG` or the usual Cant `config.json`) and persistent storage. Restart the daemon after changing it. With no configured repositories Cant creates no pool.
+
+```json
+{
+  "poolDir": "/workspace/cache/pool",
+  "pool": {
+    "slots": 3,
+    "sccache": "auto",
+    "repos": {
+      "/workspace/demo": {
+        "baseRef": "trunk",
+        "overlay": [{"path": ".cargo/config.toml", "mode": "copy"}],
+        "siblings": {"library": "/workspace/library"}
+      }
+    }
+  }
+}
+```
+
+Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise the default is `$XDG_CACHE_HOME/cant/workspaces` or `~/.cache/cant/workspaces`. Choose a private, non-evicting location outside source, configuration and data directories: purging a cache can destroy unlanded work. A single daemon locks the root. Slots are created lazily, up to the repo or global limit. To keep socket snapshots bounded, Cant accepts up to 256 slots total (including draining slots), 128 KiB of encoded pool configuration and a 1 KiB encoded root. Public task summaries are limited to 256 bytes. Malformed configuration, missing storage or unsafe recovery fails pool operations rather than falling back to the source checkout.
+
+Use literal local branches/bookmarks. Without a configured base, Cant tries `trunk`, `main`, then `master`. Optional overlays are ignored files at the same relative location. `symlink` overlays and explicitly approved adjacent siblings **write through**. Keep `target/` disposable. Auto sccache injects only `RUSTC_WRAPPER` when an executable is available and no wrapper was specified, even an empty one. Set `sccache` to `off` to opt out.
+
+## Lease lifecycle
+
+Prefer `sessions/start` with `#:workspace` ([Steel examples](../skills/steel/references/channels.md#pooled-workspaces)). A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. A released session cannot wake against a reused cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.
+
+Closing blocks new writers, stops process groups, drains the runner, then inspects the slot. Clean work with no pending commits becomes `idle`; committed work can become `ready_to_land`; edits, unsafe state and unverifiable writers stay `dirty`. No reset on exit. In jj, finish commits with a clean scratch change. Review the exact slot version before land or confirmed discard. If it changed, inspect again; never retry blindly. `refresh` can recheck manual cleanup, not clear `writer_unverified` or replay an interrupted mutation. Preserve quarantined trees for operator recovery.
+
+## Local socket
+
+Use `session_start_pooled` with the usual session fields, source `cwd` and `workspace: {"task":"demo","baseRef":"trunk"}`. The reply is an ordinary session summary, without a credential. For a bound slot, the local operator or an authorized steward of the bound room can land/discard with the exact last `sessionId` and `expectedVersion`, even after the session is gone. This never applies to standalone acquisitions. A managed standalone handle is valid only for that live session: finish cleanup before exiting. If a handle is lost, preserve the checkout and recover manually; an operator cannot bypass its token with a session ID.
+
+`{"type":"workspace_pool","request":{"op":"list"}}` returns `workspace_pool` with a `reply` tagged `kind`: `snapshot`, `granted`, `updated`, or `failed`. Other operations:
+
+- `acquire`: source `repo`, optional `task`, `baseRef`, `client`, `runId`, `ttlMs` (default 300000, range 1–3600000). Only the caller receives the `grant` with `slotId`, `leaseId`, `path`, `env`, `baseRev` and `expiresAtMs`. Merge defaults underneath the client's actual environment.
+- `renew`: `slotId`, `leaseId`, `ttlMs`. External clients must renew and stop all writers **before** expiry. Expiry alone cannot prove exit.
+- `release`: `slotId`, `leaseId`. External release attests all writers exited. Keep the token privately through cleanup; only its hash is persisted.
+- `land` / `discard`: `slotId`, `expectedVersion`, and exactly one of `leaseId` or bound `sessionId`. Discard also requires `confirm: true`.
+- `refresh`: `slotId`.
+
+An unscoped `subscribe` with `include_workspace_pool: true` receives an initial `workspace_pool_updated` event after `ok`, then coalesced full snapshots. Compare `epoch` and `rev`, not arrival order across RPCs. Other subscriptions are unchanged. Never log, publish or paste a grant into room messages.

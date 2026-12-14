@@ -453,6 +453,13 @@ async fn run_with_permit(
 
 // --- delegate/* capabilities ---
 
+fn check_worker(ctx: &CallContext, cwd: &std::path::Path) -> Result<(), CapabilityError> {
+    ctx.sessions
+        .pool()
+        .reject_bare(cwd)
+        .map_err(|e| CapabilityError::exec("WorkspaceError", e))
+}
+
 struct DelegateStart(CapabilityMeta);
 #[async_trait]
 impl Capability for DelegateStart {
@@ -460,6 +467,7 @@ impl Capability for DelegateStart {
         &self.0
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        check_worker(ctx, &ctx.cwd)?;
         let task = args
             .get("task")
             .and_then(Value::as_str)
@@ -472,6 +480,7 @@ impl Capability for DelegateStart {
             .map(ToString::to_string)
             .unwrap_or_else(|| "delegate".into());
         let cwd = resolve_worker_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
+        check_worker(ctx, &cwd)?;
         let driver_id = worker_driver(&args, &ctx.worker_driver)?.to_owned();
         let model = args
             .get("model")
@@ -827,6 +836,7 @@ fn spawn_flow(
     notify: NotifyMode,
     channel_arg: Option<crate::comms::ChannelArg>,
 ) -> Result<Value, CapabilityError> {
+    check_worker(ctx, &ctx.cwd)?;
     let id = format!("flow_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let token = format!("ready_{}", &Uuid::new_v4().simple().to_string()[..16]);
     let cancel_token = CancellationToken::new();
@@ -1130,6 +1140,7 @@ impl Capability for AgentsRun {
         &self.0
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        check_worker(ctx, &ctx.cwd)?;
         let task = args
             .get("task")
             .and_then(Value::as_str)
@@ -1209,6 +1220,7 @@ impl Capability for AgentsRunMany {
         &self.0
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        check_worker(ctx, &ctx.cwd)?;
         let tasks = args.get("tasks").and_then(Value::as_array).ok_or_else(|| {
             CapabilityError::invalid_args("agents.runMany", "Missing 'tasks' array.")
         })?;

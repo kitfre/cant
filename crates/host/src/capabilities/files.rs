@@ -372,9 +372,11 @@ impl Capability for FilesWrite {
             .and_then(Value::as_str)
             .ok_or_else(|| CapabilityError::invalid_args("files.write", "Missing 'content'."))?
             .to_string();
+        let target = resolve_path(&ctx.cwd, &path)?;
+        let (target, writer) = ctx.sessions.pool().file_target(&ctx.session_id, &target)?;
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            let target = resolve_path(&ctx.cwd, &path)?;
+            let _writer = writer;
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| CapabilityError::exec("FileWriteError", e.to_string()))?;
@@ -444,9 +446,11 @@ impl Capability for FilesReplace {
                 "expectedSha256 must be a 64-character hex SHA-256 digest.",
             ));
         }
+        let target = resolve_path(&ctx.cwd, &path)?;
+        let (target, writer) = ctx.sessions.pool().file_target(&ctx.session_id, &target)?;
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            let target = resolve_path(&ctx.cwd, &path)?;
+            let _writer=writer;
             let canonical = canonical_or_lexical(&target);
             if !ctx.file_coverage.has_complete(&canonical, &expected_sha) {
                 return Err(CapabilityError::exec(
@@ -559,9 +563,11 @@ impl Capability for FilesEdit {
             ));
         }
         let edits = edits_val.clone();
+        let target = resolve_path(&ctx.cwd, &path)?;
+        let (target, writer) = ctx.sessions.pool().file_target(&ctx.session_id, &target)?;
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            let target = resolve_path(&ctx.cwd, &path)?;
+            let _writer = writer;
             let before = fs::read(&target)
                 .map_err(|e| CapabilityError::exec("FileReadError", format!("{path}: {e}")))?;
             let before_sha = sha256_hex(&before);

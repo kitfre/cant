@@ -1,8 +1,8 @@
 //! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
 
 use super::driver::{
-    kill_pg, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
-    ThoughtBurstTracker, MAX_FRAME,
+    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
+    MAX_FRAME,
 };
 use super::skills::WorkbenchSkills;
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -65,7 +65,7 @@ fn stage_workbench_skills(
 }
 
 pub struct PiRpcProcess {
-    child: Child,
+    pub(super) child: crate::pool::runtime::GroupChild,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
@@ -79,9 +79,6 @@ pub struct PiRpcProcess {
 
 impl Drop for PiRpcProcess {
     fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
-            kill_pg(pid);
-        }
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -129,6 +126,7 @@ impl PiRpcProcess {
             cmd.arg("--no-session");
         }
         cmd.current_dir(cwd_str)
+            .envs(&env.slot_env)
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
@@ -186,7 +184,7 @@ impl PiRpcProcess {
         });
 
         Ok(Self {
-            child,
+            child: child.into(),
             stdin,
             stdout,
             stderr_task: Some(stderr_task),
@@ -623,9 +621,7 @@ impl PiRpcProcess {
             .await
             .is_err()
         {
-            if let Some(pid) = self.child.id() {
-                kill_pg(pid);
-            }
+            self.child.start_kill();
             let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
         }
         if let Some(task) = self.stderr_task.take() {
@@ -713,6 +709,7 @@ mod tests {
             ],
         };
         let env = InteractiveSpawnEnv {
+            slot_env: Default::default(),
             session_id: "demo".into(),
             room_channel: None,
             model: None,

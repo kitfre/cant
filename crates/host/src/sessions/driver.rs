@@ -231,6 +231,7 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
+    pub slot_env: std::collections::BTreeMap<String, String>,
     pub session_id: String,
     pub room_channel: Option<String>,
     pub model: Option<String>,
@@ -312,6 +313,14 @@ impl InteractiveBackend {
             other => Err(format!(
                 "Unsupported interactive session driver '{other}'. Supported drivers: agy, pi, codex."
             )),
+        }
+    }
+
+    pub(super) fn child(&mut self) -> &mut crate::pool::runtime::GroupChild {
+        match self {
+            Self::Agy(p) => &mut p.child,
+            Self::Pi(p) => &mut p.child,
+            Self::Codex(p) => &mut p.child,
         }
     }
 
@@ -408,15 +417,4 @@ pub(crate) fn enrich_error(err: String, stderr: &str) -> String {
     } else {
         format!("{err}\nstderr: {stderr}")
     }
-}
-
-pub(crate) fn kill_pg(pid: u32) {
-    #[cfg(unix)]
-    unsafe {
-        if let Ok(pgid) = i32::try_from(pid) {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
