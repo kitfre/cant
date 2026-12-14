@@ -1,4 +1,4 @@
-//! One reverse call on the original send socket. The route never travels in the
+//! Sequential reverse calls on the original send socket. The route never travels in the
 //! message, prompt, shared environment or durable session. Only schemas survive a turn.
 use crate::{
     capability::{CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta},
@@ -19,7 +19,7 @@ const MAX_REPLY_NAMES: usize = 64;
 const MAX_INPUT_SHAPE_BYTES: usize = 16 * 1024;
 
 type Message = (String, u64);
-type Reply = Result<Value, String>;
+pub(crate) type Reply = Result<Value, String>;
 pub(crate) struct Call {
     pub caller: String,
     pub tool: String,
@@ -30,7 +30,10 @@ pub(crate) struct Call {
 struct Pending {
     sender: String,
     specs: Arc<[CapabilityMeta]>,
-    socket: oneshot::Sender<Call>,
+    // Multiple turns may see a message. Only the first calling turn may continue.
+    owner: Option<Weak<Origin>>,
+    // No sender while a call is in flight: refuse overlap, never queue a retry.
+    socket: Option<oneshot::Sender<Call>>,
 }
 #[derive(Default)]
 pub(crate) struct Routes {
@@ -42,6 +45,23 @@ pub(crate) struct Socket<'a> {
     routes: &'a Routes,
     message: Message,
     pub call: oneshot::Receiver<Call>,
+}
+impl Socket<'_> {
+    // Deliver and re-arm under the same lock as admission. An immediate next
+    // call cannot race re-arming, and a vanished caller never gets a successor.
+    pub fn complete(&mut self, reply: oneshot::Sender<Reply>, result: Reply) -> bool {
+        let mut pending = self.routes.pending.lock().unwrap();
+        let Some(route) = pending.get_mut(&self.message) else {
+            return false;
+        };
+        if reply.send(result).is_err() {
+            return false;
+        }
+        let (socket, call) = oneshot::channel();
+        self.call = call;
+        route.socket = Some(socket);
+        true
+    }
 }
 impl Drop for Socket<'_> {
     fn drop(&mut self) {
@@ -99,7 +119,8 @@ impl Routes {
             Pending {
                 sender: result.message.from.clone(),
                 specs,
-                socket,
+                owner: None,
+                socket: Some(socket),
             },
         );
         Ok((
@@ -164,17 +185,21 @@ impl Routes {
             return None;
         }
         let mut pending = self.pending.lock().unwrap();
-        let route = pending.get(&source.message)?;
+        let route = pending.get_mut(&source.message)?;
         if source.cancel.is_cancelled()
             || !room.member_ids.contains(&route.sender)
             || !route.specs.contains(&cap.meta)
+            || route
+                .owner
+                .as_ref()
+                .is_some_and(|owner| !owner.ptr_eq(&cap.source))
         {
             return None;
         }
-        let route = pending.remove(&source.message)?;
+        let socket = route.socket.take()?;
+        route.owner = Some(cap.source.clone());
         let (reply, rx) = oneshot::channel();
-        route
-            .socket
+        socket
             .send(Call {
                 caller: caller.into(),
                 tool: cap.meta.tool_name.clone(),
@@ -279,7 +304,7 @@ impl Capability for ClientCapability {
         let unavailable = || {
             CapabilityError::exec(
                 "ClientUnavailable",
-                "No live originating client for this reply, or request already used",
+                "No live originating client for this reply, or another call is in progress",
             )
         };
         let rx = ctx
@@ -362,7 +387,7 @@ mod tests {
                 .request(&comms, "agent", &stale, Value::Null)
                 .is_none());
         }
-        let _reply = routes
+        let reply = routes
             .request(&comms, "agent", &current, json!({"item":"A"}))
             .unwrap();
         assert!(a.call.try_recv().is_err());
@@ -372,8 +397,20 @@ mod tests {
         assert!(routes
             .request(&comms, "agent", &current, Value::Null)
             .is_none());
+        assert!(b.complete(call.reply, Err("Not available".into())));
+        assert_eq!(reply.await.unwrap().unwrap_err(), "Not available");
+        // A distinct turn for the very same message can't inherit the route.
+        let _other_turn = routes.activate("agent", &room, second.message.seq).unwrap();
+        let other = capability(routes.snapshot("agent"));
+        assert!(routes
+            .request(&comms, "agent", &other, Value::Null)
+            .is_none());
+        let _next = routes
+            .request(&comms, "agent", &current, Value::Null)
+            .unwrap();
+        let next = b.call.try_recv().unwrap();
         drop(turn_b);
-        assert!(call.cancel.is_cancelled());
+        assert!(next.cancel.is_cancelled());
         let (third, c) = send();
         let _turn = routes.activate("agent", &room, third.message.seq).unwrap();
         let live = capability(routes.snapshot("agent"));

@@ -838,7 +838,8 @@ pub enum DaemonRequest {
     },
     ChannelSend {
         target: String,
-        /// Keep this send socket open for one turn-scoped InvokeCapability after ChannelSent.
+        /// After ChannelSent, keep this socket open for sequential InvokeCapability calls
+        /// from one live reply turn. Answer each with its matching AdapterResult.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reply_capabilities: Vec<ExternalCapabilitySpec>,
         body: String,

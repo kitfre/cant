@@ -1118,21 +1118,13 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         };
 
         let result = write_response(&mut write_half, &resp).await;
-        if let Some(mut socket) = reply_socket {
+        if let Some(socket) = reply_socket {
             if result.is_ok() {
                 tokio::select! {
+                    biased;
                     _ = shutdown.cancelled() => (),
                     _ = tokio::time::sleep(Duration::from_secs(300)) => (),
-                    _ = reader.fill_buf() => (), // EOF or unsolicited input
-                    Ok(call) = &mut socket.call => {
-                        let cancelled = call.cancel.clone();
-                        tokio::select! {
-                            biased;
-                            _ = cancelled.cancelled() => (),
-                            _ = shutdown.cancelled() => (),
-                            _ = tokio::time::timeout(Duration::from_secs(20), reply_call(call, reader, write_half)) => (),
-                        }
-                    }
+                    _ = serve_reply_socket(socket, reader, write_half) => (),
                 }
             }
             return;
@@ -1147,41 +1139,74 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
     }
 }
 
-async fn reply_call(
-    call: crate::sessions::reply_routes::Call,
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+async fn serve_reply_socket(
+    mut socket: crate::sessions::reply_routes::Socket<'_>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
 ) {
+    // The first caller claims this socket. Its turn also cancels idle reads
+    // between calls, so a completed turn doesn't hold a client slot open.
+    let mut turn = CancellationToken::new();
+    loop {
+        let mut call = tokio::select! {
+            biased;
+            _ = turn.cancelled() => return,
+            _ = reader.fill_buf() => return, // EOF or unsolicited input
+            call = &mut socket.call => match call { Ok(call) => call, Err(_) => return },
+        };
+        turn = call.cancel;
+        let result = tokio::select! {
+            biased;
+            _ = turn.cancelled() => return,
+            _ = call.reply.closed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(20)) => return,
+            result = reply_call(call.caller, call.tool, call.args, &mut reader, &mut writer) => result,
+        };
+        let Some(result) = result else { return };
+        if !socket.complete(call.reply, result) {
+            return;
+        }
+    }
+}
+
+async fn reply_call(
+    caller: String,
+    tool: String,
+    args: serde_json::Value,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Option<crate::sessions::reply_routes::Reply> {
     use tokio::io::AsyncReadExt;
     let call_id = uuid::Uuid::new_v4().to_string();
     let request = DaemonResponse::InvokeCapability {
-        caller_session_id: Some(call.caller),
+        caller_session_id: Some(caller),
         call_id: call_id.clone(),
-        tool_name: call.tool,
-        args: call.args,
+        tool_name: tool,
+        args,
     };
-    if call.reply.is_closed() || write_response(&mut writer, &request).await.is_err() {
-        return;
-    }
+    write_response(writer, &request).await.ok()?;
     let mut line = String::new();
-    if reader.take(8192).read_line(&mut line).await.is_err() || !line.ends_with('\n') {
-        return;
+    reader.take(8192).read_line(&mut line).await.ok()?;
+    if !line.ends_with('\n') {
+        return None;
     }
-    if let Ok(DaemonRequest::AdapterResult {
+    let DaemonRequest::AdapterResult {
         call_id: id,
         ok,
         value,
         error,
-    }) = serde_json::from_str(&line)
-    {
-        if id == call_id {
-            let _ = call.reply.send(if ok {
-                Ok(value.unwrap_or_default())
-            } else {
-                Err(error.unwrap_or_else(|| "Client request failed".into()))
-            });
-        }
+    } = serde_json::from_str(&line).ok()?
+    else {
+        return None;
+    };
+    if id != call_id {
+        return None;
     }
+    Some(if ok {
+        Ok(value.unwrap_or_default())
+    } else {
+        Err(error.unwrap_or_else(|| "Client request failed".into()))
+    })
 }
 
 struct SubscriptionFilter {

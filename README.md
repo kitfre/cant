@@ -198,7 +198,7 @@ Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of comp
 
 ## Reply-client capabilities
 
-A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for one reverse call. Only a live reply to that message can use the socket. Saving a procedure never saves permission to call it.
+A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
 
 A matching Steel runner adds new procedures without restarting the workspace. Reconnecting, reordering, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A removed procedure may still be bound, but it cannot call a client that did not offer it. `capabilities/describe` reports the compatible catalog, not a guarantee of a live route.
 

@@ -594,7 +594,8 @@ done
     assert_eval(run("(define retained 41) retained"), 1, "41");
 
     let (_, mut events) = request(&socket, "subscribe");
-    let mut turn = |caps: Value, tool: &str, check: &dyn Fn()| {
+    let mut turn = |caps: Value, tools: &[&str], check: &dyn Fn()| {
+        let tool = tools[0];
         let (sent, mut client) = exchange(
             &socket,
             json!({
@@ -613,14 +614,20 @@ done
         assert_eval(run(&probe), 1, "41");
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let call = read_frame(&mut client);
-                assert_eq!(call["type"], "invoke_capability", "{call}");
-                assert_eq!(call["caller_session_id"], session);
-                assert_eq!(call["tool_name"], tool);
-                assert_eq!(call["args"], json!({"value":41}));
-                let result = json!({"type": "adapter_result", "call_id": call["call_id"],
-                    "ok": true, "value": 42});
-                writeln!(client.get_mut(), "{result}").unwrap();
+                let mut ids = std::collections::HashSet::new();
+                for &tool in tools {
+                    let call = read_frame(&mut client);
+                    assert!(ids.insert(call["call_id"].as_str().unwrap().to_owned()));
+                    assert_eq!(call["type"], "invoke_capability", "{call}");
+                    assert_eq!(call["caller_session_id"], session);
+                    assert_eq!(call["tool_name"], tool);
+                    assert_eq!(call["args"], json!({"value":41}));
+                    let result = json!({
+                        "type": "adapter_result", "call_id": call["call_id"],
+                        "ok": true, "value": 42,
+                    });
+                    writeln!(client.get_mut(), "{result}").unwrap();
+                }
             });
             check();
         });
@@ -629,6 +636,8 @@ done
             "request_id": ready["request"]["requestId"], "option_id": "allow",
         }));
         assert_eq!(done["type"], "ok", "{done}");
+        // An idle socket closes with its turn, not five minutes later.
+        assert!(client.fill_buf().unwrap().is_empty());
     };
     let cap = |name: &str, description: &str| {
         json!({
@@ -647,16 +656,21 @@ done
     let echo = cap("echo", "Echo a value.");
     let other = cap("other", "Another operation.");
     let added = cap("added", "New operation.");
-    turn(json!([echo, other]), "fixture/echo", &|| {
-        assert!(advertises_echo());
-        let code = "(define again (let ([saved fixture/echo]) (lambda () (saved retained))))
-                    (fixture/echo retained)";
-        assert_eval(run(code), 1, "42");
-    });
+    turn(
+        json!([echo, other]),
+        &["fixture/echo", "fixture/other", "fixture/echo"],
+        &|| {
+            assert!(advertises_echo());
+            let code = "(define again (let ([saved fixture/echo]) (lambda () (saved retained))))
+                    (+ (fixture/echo retained) (fixture/other retained))";
+            assert_eval(run(code), 1, "84");
+            assert_eval(run("(again)"), 1, "42");
+        },
+    );
     let mut reworded = cap("echo", "Reworded.");
     reworded["resultSchema"] = json!({});
     let revised = json!([other, reworded, added]);
-    turn(revised, "fixture/echo", &|| {
+    turn(revised, &["fixture/echo"], &|| {
         assert_eval(
             run(r#"(define added fixture/added)
             (and (equal? (get (capabilities/describe 'fixture/echo) 'description) "Reworded.") (again))"#),
@@ -664,13 +678,13 @@ done
             "42",
         );
     });
-    turn(json!([added]), "fixture/added", &|| {
+    turn(json!([added]), &["fixture/added"], &|| {
         let denied = run("(again)");
         assert_eq!(denied["status"], "error", "{denied}");
         assert_eq!(denied["generation"], 1);
         let text = denied["text"].as_str().unwrap();
         assert!(text.contains("CapabilityNotFoundError"), "{text}");
-        // The denied call must not consume this turn's one reverse call.
+        // Denied operations do not affect the live reply socket.
         assert_eval(run("(added retained)"), 1, "42");
     });
     let mut positional = echo.clone();
@@ -680,7 +694,7 @@ done
     // A different path with the same normalized Steel name cannot take over.
     let alias = cap("Echo", "Different path.");
     for changed in [positional, schema, alias] {
-        turn(json!([changed, added]), "fixture/added", &|| {
+        turn(json!([changed, added]), &["fixture/added"], &|| {
             assert!(!advertises_echo());
             let denied = run("(again)");
             assert_eq!(denied["status"], "error", "{denied}");
@@ -691,7 +705,7 @@ done
             );
         });
     }
-    turn(json!([echo]), "fixture/echo", &|| {
+    turn(json!([echo]), &["fixture/echo"], &|| {
         assert!(advertises_echo());
         assert_eval(
             run("(car (parallel-calls (fixture/echo (result 1))))"),
