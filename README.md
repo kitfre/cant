@@ -196,6 +196,14 @@ Writes require persistence. `create` starts at revision 1. `update` sends `id`, 
 
 Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of compact JSON per value). IDs use the variant ID syntax above. Titles must be trimmed, nonblank and at most 80 characters, without controls or bidi marks.
 
+## Reply-client capabilities
+
+A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for one reverse call. Only a live reply to that message can use the socket. Saving a procedure never saves permission to call it.
+
+A matching Steel runner adds new procedures without restarting the workspace. Reconnecting, reordering, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A removed procedure may still be bound, but it cannot call a client that did not offer it. `capabilities/describe` reports the compatible catalog, not a guarantee of a live route.
+
+The first input schema and positional hints for a name are fixed for that workspace generation. Incompatible operations are withheld; use a new name for a changed contract. User bindings and macros win name conflicts. Each generation admits up to 64 distinct reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB per operation). Older runners only get the initial names. Changes to ordinary adapter catalogs can still restart a workspace; nothing is replayed.
+
 ## Workbench skills
 
 A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.

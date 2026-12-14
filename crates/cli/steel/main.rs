@@ -50,37 +50,125 @@ fn as_string(value: &SteelVal) -> SteelResult<String> {
         _ => Err(json::type_error("argument", "a string", value)),
     }
 }
+#[derive(Default)]
+struct Installed {
+    identities: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
+    registry: Arc<Mutex<Vec<parallel::Capability>>>,
+    paths: std::collections::HashSet<Vec<String>>,
+}
+
+impl Installed {
+    fn extend(
+        &mut self,
+        engine: &mut Engine,
+        bridge: &Arc<Mutex<Bridge>>,
+        bindings: wire::Bindings,
+        available: impl Fn(&str) -> bool,
+    ) -> SteelResult<Vec<String>> {
+        let mut added = Vec::new();
+        if bindings.environment_scopes {
+            return Err(json::error(
+                "Steel does not implement scoped environment helpers yet",
+            ));
+        }
+        if bindings.api_paths.len() > 4096 {
+            return Err(json::error("Too many bindings"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for path in &bindings.api_paths {
+            if !cant_protocol::runner::is_valid_api_path(path) {
+                return Err(json::error(format!("Invalid binding path: {path:?}")));
+            }
+            if !seen.insert(path.clone()) {
+                return Err(json::error(format!("Duplicate binding path: {path:?}")));
+            }
+        }
+        if bindings
+            .spread_api_paths
+            .iter()
+            .any(|path| !seen.contains(path))
+        {
+            return Err(json::error("Spread binding is not in the API snapshot"));
+        }
+        bindings::validate(&bindings)?;
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|_| json::error("Capability registry lock failed"))?;
+        // The original capabilities/describe procedure must also understand
+        // symbols introduced after its installation. The host filters results.
+        self.identities
+            .lock()
+            .map_err(|_| json::error("Capability name lock failed"))?
+            .extend(
+                bindings
+                    .steel_bindings
+                    .iter()
+                    .map(|b| (b.name.clone(), b.path.join("."))),
+            );
+        for binding in bindings.steel_bindings {
+            // Exact fallback descriptors already have the ordinary dotted implementation below.
+            if binding.name == format!("tools.{}", binding.path.join(".")) {
+                continue;
+            }
+            if self.paths.contains(&binding.path) || !available(&binding.name) {
+                continue;
+            }
+            source::install(engine, bridge, &mut registry, &binding)?;
+            let identities = self.identities.clone();
+            added.push(binding.name.clone());
+            let name = binding.name.clone();
+            if engine.global_exists(&name) {
+                return Err(json::error(format!("Steel binding {name} would shadow a runtime primitive; rebuild with matching reservations")));
+            }
+            parallel::register_capability(engine, bridge, &mut registry, &name, move |args| {
+                let names = identities
+                    .lock()
+                    .map_err(|_| json::error("Capability name lock failed"))?;
+                let args = bindings::arguments(&binding, args, &names)?;
+                Ok(json!({"kind":"path","path":binding.path,"args":args}).into())
+            });
+        }
+        for path in bindings.api_paths {
+            let name = format!("tools.{}", path.join("."));
+            if !self.paths.insert(path.clone()) || !available(&name) {
+                continue;
+            }
+            let spread = bindings.spread_api_paths.contains(&path);
+            added.push(name.clone());
+            let diagnostic_name = name.clone();
+            parallel::register_capability(engine, bridge, &mut registry, &name, move |args| {
+                let args = if spread {
+                    Value::Array(
+                        args.iter()
+                            .enumerate()
+                            .map(|(i, value)| {
+                                json::to_json_at(
+                                    value,
+                                    &format!("{diagnostic_name} argument {}", i + 1),
+                                )
+                            })
+                            .collect::<SteelResult<Vec<_>>>()?,
+                    )
+                } else {
+                    if args.len() != 1 {
+                        return Err(json::error("This binding expects exactly one argument"));
+                    }
+                    json::to_json_at(&args[0], &format!("{diagnostic_name} argument 1"))?
+                };
+                Ok(json!({"kind":"path","path":path,"args":args}).into())
+            });
+        }
+        Ok(added)
+    }
+}
+
 fn install(
     engine: &mut Engine,
     bridge: &Arc<Mutex<Bridge>>,
     inputs: Value,
     bindings: wire::Bindings,
-) -> SteelResult<()> {
-    if bindings.environment_scopes {
-        return Err(json::error(
-            "Steel does not implement scoped environment helpers yet",
-        ));
-    }
-    if bindings.api_paths.len() > 4096 {
-        return Err(json::error("Too many bindings"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for path in &bindings.api_paths {
-        if !cant_protocol::runner::is_valid_api_path(path) {
-            return Err(json::error(format!("Invalid binding path: {path:?}")));
-        }
-        if !seen.insert(path.clone()) {
-            return Err(json::error(format!("Duplicate binding path: {path:?}")));
-        }
-    }
-    if bindings
-        .spread_api_paths
-        .iter()
-        .any(|path| !seen.contains(path))
-    {
-        return Err(json::error("Spread binding is not in the API snapshot"));
-    }
-    bindings::validate(&bindings)?;
+) -> SteelResult<Installed> {
     engine.register_value("inputs", json::from_json(&inputs)?);
     engine.register_value("json-null", json::null());
     engine.register_value("code-mode-interface-version", SteelVal::IntV(4));
@@ -97,30 +185,6 @@ fn install(
             &serde_json::from_str(&source).map_err(|error| json::error(error.to_string()))?,
         )
     });
-    let identities = Arc::new(
-        bindings
-            .steel_bindings
-            .iter()
-            .map(|binding| (binding.name.clone(), binding.path.join(".")))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-    );
-    let mut registry = Vec::new();
-    for binding in bindings.steel_bindings {
-        // Exact fallback descriptors already have the ordinary dotted implementation below.
-        if binding.name == format!("tools.{}", binding.path.join(".")) {
-            continue;
-        }
-        source::install(engine, bridge, &mut registry, &binding)?;
-        let identities = identities.clone();
-        let name = binding.name.clone();
-        if engine.global_exists(&name) {
-            return Err(json::error(format!("Steel binding {name} would shadow a runtime primitive; rebuild with matching reservations")));
-        }
-        parallel::register_capability(engine, bridge, &mut registry, &name, move |args| {
-            let args = bindings::arguments(&binding, args, &identities)?;
-            Ok(json!({"kind":"path","path":binding.path,"args":args}).into())
-        });
-    }
     {
         let bridge = bridge.clone();
         register(engine, "#%host-error-info", move |args| {
@@ -143,33 +207,9 @@ fn install(
     engine.compile_and_run_raw_program(
         "(define (error-info error) (#%host-error-info (error-object-message error)))",
     )?;
-    for path in bindings.api_paths {
-        let name = format!("tools.{}", path.join("."));
-        let spread = bindings.spread_api_paths.contains(&path);
-        let diagnostic_name = name.clone();
-        parallel::register_capability(engine, bridge, &mut registry, &name, move |args| {
-            let args = if spread {
-                Value::Array(
-                    args.iter()
-                        .enumerate()
-                        .map(|(i, value)| {
-                            json::to_json_at(
-                                value,
-                                &format!("{diagnostic_name} argument {}", i + 1),
-                            )
-                        })
-                        .collect::<SteelResult<Vec<_>>>()?,
-                )
-            } else {
-                if args.len() != 1 {
-                    return Err(json::error("This binding expects exactly one argument"));
-                }
-                json::to_json_at(&args[0], &format!("{diagnostic_name} argument 1"))?
-            };
-            Ok(json!({"kind":"path","path":path,"args":args}).into())
-        });
-    }
-    parallel::install(engine, bridge, registry)?;
+    let mut installed = Installed::default();
+    installed.extend(engine, bridge, bindings, |_| true)?;
+    parallel::install(engine, bridge, installed.registry.clone())?;
     for (name, kind) in [("tool-call", "tool"), ("tool-raw", "raw")] {
         let bridge = bridge.clone();
         register(engine, name, move |args| {
@@ -221,7 +261,7 @@ fn install(
             Ok(SteelVal::Void)
         });
     }
-    Ok(())
+    Ok(installed)
 }
 fn main() {
     // Every invocation gets a fresh process. Abort/error exits are handled by the shared parent.

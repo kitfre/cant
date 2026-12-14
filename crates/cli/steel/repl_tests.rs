@@ -2,16 +2,19 @@
 use super::*;
 use crate::wire::{Bindings, ReplRequest};
 
-fn fixture() -> Workspace {
+fn bridge() -> Arc<Mutex<Bridge>> {
     let input = File::open("/dev/null").unwrap();
     let output = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/null")
         .unwrap();
-    let bridge = Arc::new(Mutex::new(Bridge::new(input, output)));
+    Arc::new(Mutex::new(Bridge::new(input, output)))
+}
+
+fn fixture() -> Workspace {
     Workspace::new(
         crate::test_engine(),
-        bridge,
+        bridge(),
         json!({"text":"first"}),
         serde_json::from_value::<Bindings>(json!({"apiPaths":[]})).unwrap(),
     )
@@ -80,6 +83,53 @@ fn repl_string_escape_hint_preserves_errors_and_literal_input_recovery() {
     assert!(!crate::diagnostics::render(&w.engine, unrelated, &[])
         .message
         .contains("Hint:"));
+}
+
+#[test]
+fn late_bindings_preserve_guest_names_and_use_fresh_slots_after_failures() {
+    let mut w = fixture();
+    let bridge = bridge();
+    eval(
+        &mut w,
+        "(define demo/value 41) (define (read-demo) demo/value)
+        (define-syntax demo/macro (syntax-rules () ((_) 7)))
+        (define tools.demo.value 11)",
+    )
+    .unwrap();
+    assert!(eval(&mut w, "(define demo/broken no-such-variable)").is_err());
+    assert!(eval(&mut w, "(error \"stop\") (define demo/pending 9)").is_err());
+    assert_eq!(metadata(&mut w, "demo/pending")["initialized"], false);
+    let snapshot = |names: &[&str]| {
+        serde_json::from_value(json!({
+            "apiPaths": names.iter().map(|name| ["demo", *name]).collect::<Vec<_>>(),
+            "languageBindings": names.iter().map(|name| json!({
+                "name":format!("demo/{name}"), "path":["demo", name],
+                "mode":"object", "positional":[], "keywords":[]
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap()
+    };
+    w.extend(&bridge, snapshot(&["value", "macro", "pending", "fresh"]))
+        .unwrap();
+    assert_eq!(metadata(&mut w, "demo/fresh")["origin"], "builtin");
+    assert_eq!(metadata(&mut w, "tools.demo.fresh")["origin"], "builtin");
+    assert_eq!(
+        eval(
+            &mut w,
+            "(and (procedure? demo/fresh) (not (procedure? demo/pending))
+        (+ (read-demo) (demo/macro) tools.demo.value))"
+        )
+        .unwrap()["preview"],
+        "59"
+    );
+    eval(&mut w, "(define saved demo/fresh)").unwrap();
+    eval(&mut w, "(define demo/fresh 42)").unwrap();
+    w.extend(&bridge, snapshot(&["more", "fresh"])).unwrap();
+    assert_eq!(metadata(&mut w, "demo/fresh")["shadowsBuiltin"], true);
+    assert_eq!(
+        eval(&mut w, "(and (procedure? saved) demo/fresh)").unwrap()["preview"],
+        "42"
+    );
 }
 
 #[test]

@@ -23,17 +23,19 @@ impl Drop for TestDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn cli(socket: &Path, cmd: &str) {
+fn cli_command(socket: &Path) -> Command {
     let base = socket.parent().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cant"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cant"));
+    command
         .env("TOKIO_WORKER_THREADS", "2")
         .env("CANT_DATA_DIR", base.join("data"))
         .env("CANT_CONFIG", base.join("config.toml"))
         .arg("--socket")
-        .arg(socket)
-        .arg(cmd)
-        .output()
-        .unwrap();
+        .arg(socket);
+    command
+}
+fn cli(socket: &Path, cmd: &str) {
+    let output = cli_command(socket).arg(cmd).output().unwrap();
     assert!(
         output.status.success(),
         "{cmd}: {}",
@@ -165,9 +167,12 @@ fn restart_idle_then_live_with_subscribers() {
 }
 
 fn eval(socket: &Path, code: &str) -> Value {
+    eval_for(socket, "session-a", code)
+}
+fn eval_for(socket: &Path, session: &str, code: &str) -> Value {
     exchange(socket, json!({
         "type": "repl",
-        "key": {"sessionId": "session-a", "cwd": socket.parent().unwrap(), "disabledNamespaces": ["ignored"]},
+        "key": {"sessionId": session, "cwd": socket.parent().unwrap(), "disabledNamespaces": ["ignored"]},
         "request": {"op": "eval", "code": code},
     })).0
 }
@@ -544,6 +549,157 @@ fn unrelated_adapter_lifecycle_preserves_workspace() {
     assert_eval(eval(&socket, "retained"), 1, "41");
     detach(other);
     assert_eval(eval(&socket, "retained"), 1, "41");
+}
+
+#[test]
+fn reply_capabilities_follow_each_turn_without_resetting_steel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TestDir::new("reply-caps");
+    let socket = dir.0.join("cant.sock");
+    let pi = dir.0.join("pi");
+    // Each confirmation holds the originating turn open while we drive its REPL.
+    std::fs::write(
+        &pi,
+        r#"#!/bin/sh
+read -r init || exit 1
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+while IFS= read -r prompt; do
+    echo '{"type":"extension_ui_request","method":"confirm","id":"ready"}'
+    read -r confirmation || exit 1
+    echo '{"type":"agent_settled"}'
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(cli_command(&socket)
+        .env("CANT_PI_BIN", pi)
+        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+        .arg("ping")
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    let rpc = |message| exchange(&socket, message).0;
+    let room = rpc(json!({"type":"channel_open", "name":"demo", "cwd":dir.0}));
+    assert_eq!(room["type"], "channel_opened", "{room}");
+    let channel = &room["channel"]["id"];
+    let started = rpc(json!({"type":"session_start", "driver":"pi", "cwd":dir.0,
+        "channel":channel, "handle":"helper"}));
+    assert_eq!(started["type"], "session_started", "{started}");
+    let session = started["session"]["id"].as_str().unwrap();
+    let run = |code: &str| eval_for(&socket, session, code);
+    assert_eval(run("(define retained 41) retained"), 1, "41");
+
+    let (_, mut events) = request(&socket, "subscribe");
+    let mut turn = |caps: Value, tool: &str, check: &dyn Fn()| {
+        let (sent, mut client) = exchange(
+            &socket,
+            json!({
+                "type": "channel_send", "target": channel,
+                "body": "@helper test", "reply_capabilities": caps,
+            }),
+        );
+        assert_eq!(sent["type"], "channel_sent", "{sent}");
+        let ready = loop {
+            let event = read_frame(&mut events);
+            if event["event"] == "session_permission_requested" {
+                break event;
+            }
+        };
+        let probe = format!("(and (procedure? {tool}) retained)");
+        assert_eval(run(&probe), 1, "41");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let call = read_frame(&mut client);
+                assert_eq!(call["type"], "invoke_capability", "{call}");
+                assert_eq!(call["caller_session_id"], session);
+                assert_eq!(call["tool_name"], tool);
+                assert_eq!(call["args"], json!({"value":41}));
+                let result = json!({"type": "adapter_result", "call_id": call["call_id"],
+                    "ok": true, "value": 42});
+                writeln!(client.get_mut(), "{result}").unwrap();
+            });
+            check();
+        });
+        let done = rpc(json!({
+            "type": "session_permission_respond", "session_id": session,
+            "request_id": ready["request"]["requestId"], "option_id": "allow",
+        }));
+        assert_eq!(done["type"], "ok", "{done}");
+    };
+    let cap = |name: &str, description: &str| {
+        json!({
+            "toolName":format!("fixture/{name}"), "apiPath":["fixture",name], "description":description,
+            "paramsSchema":{"type":"object","properties":{"value":{"type":"integer"}}},
+            "steelPositional":["value"], "resultSchema":{"type":"integer"}
+        })
+    };
+    let advertises_echo = || {
+        let info = rpc(json!({"type":"tool_info", "session_id":session}));
+        info["description"]
+            .as_str()
+            .unwrap()
+            .contains("fixture/echo")
+    };
+    let echo = cap("echo", "Echo a value.");
+    let other = cap("other", "Another operation.");
+    let added = cap("added", "New operation.");
+    turn(json!([echo, other]), "fixture/echo", &|| {
+        assert!(advertises_echo());
+        let code = "(define again (let ([saved fixture/echo]) (lambda () (saved retained))))
+                    (fixture/echo retained)";
+        assert_eval(run(code), 1, "42");
+    });
+    let mut reworded = cap("echo", "Reworded.");
+    reworded["resultSchema"] = json!({});
+    let revised = json!([other, reworded, added]);
+    turn(revised, "fixture/echo", &|| {
+        assert_eval(
+            run(r#"(define added fixture/added)
+            (and (equal? (get (capabilities/describe 'fixture/echo) 'description) "Reworded.") (again))"#),
+            1,
+            "42",
+        );
+    });
+    turn(json!([added]), "fixture/added", &|| {
+        let denied = run("(again)");
+        assert_eq!(denied["status"], "error", "{denied}");
+        assert_eq!(denied["generation"], 1);
+        let text = denied["text"].as_str().unwrap();
+        assert!(text.contains("CapabilityNotFoundError"), "{text}");
+        // The denied call must not consume this turn's one reverse call.
+        assert_eval(run("(added retained)"), 1, "42");
+    });
+    let mut positional = echo.clone();
+    positional["steelPositional"] = json!([]);
+    let mut schema = echo.clone();
+    schema["paramsSchema"]["properties"]["value"]["enum"] = json!([1, 2]);
+    // A different path with the same normalized Steel name cannot take over.
+    let alias = cap("Echo", "Different path.");
+    for changed in [positional, schema, alias] {
+        turn(json!([changed, added]), "fixture/added", &|| {
+            assert!(!advertises_echo());
+            let denied = run("(again)");
+            assert_eq!(denied["status"], "error", "{denied}");
+            assert_eval(
+                run("(and (equal? (capabilities/describe 'fixture/echo) json-null) (added retained))"),
+                1,
+                "42",
+            );
+        });
+    }
+    turn(json!([echo]), "fixture/echo", &|| {
+        assert!(advertises_echo());
+        assert_eval(
+            run("(car (parallel-calls (fixture/echo (result 1))))"),
+            1,
+            "42",
+        );
+    });
+    cli(&socket, "shutdown");
 }
 
 #[test]

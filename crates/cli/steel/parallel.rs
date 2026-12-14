@@ -76,7 +76,7 @@ fn limit(value: &SteelVal) -> Result<usize> {
 pub fn install(
     engine: &mut Engine,
     bridge: &Arc<Mutex<Bridge>>,
-    registry: Vec<Capability>,
+    registry: Arc<Mutex<Vec<Capability>>>,
 ) -> Result<()> {
     crate::register(engine, "#%parallel-group", move |args| {
         let [count, SteelVal::ListV(sites)] = args else {
@@ -93,6 +93,9 @@ pub fn install(
         }))))
     });
     crate::register(engine, "#%parallel-add!", move |args| {
+        let registry = registry
+            .lock()
+            .map_err(|_| json::error("Capability registry lock failed"))?;
         let capability = args.get(1).and_then(|value| {
             if let SteelVal::BoxedFunction(function) = value {
                 registry.iter().find(|entry| Arc::ptr_eq(&entry.function, &function.function))

@@ -40,6 +40,9 @@ pub struct RunnerIdentity {
     /// Opt in before the host sends the optional eval field to strict v1 runners.
     #[serde(default)]
     pub submission_ids: bool,
+    /// The runner can install additional capability names between submissions.
+    #[serde(default)]
+    pub additive_bindings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +267,7 @@ mod tests {
                 protocol_version: 1,
                 runner: RunnerIdentity {
                     submission_ids: false,
+                    additive_bindings: false,
                     ..
                 }
             }

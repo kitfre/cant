@@ -15,6 +15,9 @@ use std::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+const MAX_REPLY_NAMES: usize = 64;
+const MAX_INPUT_SHAPE_BYTES: usize = 16 * 1024;
+
 type Message = (String, u64);
 type Reply = Result<Value, String>;
 pub(crate) struct Call {
@@ -73,7 +76,10 @@ impl Routes {
         let mut seen = HashSet::new();
         if specs.len() > 16
             || specs.iter().any(|s| {
-                !is_valid_api_path(&s.api_path)
+                s.tool_name.len() > 1024
+                    || !serde_json::to_vec(&(&s.params_schema, &s.steel_positional))
+                        .is_ok_and(|shape| shape.len() <= MAX_INPUT_SHAPE_BYTES)
+                    || !is_valid_api_path(&s.api_path)
                     || s.api_path.len() < 2
                     || s.tool_name != s.api_path.join("/")
                     || !seen.insert(&s.tool_name)
@@ -181,21 +187,82 @@ impl Routes {
     }
 }
 
+/// Per runner generation, never per socket. Pin a reply procedure's path and
+/// call contract, not its documentation or any live route. Older callbacks
+/// must never silently acquire a different meaning when a client changes.
+#[derive(Clone, Default)]
+pub(crate) struct Contracts {
+    shapes: HashMap<String, blake3::Hash>,
+    sealed: bool,
+}
+
+impl Contracts {
+    pub(crate) fn seal(&mut self) {
+        self.sealed = true;
+    }
+
+    fn accept(
+        &mut self,
+        meta: &CapabilityMeta,
+        fixed: &[CapabilityMeta],
+        language: &dyn crate::language::GuestLanguage,
+    ) -> bool {
+        // Reply specs always use Single, with tool_name equal to the joined path.
+        // Only input schemas and argument hints affect the procedure's call shape.
+        let Ok(shape) =
+            serde_json::to_vec(&(&meta.api_path, &meta.params_schema, &meta.language_hints))
+        else {
+            return false;
+        };
+        let digest = blake3::hash(&shape);
+        let key = language.binding_key(&meta.api_path);
+        if let Some(previous) = self.shapes.get(&key) {
+            return *previous == digest;
+        }
+        // Bound retained native procedures across client churn and never cause
+        // an ordinary binding to switch to a fallback spelling.
+        if self.sealed
+            || self.shapes.len() >= MAX_REPLY_NAMES
+            || fixed
+                .iter()
+                .any(|m| language.binding_key(&m.api_path) == key)
+        {
+            return false;
+        }
+        self.shapes.insert(key, digest);
+        true
+    }
+}
+
 struct ClientCapability {
     meta: CapabilityMeta,
     source: Weak<Origin>,
 }
 impl Snapshot {
-    pub(crate) fn extend(&self, catalog: &CapabilityCatalog, caps: &mut Vec<Arc<dyn Capability>>) {
+    pub(crate) fn extend(
+        &self,
+        catalog: &CapabilityCatalog,
+        caps: &mut Vec<Arc<dyn Capability>>,
+        metas: &mut Vec<CapabilityMeta>,
+        disabled: &[String],
+        language: &dyn crate::language::GuestLanguage,
+        contracts: &mut [Contracts],
+    ) {
+        let fixed = metas.len();
         for meta in self.specs.iter() {
             if catalog.get_by_api_path(&meta.api_path).is_some()
                 || catalog.get_by_tool_name(&meta.tool_name).is_some()
                 || caps.iter().any(|c| {
                     c.meta().api_path == meta.api_path || c.meta().tool_name == meta.tool_name
                 })
+                || crate::capability::is_path_disabled(&meta.api_path, disabled)
+                || !contracts
+                    .iter_mut()
+                    .all(|c| c.accept(meta, &metas[..fixed], language))
             {
                 continue;
             }
+            metas.push(meta.clone());
             caps.push(Arc::new(ClientCapability {
                 meta: meta.clone(),
                 source: self.source.clone(),
@@ -320,6 +387,11 @@ mod tests {
         let routes = Routes::default();
         assert!(routes
             .send(vec![example(), example()], || panic!("unexpected send"))
+            .is_err());
+        let mut huge = example();
+        huge.params_schema = json!({"enum":["a".repeat(MAX_INPUT_SHAPE_BYTES)]});
+        assert!(routes
+            .send(vec![huge], || panic!("unexpected send"))
             .is_err());
     }
 }

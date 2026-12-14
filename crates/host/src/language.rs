@@ -21,6 +21,10 @@ pub trait GuestLanguage: Send + Sync {
     fn identity(&self) -> LanguageIdentity;
     fn runner_command(&self) -> Result<RunnerCommand, String>;
     fn project_bindings(&self, metas: &[CapabilityMeta]) -> Value;
+    /// Paths that would compete for the same native name must have equal keys.
+    fn binding_key(&self, path: &[String]) -> String {
+        path.join("/")
+    }
     fn binding_name(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String;
     fn signature(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String;
     fn tool_description(&self, metas: &[CapabilityMeta]) -> String;
