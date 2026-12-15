@@ -1207,44 +1207,29 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_exposes_jobs_tool_and_supports_list_tail_and_cancel() {
-        use crate::jobs::agents::{AgentFlowJob, DelegateJob, FlowNodeState, WorkerStatus};
+        use crate::jobs::agents::{DelegateJob, WorkerStatus};
         use crate::jobs::{JobTiming, NotifyMode};
 
         let manager = Arc::new(ReplManager::for_test());
         let jobs = Arc::clone(manager.jobs());
 
         // Seed jobs across two sessions.
-        let mut nodes = HashMap::new();
-        nodes.insert(
-            "step1".into(),
-            FlowNodeState {
-                id: "step1".into(),
-                name: "step1".into(),
-                status: WorkerStatus::Running,
-                completion: None,
-                error: None,
-                monitor: "analyzing module...\n".into(),
-            },
-        );
-        jobs.flows.lock().unwrap().insert(
-            "flow-a".into(),
-            Arc::new(Mutex::new(AgentFlowJob {
-                id: "flow-a".into(),
+        jobs.delegates.lock().unwrap().insert(
+            "del-a".into(),
+            Arc::new(Mutex::new(DelegateJob {
+                id: "del-a".into(),
                 session_id: "sess-a".into(),
                 name: "audit".into(),
+                task: "Review repo".into(),
                 cwd: PathBuf::from("/workspace/demo"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
-                completion_token: "tok-a".into(),
-                nodes,
-                node_order: vec!["step1".into()],
-                output_value: None,
-                error: None,
+                monitor: "analyzing module...\n".into(),
                 timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
             })),
         );
+
         jobs.delegates.lock().unwrap().insert(
             "del-b".into(),
             Arc::new(Mutex::new(DelegateJob {
@@ -1255,13 +1240,9 @@ mod tests {
                 cwd: PathBuf::from("/workspace/other"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
-                output: None,
-                error: None,
-                usage: None,
                 monitor: "other session log\n".into(),
                 timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
             })),
         );
 
@@ -1314,7 +1295,7 @@ mod tests {
         .unwrap();
         assert_eq!(list_a["result"]["isError"], false);
         let text_a = list_a["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text_a.contains("flow-a"), "expected flow-a in: {text_a}");
+        assert!(text_a.contains("del-a"), "expected del-a in: {text_a}");
         assert!(
             !text_a.contains("del-b"),
             "did not expect del-b in: {text_a}"
@@ -1339,7 +1320,7 @@ mod tests {
         .await
         .unwrap();
         let text_all = list_all["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text_all.contains("flow-a") && text_all.contains("del-b"));
+        assert!(text_all.contains("del-a") && text_all.contains("del-b"));
 
         // 4. tail returns header + live node output for own session.
         let tail_a = handle_mcp_request(
@@ -1353,7 +1334,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "jobs",
-                    "arguments": { "op": "tail", "id": "flow-a", "sessionId": "sess-a" }
+                    "arguments": { "op": "tail", "id": "del-a", "sessionId": "sess-a" }
                 }
             }),
         )
@@ -1361,7 +1342,7 @@ mod tests {
         .unwrap();
         assert_eq!(tail_a["result"]["isError"], false);
         let tail_text = tail_a["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(tail_text.contains("flow-a"));
+        assert!(tail_text.contains("del-a"));
         assert!(tail_text.contains("audit"));
         assert!(tail_text.contains("analyzing module..."));
 

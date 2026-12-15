@@ -184,7 +184,7 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
     );
     assert!(ctx
         .catalog
-        .get_by_tool_name("__cant_delegate_start")
+        .get_by_tool_name("__cant_agents_start")
         .unwrap()
         .call(&ctx, json!({"task":"demo"}))
         .await

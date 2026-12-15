@@ -162,17 +162,6 @@ impl AgyInteractiveProcess {
         params: Value,
         stop: &CancellationToken,
     ) -> Result<Value, SetModelError> {
-        self.control(id, method, params, stop, |_| Ok(())).await
-    }
-
-    pub(super) async fn control(
-        &mut self,
-        id: u64,
-        method: &str,
-        params: Value,
-        stop: &CancellationToken,
-        mut on_notification: impl FnMut(&Value) -> Result<(), String>,
-    ) -> Result<Value, SetModelError> {
         self.send(json!({"id": id, "method": method, "params": params}))
             .await
             .map_err(SetModelError::Transport)?;
@@ -199,7 +188,7 @@ impl AgyInteractiveProcess {
                     .map_err(SetModelError::Transport)?;
                 }
                 (None, Some(_)) => {
-                    on_notification(&msg).map_err(SetModelError::Rejected)?;
+                    // Ignore notifications while waiting for the control reply.
                 }
                 _ => {
                     if msg["id"].as_u64() != Some(id) {
@@ -242,7 +231,7 @@ impl AgyInteractiveProcess {
             })
     }
 
-    pub(super) async fn negotiate(&mut self, stop: &CancellationToken) -> Result<Value, String> {
+    async fn negotiate(&mut self, stop: &CancellationToken) -> Result<Value, String> {
         let init = self
             .init_request(
                 1,

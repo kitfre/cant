@@ -129,6 +129,10 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 				return { echoed: `pi:${record.msg}` };
 			},
 			async onRunWorker(spec, emitProgress) {
+				if (spec.name === "bg-test") {
+					assert.deepEqual(spec.input, { n: 7 });
+					assert.deepEqual(spec.outputSchema, { type: "object" });
+				}
 				emitProgress(`working on ${spec.name}\n`);
 				return {
 					text: `done:${spec.task}`,
@@ -157,7 +161,7 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			// 3. Launch a background delegate via "pi" driver and verify Subscribe receives events!
 			const delReply = await client.repl(
 				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(define d (delegate/start "bg-task" #:name "bg-test")) (get d 'id)` },
+				{ op: "eval", code: `(define d (agents/start "bg-task" #:name "bg-test" #:input (obj (n 7)) #:output-schema (obj (type "object")))) (get d 'id)` },
 			);
 			assert.equal(delReply.isError, false, delReply.text);
 
@@ -172,10 +176,13 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 
 			const resReply = await client.repl(
 				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(get (delegate/result (get d 'id)) 'output)` },
+				{ op: "eval", code: `(define answer (agents/result (get d 'id))) (list (get answer 'text) (get-in answer '(data driver)))` },
 			);
 			assert.equal(resReply.isError, false, resReply.text);
 			assert.match(resReply.text, /done:bg-task/);
+			assert.match(resReply.text, /pi/);
+			assert.equal(delegate.kind, "delegate");
+			assert.equal((await client.tailJob(delegate.id)).output, "done:bg-task");
 
 			// 4. Verify session-forwarded env flows to system/exec and can be overridden per call.
 			const envReply = await client.repl(

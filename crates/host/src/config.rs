@@ -13,7 +13,7 @@ pub struct CantConfig {
     /// Capability namespaces disabled by default (e.g., `["web"]`).
     #[serde(default)]
     pub disabled_namespaces: Vec<String>,
-    /// Default worker driver for `delegate/*` and `agents/*` (default: `"agy"`).
+    /// Default worker driver for `agents/*` (default: `"agy"`).
     #[serde(default)]
     pub worker_driver: Option<String>,
     /// Optional default model passed to the worker driver.

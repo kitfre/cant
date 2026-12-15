@@ -7,7 +7,6 @@
 pub mod blobs;
 mod documents;
 pub mod gc;
-pub(crate) mod import;
 mod pool;
 pub mod schema;
 mod skills;
@@ -225,7 +224,6 @@ enum StoreCmd {
     },
     Document(documents::Command),
     Pool(pool::Command),
-    Import(import::Command),
     Skills(skills::Command),
     Write(Box<StoreOp>),
     Commit {
@@ -264,7 +262,6 @@ pub struct StateStore {
     daemon_epoch_id: String,
     data_dir: Option<PathBuf>,
     persistent: bool,
-    pub(crate) max_blob_bytes: usize,
 }
 
 impl StateStore {
@@ -336,7 +333,6 @@ impl StateStore {
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let (tx, rx) = mpsc::channel::<StoreCmd>();
-        let max_blob_bytes = cfg.max_blob_bytes;
         let handle = std::thread::Builder::new()
             .name("cant-store".into())
             .spawn(move || {
@@ -350,7 +346,6 @@ impl StateStore {
             daemon_epoch_id,
             data_dir,
             persistent,
-            max_blob_bytes,
         }
     }
 
@@ -641,10 +636,6 @@ fn handle_control(
         }
         StoreCmd::Document(command) => {
             command.execute(conn);
-            false
-        }
-        StoreCmd::Import(command) => {
-            command.execute(conn, blobs);
             false
         }
         StoreCmd::Skills(command) => {

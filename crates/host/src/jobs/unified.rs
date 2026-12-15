@@ -1,4 +1,4 @@
-//! Unified job inspection/control across scripts, delegates, and agent flows:
+//! Unified job inspection/control across scripts and delegates:
 //! - Steel capabilities: `jobs/list`, `jobs/tail`, `jobs/cancel`
 //! - Shared MCP `jobs` tool schema, typed request parser, and markdown formatters.
 
@@ -21,7 +21,6 @@ pub const DEFAULT_TAIL_BYTES: usize = 8 * 1024;
 pub enum JobKind {
     Script,
     Delegate,
-    Flow,
 }
 
 impl JobKind {
@@ -29,7 +28,6 @@ impl JobKind {
         match self {
             Self::Script => "script",
             Self::Delegate => "delegate",
-            Self::Flow => "flow",
         }
     }
 }
@@ -282,15 +280,6 @@ pub fn format_job_tail(
     lines.join("\n")
 }
 
-fn join_job_labels(items: &[&str]) -> String {
-    match items {
-        [] => "background jobs".into(),
-        [a] => (*a).to_string(),
-        [a, b] => format!("{a} and {b}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
-    }
-}
-
 pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
     let mut kinds = Vec::new();
     let mut labels = Vec::new();
@@ -298,20 +287,17 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
         kinds.push("script");
         labels.push("background scripts");
     }
-    if !is_path_disabled(&["delegate".into(), "start".into()], disabled_namespaces) {
+    if !is_path_disabled(&["agents".into(), "start".into()], disabled_namespaces) {
         kinds.push("delegate");
         labels.push("delegated workers");
     }
-    if !is_path_disabled(&["agents".into(), "startFlow".into()], disabled_namespaces) {
-        kinds.push("flow");
-        labels.push("agent flows");
-    }
     if kinds.is_empty() {
-        kinds.extend(["script", "delegate", "flow"]);
+        kinds.extend(["script", "delegate"]);
+        labels.push("background jobs");
     }
     let description = format!(
         "Inspect or control Cant {} without running Scheme code.\n\nOperations (`op`, defaults to `list`): `list` (workspace + job status summary), `tail` (non-destructive status + bounded live monitor/output for `id`), `cancel` (stop a running job by `id`). Scoped to the current session by default; pass `allSessions: true` to inspect or cancel across sessions.",
-        join_job_labels(&labels)
+        labels.join(" and ")
     );
 
     json!({
@@ -506,7 +492,7 @@ impl Capability for JobsList {
         let kind = match args.get("kind") {
             None | Some(Value::Null) => None,
             Some(v) => Some(serde_json::from_value::<JobKind>(v.clone()).map_err(|_| {
-                CapabilityError::invalid_args("jobs.list", "kind must be script, delegate, or flow")
+                CapabilityError::invalid_args("jobs.list", "kind must be script or delegate")
             })?),
         };
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -596,13 +582,14 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(JobsList(CapabilityMeta {
         tool_name: "__cant_jobs_list".into(),
         api_path: vec!["jobs".into(), "list".into()],
-        description: "List all jobs (scripts, delegates, and agent flows) owned by this session, active first.".into(),
+        description: "List all jobs (scripts and delegates) owned by this session, active first."
+            .into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "activeOnly": { "type": "boolean" },
-                "kind": { "type": "string", "enum": ["script", "delegate", "flow"] },
+                "kind": { "type": "string", "enum": ["script", "delegate"] },
                 "offset": { "type": "integer", "minimum": 0 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             }
@@ -615,7 +602,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(JobsTail(CapabilityMeta {
         tool_name: "__cant_jobs_tail".into(),
         api_path: vec!["jobs".into(), "tail".into()],
-        description: "Inspect status and non-destructive live monitor/output tail for any job (script, delegate, or agent flow).".into(),
+        description: "Inspect status and non-destructive live monitor/output tail for any job (script or delegate).".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -633,7 +620,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(JobsCancel(CapabilityMeta {
         tool_name: "__cant_jobs_cancel".into(),
         api_path: vec!["jobs".into(), "cancel".into()],
-        description: "Cancel any running job (script, delegate, or agent flow) owned by this session.".into(),
+        description: "Cancel any running job (script or delegate) owned by this session.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -656,29 +643,19 @@ mod tests {
     fn jobs_tool_entry_filters_description_and_kinds_for_disabled_namespaces() {
         let all = jobs_tool_entry(&[]);
         let all_desc = all["description"].as_str().unwrap();
-        assert!(all_desc.contains("background scripts, delegated workers, and agent flows"));
+        assert!(all_desc.contains("background scripts and delegated workers"));
         assert_eq!(
             all["inputSchema"]["properties"]["kind"]["enum"],
-            json!(["script", "delegate", "flow"])
+            json!(["script", "delegate"])
         );
 
-        let scripts_only = jobs_tool_entry(&["delegate".into(), "agents".into()]);
+        let scripts_only = jobs_tool_entry(&["agents".into()]);
         let scripts_desc = scripts_only["description"].as_str().unwrap();
         assert!(scripts_desc.contains("background scripts"));
         assert!(!scripts_desc.contains("delegated workers"));
-        assert!(!scripts_desc.contains("agent flows"));
         assert_eq!(
             scripts_only["inputSchema"]["properties"]["kind"]["enum"],
             json!(["script"])
-        );
-
-        let no_delegate = jobs_tool_entry(&["delegate".into()]);
-        let no_delegate_desc = no_delegate["description"].as_str().unwrap();
-        assert!(no_delegate_desc.contains("background scripts and agent flows"));
-        assert!(!no_delegate_desc.contains("delegated workers"));
-        assert_eq!(
-            no_delegate["inputSchema"]["properties"]["kind"]["enum"],
-            json!(["script", "flow"])
         );
     }
 }

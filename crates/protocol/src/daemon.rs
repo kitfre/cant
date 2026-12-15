@@ -1206,8 +1206,6 @@ pub struct CompletionNotice {
     pub status: String,
     pub notify: String,
     pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completion_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

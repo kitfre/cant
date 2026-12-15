@@ -841,9 +841,6 @@ async fn direct_threads_enforce_membership_across_all_operations() {
 
     let refs = ChannelArg::Refs(vec![dm.clone()]);
     assert!(hub
-        .prepare_shared_channels("charlie", Path::new("/code/charlie"), &refs, "auto")
-        .is_err());
-    assert!(hub
         .attach_worker_to_channels(
             "charlie",
             Path::new("/code/charlie"),
@@ -851,7 +848,6 @@ async fn direct_threads_enforce_membership_across_all_operations() {
             "snoop",
             Path::new("/code/charlie"),
             &refs,
-            None,
         )
         .is_err());
     // Failed worker attachment must not leak a zombie peer record.
@@ -891,7 +887,14 @@ async fn direct_threads_enforce_membership_across_all_operations() {
         .any(|c| c.id == dm));
     // Re-attaching a closed DM by ID must fail instead of creating a room named #ch-N.
     assert!(hub
-        .prepare_shared_channels("alice", Path::new("/code/alice"), &refs, "auto")
+        .attach_worker_to_channels(
+            "alice",
+            Path::new("/code/alice"),
+            "worker",
+            "helper",
+            Path::new("/code/alice"),
+            &refs
+        )
         .is_err());
 }
 
@@ -1686,18 +1689,7 @@ async fn private_room_checks_membership_before_lookup_mutation_and_worker_admiss
             .is_err());
         let arg = ChannelArg::Refs(vec!["unused".into(), "#project-green".into()]);
         assert!(hub
-            .prepare_shared_channels(caller, cwd, &arg, "group")
-            .is_err());
-        assert!(hub
-            .attach_worker_to_channels(
-                caller,
-                cwd,
-                "worker",
-                "helper",
-                cwd,
-                &arg,
-                Some(std::slice::from_ref(&room.id))
-            )
+            .attach_worker_to_channels(caller, cwd, "worker", "helper", cwd, &arg)
             .is_err());
     }
     hub.send_message("owner", cwd, &room.id, "design notes".into())
@@ -1882,4 +1874,79 @@ fn private_room_does_not_break_owner_routing_in_other_rooms() {
     assert_eq!(resolve("editor").unwrap(), "owner");
     assert_eq!(resolve("editor@#public").unwrap(), "owner");
     assert!(resolve("editor@#draft").is_err());
+}
+
+#[tokio::test]
+async fn legacy_history_is_paged_but_never_delivered() {
+    use cant_protocol::conversation::{Request, Response, Role};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    StateStore::open(&cfg).unwrap().0.shutdown();
+    rusqlite::Connection::open(dir.path().join("cant.db")).unwrap().execute_batch(r#"
+        INSERT INTO channels(id, kind, private, members_json, next_seq, created_at, updated_at)
+        VALUES ('ch-1','room',1,'["owner","worker"]',2,100,101);
+        INSERT INTO sessions(id, channel_id, driver, cwd, status, resume_mode, created_at, updated_at)
+        VALUES ('worker','ch-1','pi','/workspace/demo','hibernated','native',100,101);
+        INSERT INTO conversation_imports VALUES ('request','intent','source',1,'sample','ch-1','worker',1,2);
+        INSERT INTO channel_messages(channel_id, seq, from_id, from_handle, body, timestamp_ms, history_json)
+        VALUES ('ch-1',1,'source','author','@worker earlier note',100,'{"importId":"sample","role":"user","timestampKnown":true}'),
+               ('ch-1',2,'reply','helper','Earlier reply',0,'{"importId":"sample","role":"assistant","timestampKnown":false}');
+    "#).unwrap();
+    let (store, notice) = StateStore::open(&cfg).unwrap();
+    assert!(notice.is_none());
+    let session = store
+        .load_sessions_snapshot()
+        .unwrap()
+        .sessions
+        .pop()
+        .unwrap();
+    assert_eq!(session.imported_through, Some(2));
+    assert_eq!(
+        session.row.summary.resume_mode,
+        Some(cant_protocol::daemon::ResumeMode::Native)
+    );
+    let store = Arc::new(store);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let page = |caller, before_seq| {
+        hub.history_page(
+            caller,
+            "reader",
+            Request::HistoryPage {
+                channel_id: "ch-1".into(),
+                before_seq,
+                limit: 1,
+            },
+        )
+    };
+    assert!(page("outsider", None).is_err());
+    let Response::HistoryPage {
+        messages,
+        next_before_seq,
+    } = page("owner", None).unwrap();
+    assert_eq!(next_before_seq, Some(2));
+    assert_eq!(messages[0].from_handle, "helper");
+    let origin = messages[0].history.as_ref().unwrap();
+    assert_eq!(origin.role, Role::Assistant);
+    assert!(!origin.timestamp_known);
+    let Response::HistoryPage {
+        messages,
+        next_before_seq,
+    } = page("owner", next_before_seq).unwrap();
+    assert_eq!(next_before_seq, None);
+    assert_eq!(messages[0].history.as_ref().unwrap().import_id, "sample");
+    let (summary, unread) = hub.read_channel(Some("worker"), "ch-1", true, 10).unwrap();
+    assert_eq!(summary.unread, 0);
+    assert!(unread.is_empty());
+    assert!(hub.drain_notices("worker").is_empty());
+    assert!(hub
+        .wait_for_messages("worker", dir.path(), Some("ch-1"), Duration::ZERO)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+    store.shutdown();
 }

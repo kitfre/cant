@@ -77,7 +77,7 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // Flow siblings may be aborted without going through cooperative cancellation.
+        // A worker may be dropped before cooperative cancellation completes.
         if let Some(pid) = self.child.id() {
             kill_pg(pid);
         }

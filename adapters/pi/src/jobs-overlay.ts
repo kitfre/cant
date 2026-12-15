@@ -429,7 +429,7 @@ class JobsPanelComponent implements Component {
 					"muted",
 					this.opts.isRefreshing()
 						? "Loading jobs…"
-						: "No background scripts, delegates, agent flows, or automation runs yet.",
+						: "No background scripts, delegates, or automation runs yet.",
 				),
 			];
 		} else {
@@ -855,7 +855,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 	};
 
 	pi.registerCommand("jobs", {
-		description: "Inspect and manage Cant background scripts, delegates, agent flows, and external job providers. Usage: /jobs [tail|cancel] [id]",
+		description: "Inspect and manage Cant background scripts, delegates, and external job providers. Usage: /jobs [tail|cancel] [id]",
 		handler: jobsCommandHandler,
 	});
 	pi.registerCommand("delegates", {

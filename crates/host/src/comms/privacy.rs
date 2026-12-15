@@ -39,8 +39,7 @@ impl CommsInner {
     }
 }
 
-/// Prepare without publishing: import can persist this and its transcript atomically.
-pub(super) fn stage_private_room(
+fn stage_private_room(
     inner: &CommsInner,
     owner_id: &str,
     handle: &str,
@@ -89,11 +88,6 @@ pub(super) fn stage_private_room(
     Ok(room)
 }
 
-pub(super) fn install_private_room(inner: &mut CommsInner, room: ChannelRecord) {
-    debug_assert_eq!(room.visibility, ChannelVisibility::Private);
-    install_channel(inner, room);
-}
-
 impl CommsHub {
     pub(crate) fn open_private_room(
         &self,
@@ -115,7 +109,7 @@ impl CommsHub {
             now,
         )?;
         let summary = room.summary(Some(owner_id), &inner.peers);
-        install_private_room(&mut inner, room);
+        install_channel(&mut inner, room);
         drop(inner);
         self.emit_channel_update(summary.id.clone(), None);
         Ok(summary)

@@ -38,7 +38,7 @@ impl WorkerSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerOutcome {
     pub text: String,
     pub data: Option<Value>,

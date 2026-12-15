@@ -330,7 +330,6 @@ pub(crate) fn start_script_job(
                             format!(" — {tail_preview}")
                         }
                     ),
-                    completion_token: None,
                 })
             };
             (notice, session_id)

@@ -112,8 +112,8 @@ impl GuestLanguage for SteelLanguage {
         if has_ns("background") {
             purposes.push("background jobs");
         }
-        if has_ns("delegate") || has_ns("agents") {
-            purposes.push("delegated agent workflows");
+        if has_ns("agents") {
+            purposes.push("delegated workers");
         }
         if has_ns("peers") || has_ns("channels") {
             purposes.push("peer discovery and agent channels");
@@ -145,8 +145,8 @@ impl GuestLanguage for SteelLanguage {
         if has_path(&["background", "start"]) {
             examples.push("`(background/start \"cargo\" '(\"test\"))`");
         }
-        if has_path(&["delegate", "start"]) {
-            examples.push("`(delegate/start (input 'task) #:name \"review\")`");
+        if has_path(&["agents", "start"]) {
+            examples.push("`(agents/start (input 'task) #:name \"review\")`");
         }
         if has_path(&["peers", "list"]) {
             examples.push("`(peers/list)`");
@@ -186,12 +186,6 @@ impl GuestLanguage for SteelLanguage {
         if has_path(&["system", "pipeline"]) {
             constructors.push("`(system/exec-step cmd args)`");
             constructors.push("`(system/script-step script args)`");
-        }
-        if has_ns("agents") {
-            constructors.push("`(agents/task task ...)`");
-            constructors.push("`(agents/node id task ...)`");
-            constructors.push("`(agents/from node pointer)`");
-            constructors.push("`(agents/artifact-from node name)`");
         }
         if has_ns("room") {
             constructors.push("`(room/def name expr)`");
@@ -392,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_description_omits_disabled_delegate_and_agent_references() {
+    fn tool_description_omits_disabled_agent_references() {
         let lang = SteelLanguage::new();
         let metas = vec![
             meta(&["files", "read"]),
@@ -405,27 +399,11 @@ mod tests {
         ];
         let desc = lang.tool_description(&metas);
         assert!(
-            !desc.contains("delegate/start"),
+            !desc.contains("agents/start"),
             "unexpected delegate example: {desc}"
         );
         assert!(
-            !desc.contains("agents/task"),
-            "unexpected agents/task: {desc}"
-        );
-        assert!(
-            !desc.contains("agents/node"),
-            "unexpected agents/node: {desc}"
-        );
-        assert!(
-            !desc.contains("agents/from"),
-            "unexpected agents/from: {desc}"
-        );
-        assert!(
-            !desc.contains("agents/artifact-from"),
-            "unexpected agents/artifact-from: {desc}"
-        );
-        assert!(
-            !desc.contains("delegated agent workflows"),
+            !desc.contains("delegated workers"),
             "unexpected delegated intro: {desc}"
         );
         assert!(desc.contains("background jobs"));
@@ -440,21 +418,17 @@ mod tests {
     }
 
     #[test]
-    fn tool_description_includes_delegate_and_agents_when_enabled() {
+    fn tool_description_includes_agents_when_enabled() {
         let lang = SteelLanguage::new();
         let metas = vec![
             meta(&["files", "read"]),
             meta(&["background", "start"]),
-            meta(&["delegate", "start"]),
+            meta(&["agents", "start"]),
             meta(&["agents", "run"]),
         ];
         let desc = lang.tool_description(&metas);
-        assert!(desc.contains("background jobs, and delegated agent workflows"));
-        assert!(desc.contains("(delegate/start (input 'task) #:name \"review\")"));
-        assert!(desc.contains("(agents/task task ...)"));
-        assert!(desc.contains("(agents/node id task ...)"));
-        assert!(desc.contains("(agents/from node pointer)"));
-        assert!(desc.contains("(agents/artifact-from node name)"));
+        assert!(desc.contains("background jobs, and delegated workers"));
+        assert!(desc.contains("(agents/start (input 'task) #:name \"review\")"));
     }
 
     #[test]
@@ -467,7 +441,7 @@ mod tests {
         let desc = lang.tool_description(&metas);
         assert!(!desc.contains("background jobs"));
         assert!(!desc.contains("background/start"));
-        assert!(!desc.contains("delegated agent workflows"));
+        assert!(!desc.contains("delegated workers"));
         assert!(!desc.contains("replace-text"));
         assert!(!desc.contains("system/exec-step"));
         assert!(desc.contains("(files/read \"README.md\" #:limit 80)"));

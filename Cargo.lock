@@ -273,7 +273,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "cant-protocol",
- "chrono",
  "gix-ignore",
  "globset",
  "grep-matcher",

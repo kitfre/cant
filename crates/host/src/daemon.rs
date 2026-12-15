@@ -601,11 +601,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 session_id,
                 handle,
                 request,
-            } => match manager
-                .sessions()
-                .conversation(&session_id, &handle, request)
-                .await
-            {
+            } => match manager.comms().history_page(&session_id, &handle, request) {
                 Ok(response) => DaemonResponse::Conversation { response },
                 Err(message) => DaemonResponse::Error { message },
             },
@@ -2197,7 +2193,6 @@ mod tests {
                     status: "succeeded".into(),
                     notify: "active".into(),
                     summary: "done".into(),
-                    completion_token: None,
                 },
             },
         );
@@ -2268,29 +2263,25 @@ mod tests {
         ));
 
         // Insert a real tracked job for s1 and emit its start, then overflow the lifecycle buffer with other sessions.
-        manager.jobs().flows.lock().unwrap().insert(
-            "flow-1".into(),
-            Arc::new(std::sync::Mutex::new(crate::jobs::agents::AgentFlowJob {
-                id: "flow-1".into(),
+        manager.jobs().delegates.lock().unwrap().insert(
+            "del-1".into(),
+            Arc::new(std::sync::Mutex::new(crate::jobs::agents::DelegateJob {
+                id: "del-1".into(),
                 session_id: "s1".into(),
                 name: "tracked".into(),
                 cwd: std::path::PathBuf::from("/workspace/demo"),
                 notify: crate::jobs::NotifyMode::Active,
                 status: crate::jobs::agents::WorkerStatus::Running,
-                completion_token: "tok".into(),
-                nodes: Default::default(),
-                node_order: vec![],
-                output_value: None,
-                error: None,
                 timing: crate::jobs::JobTiming::start(),
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
+                task: "review".into(),
+                monitor: String::new(),
             })),
         );
         manager.jobs().emit_event(
             "s1",
             DaemonEvent::JobUpdated {
-                job: summary("s1", "flow-1", "running"),
+                job: summary("s1", "del-1", "running"),
             },
         );
         for i in 0..300 {
@@ -2310,10 +2301,10 @@ mod tests {
         assert!(n > 0);
         match serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap() {
             DaemonResponse::Event(DaemonEvent::JobUpdated { job }) => {
-                assert_eq!(job.id, "flow-1");
+                assert_eq!(job.id, "del-1");
                 assert_eq!(job.status, "running");
             }
-            other => panic!("expected resynced JobUpdated for flow-1, got {other:?}"),
+            other => panic!("expected resynced JobUpdated for del-1, got {other:?}"),
         }
 
         shutdown.cancel();

@@ -89,18 +89,16 @@ Omitted settings stay unchanged. Direct threads and closed rooms cannot be updat
 
 ## Spawning Workers With `#:channel`
 
-When using Cant worker APIs (`delegate/start`, `agents/run`, `agents/start`, `agents/run-many`, `agents/start-many`, `agents/start-flow`), pass `#:channel` to automatically pre-register workers as peers and join them (and you) into a channel before they start:
+When using Cant worker APIs (`agents/run`, `agents/start`), pass `#:channel` to automatically pre-register workers as peers and join them (and you) into a channel before they start:
 
 ```scheme
 ;; 1:1 steerable worker (#:channel #t auto-opens a direct channel)
-(define job (delegate/start "Refactor parser" #:name "parser" #:channel #t))
+(define job (agents/start "Refactor parser" #:name "parser" #:channel #t))
 (channels/send (get job 'channelId) "Keep the legacy error variant too.")
 
 ;; Shared team room for parallel workers
-(agents/start-many
-  (list (agents/task "Audit server auth" #:name "server")
-        (agents/task "Audit client auth" #:name "client"))
-  #:channel "auth-audit")
+(agents/start "Review server docs" #:name "server" #:channel "docs-review")
+(agents/start "Review client docs" #:name "client" #:channel "docs-review")
 ```
 
 ## Managed Sessions & Shared Rooms

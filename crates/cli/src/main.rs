@@ -51,7 +51,7 @@ enum Commands {
         /// Disable capability namespaces or paths (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
         disable: Vec<String>,
-        /// Worker driver for delegate/* and agents/* (default: agy)
+        /// Worker driver for agents/* (default: agy)
         #[arg(long)]
         driver: Option<String>,
         #[arg(long, hide = true, default_value = STEEL, value_parser = [STEEL])]
@@ -81,7 +81,7 @@ enum Commands {
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
         disable: Vec<String>,
-        /// Worker driver for delegate/* and agents/* (default: agy)
+        /// Worker driver for agents/* (default: agy)
         #[arg(long)]
         driver: Option<String>,
         /// Operation: eval, inspect, search, describe, history, reset, close
@@ -99,7 +99,7 @@ enum Commands {
         /// Code to evaluate (for op=eval)
         code: Option<String>,
     },
-    /// Monitor and control background scripts, delegates, and agent flows
+    /// Monitor and control background scripts and delegates
     Jobs {
         #[command(subcommand)]
         action: Option<JobsCommand>,

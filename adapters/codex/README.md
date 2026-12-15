@@ -2,7 +2,7 @@
 
 This plugin brings Cant’s Steel Scheme REPL workflow to Codex CLI:
 
-- **`repl` MCP tool** (`cant mcp --disable delegate --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
+- **`repl` MCP tool** (`cant mcp --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
 - **Custom Codex TUI statusline** (`ui://cant/statusline`) showing model, context usage, cwd, live Cant workspace generation (`repl gN`), and Pi-style running jobs badge (`▶ N jobs`).
 - **Plugin-bundled lifecycle hooks** (`hooks/hooks.json`):
   - `PreToolUse`: enforces strict Cant mode (denying `Bash` and `apply_patch` with Steel redirects; toggle off via `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`) and injects `cwd`/`sessionId` into `repl` calls (including Git worktrees and subagent threads).

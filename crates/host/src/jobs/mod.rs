@@ -1,5 +1,5 @@
 //! Daemon-owned JobManager: coordinates background scripts, fresh-context delegates,
-//! structured agent DAG flows, shared 4-worker pool, per-session completion notices,
+//! shared 4-worker pool, per-session completion notices,
 //! and real-time event broadcasting for connected UIs (Pi `/jobs`, footer, CLI watch).
 
 pub mod agents;
@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Semaphore};
 
 pub const WORKER_POOL_SIZE: usize = 4;
-pub const MAX_RETAINED_FINISHED_JOBS: usize = 40;
 pub const MAX_OUTPUT_REPLY_BYTES: usize = 50 * 1024;
 
 /// Wall-clock timestamps are for display only. Durations always use the monotonic clock.
@@ -126,10 +125,9 @@ pub struct JobEventReceivers {
 
 pub struct JobManager {
     pub drivers: Arc<WorkerDriverRegistry>,
-    pub worker_pool: Arc<Semaphore>,
+    worker_pool: Semaphore,
     pub scripts: Mutex<HashMap<String, Arc<Mutex<background::ScriptJob>>>>,
     pub delegates: Mutex<HashMap<String, Arc<Mutex<agents::DelegateJob>>>>,
-    pub flows: Mutex<HashMap<String, Arc<Mutex<agents::AgentFlowJob>>>>,
     notices: Mutex<VecDeque<QueuedNotice>>,
     lifecycle_tx: broadcast::Sender<(String, DaemonEvent)>,
     output_tx: broadcast::Sender<(String, DaemonEvent)>,
@@ -141,10 +139,9 @@ impl JobManager {
         let (output_tx, _) = broadcast::channel(256);
         Self {
             drivers,
-            worker_pool: Arc::new(Semaphore::new(WORKER_POOL_SIZE)),
+            worker_pool: Semaphore::new(WORKER_POOL_SIZE),
             scripts: Mutex::new(HashMap::new()),
             delegates: Mutex::new(HashMap::new()),
-            flows: Mutex::new(HashMap::new()),
             notices: Mutex::new(VecDeque::new()),
             lifecycle_tx,
             output_tx,
@@ -242,12 +239,6 @@ impl JobManager {
                 out.push(g.summary());
             }
         }
-        for job in self.flows.lock().unwrap().values() {
-            let g = job.lock().unwrap();
-            if session_filter.is_none_or(|s| s == g.session_id) {
-                out.push(g.summary());
-            }
-        }
         unified::sort_jobs_for_display(&mut out);
         out
     }
@@ -267,14 +258,6 @@ impl JobManager {
             });
         }
         if let Some(job) = self.delegates.lock().unwrap().get(id).cloned() {
-            let g = job.lock().unwrap();
-            check_job_session(id, &g.session_id, session_filter)?;
-            return Ok(JobTailResult {
-                summary: g.summary(),
-                output: g.tail(max_bytes),
-            });
-        }
-        if let Some(job) = self.flows.lock().unwrap().get(id).cloned() {
             let g = job.lock().unwrap();
             check_job_session(id, &g.session_id, session_filter)?;
             return Ok(JobTailResult {
@@ -316,19 +299,6 @@ impl JobManager {
             self.emit_event(&sid, DaemonEvent::JobUpdated { job: summary });
             return Ok(());
         }
-        if let Some(job) = self.flows.lock().unwrap().get(id).cloned() {
-            {
-                let g = job.lock().unwrap();
-                check_job_session(id, &g.session_id, session_filter)?;
-            }
-            agents::cancel_flow_job(&job);
-            let (sid, summary) = {
-                let g = job.lock().unwrap();
-                (g.session_id.clone(), g.summary())
-            };
-            self.emit_event(&sid, DaemonEvent::JobUpdated { job: summary });
-            return Ok(());
-        }
         Err(JobLookupError::NotFound(id.to_string()))
     }
 
@@ -338,9 +308,6 @@ impl JobManager {
         }
         for job in self.delegates.lock().unwrap().values() {
             agents::cancel_delegate_job(job);
-        }
-        for job in self.flows.lock().unwrap().values() {
-            agents::cancel_flow_job(job);
         }
     }
 }
@@ -386,65 +353,21 @@ pub fn truncate_head_utf8(text: &str, max_bytes: usize) -> (String, bool) {
 mod unified_tests {
     use super::*;
     use crate::capability::{CallContext, CapabilityCatalog};
-    use crate::jobs::agents::{AgentFlowJob, DelegateJob, FlowNodeState, WorkerStatus};
+    use crate::jobs::agents::{DelegateJob, WorkerStatus};
     use crate::jobs::background::{ScriptJob, ScriptStatus};
-    use crate::language::GuestLanguage;
-    use crate::runner_process::RunnerCommand;
-    use serde_json::{json, Value};
+    use crate::language::StubLang;
+    use serde_json::json;
     use std::path::PathBuf;
     use tokio_util::sync::CancellationToken;
 
-    struct DummyLanguage;
-    impl GuestLanguage for DummyLanguage {
-        fn runner_command(&self) -> Result<RunnerCommand, String> {
-            unreachable!()
-        }
-        fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-            unreachable!()
-        }
-        fn binding_name(
-            &self,
-            _: &[crate::capability::CapabilityMeta],
-            _: &crate::capability::CapabilityMeta,
-        ) -> String {
-            unreachable!()
-        }
-        fn signature(
-            &self,
-            _: &[crate::capability::CapabilityMeta],
-            _: &crate::capability::CapabilityMeta,
-        ) -> String {
-            unreachable!()
-        }
-        fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-            unreachable!()
-        }
-        fn source_description(&self) -> &'static str {
-            unreachable!()
-        }
-        fn inputs_description(&self) -> &'static str {
-            unreachable!()
-        }
-        fn format_metadata(&self, _: &Value) -> String {
-            unreachable!()
-        }
-        fn post_describe(
-            &self,
-            _: &str,
-            _: Value,
-            _: &[crate::capability::CapabilityMeta],
-        ) -> Value {
-            unreachable!()
-        }
-    }
-
-    fn make_ctx(jobs: Arc<JobManager>, session_id: &str) -> CallContext {
+    pub(super) fn make_ctx(jobs: Arc<JobManager>, session_id: &str) -> CallContext {
         let catalog = Arc::new(CapabilityCatalog::new());
         register_job_capabilities(&catalog);
+        let comms = Arc::new(crate::comms::CommsHub::new());
         CallContext {
             jobs,
             catalog,
-            language: Arc::new(DummyLanguage),
+            language: Arc::new(StubLang),
             session_id: session_id.into(),
             worker_driver: "test".into(),
             cwd: PathBuf::from("/repo"),
@@ -454,10 +377,8 @@ mod unified_tests {
             file_coverage: Default::default(),
             outputs: Default::default(),
             pins: Default::default(),
-            comms: Arc::new(crate::comms::CommsHub::new()),
-            sessions: Arc::new(crate::sessions::SessionManager::new(Arc::new(
-                crate::comms::CommsHub::new(),
-            ))),
+            sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
+            comms,
         }
     }
 
@@ -494,52 +415,26 @@ mod unified_tests {
                 cwd: PathBuf::from("/workspace/demo"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
-                output: None,
-                error: None,
-                usage: None,
                 monitor: "checking crates/host/src/mcp.rs...\n".into(),
                 timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
             })),
         );
-        let mut nodes = HashMap::new();
-        nodes.insert(
-            "plan".into(),
-            FlowNodeState {
-                id: "plan".into(),
-                name: "plan".into(),
-                status: WorkerStatus::Completed,
-                completion: Some(json!({"ok": true})),
-                error: None,
-                monitor: "plan complete\n".into(),
-            },
-        );
-        nodes.insert(
-            "build".into(),
-            FlowNodeState {
-                id: "build".into(),
-                name: "build".into(),
-                status: WorkerStatus::Running,
-                completion: None,
-                error: None,
-                monitor: "compiling...\n".into(),
-            },
-        );
-        jobs.flows.lock().unwrap().insert(
-            "flow-1".into(),
-            Arc::new(Mutex::new(AgentFlowJob {
-                id: "flow-1".into(),
+        jobs.delegates.lock().unwrap().insert(
+            "del-done".into(),
+            Arc::new(Mutex::new(DelegateJob {
+                id: "del-done".into(),
                 session_id: "sess-a".into(),
                 name: "pipeline".into(),
                 cwd: PathBuf::from("/workspace/demo"),
                 notify: NotifyMode::Active,
-                status: WorkerStatus::Completed,
-                completion_token: "tok-1".into(),
-                nodes,
-                node_order: vec!["plan".into(), "build".into()],
-                output_value: Some(json!({"done": true})),
-                error: None,
+                task: "Demo".into(),
+                status: WorkerStatus::Completed(driver::WorkerOutcome {
+                    text: "finished".into(),
+                    data: None,
+                    usage: None,
+                }),
+                monitor: String::new(),
                 timing: JobTiming {
                     started: Instant::now(),
                     started_at_ms: 1_700_000_000_000,
@@ -549,7 +444,6 @@ mod unified_tests {
                     }),
                 },
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
             })),
         );
         jobs.delegates.lock().unwrap().insert(
@@ -562,13 +456,9 @@ mod unified_tests {
                 cwd: PathBuf::from("/workspace/other"),
                 notify: NotifyMode::Active,
                 status: WorkerStatus::Running,
-                output: None,
-                error: None,
-                usage: None,
                 monitor: "secret output\n".into(),
                 timing: JobTiming::start(),
                 cancel_token: CancellationToken::new(),
-                cancelled_explicitly: false,
             })),
         );
     }
@@ -579,9 +469,8 @@ mod unified_tests {
         let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
         let mut ctx = make_ctx(Arc::clone(&jobs), "sess-a");
         ctx.cwd = dir.path().to_owned();
-        // An empty worker registry fails delegates and flows without launching a driver.
+        // An empty worker registry fails delegates without launching a driver.
         for (tool, args, status) in [
-            ("__cant_delegate_start", json!({"task":"demo"}), "failed"),
             ("__cant_agents_start", json!({"task":"demo"}), "failed"),
             #[cfg(unix)]
             (
@@ -628,10 +517,7 @@ mod unified_tests {
     async fn cancellation_finishes_all_job_kinds_before_worker_cleanup() {
         let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
         seed_jobs(&jobs);
-        let ctx = make_ctx(Arc::clone(&jobs), "sess-a");
-        let cap = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
-        let flow = cap.call(&ctx, json!({"task":"demo"})).await.unwrap();
-        for id in ["bg-1", "del-1", flow["id"].as_str().unwrap()] {
+        for id in ["bg-1", "del-1"] {
             let initial = jobs.tail_job(id, 256, None).unwrap().summary;
             assert_eq!(initial.finished_at_ms, None);
             jobs.cancel_any_job(id, None).unwrap();
@@ -674,9 +560,9 @@ mod unified_tests {
             .map(|j| j["id"].as_str().unwrap())
             .collect();
         assert!(!ids.contains(&"del-other"));
-        assert!(ids.contains(&"bg-1") && ids.contains(&"del-1") && ids.contains(&"flow-1"));
+        assert!(ids.contains(&"bg-1") && ids.contains(&"del-1") && ids.contains(&"del-done"));
         // Active jobs come before terminal jobs.
-        assert_eq!(ids[2], "flow-1");
+        assert_eq!(ids[2], "del-done");
         assert!(all["jobs"][0]["startedAtMs"].is_u64());
         assert!(all["jobs"][0]["finishedAtMs"].is_null());
         assert_eq!(all["jobs"][2]["startedAtMs"], 1_700_000_000_000_u64);
@@ -689,12 +575,12 @@ mod unified_tests {
         assert_eq!(only_active["total"], 2);
         assert_eq!(only_active["activeCount"], 2);
 
-        let only_flows = list_cap
-            .call(&ctx, json!({ "kind": "flow" }))
+        let only_scripts = list_cap
+            .call(&ctx, json!({ "kind": "script" }))
             .await
             .unwrap();
-        assert_eq!(only_flows["total"], 1);
-        assert_eq!(only_flows["jobs"][0]["id"], "flow-1");
+        assert_eq!(only_scripts["total"], 1);
+        assert_eq!(only_scripts["jobs"][0]["id"], "bg-1");
     }
 
     #[tokio::test]
@@ -728,18 +614,15 @@ mod unified_tests {
             .unwrap()
             .contains("checking crates/host/src/mcp.rs"));
 
-        let flow_tail = tail_cap
-            .call(&ctx, json!({ "id": "flow-1" }))
+        let done_tail = tail_cap
+            .call(&ctx, json!({ "id": "del-done" }))
             .await
             .unwrap();
-        assert_eq!(flow_tail["kind"], "flow");
-        assert_eq!(flow_tail["startedAtMs"], 1_700_000_000_000_u64);
-        assert_eq!(flow_tail["finishedAtMs"], 1_700_000_001_200_u64);
-        assert_eq!(flow_tail["elapsedMs"], 1200);
-        assert!(flow_tail["output"]
-            .as_str()
-            .unwrap()
-            .contains("node 'build' (running)"));
+        assert_eq!(done_tail["kind"], "delegate");
+        assert_eq!(done_tail["startedAtMs"], 1_700_000_000_000_u64);
+        assert_eq!(done_tail["finishedAtMs"], 1_700_000_001_200_u64);
+        assert_eq!(done_tail["elapsedMs"], 1200);
+        assert!(done_tail["output"].as_str().unwrap().contains("finished"));
 
         let cross = tail_cap.call(&ctx, json!({ "id": "del-other" })).await;
         assert!(cross.is_err());
@@ -796,7 +679,7 @@ mod unified_tests {
             Some("/workspace/demo")
         );
         assert_eq!(
-            by_id.get("flow-1").and_then(Option::as_deref),
+            by_id.get("del-done").and_then(Option::as_deref),
             Some("/workspace/demo")
         );
         assert_eq!(

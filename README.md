@@ -48,7 +48,7 @@ See [the Codex plugin](adapters/codex/) to install the Cant REPL and Steel skill
 cant repl '(agents/run "Reply with the word pong." #:driver "codex")'
 ```
 
-`#:driver` overrides the workspace driver for that worker only. Use `#:model` alongside it to select a model. Both keywords also work on `delegate/start`, `agents/start`, and individual `agents/task` and `agents/node` descriptors.
+`#:driver` overrides the workspace driver for that worker only. Use `#:model` alongside it to select a model. Both keywords also work on `agents/start`.
 
 The daemon starts a private `codex app-server` for each worker (tested CLI: 0.171.0). It uses `codex` on the daemon’s `PATH`, or `CANT_CODEX_BIN`. Restart an older daemon before trying the new driver.
 
@@ -126,8 +126,10 @@ Kick off background work or hand something to a Pi subagent (both show up live i
 ```scheme
 (background/start (scripts/inline "sh" "cargo test --workspace"))
 
-(delegate/start "Audit crates/host for unwrap() calls in non-test code"
-                #:name "unwrap-audit")
+(define audit (agents/start "Audit crates/host for unwrap() calls in non-test code"
+                            #:name "unwrap-audit"))
+;; After completion:
+(agents/result (get audit 'id))
 ```
 
 Coordinate two Pi sessions connected to the same local Cant daemon. In the first session’s `/repl`, announce a handle and open a room:

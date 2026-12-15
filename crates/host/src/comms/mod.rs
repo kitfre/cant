@@ -3,11 +3,10 @@
 pub mod capabilities;
 pub mod env;
 pub mod env_capabilities;
-pub(crate) mod import;
 mod privacy;
 use crate::now_ms;
+use privacy::PeerView;
 pub(crate) use privacy::SessionAdmission;
-use privacy::{install_private_room, stage_private_room, PeerView};
 #[cfg(test)]
 mod tests;
 
@@ -683,7 +682,7 @@ impl CommsHub {
     fn emit_channel_update(&self, channel_id: String, last_message: Option<ChannelMessage>) {
         if let Some(ref store) = self.store {
             // Queue while locked: an older membership snapshot must never overwrite a
-            // subsequent invite, revocation or committed import.
+            // subsequent invite or revocation.
             let mut inner = self.inner.lock().unwrap();
             store.send(StoreOp::SetNextChannelNum(inner.next_channel_num));
             if let Some(ch) = inner.channels.get_mut(&channel_id) {
@@ -730,7 +729,7 @@ impl CommsHub {
         self.deletions_tx.subscribe()
     }
 
-    /// Called with the sessions lock held, in the same order as an import.
+    /// Called with the sessions lock held.
     /// Never follow aliases: a stale confirmation must not touch a replacement.
     pub(crate) fn delete_archived(
         &self,
@@ -1525,6 +1524,48 @@ impl CommsHub {
         Ok(result)
     }
 
+    /// Read backwards without changing unread cursors or delivering historical messages.
+    pub(crate) fn history_page(
+        &self,
+        owner: &str,
+        handle: &str,
+        request: cant_protocol::conversation::Request,
+    ) -> Result<cant_protocol::conversation::Response, String> {
+        use cant_protocol::conversation::{Request, Response};
+        if owner.trim().is_empty() || handle.trim().is_empty() {
+            return Err("Missing human identity".into());
+        }
+        let Request::HistoryPage {
+            channel_id,
+            before_seq,
+            limit,
+        } = request;
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(&channel_id).ok_or("Unknown room")?;
+        ch.ensure_access(Some(owner))?;
+        let end = before_seq.map_or(ch.messages.len(), |seq| {
+            ch.messages.partition_point(|m| m.seq < seq)
+        });
+        // Count escaped JSON and separators, reserving space for envelopes and cursor.
+        let mut remaining = cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES - 256;
+        let mut start = end;
+        for msg in ch.messages[..end].iter().rev().take(limit.clamp(1, 500)) {
+            let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?.len() + 1;
+            if bytes > remaining {
+                if start == end {
+                    return Err("History message exceeds protocol limit".into());
+                }
+                break;
+            }
+            remaining -= bytes;
+            start -= 1;
+        }
+        Ok(Response::HistoryPage {
+            messages: ch.messages[start..end].to_vec(),
+            next_before_seq: (start > 0).then(|| ch.messages[start].seq),
+        })
+    }
+
     pub fn read_channel(
         &self,
         caller_id: Option<&str>,
@@ -1885,36 +1926,6 @@ impl CommsHub {
         Ok(out)
     }
 
-    pub fn prepare_shared_channels(
-        &self,
-        parent_id: &str,
-        parent_cwd: &Path,
-        arg: &ChannelArg,
-        auto_room_name: &str,
-    ) -> Result<Vec<String>, String> {
-        let mut inner = self.inner.lock().unwrap();
-        let now = now_ms();
-        ensure_peer_locked(
-            &mut inner,
-            parent_id,
-            parent_cwd,
-            infer_harness(parent_id),
-            now,
-        );
-
-        let specs: Vec<String> = match arg {
-            ChannelArg::Auto => vec![auto_room_name.to_string()],
-            ChannelArg::Refs(refs) => refs.clone(),
-        };
-        let ids = worker_channels_locked(&mut inner, parent_id, &specs, now, self.stale_after_ms)?;
-        drop(inner);
-        for ch_id in &ids {
-            self.emit_channel_update(ch_id.clone(), None);
-        }
-        Ok(ids)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn attach_worker_to_channels(
         self: &Arc<Self>,
         parent_id: &str,
@@ -1923,7 +1934,6 @@ impl CommsHub {
         worker_handle_hint: &str,
         worker_cwd: &Path,
         arg: &ChannelArg,
-        pre_opened_channels: Option<&[String]>,
     ) -> Result<(WorkerPeerGuard, WorkerChannelPlan), String> {
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
@@ -1947,14 +1957,11 @@ impl CommsHub {
 
         // Resolve and authorize all channels before registering the worker peer so a failure
         // leaves no orphan worker peer behind.
-        let channel_ids = match (pre_opened_channels, arg) {
-            (Some(ids), _) => {
-                worker_channels_locked(&mut inner, parent_id, ids, now, self.stale_after_ms)?
-            }
-            (None, ChannelArg::Refs(refs)) => {
+        let channel_ids = match arg {
+            ChannelArg::Refs(refs) => {
                 worker_channels_locked(&mut inner, parent_id, refs, now, self.stale_after_ms)?
             }
-            (None, ChannelArg::Auto) => vec![create_channel_locked(
+            ChannelArg::Auto => vec![create_channel_locked(
                 &mut inner,
                 ChannelKind::Direct,
                 None,
@@ -2591,7 +2598,7 @@ fn worker_channels_locked(
     stale_after_ms: u64,
 ) -> Result<Vec<String>, String> {
     // Check the full set before creating any public rooms. A member may not
-    // delegate their own private room access, even via a pre-opened channel.
+    // delegate their own private room access.
     for spec in specs {
         if let Some(id) = lookup_channel_locked(inner, spec) {
             let ch = &inner.channels[&id];

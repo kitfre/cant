@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 cant-protocol = { path = "../protocol" }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 gix-ignore = "0.24"
 globset = { workspace = true }
 grep-matcher = "0.1"

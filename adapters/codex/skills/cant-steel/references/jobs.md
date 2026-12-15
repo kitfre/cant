@@ -8,7 +8,7 @@ Use a background job when a process should keep running after a submission retur
 (background/output (get build 'id))
 ```
 
-The bundled Codex configuration disables `delegate/*` and `agents/*`. Use `jobs/*` to inspect and cancel your session’s jobs:
+The bundled Codex configuration disables `agents/*`. Use `jobs/*` to inspect and cancel your session’s jobs:
 
 ```scheme
 (jobs/list)

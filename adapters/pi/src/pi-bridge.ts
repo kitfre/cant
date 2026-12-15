@@ -118,7 +118,7 @@ function tryExtractJson(text: string): unknown {
 /**
  * Bridges a live Pi session onto the Cant daemon's reverse-RPC channel:
  * 1. Publishes Pi MCP tools and opted-in extension capabilities in the session REPL.
- * 2. Registers `"pi"` as a `WorkerDriver` so `delegate/*` and `agents/*` run via Pi SDK workers
+ * 2. Registers `"pi"` as a `WorkerDriver` so `agents/*` run via Pi SDK workers
  *    inheriting Pi's active model/credentials.
  */
 export class PiBridge {
@@ -249,7 +249,7 @@ export class PiBridge {
 								cwd: spec.cwd,
 								language: "steel",
 								// Prevent recursive delegation inside workers
-								disabledNamespaces: ["delegate", "agents", "background"],
+								disabledNamespaces: ["agents", "background"],
 							},
 							params,
 							toolSignal,

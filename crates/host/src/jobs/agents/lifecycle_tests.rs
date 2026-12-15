@@ -1,45 +1,11 @@
 use super::*;
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerDriverRegistry, WorkerOutcome};
-use crate::language::GuestLanguage;
-use crate::runner_process::RunnerCommand;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-// These capabilities do not interact with the guest language.
-struct NoGuest;
-impl GuestLanguage for NoGuest {
-    fn runner_command(&self) -> Result<RunnerCommand, String> {
-        unreachable!()
-    }
-    fn project_bindings(&self, _: &[CapabilityMeta]) -> Value {
-        unreachable!()
-    }
-    fn binding_name(&self, _: &[CapabilityMeta], _: &CapabilityMeta) -> String {
-        unreachable!()
-    }
-    fn signature(&self, _: &[CapabilityMeta], _: &CapabilityMeta) -> String {
-        unreachable!()
-    }
-    fn tool_description(&self, _: &[CapabilityMeta]) -> String {
-        unreachable!()
-    }
-    fn source_description(&self) -> &'static str {
-        unreachable!()
-    }
-    fn inputs_description(&self) -> &'static str {
-        unreachable!()
-    }
-    fn format_metadata(&self, _: &Value) -> String {
-        unreachable!()
-    }
-    fn post_describe(&self, _: &str, _: Value, _: &[CapabilityMeta]) -> Value {
-        unreachable!()
-    }
-}
+use crate::jobs::unified_tests::make_ctx;
 
 #[derive(Default)]
 struct Calls {
-    count: AtomicUsize,
     specs: Mutex<Vec<WorkerSpec>>,
+    reply: Mutex<Option<Result<WorkerOutcome, String>>>,
 }
 #[async_trait]
 impl WorkerDriver for Calls {
@@ -52,12 +18,14 @@ impl WorkerDriver for Calls {
         _: ProgressCallback,
         _: CancellationToken,
     ) -> Result<WorkerOutcome, String> {
-        self.count.fetch_add(1, Ordering::SeqCst);
         self.specs.lock().unwrap().push(spec);
+        if let Some(reply) = self.reply.lock().unwrap().clone() {
+            return reply;
+        }
         Ok(WorkerOutcome {
             text: "ok".into(),
-            data: None,
-            usage: None,
+            data: Some(json!({"answer":42})),
+            usage: Some(json!({"tokens":10})),
         })
     }
 }
@@ -66,115 +34,79 @@ fn context() -> (CallContext, Arc<Calls>) {
     let calls = Arc::new(Calls::default());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(calls.clone());
-    let catalog = Arc::new(CapabilityCatalog::new());
-    register(&catalog);
-    (
-        CallContext {
-            jobs: Arc::new(JobManager::new(Arc::new(drivers))),
-            catalog,
-            language: Arc::new(NoGuest),
-            session_id: "session".into(),
-            worker_driver: "count".into(),
-            cwd: Default::default(),
-            disabled_namespaces: vec![],
-            env: Default::default(),
-            extra_capabilities: vec![],
-            file_coverage: Default::default(),
-            outputs: Default::default(),
-            pins: Default::default(),
-            comms: Arc::new(crate::comms::CommsHub::new()),
-            sessions: Arc::new(crate::sessions::SessionManager::new(Arc::new(
-                crate::comms::CommsHub::new(),
-            ))),
-        },
-        calls,
-    )
+    let mut ctx = make_ctx(Arc::new(JobManager::new(Arc::new(drivers))), "session");
+    ctx.worker_driver = "count".into();
+    ctx.cwd = "/workspace/demo".into();
+    (ctx, calls)
 }
 
 #[tokio::test]
-async fn invalid_batch_never_starts_earlier_workers() {
-    let (ctx, calls) = context();
-    let cap = ctx
-        .catalog
-        .get_by_tool_name("__cant_agents_run_many")
-        .unwrap();
-    for invalid in [
-        json!({"task":"work","driver":"missing"}),
-        json!({"task":" "}),
+async fn invalid_channel_or_driver_never_publishes_a_job() {
+    let (ctx, _) = context();
+    let mut events = ctx.jobs.subscribe_events();
+    let start = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+    for args in [
+        json!({"task":"test", "channel":"#"}),
+        json!({"task":"test", "driver":false}),
     ] {
-        let args = json!({"tasks":[{"task":"first"}, invalid]});
-        assert!(cap.call(&ctx, args).await.is_err());
-        tokio::task::yield_now().await;
-        assert_eq!(calls.count.load(Ordering::SeqCst), 0);
+        assert!(start.call(&ctx, args).await.is_err());
     }
+    assert!(ctx.jobs.list_all_jobs(None).is_empty());
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn channel_setup_failure_does_not_publish_an_unfinishable_job() {
-    let (ctx, _) = context();
+async fn silent_worker_returns_structured_result_only_to_its_owner_and_releases_peer() {
+    let (mut ctx, calls) = context();
+    ctx.worker_driver = "missing".into();
     let mut events = ctx.jobs.subscribe_events();
-    for tool in ["__cant_delegate_start", "__cant_agents_start"] {
-        let cap = ctx.catalog.get_by_tool_name(tool).unwrap();
-        let args = json!({"task":"test", "channel":"#"});
-        assert!(cap.call(&ctx, args).await.is_err());
-        assert!(ctx.jobs.list_all_jobs(None).is_empty());
-        assert!(events.try_recv().is_err());
-    }
-}
-
-#[tokio::test]
-async fn flow_registration_publishes_running_summary_before_worker_runs() {
-    let (ctx, _) = context();
-    let mut events = ctx.jobs.subscribe_events();
-    let cap = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
-    let result = cap
-        .call(&ctx, json!({"task":"test", "notify":"off"}))
-        .await
-        .unwrap();
-    let (sid, event) = events.try_recv().unwrap();
-    let cant_protocol::daemon::DaemonEvent::JobUpdated { job } = event else {
-        panic!("expected JobUpdated")
-    };
-    assert_eq!(sid, ctx.session_id);
-    assert_eq!(job.id, result["id"].as_str().unwrap());
-    assert!(ctx.jobs.flows.lock().unwrap().contains_key(&job.id));
-    assert_eq!(job.status, "running");
-}
-
-#[tokio::test]
-async fn delegate_start_with_channel_auto_creates_channel_and_cleans_up_peer() {
-    let (ctx, calls) = context();
-    let cap = ctx
+    let start = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+    let result = ctx
         .catalog
-        .get_by_tool_name("__cant_delegate_start")
+        .get_by_tool_name("__cant_agents_result")
         .unwrap();
-    let result = cap
-        .call(
-            &ctx,
-            json!({"task": "refactor parser", "name": "parser", "channel": true, "notify": "off"}),
-        )
-        .await
-        .unwrap();
-
-    let ch_id = result["channelId"]
-        .as_str()
-        .expect("expected channelId on delegate/start response")
-        .to_string();
-    assert_eq!(result["peer"].as_str(), Some("parser"));
-
-    // Wait briefly for the spawned mock worker to finish
-    for _ in 0..50 {
-        if calls.count.load(Ordering::SeqCst) == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let args = json!({
+        "task": "review", "name": "parser", "driver": "count", "model": "demo",
+        "cwd": "src", "channel": true, "notify": "off",
+        "input": {"n": 42}, "outputSchema": {"type": "object"},
+    });
+    let receipt = start.call(&ctx, args).await.unwrap();
+    let id = json!({"id":receipt["id"]});
+    assert_eq!(receipt["peer"], "parser");
+    let ch_id = receipt["channelId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        result.call(&ctx, id.clone()).await.unwrap()["status"],
+        "queued"
+    );
+    for state in ["queued", "running", "completed"] {
+        let (sid, DaemonEvent::JobUpdated { job }) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("missing job update")
+        };
+        assert_eq!(sid, ctx.session_id);
+        assert_eq!(job.id, receipt["id"]);
+        assert_eq!(job.status, state);
     }
-    // Let cleanup run after driver.run returns
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-
+    assert!(events.try_recv().is_err());
+    assert!(ctx.jobs.drain_notices(&ctx.session_id, true).is_empty());
+    let answer = result.call(&ctx, id.clone()).await.unwrap();
+    assert_eq!(answer["text"], "ok");
+    assert_eq!(answer["data"]["answer"], 42);
+    assert_eq!(answer["usage"]["tokens"], 10);
+    let owner = ctx.session_id.clone();
+    ctx.session_id = "other".into();
+    assert!(result.call(&ctx, id).await.is_err());
     let specs = calls.specs.lock().unwrap();
     assert_eq!(specs.len(), 1);
-    assert!(specs[0].session_id.is_some());
+    assert_eq!(specs[0].cwd, Path::new("/workspace/demo/src"));
+    assert_eq!(specs[0].input, Some(json!({"n":42})));
+    assert_eq!(specs[0].output_schema, Some(json!({"type":"object"})));
+    assert_eq!(specs[0].model.as_deref(), Some("demo"));
+
     assert_eq!(specs[0].channels, vec![ch_id.clone()]);
     assert!(specs[0].task.contains("## Channels"));
     assert!(specs[0].task.contains(&ch_id));
@@ -188,61 +120,135 @@ async fn delegate_start_with_channel_auto_creates_channel_and_cleans_up_peer() {
         .all(|p| p.id != worker_sid));
     assert!(ctx
         .comms
-        .list_channels(Some(&ctx.session_id), true)
+        .list_channels(Some(&owner), true)
         .iter()
         .any(|c| c.id == ch_id));
 }
 
 #[tokio::test]
-async fn agents_start_many_with_room_joins_parent_and_all_workers() {
+async fn cancelled_queued_worker_never_runs_or_notifies() {
     let (ctx, calls) = context();
-    let cap = ctx
-        .catalog
-        .get_by_tool_name("__cant_agents_start_many")
-        .unwrap();
-    let result = cap
-        .call(
-            &ctx,
-            json!({
-                "tasks": [
-                    {"name": "server", "task": "audit server"},
-                    {"name": "client", "task": "audit client"}
-                ],
-                "channel": "auth-audit",
-                "notify": "off"
-            }),
-        )
+    let pool = &ctx.jobs.worker_pool;
+    let permits = pool
+        .acquire_many(pool.available_permits() as u32)
         .await
         .unwrap();
-
-    let ch_id = result["channelId"]
-        .as_str()
-        .expect("expected channelId on agents/start-many response")
-        .to_string();
-    assert!(
-        ch_id.starts_with("ch-"),
-        "expected stable ch-N id, got {ch_id}"
+    let start = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+    let receipt = start.call(&ctx, json!({"task":"review"})).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    ctx.jobs.cancel_any_job(id, Some(&ctx.session_id)).unwrap();
+    drop(permits);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        ctx.jobs.tail_job(id, 256, None).unwrap().summary.status,
+        "cancelled"
     );
-    let (room_summary, _) = ctx
-        .comms
-        .read_channel(Some(&ctx.session_id), "#auth-audit", false, 10)
-        .unwrap();
-    assert_eq!(room_summary.id, ch_id);
-    assert_eq!(room_summary.name.as_deref(), Some("auth-audit"));
+    assert!(calls.specs.lock().unwrap().is_empty());
+    assert!(ctx.jobs.drain_notices(&ctx.session_id, true).is_empty());
+}
 
-    for _ in 0..50 {
-        if calls.count.load(Ordering::SeqCst) == 2 {
-            break;
+async fn completed_worker(ctx: &CallContext) -> (String, Value) {
+    let mut events = ctx.jobs.subscribe_events();
+    let start = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+    let result = ctx
+        .catalog
+        .get_by_tool_name("__cant_agents_result")
+        .unwrap();
+    let receipt = start
+        .call(ctx, json!({"task":"review", "notify":"off"}))
+        .await
+        .unwrap();
+    let id = receipt["id"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let (_, DaemonEvent::JobUpdated { job }) = events.recv().await.unwrap() {
+            if job.finished_at_ms.is_some() {
+                return;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        panic!("expected terminal update");
+    })
+    .await
+    .unwrap();
+    let reply = result.call(ctx, json!({"id":id})).await.unwrap();
+    (id, reply)
+}
+
+#[tokio::test]
+async fn failed_silent_worker_explains_failure_in_tail_and_result() {
+    let (mut ctx, _) = context();
+    ctx.worker_driver = "missing".into();
+    let (id, result) = completed_worker(&ctx).await;
+    let tail = ctx.catalog.get_by_tool_name("__cant_jobs_tail").unwrap();
+    let output = tail.call(&ctx, json!({"id":id})).await.unwrap();
+    assert_eq!(result["error"], "Unknown worker driver 'missing'.");
+    assert_eq!(output["output"], result["error"]);
+    let jobs = ctx.jobs.delegates.lock().unwrap();
+    let mut job = jobs[&id].lock().unwrap();
+    job.push_monitor("🌲done");
+    let size = result["error"].as_str().unwrap().len();
+    assert_eq!(job.tail(size + 6), "done\nUnknown worker driver 'missing'.");
+}
+
+fn assert_fits_wire(result: Result<Value, CapabilityError>) {
+    use cant_protocol::runner::{encode_frame, ParentMessage, SerializedError};
+    let (value, error) = match result {
+        Ok(v) => (Some(v), None),
+        Err(e) => (
+            None,
+            Some(SerializedError {
+                name: e.name().into(),
+                message: e.message(),
+                stack: None,
+            }),
+        ),
+    };
+    let frame = ParentMessage::ToolResult {
+        run_id: format!("r{}", u64::MAX),
+        call_id: format!("call_{}", u64::MAX),
+        ok: error.is_none(),
+        value,
+        error,
+    };
+    encode_frame(&frame, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+}
+
+#[tokio::test]
+async fn both_worker_modes_prioritize_near_limit_structured_data() {
+    let (ctx, calls) = context();
+    let data = json!({"body": "\u{1}".repeat((DEFAULT_MAX_PROTOCOL_BYTES - 4096) / 6)});
+    *calls.reply.lock().unwrap() = Some(Ok(WorkerOutcome {
+        text: data.to_string(),
+        data: Some(data.clone()),
+        usage: Some(json!("x".repeat(4096))),
+    }));
+    let run = ctx.catalog.get_by_tool_name("__cant_agents_run").unwrap();
+    let direct = run.call(&ctx, json!({"task":"review"})).await.unwrap();
+    for reply in [direct, completed_worker(&ctx).await.1] {
+        assert_eq!(reply["data"], data);
+        assert_eq!(reply["textTruncated"], true);
+        assert_eq!(reply["usageOversize"], true);
+        assert_fits_wire(Ok(reply));
     }
-    let specs = calls.specs.lock().unwrap();
-    assert_eq!(specs.len(), 2);
-    for s in specs.iter() {
-        assert!(s.session_id.is_some());
-        assert_eq!(s.channels, vec![ch_id.clone()]);
-        assert!(s.task.contains(&ch_id));
-        assert!(s.task.contains("#auth-audit"));
-        assert!(s.task.contains("## Channels"));
-    }
+    let out = WorkerOutcome {
+        text: "preview".into(),
+        data: Some(json!("x".repeat(DEFAULT_MAX_PROTOCOL_BYTES))),
+        usage: None,
+    };
+    let reply = worker_output(json!({}), &out);
+    assert_eq!(reply["dataOversize"], true);
+    assert_eq!(reply["text"], "preview");
+    assert_fits_wire(Ok(reply));
+}
+
+#[tokio::test]
+async fn both_worker_modes_bound_escaped_errors() {
+    let (ctx, calls) = context();
+    *calls.reply.lock().unwrap() = Some(Err("\u{1}文".repeat(DEFAULT_MAX_PROTOCOL_BYTES / 4)));
+    let (_, reply) = completed_worker(&ctx).await;
+    assert_eq!(reply["errorTruncated"], true);
+    assert_fits_wire(Ok(reply));
+    let run = ctx.catalog.get_by_tool_name("__cant_agents_run").unwrap();
+    let error = run.call(&ctx, json!({"task":"review"})).await.unwrap_err();
+    assert!(error.message().ends_with("[error truncated]"));
+    assert_fits_wire(Err(error));
 }

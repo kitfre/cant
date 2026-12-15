@@ -7,12 +7,10 @@ pub mod codex_app;
 mod compute;
 mod documents;
 pub mod driver;
-mod import;
 pub mod pi_rpc;
 mod previews;
 pub(crate) mod reply_routes;
 pub mod skills;
-pub(crate) mod sources;
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
 
@@ -246,7 +244,6 @@ impl Drop for RuntimeExit {
 pub struct SessionManager {
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
-    imports: import::Imports,
     wake_lock: Mutex<()>,
     comms: Arc<CommsHub>,
     store: Option<Arc<StateStore>>,
@@ -339,7 +336,6 @@ impl SessionManager {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             pool: Default::default(),
-            imports: import::Imports::default(),
             reply_routes: Default::default(),
             wake_lock: Mutex::new(()),
             comms,
@@ -481,6 +477,9 @@ impl SessionManager {
         channel_id: &str,
         msg: &cant_protocol::daemon::ChannelMessage,
     ) {
+        if msg.history.is_some() {
+            return;
+        }
         let (targets, audience) = {
             let inner = self.inner.lock().unwrap();
             let bound_active_count = inner

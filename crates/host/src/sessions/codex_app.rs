@@ -197,7 +197,7 @@ impl CodexAppProcess {
         }
     }
 
-    pub(super) async fn negotiate(&mut self, stop: &CancellationToken) -> Result<(), String> {
+    async fn negotiate(&mut self, stop: &CancellationToken) -> Result<(), String> {
         let mut early = VecDeque::new();
         let client = json!({
             "name": "cant",
@@ -213,16 +213,6 @@ impl CodexAppProcess {
         .await?;
         self.send(json!({"method": "initialized"})).await?;
         Ok(())
-    }
-
-    pub(super) async fn control(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_with_early(
-            method,
-            params,
-            &CancellationToken::new(),
-            &mut VecDeque::new(),
-        )
-        .await
     }
 
     pub async fn initialize(

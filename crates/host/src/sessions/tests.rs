@@ -2474,7 +2474,6 @@ async fn channel_update_requires_current_bound_steward_and_preserves_private_adm
             "helper",
             &ctx.cwd,
             &crate::comms::ChannelArg::Refs(vec![room.clone()]),
-            None,
         )
         .unwrap();
     assert!(update.call(&ctx, private.clone()).await.is_err());

@@ -55,7 +55,6 @@ export interface CompletionNotice {
 	status: string;
 	notify: string;
 	summary: string;
-	completionToken?: string;
 }
 
 export type ChannelKind = "direct" | "room";

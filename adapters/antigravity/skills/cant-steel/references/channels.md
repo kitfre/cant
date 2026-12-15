@@ -63,22 +63,6 @@ Direct threads (`#:to`) are member-only within Cant: nonmembers cannot list, rea
 
 `(channels/send ...)` returns per-recipient delivery statuses (`pushed`, `woken`, `queued`) so you immediately know whether the peer received it live or if it is queued for their next turn.
 
-## Spawning Workers With `#:channel`
-
-When using Cant worker APIs (`delegate/start`, `agents/run`, `agents/start`, `agents/run-many`, `agents/start-many`, `agents/start-flow`), pass `#:channel` to automatically pre-register workers as peers and join them (and you) into a channel before they start:
-
-```scheme
-;; 1:1 steerable worker (#:channel #t auto-opens a direct channel)
-(define job (delegate/start "Refactor parser" #:name "parser" #:channel #t))
-(channels/send (get job 'channelId) "Keep the legacy error variant too.")
-
-;; Shared team room for parallel workers
-(agents/start-many
-  (list (agents/task "Audit server auth" #:name "server")
-        (agents/task "Audit client auth" #:name "client"))
-  #:channel "auth-audit")
-```
-
 ## Managed Sessions & Shared Rooms
 
 When you are running as a managed session attached to a collaborative room:

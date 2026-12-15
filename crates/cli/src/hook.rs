@@ -720,7 +720,6 @@ mod tests {
             status: "succeeded".into(),
             notify: "active".into(),
             summary: "ok (0)".into(),
-            completion_token: None,
         }];
 
         let ups = format_notice_response(HookHost::Codex, "UserPromptSubmit", &notices, &[]);
