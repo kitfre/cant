@@ -1134,6 +1134,7 @@ impl ReplManager {
     pub async fn shutdown(&self) {
         self.sessions.shutdown_all();
         self.jobs.shutdown_all();
+        self.sessions.finish_shutdown().await;
         if let Err(e) = self.sessions.pool().shutdown().await {
             eprintln!("[cantd] workspace shutdown: {e}");
         }
@@ -1141,9 +1142,22 @@ impl ReplManager {
             let mut guard = self.workspaces.lock().await;
             guard.drain().map(|(_, v)| v.workspace).collect()
         };
+        // Dispose idle runners concurrently. Bound the tail of a stuck REPL
+        // only after pooled writers have quiesced or been quarantined.
+        let mut cleanup = tokio::task::JoinSet::new();
         for ws in list {
-            let mut guard = ws.lock().await;
-            let _ = guard.clear_workspace().await;
+            cleanup.spawn(async move {
+                ws.lock().await.clear_workspace().await;
+            });
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while cleanup.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            cleanup.abort_all();
+            eprintln!("[cantd] REPL cleanup exceeded grace period");
         }
         self.store.shutdown();
     }

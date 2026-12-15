@@ -699,6 +699,43 @@ async fn leader_exit_terminates_lingering_group_even_if_wait_is_cancelled() {
 }
 
 #[tokio::test]
+async fn drain_fences_new_pool_starts_but_keeps_the_writer_until_eof() {
+    let (f, repo) = init("git");
+    let (mgr, _) = manager(&f);
+    put(
+        f.dir.path(),
+        "driver.sh",
+        r#"read -r init
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+if ! read -r command; then echo closed > "$1"; fi"#,
+    );
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let start = || {
+        sessions.start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: repo.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+    };
+    let session = start().await.unwrap();
+    wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+    drop(sessions.request_shutdown(Some(5000)).unwrap());
+    assert!(start().await.unwrap_err().contains("draining"));
+    assert!(sessions
+        .pool()
+        .guard_repl(&session.id, Path::new(&session.cwd))
+        .is_ok());
+    mgr.shutdown().await;
+    assert_eq!(get(f.dir.path(), "wrapper").trim(), "closed");
+}
+
+#[tokio::test]
 async fn panic_before_supervisor_spawn_revokes_admission_and_releases() {
     let (f, r) = init("git");
     let (mgr, _) = manager(&f);

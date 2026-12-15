@@ -167,6 +167,225 @@ fn restart_idle_then_live_with_subscribers() {
 }
 
 #[test]
+fn drain_flags_validate_and_legacy_daemon_never_receives_implicit_force() {
+    let dir = TestDir::new("legacy-drain");
+    let socket = dir.0.join("cant.sock");
+    for args in [
+        vec!["restart", "--drain", "0"],
+        vec!["shutdown", "--drain", "3601"],
+        vec!["restart", "--force", "--drain", "1"],
+    ] {
+        assert!(!cli_command(&socket)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut client = BufReader::new(listener.accept().unwrap().0);
+        assert_eq!(
+            read_frame(&mut client),
+            json!({"type":"drain_shutdown","drain_ms":30000})
+        );
+        writeln!(
+            client.get_mut(),
+            "{}",
+            json!({"type":"error","message":"unknown request"})
+        )
+        .unwrap();
+    });
+    let output = cli_command(&socket).arg("restart").output().unwrap();
+    server.join().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
+}
+
+fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixStream>) {
+    use std::os::unix::fs::PermissionsExt;
+    let socket = dir.0.join("cant.sock");
+    let pi = dir.0.join("pi");
+    std::fs::write(&pi, r#"#!/bin/sh
+read -r init || exit 1
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+while IFS= read -r prompt; do
+    echo '{"type":"extension_ui_request","method":"confirm","id":"ready"}'
+    read -r confirmation || exit 1
+    echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Completed"}}'
+    echo '{"type":"agent_settled"}'
+done
+echo closed > eof
+"#).unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(cli_command(&socket)
+        .env("CANT_PI_BIN", pi)
+        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+        .arg("ping")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let rpc = |m| exchange(&socket, m).0;
+    let room =
+        rpc(json!({"type":"channel_open", "name":"demo", "cwd":dir.0}))["channel"]["id"].clone();
+    let sid = rpc(json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"helper", "channel":room}))["session"]["id"].clone();
+    let (_, mut events) = request(&socket, "subscribe");
+    assert_eq!(
+        rpc(json!({"type":"channel_send", "target":room, "body":"@helper draft"}))["type"],
+        "channel_sent"
+    );
+    let permission = next_permission(&mut events);
+    assert_eq!(
+        rpc(json!({"type":"session_prompt", "session_id":sid, "prompt":"follow-up"}))["type"],
+        "ok"
+    );
+    (socket, room, sid, permission, events)
+}
+
+fn next_permission(events: &mut BufReader<UnixStream>) -> Value {
+    loop {
+        let event = read_frame(events);
+        if event["event"] == "session_permission_requested" {
+            return event["request"]["requestId"].clone();
+        }
+    }
+}
+
+#[test]
+fn drain_keeps_permissions_and_accepted_queue_live_but_rejects_fresh_work() {
+    let dir = TestDir::new("drain");
+    let (socket, room, sid, first, mut events) = blocked_turn(&dir);
+    let rpc = |m| exchange(&socket, m).0;
+    for invalid in [0, 3_600_001] {
+        assert_eq!(
+            rpc(json!({"type":"drain_shutdown", "drain_ms":invalid}))["type"],
+            "error"
+        );
+    }
+    let (snapshot, mut control) =
+        exchange(&socket, json!({"type":"drain_shutdown", "drain_ms":30000}));
+    assert_eq!(snapshot["total"], 2, "{snapshot}");
+    assert_eq!(snapshot["queued"], 1);
+    assert_eq!(snapshot["sessions"][0]["pending_permissions"], 1);
+    assert_eq!(snapshot["sessions"][0]["turn_seq"], 1);
+    assert!(!snapshot.to_string().contains("draft"));
+    for message in [
+        json!({"type":"session_prompt", "session_id":sid, "prompt":"late"}),
+        json!({"type":"session_start", "driver":"pi", "cwd":dir.0}),
+        json!({"type":"session_resume", "session_id":sid}),
+        json!({"type":"channel_send", "target":room, "body":"late"}),
+        json!({"type":"channel_open", "name":"other", "message":"late"}),
+    ] {
+        let error = rpc(message);
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("draining")),
+            "{error}"
+        );
+    }
+    for code in [
+        "(sessions/start \"pi\" \".\")",
+        "(background/start \"true\")",
+        "(channels/send \"#demo\" \"late\")",
+    ] {
+        let error = eval_for(&socket, sid.as_str().unwrap(), code);
+        assert!(
+            error["text"]
+                .as_str()
+                .is_some_and(|m| m.contains("draining")),
+            "{error}"
+        );
+    }
+    let mut restart = cli_command(&socket)
+        .args(["restart", "--drain", "60"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut progress = BufReader::new(restart.stderr.take().unwrap());
+    let mut lines = String::new();
+    progress.read_line(&mut lines).unwrap();
+    progress.read_line(&mut lines).unwrap();
+    assert!(
+        lines.contains("1 queued") && lines.contains("@helper") && lines.contains("turn 1"),
+        "{lines}"
+    );
+    assert!(!lines.contains("draft") && !lines.contains(dir.0.to_str().unwrap()));
+    assert!(restart.try_wait().unwrap().is_none());
+    writeln!(
+        control.get_mut(),
+        "{}",
+        json!({"type":"drain_shutdown", "drain_ms":3600000})
+    )
+    .unwrap();
+    let later = read_frame(&mut control);
+    drop(control);
+    assert!(later["remaining_ms"].as_u64().unwrap() < snapshot["remaining_ms"].as_u64().unwrap());
+    let allow = |id| {
+        assert_eq!(
+            rpc(
+                json!({"type":"session_permission_respond", "session_id":sid, "request_id":id, "option_id":"allow"})
+            )["type"],
+            "ok"
+        )
+    };
+    allow(first);
+    let second = next_permission(&mut events);
+    let last = rpc(json!({"type":"drain_shutdown", "drain_ms":1000}));
+    assert_eq!(last["total"], 1);
+    assert_eq!(last["queued"], 0);
+    allow(second);
+    assert!(restart.wait().unwrap().success());
+    assert!(dir.0.join("eof").exists());
+    let history = rpc(json!({"type":"session_history", "session_id":sid}));
+    assert_eq!(history["session"]["status"], "hibernated", "{history}");
+    assert_eq!(history["turns"].as_array().unwrap().len(), 4);
+    assert_eq!(history["turns"][3]["text"], "Completed");
+    let messages = rpc(json!({"type":"channel_read", "channel":room}));
+    assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(messages["messages"][1]["body"], "Completed");
+    cli(&socket, "shutdown");
+}
+
+fn wait_for_shutdown(socket: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while socket.exists() {
+        assert!(std::time::Instant::now() < deadline, "daemon still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn drain_expiry_and_force_interrupt_only_the_claimed_turn() {
+    for (name, force) in [("drain-force", true), ("drain-expire", false)] {
+        let dir = TestDir::new(name);
+        let (socket, _, sid, _, _events) = blocked_turn(&dir);
+        let snapshot = exchange(
+            &socket,
+            json!({"type":"drain_shutdown", "drain_ms":if force {30000} else {250}}),
+        )
+        .0;
+        assert_eq!(snapshot["total"], 2);
+        if force {
+            let out = cli_command(&socket)
+                .args(["shutdown", "--force"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        wait_for_shutdown(&socket);
+        cli(&socket, "ping");
+        let history = exchange(&socket, json!({"type":"session_history", "session_id":sid})).0;
+        assert_eq!(history["session"]["status"], "interrupted", "{history}");
+        assert_eq!(history["session"]["interruptedTurnSeq"], 1);
+        assert_eq!(history["turns"].as_array().unwrap().len(), 1);
+        cli(&socket, "shutdown");
+    }
+}
+
+#[test]
 fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
     let dir = TestDir::new("room-patch");
     let socket = dir.0.join("cant.sock");

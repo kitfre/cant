@@ -456,25 +456,36 @@ impl InteractiveBackend {
 }
 
 pub(super) async fn shutdown_gracefully(
-    stdin: &mut tokio::process::ChildStdin,
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     child: &mut crate::pool::runtime::GroupChild,
-    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    stderr_task: &mut Option<tokio::task::JoinHandle<String>>,
 ) -> String {
-    use tokio::{io::AsyncWriteExt, time::timeout};
-    let _ = stdin.shutdown().await;
-    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+    use tokio::time::timeout;
+    // Standalone backends have no session supervisor. Install the same owner
+    // before EOF; a managed driver already has one and keeps its lease guard.
+    child.supervise_group(&Default::default(), None);
+    // Unix ChildStdin::poll_shutdown is a no-op. Close the descriptor, and
+    // keep consuming output so even a full pipe cannot prevent a clean exit.
+    drop(stdin.take());
+    let mut sink = tokio::io::sink();
+    let wait = async {
+        tokio::select! {
+            result = child.wait() => result,
+            _ = tokio::io::copy(stdout, &mut sink) => child.wait().await,
+        }
+    };
+    if !matches!(timeout(Duration::from_secs(2), wait).await, Ok(Ok(_))) {
         child.start_kill();
         let _ = timeout(Duration::from_secs(1), child.wait()).await;
     }
     if let Some(task) = stderr_task {
-        timeout(Duration::from_millis(250), task)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
-    } else {
-        String::new()
+        match timeout(Duration::from_millis(250), &mut *task).await {
+            Ok(Ok(log)) => return log,
+            _ => task.abort(),
+        }
     }
+    String::new()
 }
 
 pub(crate) fn enrich_error(err: String, stderr: &str) -> String {

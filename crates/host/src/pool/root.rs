@@ -51,7 +51,7 @@ fn child(parent: &File, name: &std::ffi::CStr, flags: i32) -> std::io::Result<Fi
             parent.as_raw_fd(),
             name.as_ptr(),
             flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600 as libc::mode_t,
+            0o600 as libc::c_uint,
         )
     };
     if fd < 0 {

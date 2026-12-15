@@ -177,10 +177,17 @@ impl Capability for ChannelsOpen {
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
         };
-        let res = ctx
-            .comms
-            .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode)
-            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        let posting = opts.message.is_some();
+        let open = || {
+            ctx.comms
+                .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode)
+        };
+        let res = if posting {
+            ctx.sessions.publish(open, |r| r.message.as_ref())
+        } else {
+            open()
+        }
+        .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }
 }
@@ -313,8 +320,14 @@ impl Capability for ChannelsSend {
         let ch = req_str(&args, "channel", "channels/send")?;
         let body = req_str(&args, "body", "channels/send")?;
         let res = ctx
-            .comms
-            .send_message(&ctx.session_id, &ctx.cwd, ch, body.to_string())
+            .sessions
+            .publish(
+                || {
+                    ctx.comms
+                        .send_message(&ctx.session_id, &ctx.cwd, ch, body.to_string())
+                },
+                |r| Some(&r.message),
+            )
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }

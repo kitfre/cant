@@ -6,7 +6,8 @@ use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
 use cant_host::config::CantConfig;
 use cant_host::daemon::{
-    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, shutdown_daemon,
+    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, stop_daemon,
+    StopMode,
 };
 use cant_host::jobs::driver::{
     agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, WorkerDriverRegistry,
@@ -21,7 +22,7 @@ use cant_protocol::daemon::{
     STEEL,
 };
 use cant_protocol::runner::ReplOrigin;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,27 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct StopArgs {
+    /// Wait up to SECS for admitted turns (restart defaults to 30; shutdown does not wait)
+    #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=3600), conflicts_with = "force")]
+    drain: Option<u64>,
+    /// Skip the turn wait, retaining safe driver and workspace teardown
+    #[arg(long)]
+    force: bool,
+}
+
+impl StopArgs {
+    fn mode(self, default: StopMode) -> StopMode {
+        if self.force {
+            return StopMode::Immediate;
+        }
+        self.drain.map_or(default, |secs| {
+            StopMode::Drain(std::time::Duration::from_secs(secs))
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -147,9 +169,9 @@ enum Commands {
     /// Ping the daemon (auto-starts if not running)
     Ping,
     /// Gracefully shut down the daemon if running
-    Shutdown,
+    Shutdown(StopArgs),
     /// Restart the daemon (or start it if idle) and wait until ready
-    Restart,
+    Restart(StopArgs),
     /// Inspect and configure pooled workspaces
     #[command(args_conflicts_with_subcommands = true)]
     Pool {
@@ -627,12 +649,15 @@ async fn main() {
                 }
             }
         },
-        Commands::Shutdown => shutdown_daemon(&socket)
+        Commands::Shutdown(args) => stop_daemon(&socket, args.mode(StopMode::Immediate))
             .await
             .map(|()| println!("Cant daemon shut down.")),
-        Commands::Restart => restart_daemon(&socket)
-            .await
-            .map(|()| println!("Cant daemon restarted.")),
+        Commands::Restart(args) => restart_daemon(
+            &socket,
+            args.mode(StopMode::Drain(std::time::Duration::from_secs(30))),
+        )
+        .await
+        .map(|()| println!("Cant daemon restarted.")),
         Commands::Repl {
             session,
             attach,

@@ -142,6 +142,9 @@ pub(crate) fn start_script_job(
     mut env: BTreeMap<String, String>,
     notify: NotifyMode,
 ) -> Result<(JobSummary, Option<u32>), CapabilityError> {
+    let _gate = sessions
+        .admit()
+        .map_err(|e| CapabilityError::exec("DaemonDraining", e))?;
     if script.trim().is_empty() {
         return Err(CapabilityError::invalid_args(
             "background.start",

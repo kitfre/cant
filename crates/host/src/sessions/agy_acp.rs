@@ -37,7 +37,7 @@ impl Default for AgyLaunchConfig {
 
 pub struct AgyInteractiveProcess {
     pub(super) child: crate::pool::runtime::GroupChild,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     frame: Vec<u8>,
@@ -95,7 +95,7 @@ impl AgyInteractiveProcess {
 
         Ok(Self {
             child: child.into(),
-            stdin,
+            stdin: Some(stdin),
             stdout,
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
@@ -106,8 +106,9 @@ impl AgyInteractiveProcess {
 
     async fn send(&mut self, mut message: Value) -> Result<(), String> {
         message["jsonrpc"] = json!("2.0");
-        driver_io::write(&mut self.stdin, &message, "agy ACP message").await?;
-        self.stdin
+        let stdin = self.stdin.as_mut().ok_or("Driver input closed")?;
+        driver_io::write(stdin, &message, "agy ACP message").await?;
+        stdin
             .flush()
             .await
             .map_err(|e| format!("flushing agy ACP message: {e}"))
@@ -460,9 +461,9 @@ impl AgyInteractiveProcess {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {
-                    let _ = self
-                        .send(json!({"method": "session/cancel", "params": {"sessionId": acp_sid}}))
-                        .await;
+                    if !cancelled_sent {
+                        self.cancel_active(&acp_sid).await;
+                    }
                     return Err("session stopped".into());
                 }
                 Some((perm_rpc_id, option_id)) = perm_reply_rx.recv() => {
@@ -472,9 +473,7 @@ impl AgyInteractiveProcess {
                 Some(()) = cancel_rx.recv() => {
                     if !cancelled_sent {
                         cancelled_sent = true;
-                        let _ = self
-                            .send(json!({"method": "session/cancel", "params": {"sessionId": acp_sid}}))
-                            .await;
+                        self.cancel_active(&acp_sid).await;
                     }
                 }
                 msg_res = self.read_raw_message() => {
@@ -610,20 +609,24 @@ impl AgyInteractiveProcess {
         }
     }
 
+    async fn cancel_active(&mut self, sid: &str) {
+        let _ = timeout(
+            Duration::from_millis(250),
+            self.send(json!({
+                "method": "session/cancel", "params": {"sessionId": sid}
+            })),
+        )
+        .await;
+    }
+
     pub async fn shutdown(mut self) -> String {
-        self.child.start_kill();
-        let _ = self.child.wait().await;
-        if let Some(mut task) = self.stderr_task.take() {
-            match timeout(Duration::from_millis(250), &mut task).await {
-                Ok(Ok(log)) => log,
-                _ => {
-                    task.abort();
-                    String::new()
-                }
-            }
-        } else {
-            String::new()
-        }
+        super::driver::shutdown_gracefully(
+            &mut self.stdin,
+            &mut self.stdout,
+            &mut self.child,
+            &mut self.stderr_task,
+        )
+        .await
     }
 }
 

@@ -75,6 +75,337 @@ pub(crate) async fn wait_for_status(
 }
 
 #[tokio::test]
+async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
+    let script = r#"if read -r unwanted; then exit 1; fi
+        dd if=/dev/zero bs=1024 count=1024 2>/dev/null || exit 2
+        echo closed > eof"#;
+    let prefix_args = vec!["-c".into(), script.into()];
+    let launch = InteractiveLaunchConfig {
+        agy: AgyLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: prefix_args.clone(),
+        },
+        pi: pi_rpc::PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: prefix_args.clone(),
+        },
+        codex: codex_app::CodexLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args,
+        },
+    };
+    for driver in ["agy", "pi", "codex"] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = InteractiveSpawnEnv {
+            session_id: "demo".into(),
+            slot_env: Default::default(),
+            room_channel: None,
+            model: None,
+            system_prompt: None,
+            workbench_skills: Default::default(),
+            pi_session_file: None,
+            resume_handle: None,
+            strict_native: false,
+        };
+        let proc = InteractiveBackend::spawn(driver, &launch, dir.path(), &env).unwrap();
+        proc.shutdown().await;
+        assert!(
+            dir.path().join("eof").exists(),
+            "{driver} missed EOF or blocked on stdout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn drain_reaps_nonpooled_eof_leader_without_leaving_a_writer() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+if read -r unexpected; then exit 1; fi
+(sleep 1; echo late > escaped) </dev/null >/dev/null 2>&1 &
+echo closed > eof
+exit 0"#
+    ));
+    let ctx = session_context(&fixture);
+    let mgr = &ctx.sessions;
+    let mut events = mgr.subscribe_events();
+    let sid = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: ctx.cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+    mgr.shutdown_all();
+    mgr.finish_shutdown().await;
+    assert!(ctx.cwd.join("eof").exists());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(!ctx.cwd.join("escaped").exists());
+}
+
+#[tokio::test]
+async fn drain_delivers_saturated_addressed_input_exactly_once() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+read -r prompt
+echo '{{"jsonrpc":"2.0","id":"gate","method":"session/request_permission","params":{{"sessionId":"acp-1","title":"Continue?","options":[{{"optionId":"yes","name":"Yes","kind":"allow_once"}}]}}}}'
+read -r permission
+id=10
+while :; do
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+    read -r prompt || break
+    id=$((id + 1))
+done"#
+    ));
+    let ctx = session_context(&fixture);
+    let mgr = &ctx.sessions;
+    let room = public_room(&ctx, "garden");
+    let sid = room_agent(&ctx, &room, "helper", AgentRole::Peer).await;
+    let mut events = mgr.subscribe_events();
+    mgr.prompt(&sid, "block".into()).await.unwrap();
+    wait_for_status(&mut events, &sid, SessionStatus::WaitingPermission).await;
+    for i in 0..64 {
+        mgr.prompt(&sid, format!("queued {i}")).await.unwrap();
+    }
+    for body in ["@helper first", "@helper second"] {
+        let posted = mgr
+            .publish(
+                || ctx.comms.send_message("cli", &ctx.cwd, &room, body.into()),
+                |r| Some(&r.message),
+            )
+            .unwrap();
+        mgr.route_addressed(&posted.message, Some(&sid));
+        mgr.route_addressed(&posted.message, None);
+    }
+    let (snapshot, ack) = mgr.request_shutdown(Some(5000)).unwrap();
+    drop(ack);
+    assert!(
+        matches!(
+            snapshot,
+            cant_protocol::daemon::DaemonResponse::Draining {
+                total: 67,
+                queued: 66,
+                ..
+            }
+        ),
+        "{snapshot:?}"
+    );
+    mgr.respond_permission(
+        &sid,
+        &mgr.list_sessions().1[0].request_id,
+        Some("yes".into()),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(4), mgr.wait_stopping())
+        .await
+        .unwrap();
+    let (_, turns) = mgr.session_history(&sid).unwrap();
+    assert_eq!(turns.len(), 67);
+    assert_eq!(turns[64].text, "queued 63");
+    assert!(turns[65].text.ends_with("@helper first"));
+    assert!(turns[66].text.ends_with("@helper second"));
+    mgr.shutdown_all();
+    mgr.finish_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn drain_retains_socket_lock_and_store_until_aborted_supervisor_exits() {
+    use crate::daemon::{run_daemon_with_guard, DaemonSocketGuard};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.sock");
+    let guard = DaemonSocketGuard::bind(&path).await.unwrap();
+    let mgr = Arc::new(crate::repl::ReplManager::for_test());
+    let (entered, ready) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    mgr.sessions().drain.supervise(async move {
+        entered.send(()).unwrap();
+        // Simulate synchronous work in one poll: abort cannot preempt it.
+        let _ = blocked.recv_timeout(Duration::from_secs(15));
+    });
+    ready.await.unwrap();
+    let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+    let reply = crate::daemon::send_daemon_request_if_running(
+        &path,
+        &cant_protocol::daemon::DaemonRequest::Shutdown,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reply,
+        Some(cant_protocol::daemon::DaemonResponse::Ok)
+    ));
+    // Both the four-second grace and the one-second abort window have elapsed.
+    tokio::time::sleep(Duration::from_millis(5300)).await;
+    assert!(!server.is_finished());
+    assert!(matches!(DaemonSocketGuard::bind(&path).await, Err(e) if e.contains("lock held")));
+    assert!(mgr.store().load_sessions_snapshot().is_ok());
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(mgr.store().load_sessions_snapshot().is_err());
+    assert!(!path.exists());
+    // Use the same lock-release barrier as restart (parallel tests can fork
+    // and briefly retain the descriptor until exec).
+    crate::daemon::shutdown_daemon(&path).await.unwrap();
+    DaemonSocketGuard::bind(&path)
+        .await
+        .unwrap()
+        .cleanup()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn drain_tracks_switch_and_transfers_queued_prompts_across_handoff() {
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}\ncat >/dev/null"));
+    let script = r#"read -r init
+echo '{"id":"init-1","type":"response","success":true,"data":{}}'
+while read -r prompt; do echo '{"type":"agent_settled"}'; done"#;
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        Arc::new(CommsHub::new()),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            pi: pi_rpc::PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec!["-c".into(), script.into()],
+            },
+            ..Default::default()
+        },
+    ));
+    let mut events = mgr.subscribe_events();
+    let sid = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+    let tx = mgr.inner.lock().unwrap().sessions[&sid]
+        .runtime
+        .commands()
+        .unwrap();
+    let (reply, outcome) = oneshot::channel();
+    mgr.enqueue(
+        &sid,
+        tx,
+        SessionCommand::SetModel {
+            driver: Some(InteractiveDriver::Pi),
+            model: "demo".into(),
+            reply,
+        },
+    )
+    .await
+    .unwrap();
+    for prompt in ["first", "second"] {
+        mgr.prompt(&sid, prompt.into()).await.unwrap();
+    }
+    let (progress, ack) = mgr.request_shutdown(Some(5000)).unwrap();
+    drop(ack);
+    assert!(matches!(
+        progress,
+        cant_protocol::daemon::DaemonResponse::Draining { total: 3, .. }
+    ));
+    assert_eq!(outcome.await.unwrap().unwrap().1, ModelSwitchMode::Handoff);
+    timeout(Duration::from_secs(3), mgr.wait_stopping())
+        .await
+        .unwrap();
+    let (_, history) = mgr.session_history(&sid).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|turn| turn.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    mgr.shutdown_all();
+    mgr.finish_shutdown().await;
+}
+
+#[tokio::test]
+async fn second_signal_stops_active_acp_without_repeating_cancel() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+read -r prompt
+while IFS= read -r notification; do
+    echo "$notification" >> cancellations
+done
+echo closed > eof"#
+    ));
+    let ctx = session_context(&fixture);
+    let mgr = &ctx.sessions;
+    let mut events = mgr.subscribe_events();
+    let sid = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: ctx.cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    mgr.prompt(&sid, "Review".into()).await.unwrap();
+    wait_for_status(&mut events, &sid, SessionStatus::Running).await;
+    mgr.shutdown_signal();
+    assert!(mgr.prompt(&sid, "late".into()).await.is_err());
+    mgr.cancel_turn(&sid).unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !ctx.cwd.join("cancellations").exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    mgr.shutdown_signal();
+    timeout(Duration::from_secs(1), mgr.wait_stopping())
+        .await
+        .unwrap();
+    mgr.shutdown_all();
+    mgr.finish_shutdown().await;
+    assert_eq!(
+        fixture.read_json("cancellations")["method"],
+        "session/cancel"
+    );
+    assert!(ctx.cwd.join("eof").exists());
+}
+
+#[tokio::test]
+async fn unresponsive_driver_is_killed_and_reaped_and_stalled_stderr_aborted() {
+    use tokio::process::Command;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec sleep 30"])
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take();
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let mut group = child.into();
+    let mut stderr = Some(tokio::spawn(std::future::pending::<String>()));
+    timeout(
+        Duration::from_secs(4),
+        driver::shutdown_gracefully(&mut stdin, &mut stdout, &mut group, &mut stderr),
+    )
+    .await
+    .unwrap();
+    assert!(stdin.is_none());
+    assert!(matches!(group, crate::pool::runtime::GroupChild::Done(_)));
+    assert!(timeout(Duration::from_secs(1), stderr.take().unwrap())
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_cancelled());
+}
+
+#[tokio::test]
 async fn interactive_session_multi_turn_lifecycle_streams_deltas_and_history() {
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}
@@ -189,8 +520,8 @@ exec sleep 30
     assert_eq!(sessions[0].status, SessionStatus::Stopped);
     assert!(pending.is_empty());
 
-    // Give process group cleanup a moment to reap the child.
-    timeout(Duration::from_secs(2), async {
+    // This fixture ignores EOF: include the 2s graceful window and bounded reap.
+    timeout(Duration::from_secs(4), async {
         loop {
             if unsafe { libc::kill(pid, 0) } == -1 {
                 break;
@@ -3148,7 +3479,8 @@ exec sleep 30"#
     .await
     .expect("expected SessionRemoved event");
 
-    timeout(Duration::from_secs(2), async {
+    // This fixture ignores EOF: include the 2s graceful window and bounded reap.
+    timeout(Duration::from_secs(4), async {
         loop {
             if unsafe { libc::kill(pid, 0) } == -1 {
                 break;
@@ -3610,6 +3942,7 @@ async fn detached_model_switch_waits_for_wake_to_attach() {
                     handle: None,
                     strict_native: false,
                     retry: None,
+                    handoff: None,
                 },
             )
             .unwrap();
@@ -4695,6 +5028,25 @@ done
     }
 
     #[tokio::test]
+    async fn drain_leaves_late_watch_pending_for_next_authorized_activation() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        w.watch(&mgr, true);
+        drop(mgr.request_shutdown(Some(5000)).unwrap());
+        w.hit(&mgr);
+        mgr.scan_pending();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        assert!(mgr.inner.lock().unwrap().sessions[CHIEF]
+            .runtime
+            .live
+            .is_none());
+        w.close(mgr);
+        let mgr = w.boot();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
     async fn once_wakes_hibernated_steward_without_chat_or_duplicate_fallback() {
         let w = World::new(false, false);
         let mgr = w.boot();
@@ -4791,11 +5143,14 @@ done
             (inbox, e.runtime.commands().unwrap())
         };
         for _ in 0..64 {
-            tx.try_send(SessionCommand::Prompt {
-                prompt: "task".into(),
-                source_seq: None,
-                audience: TurnAudience::Coordination,
-            })
+            tx.try_send(mgr.admitted(
+                CHIEF,
+                SessionCommand::Prompt {
+                    prompt: "task".into(),
+                    source_seq: None,
+                    audience: TurnAudience::Coordination,
+                },
+            ))
             .unwrap();
         }
         w.watch(&mgr, false);
@@ -4810,7 +5165,11 @@ done
         w.hit(&mgr);
         mgr.scan_pending();
         let mut prompts = Vec::new();
-        while let Ok(SessionCommand::Coordinate(key)) = inbox.cmd_rx.try_recv() {
+        while let Ok(Admitted {
+            command: SessionCommand::Coordinate(key),
+            ..
+        }) = inbox.cmd_rx.try_recv()
+        {
             assert!(mgr.begin_coordination(&key, 0).unwrap().is_none());
             let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
             prompts.push(claim.prompt);
@@ -5100,7 +5459,7 @@ done
         w.watch(&mgr, true);
         w.hit(&mgr);
         mgr.scan_pending();
-        let SessionCommand::Coordinate(key) = inbox.cmd_rx.try_recv().unwrap() else {
+        let SessionCommand::Coordinate(key) = inbox.cmd_rx.try_recv().unwrap().command else {
             panic!("missing coordination command")
         };
         mgr.comms.archive_channel(None, &w.room, true).unwrap();
@@ -5214,7 +5573,7 @@ done
 
     fn queued_key(mgr: &Arc<SessionManager>, inbox: &mut Inbox) -> NoticeKey {
         mgr.scan_pending();
-        let SessionCommand::Coordinate(key) = inbox.cmd_rx.try_recv().unwrap() else {
+        let SessionCommand::Coordinate(key) = inbox.cmd_rx.try_recv().unwrap().command else {
             panic!("expected pending notice")
         };
         key

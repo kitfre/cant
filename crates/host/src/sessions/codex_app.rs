@@ -34,7 +34,7 @@ impl Default for CodexLaunchConfig {
 
 pub struct CodexAppProcess {
     pub(super) child: crate::pool::runtime::GroupChild,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     frame: Vec<u8>,
@@ -92,7 +92,7 @@ impl CodexAppProcess {
 
         Ok(Self {
             child: child.into(),
-            stdin,
+            stdin: Some(stdin),
             stdout,
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
@@ -102,8 +102,9 @@ impl CodexAppProcess {
     }
 
     async fn send(&mut self, msg: Value) -> Result<(), String> {
-        driver_io::write(&mut self.stdin, &msg, "codex app-server message").await?;
-        self.stdin
+        let stdin = self.stdin.as_mut().ok_or("Driver input closed")?;
+        driver_io::write(stdin, &msg, "codex app-server message").await?;
+        stdin
             .flush()
             .await
             .map_err(|e| format!("flushing codex app-server message: {e}"))
@@ -526,8 +527,9 @@ impl CodexAppProcess {
     pub async fn shutdown(mut self) -> String {
         super::driver::shutdown_gracefully(
             &mut self.stdin,
+            &mut self.stdout,
             &mut self.child,
-            self.stderr_task.take(),
+            &mut self.stderr_task,
         )
         .await
     }

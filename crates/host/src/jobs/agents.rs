@@ -394,24 +394,27 @@ impl Capability for Agents {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let mut worker = Worker::prepare(ctx, &args, self.1)?;
         let id = format!("bgdel_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        match self.1 {
-            Mode::Start => worker.start(ctx, &args, id),
-            Mode::Run => {
-                worker.attach(ctx, &args, &id, None)?;
-                let out = worker
-                    .execute(&ctx.jobs, None, CancellationToken::new(), Arc::new(|_| {}))
-                    .await
-                    .map_err(|e| {
-                        let (mut message, truncated) =
-                            truncate_head_utf8(&e, MAX_OUTPUT_REPLY_BYTES);
-                        if truncated {
-                            message.push_str("… [error truncated]");
-                        }
-                        CapabilityError::exec("AgentRunError", message)
-                    })?;
-                Ok(worker_output(json!({}), &out))
+        {
+            let _gate = ctx
+                .sessions
+                .admit()
+                .map_err(|e| CapabilityError::exec("DaemonDraining", e))?;
+            match self.1 {
+                Mode::Start => return worker.start(ctx, &args, id),
+                Mode::Run => worker.attach(ctx, &args, &id, None)?,
             }
         }
+        let out = worker
+            .execute(&ctx.jobs, None, CancellationToken::new(), Arc::new(|_| {}))
+            .await
+            .map_err(|e| {
+                let (mut message, truncated) = truncate_head_utf8(&e, MAX_OUTPUT_REPLY_BYTES);
+                if truncated {
+                    message.push_str("… [error truncated]");
+                }
+                CapabilityError::exec("AgentRunError", message)
+            })?;
+        Ok(worker_output(json!({}), &out))
     }
 }
 

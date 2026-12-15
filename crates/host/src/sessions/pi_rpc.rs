@@ -63,7 +63,7 @@ fn stage_workbench_skills(
 
 pub struct PiRpcProcess {
     pub(super) child: crate::pool::runtime::GroupChild,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
     frame: Vec<u8>,
@@ -168,7 +168,7 @@ impl PiRpcProcess {
 
         Ok(Self {
             child: child.into(),
-            stdin,
+            stdin: Some(stdin),
             stdout,
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
@@ -180,8 +180,9 @@ impl PiRpcProcess {
     }
 
     async fn send(&mut self, msg: Value) -> Result<(), String> {
-        driver_io::write(&mut self.stdin, &msg, "pi RPC message").await?;
-        self.stdin
+        let stdin = self.stdin.as_mut().ok_or("Driver input closed")?;
+        driver_io::write(stdin, &msg, "pi RPC message").await?;
+        stdin
             .flush()
             .await
             .map_err(|e| format!("flushing pi RPC message: {e}"))
@@ -585,8 +586,9 @@ impl PiRpcProcess {
     pub async fn shutdown(mut self) -> String {
         super::driver::shutdown_gracefully(
             &mut self.stdin,
+            &mut self.stdout,
             &mut self.child,
-            self.stderr_task.take(),
+            &mut self.stderr_task,
         )
         .await
     }

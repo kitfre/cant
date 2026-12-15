@@ -194,6 +194,9 @@ impl SessionManager {
     // belong to LiveSession, so a dead writer cannot strand a pending key.
     pub(super) fn scan_pending(self: &Arc<Self>) {
         {
+            let Ok(_gate) = self.admit() else {
+                return;
+            };
             let mut inner = self.inner.lock().unwrap();
             for entry in inner.sessions.values_mut().filter(|e| {
                 !e.runtime.held.is_empty() && e.runtime.active() && !e.runtime.recovering()
@@ -212,15 +215,16 @@ impl SessionManager {
                     let Ok(permit) = live.cmd_tx.try_reserve() else {
                         break;
                     };
-                    permit.send(entry.runtime.held.pop_front().unwrap());
+                    permit.send(
+                        self.admitted(&entry.summary.id, entry.runtime.held.pop_front().unwrap()),
+                    );
                 }
             }
         }
         for (key, wake) in self.comms.pending_notices() {
-            let guard = self.wake_lock.lock().unwrap();
-            if self.shutting_down.load(Ordering::SeqCst) {
+            let Ok(guard) = self.admit() else {
                 return;
-            }
+            };
             let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner.sessions.get_mut(&key.recipient) else {
                 continue;
@@ -237,7 +241,9 @@ impl SessionManager {
                 if !live.queued.contains(&key) {
                     if let Ok(permit) = live.cmd_tx.try_reserve() {
                         live.queued.insert(key.clone());
-                        permit.send(SessionCommand::Coordinate(key));
+                        permit.send(
+                            self.admitted(&entry.summary.id, SessionCommand::Coordinate(key)),
+                        );
                     }
                 }
             } else if wake
@@ -253,7 +259,7 @@ impl SessionManager {
 
     fn auto_wake(
         self: &Arc<Self>,
-        guard: &std::sync::MutexGuard<'_, ()>,
+        guard: &std::sync::MutexGuard<'_, Phase>,
         key: &NoticeKey,
         intent: WakeIntent<'_>,
     ) {
@@ -286,7 +292,10 @@ impl SessionManager {
         prompt: &str,
         audience: TurnAudience,
     ) -> Result<Option<u64>, String> {
-        let _guard = self.wake_lock.lock().unwrap();
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return Err("Daemon stopping".into());
+        }
         let mut inner = self.inner.lock().unwrap();
         let Some(entry) = inner.sessions.get_mut(id).filter(|e| {
             e.runtime.active()
@@ -295,9 +304,6 @@ impl SessionManager {
         }) else {
             return Ok(None);
         };
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
         let seq = entry.next_turn_seq + 1;
         let turn = SessionTurn {
             seq,
@@ -369,16 +375,16 @@ impl SessionManager {
         end: TurnEnd,
         post: impl FnOnce(&str) -> bool,
     ) -> Result<(), String> {
-        let _guard = self.wake_lock.lock().unwrap();
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return Err("Daemon stopping".into());
+        }
         let mut inner = self.inner.lock().unwrap();
         let entry = inner
             .sessions
             .get(id)
             .filter(|e| e.runtime.owns(stamp) && e.runtime.active())
             .ok_or("Turn no longer active")?;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Daemon stopping".into());
-        }
         let (metrics, text, error) = match end {
             TurnEnd::Complete {
                 metrics,
@@ -471,7 +477,10 @@ impl SessionManager {
         key: &NoticeKey,
         generation: u64,
     ) -> Result<Option<NoticeClaim>, String> {
-        let _guard = self.wake_lock.lock().unwrap();
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return Err("Daemon stopping".into());
+        }
         let mut inner = self.inner.lock().unwrap();
         let id = &key.recipient;
         let Some(e) = inner.sessions.get_mut(id).filter(|e| {
@@ -488,9 +497,7 @@ impl SessionManager {
         }) else {
             return Ok(None);
         };
-        if !e.runtime.live.as_mut().unwrap().queued.remove(key)
-            || self.shutting_down.load(Ordering::SeqCst)
-        {
+        if !e.runtime.live.as_mut().unwrap().queued.remove(key) {
             return Ok(None);
         }
         let parked = e.runtime.recovering();
@@ -612,8 +619,8 @@ impl SessionManager {
         mut children: Vec<InterruptedChild>,
         stop: &CancellationToken,
     ) {
-        let guard = self.wake_lock.lock().unwrap();
-        if stop.is_cancelled() || self.shutting_down.load(Ordering::SeqCst) {
+        let guard = self.gate();
+        if stop.is_cancelled() || !guard.running() {
             return;
         }
         let inner = self.inner.lock().unwrap();

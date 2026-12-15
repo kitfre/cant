@@ -1147,6 +1147,9 @@ pub enum DaemonRequest {
         call_id: String,
         chunk: String,
     },
+    DrainShutdown {
+        drain_ms: u64,
+    },
     Shutdown,
 }
 
@@ -1322,9 +1325,35 @@ pub struct RejectedCapability {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainPhase {
+    Queued,
+    Initializing,
+    Running,
+    Finalizing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainSession {
+    pub session_id: String,
+    pub channel_id: Option<String>,
+    pub handle: Option<String>,
+    pub phase: DrainPhase,
+    pub turn_seq: Option<u64>,
+    pub pending_permissions: usize,
+    pub queued: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    Draining {
+        remaining_ms: u64,
+        total: usize,
+        sessions: Vec<DrainSession>,
+        queued: usize,
+    },
     WorkspacePool {
         reply: crate::pool::PoolReply,
     },

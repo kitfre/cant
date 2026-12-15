@@ -258,6 +258,9 @@ pub async fn run_daemon_with_guard(
     guard: DaemonSocketGuard,
     manager: Arc<ReplManager>,
 ) -> Result<(), String> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let shutdown = CancellationToken::new();
     manager
         .sessions()
@@ -290,14 +293,14 @@ pub async fn run_daemon_with_guard(
             }
         });
     }
+    let stopping = manager.sessions().wait_stopping();
+    tokio::pin!(stopping);
     loop {
         tokio::select! {
-            _ = shutdown.cancelled() => {
-                break;
-            }
-            _ = tokio::signal::ctrl_c() => {
-                break;
-            }
+            biased;
+            _ = &mut stopping => break,
+            _ = interrupt.recv() => manager.sessions().shutdown_signal(),
+            _ = terminate.recv() => manager.sessions().shutdown_signal(),
             accept_res = guard.listener().accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
@@ -328,7 +331,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
 
     loop {
         line.clear();
-        let n = match reader.read_line(&mut line).await {
+        let read = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            read = reader.read_line(&mut line) => read,
+        };
+        let n = match read {
             Ok(0) => break,
             Ok(n) => n,
             Err(_) => break,
@@ -414,7 +422,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => None,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
-        let mut stop_after = false;
+        let mut ack = None;
         let mut reply_socket = None;
         let resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
@@ -446,7 +454,11 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     );
                     (sid.clone(), call_id, tool_name, summary, code, lang)
                 });
-                match manager.run(key, request).await {
+                let result = tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    result = manager.run(key, request) => result,
+                };
+                match result {
                     Ok(reply) => {
                         if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
                             // The existing completion event signals Kea to refresh its previews.
@@ -635,18 +647,23 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         .comms()
                         .send_to_target(&sid, cwd_path, handle.as_deref(), &target, body)
                 };
-                let sent = if !reply_capabilities.is_empty() {
-                    manager
-                        .sessions()
-                        .reply_routes
-                        .send(reply_capabilities, send)
-                        .map(|(result, socket)| {
-                            reply_socket = Some(socket);
-                            result
-                        })
-                } else {
-                    send()
-                };
+                let sent = manager.sessions().publish(
+                    || {
+                        if !reply_capabilities.is_empty() {
+                            manager
+                                .sessions()
+                                .reply_routes
+                                .send(reply_capabilities, send)
+                                .map(|(result, socket)| {
+                                    reply_socket = Some(socket);
+                                    result
+                                })
+                        } else {
+                            send()
+                        }
+                    },
+                    |r| Some(&r.message),
+                );
                 match sent {
                     Ok(res) => DaemonResponse::ChannelSent {
                         channel_id: res.channel_id,
@@ -686,27 +703,35 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                if let Some(h) = handle.as_deref() {
-                    let scope = name
-                        .as_deref()
-                        .map_or(crate::comms::HandleScope::Current, |room| {
-                            crate::comms::HandleScope::Room(room)
-                        });
-                    let _ = manager.comms().claim_handle(&sid, cwd_path, h, scope);
-                }
-                match manager.comms().open_channel(
-                    &sid,
-                    cwd_path,
-                    crate::comms::OpenChannelOpts {
-                        to: None,
-                        name,
-                        members: Vec::new(),
-                        topic,
-                        workspaces,
-                        prompts,
-                        message,
-                    },
-                ) {
+                let posting = message.is_some();
+                let open = || {
+                    if let Some(h) = handle.as_deref() {
+                        let scope = name
+                            .as_deref()
+                            .map_or(crate::comms::HandleScope::Current, |room| {
+                                crate::comms::HandleScope::Room(room)
+                            });
+                        let _ = manager.comms().claim_handle(&sid, cwd_path, h, scope);
+                    }
+                    manager.comms().open_channel(
+                        &sid,
+                        cwd_path,
+                        crate::comms::OpenChannelOpts {
+                            to: None,
+                            name,
+                            members: Vec::new(),
+                            topic,
+                            workspaces,
+                            prompts,
+                            message,
+                        },
+                    )
+                };
+                match if posting {
+                    manager.sessions().publish(open, |r| r.message.as_ref())
+                } else {
+                    open()
+                } {
                     Ok(res) => DaemonResponse::ChannelOpened {
                         channel: res.channel,
                         message: res.message,
@@ -1201,9 +1226,18 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
-            DaemonRequest::Shutdown => {
-                stop_after = true;
-                DaemonResponse::Ok
+            DaemonRequest::Shutdown | DaemonRequest::DrainShutdown { .. } => {
+                let duration = match req {
+                    DaemonRequest::DrainShutdown { drain_ms } => Some(drain_ms),
+                    _ => None,
+                };
+                match manager.sessions().request_shutdown(duration) {
+                    Ok((response, token)) => {
+                        ack = Some(token);
+                        response
+                    }
+                    Err(message) => DaemonResponse::Error { message },
+                }
             }
             DaemonRequest::UpdateCapabilities { .. }
             | DaemonRequest::AdapterResult { .. }
@@ -1213,6 +1247,18 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::Subscribe { .. } | DaemonRequest::AttachAdapter { .. } => unreachable!(),
         };
 
+        if let Some(token) = ack {
+            let sent = tokio::time::timeout(
+                Duration::from_millis(250),
+                write_response(&mut write_half, &resp),
+            )
+            .await;
+            drop(token);
+            if matches!(sent, Ok(Ok(()))) && matches!(resp, DaemonResponse::Draining { .. }) {
+                continue;
+            }
+            return;
+        }
         let result = write_response(&mut write_half, &resp).await;
         if result.is_err() {
             match &resp {
@@ -1245,10 +1291,6 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
             }
             return;
-        }
-        if stop_after {
-            shutdown.cancel();
-            break;
         }
         if result.is_err() {
             break;
@@ -1786,71 +1828,153 @@ pub async fn send_daemon_request_if_running(
     exchange_on_stream(stream, request).await.map(Some)
 }
 
-/// Stop only the listener that currently owns this path. Older daemons may
-/// acknowledge shutdown but wake a subscriber instead of the accept loop, so
-/// retry the RPC while the same endpoint remains. Never signal a reported PID.
+#[derive(Clone, Copy)]
+pub enum StopMode {
+    Immediate,
+    Drain(Duration),
+}
+
 pub async fn shutdown_daemon(path: &Path) -> Result<(), String> {
-    let Some(id) = socket_id(path)? else {
-        return Ok(());
+    stop_daemon(path, StopMode::Immediate).await
+}
+
+fn drain_progress(
+    remaining_ms: u64,
+    total: usize,
+    queued: usize,
+    sessions: &[cant_protocol::daemon::DrainSession],
+) -> String {
+    use std::fmt::Write;
+    let seconds = remaining_ms.div_ceil(1000);
+    let mut progress =
+        format!("Draining: {total} unfinished, {queued} queued, {seconds}s remaining");
+    for session in sessions {
+        let room = session.channel_id.as_deref().unwrap_or("-");
+        let name = session
+            .handle
+            .as_ref()
+            .map(|h| format!("@{h}"))
+            .unwrap_or_else(|| session.session_id.clone());
+        let turn = session
+            .turn_seq
+            .map(|n| format!(" turn {n}"))
+            .unwrap_or_default();
+        let _ = write!(
+            progress,
+            "\n  {room} {name}: {:?}{turn}, {} permission waits, {} queued",
+            session.phase, session.pending_permissions, session.queued
+        );
+    }
+    progress
+}
+
+/// Retry only against the original endpoint: older daemons could acknowledge
+/// shutdown but wake a subscriber instead of the accept loop. Never signal a PID.
+pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
+    let id = socket_id(path)?;
+    let (request, wait) = match mode {
+        StopMode::Immediate => (DaemonRequest::Shutdown, Duration::ZERO),
+        StopMode::Drain(wait) => (
+            DaemonRequest::DrainShutdown {
+                drain_ms: wait.as_millis() as u64,
+            },
+            wait,
+        ),
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while socket_id(path)? == Some(id) {
-            let stream = match UnixStream::connect(path).await {
-                Ok(stream) => stream,
-                Err(e)
-                    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) =>
-                {
-                    break
-                }
-                Err(e) => return Err(format!("Cannot connect to {}: {e}", path.display())),
-            };
-            if socket_id(path)? != Some(id) {
-                break;
-            }
-            // During teardown the listener can still exist but no longer accept.
-            match tokio::time::timeout(
-                Duration::from_millis(500),
-                exchange_on_stream(stream, &DaemonRequest::Shutdown),
-            )
-            .await
-            {
-                Ok(Ok(DaemonResponse::Ok)) | Err(_) => {}
-                Ok(Ok(DaemonResponse::Error { message })) => return Err(message),
-                Ok(Ok(_)) => return Err("Unexpected response to Shutdown".into()),
-                Ok(Err(e)) if socket_id(path)? == Some(id) => return Err(e),
-                Ok(Err(_)) => break,
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // Wait for the outgoing daemon to drop `<socket>.lock` too so an immediate
-        // `restart_daemon` spawn cannot race the final drop after socket unlink.
-        let lock_path = socket_lock_path(path);
-        while socket_id(path)?.is_none() && lock_path.exists() {
-            match OpenOptions::new().read(true).write(true).open(&lock_path) {
-                Ok(file) => match file.try_lock() {
-                    Ok(()) => break,
-                    Err(TryLockError::WouldBlock) => {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    Err(_) => break,
-                },
-                Err(_) => break,
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|_| {
+    let margin = Duration::from_secs(20);
+    let mut deadline = tokio::time::Instant::now() + wait + margin;
+    let mut previous = None;
+    let mut accepted = false;
+    let timed_out = || {
         format!(
             "Timed out waiting for daemon on {} to shut down",
             path.display()
         )
-    })?
+    };
+    while id.is_some() && socket_id(path)? == id {
+        let stream = match tokio::time::timeout_at(deadline, UnixStream::connect(path))
+            .await
+            .map_err(|_| timed_out())?
+        {
+            Ok(stream) => stream,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                break
+            }
+            Err(e) => return Err(format!("Cannot connect to {}: {e}", path.display())),
+        };
+        if socket_id(path)? != id {
+            break;
+        }
+        // During teardown a listener can still exist but no longer accept.
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            exchange_on_stream(stream, &request),
+        )
+        .await;
+        match result {
+            Ok(Ok(DaemonResponse::Ok)) if wait.is_zero() => accepted = true,
+            Ok(Ok(DaemonResponse::Draining {
+                remaining_ms,
+                total,
+                sessions,
+                queued,
+            })) if !wait.is_zero() => {
+                if !accepted {
+                    // We may have joined an older, longer drain. Only the first
+                    // reply sets our budget; polling never renews it.
+                    let remaining = Duration::from_millis(remaining_ms.min(3_600_000));
+                    deadline = tokio::time::Instant::now() + remaining + margin;
+                    accepted = true;
+                }
+                let progress = drain_progress(remaining_ms, total, queued, &sessions);
+                if previous.as_ref() != Some(&progress) {
+                    eprintln!("{progress}");
+                    previous = Some(progress);
+                }
+            }
+            Err(_) => (),
+            Ok(Err(_)) if socket_id(path)? != id => break,
+            Ok(Err(_)) if accepted => (),
+            Ok(_) if !wait.is_zero() => {
+                return Err("Daemon did not accept turn draining. Use --force to stop without waiting for turns.".into());
+            }
+            Ok(Ok(DaemonResponse::Error { message })) | Ok(Err(message)) => return Err(message),
+            Ok(Ok(_)) => return Err("Unexpected response to Shutdown".into()),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        let poll = if wait.is_zero() { 100 } else { 500 };
+        tokio::time::sleep(Duration::from_millis(poll)).await;
+    }
+    // An unlink (or stale socket) alone doesn't prove teardown completed.
+    let lock_path = socket_lock_path(path);
+    loop {
+        if socket_id(path)?.is_some_and(|current| Some(current) != id) {
+            break;
+        }
+        match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("Cannot check daemon lock: {e}"))
+                }
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("Cannot open daemon lock: {e}")),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
 }
 
 /// Stop the current listener, then require a working RPC on the new listener.
-pub async fn restart_daemon(path: &Path) -> Result<(), String> {
-    shutdown_daemon(path).await?;
+pub async fn restart_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
+    stop_daemon(path, mode).await?;
     match tokio::time::timeout(
         Duration::from_secs(5),
         send_daemon_request(path, &DaemonRequest::Ping),

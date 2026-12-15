@@ -440,9 +440,14 @@ impl PoolRuntime {
         }
     }
 
-    pub(crate) fn stop_admission(self: &Arc<Self>) {
-        let mut state = self.state.lock().unwrap();
-        state.stopped = true;
+    // Fence new writers without signalling the process groups still owned by
+    // session supervisors. Those get their own EOF window first.
+    pub(crate) fn stop_admission(&self) {
+        self.state.lock().unwrap().stopped = true;
+    }
+
+    pub(crate) fn revoke_active(self: &Arc<Self>) {
+        let state = self.state.lock().unwrap();
         for lease in state.active.values().filter(|l| !l.stop.is_cancelled()) {
             drop(self.begin_close(lease));
         }
@@ -485,25 +490,38 @@ impl From<tokio::process::Child> for GroupChild {
 
 impl GroupChild {
     pub(crate) fn supervise(&mut self, writer: &Writer) {
-        let Some((lease, token)) = writer.0.clone() else {
+        if writer.0.is_some() {
+            self.supervise_group(writer, None);
+        }
+    }
+
+    /// Drivers need group ownership even outside a workspace. The daemon
+    /// tracks this owner separately: aborting run_session requests a kill,
+    /// but must never abort the task responsible for signaling and reaping.
+    pub(crate) fn supervise_group(&mut self, writer: &Writer, owner: Option<TaskTrackerToken>) {
+        let Self::Direct(raw) = self else {
             return;
         };
-        let Self::Direct(raw) = self else {
-            unreachable!("already supervised")
+        let Some(mut child) = raw.take() else {
+            return;
         };
-        let mut child = raw.take().unwrap();
-        let cancel = CancellationToken::new();
+        let tracked = writer.0.clone();
+        let cancel = tracked
+            .as_ref()
+            .map(|(lease, _)| lease.stop.child_token())
+            .unwrap_or_default();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
-            let _guard = token;
+            let _owner = owner;
             let pid = child.id().expect("new child") as i32;
             let observed = tokio::select! {
-                _ = lease.stop.cancelled() => Ok(()),
                 _ = stop.cancelled() => Ok(()),
                 exit = observe_exit(pid) => exit,
             };
             if let Err(error) = observed {
-                lease.unknown.store(true, Ordering::Release);
+                if let Some((lease, _)) = &tracked {
+                    lease.unknown.store(true, Ordering::Release);
+                }
                 return Err(error);
             }
             // No code has awaited child.wait() yet. After this point only
@@ -512,6 +530,9 @@ impl GroupChild {
                 libc::kill(-pid, libc::SIGKILL);
             }
             let result = child.wait().await;
+            let Some((lease, _writer)) = tracked else {
+                return result;
+            };
             for _ in 0..100 {
                 if unsafe { libc::kill(-pid, 0) } == -1
                     && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)

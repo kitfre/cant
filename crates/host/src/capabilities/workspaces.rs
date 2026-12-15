@@ -130,6 +130,9 @@ pub(crate) async fn dispatch(
     request: PoolRequest,
 ) -> Result<PoolReply> {
     let runtime = sessions.pool();
+    if matches!(request, PoolRequest::Acquire { .. }) {
+        drop(sessions.admit().map_err(|_| PoolError::Busy)?);
+    }
     let manager = runtime.manager()?;
     let snapshot = manager.snapshot();
     let find = |slot: &SlotId| {
@@ -199,6 +202,20 @@ pub(crate) async fn dispatch(
                         .await?;
                     return Err(PoolError::Unsafe);
                 }
+            }
+            if sessions.admit().is_err() {
+                // The actor may have been doing VCS work across the cutoff.
+                match &caller {
+                    Caller::Member { sid, .. } => runtime.undelivered(sid, grant),
+                    Caller::Admin => {
+                        // Keep the original request permit through rollback: new
+                        // manager permits may already be fenced by shutdown.
+                        manager
+                            .release(grant.slot_id, grant.lease_id, WriterStatus::Quiescent)
+                            .await?;
+                    }
+                }
+                return Err(PoolError::Busy);
             }
             return Ok(PoolReply::Granted { grant });
         }

@@ -9,6 +9,9 @@ mod coordination;
 use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey};
 use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent};
 mod documents;
+mod drain;
+use cant_protocol::daemon::DrainPhase;
+use drain::{Drain, Phase, Ticket};
 pub mod driver;
 pub mod pi_rpc;
 mod previews;
@@ -125,6 +128,17 @@ impl CleanupAuthority {
     }
 }
 
+struct Admitted {
+    command: SessionCommand,
+    ticket: Ticket,
+}
+
+struct Handoff {
+    init: Ticket,
+    pending: Vec<Admitted>,
+    overflow: AddressedOverflow,
+}
+
 enum SessionCommand {
     Coordinate(NoticeKey),
     Prompt {
@@ -179,30 +193,42 @@ enum TurnState {
     },
 }
 
+// Only addressed messages already appended to this session's immutable home
+// room may overflow. Their (recipient, seq) admission is deduplicated by the
+// router. Unlike recovery holds, they own tickets and can run during drain.
+type AddressedOverflow = std::collections::BTreeMap<u64, Admitted>;
+
 struct LiveSession {
     queued: HashSet<NoticeKey>,
-    cmd_tx: mpsc::Sender<SessionCommand>,
+    overflow: AddressedOverflow,
+    overflow_ready: Arc<tokio::sync::Notify>,
+    cmd_tx: mpsc::Sender<Admitted>,
     perm_reply_tx: mpsc::UnboundedSender<(Value, Option<String>)>,
     cancel_tx: mpsc::UnboundedSender<()>,
     stop: CancellationToken,
 }
 
 struct Inbox {
-    cmd_rx: mpsc::Receiver<SessionCommand>,
+    overflow_ready: Arc<tokio::sync::Notify>,
+    cmd_rx: mpsc::Receiver<Admitted>,
     perm_reply_rx: mpsc::UnboundedReceiver<(Value, Option<String>)>,
     cancel_rx: mpsc::UnboundedReceiver<()>,
     stop: CancellationToken,
 }
 
 impl SessionRuntime {
-    fn attach(&mut self, retry: Option<SessionCommand>) -> Inbox {
+    fn attach(&mut self, retry: Option<Admitted>) -> Inbox {
         self.auto_paused = false;
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (perm_reply_tx, perm_reply_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let stop = CancellationToken::new();
         let mut queued = HashSet::new();
-        if let Some(SessionCommand::Coordinate(key)) = &retry {
+        if let Some(Admitted {
+            command: SessionCommand::Coordinate(key),
+            ..
+        }) = &retry
+        {
             queued.insert(key.clone());
             if let TurnState::Interrupted { seq, audience } = self.turn {
                 self.turn = TurnState::RecoveryOnly {
@@ -212,11 +238,14 @@ impl SessionRuntime {
             }
         }
         if let Some(command) = retry {
-            let _ = cmd_tx.try_send(command);
+            cmd_tx.try_send(command).expect("empty inbox");
         }
         self.generation = self.generation.saturating_add(1);
+        let overflow_ready = Arc::new(tokio::sync::Notify::new());
         self.live = Some(LiveSession {
             queued,
+            overflow: AddressedOverflow::new(),
+            overflow_ready: overflow_ready.clone(),
             cmd_tx,
             perm_reply_tx,
             cancel_tx,
@@ -226,6 +255,7 @@ impl SessionRuntime {
             self.turn = TurnState::Idle;
         }
         Inbox {
+            overflow_ready,
             cmd_rx,
             perm_reply_rx,
             cancel_rx,
@@ -239,7 +269,7 @@ impl SessionRuntime {
             .is_some_and(|live| !live.stop.is_cancelled())
     }
 
-    fn commands(&self) -> Option<mpsc::Sender<SessionCommand>> {
+    fn commands(&self) -> Option<mpsc::Sender<Admitted>> {
         self.live.as_ref().map(|live| live.cmd_tx.clone())
     }
 }
@@ -415,15 +445,15 @@ impl SessionsInner {
     }
 }
 
-enum LaunchMode<'a> {
+enum LaunchMode {
     Fresh {
         registration: Option<skills::WorkbenchSkills>,
-        _admission_guard: Option<std::sync::MutexGuard<'a, ()>>,
     },
     Resume {
         handle: Option<DriverSessionHandle>,
         strict_native: bool,
         retry: Option<SessionCommand>,
+        handoff: Option<Handoff>,
     },
 }
 
@@ -505,7 +535,8 @@ impl Drop for RuntimeExit {
 pub struct SessionManager {
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
-    wake_lock: Mutex<()>,
+    wake_lock: Mutex<Phase>,
+    drain: Arc<Drain>,
     comms: Arc<CommsHub>,
     store: Option<Arc<StateStore>>,
     launch: InteractiveLaunchConfig,
@@ -629,7 +660,8 @@ impl SessionManager {
         Self {
             pool: Default::default(),
             reply_routes: Default::default(),
-            wake_lock: Mutex::new(()),
+            wake_lock: Mutex::default(),
+            drain: Arc::default(),
             comms,
             store,
             launch,
@@ -756,10 +788,19 @@ impl SessionManager {
         if msg.history.is_some() {
             return;
         }
-        let guard = self.wake_lock.lock().unwrap();
-        if self.shutting_down.load(Ordering::SeqCst) {
+        let Ok(guard) = self.admit() else {
             return;
-        }
+        };
+        self.route_locked(&guard, msg, pushed, pushed.is_none());
+    }
+
+    fn route_locked(
+        self: &Arc<Self>,
+        guard: &std::sync::MutexGuard<'_, Phase>,
+        msg: &ChannelMessage,
+        pushed: Option<&str>,
+        ordered: bool,
+    ) {
         let room = &msg.channel_id;
         let mut inner = self.inner.lock().unwrap();
         let audience = TurnAudience::from_sender(&inner, &msg.from);
@@ -785,7 +826,7 @@ impl SessionManager {
             if pushed.is_some_and(|id| id != sid) || msg.seq <= entry.runtime.routed_through {
                 continue;
             }
-            if pushed.is_some() {
+            if !ordered {
                 if !entry.runtime.pushed_ahead.insert(msg.seq) {
                     continue;
                 }
@@ -828,7 +869,7 @@ impl SessionManager {
         drop(inner);
         for (sid, detached) in targets {
             if detached {
-                if let Err(err) = self.wake_session_locked(&guard, &sid, WakeIntent::Addressed) {
+                if let Err(err) = self.wake_session_locked(guard, &sid, WakeIntent::Addressed) {
                     let mut inner = self.inner.lock().unwrap();
                     if let Some(entry) = inner.sessions.get_mut(&sid) {
                         entry.summary.last_error = Some(redact(err));
@@ -843,10 +884,10 @@ impl SessionManager {
                     continue;
                 }
             }
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             let Some(entry) = inner
                 .sessions
-                .get(&sid)
+                .get_mut(&sid)
                 .filter(|e| e.runtime.active() && !e.runtime.recovering())
             else {
                 continue;
@@ -854,20 +895,47 @@ impl SessionManager {
             if !self.comms.authorized_members(room, &[&sid]) {
                 continue;
             }
-            let tx = &entry.runtime.live.as_ref().unwrap().cmd_tx;
-            let Ok(permit) = tx.try_reserve() else {
-                continue;
-            };
+            let live = entry.runtime.live.as_mut().unwrap();
             let prompt = match self.comms.take_env_delta_for_channel(&sid, room) {
                 Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
                 None => format!("[{}]: {}", msg.from_handle, msg.body),
             };
-            permit.send(SessionCommand::Prompt {
-                prompt,
-                audience,
-                source_seq: Some(msg.seq),
-            });
+            let command = self.admitted(
+                &sid,
+                SessionCommand::Prompt {
+                    prompt,
+                    audience,
+                    source_seq: Some(msg.seq),
+                },
+            );
+            if live.overflow.is_empty() {
+                if let Ok(permit) = live.cmd_tx.try_reserve() {
+                    permit.send(command);
+                    continue;
+                }
+            }
+            live.overflow.insert(msg.seq, command);
+            live.overflow_ready.notify_one();
         }
+    }
+
+    fn take_overflow(&self, sid: &str, generation: u64) -> Option<Admitted> {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(sid)?;
+        if entry.runtime.generation != generation || !entry.runtime.active() {
+            return None;
+        }
+        let room = entry.summary.channel_id.as_deref()?;
+        let live = entry.runtime.live.as_mut()?;
+        if !self.comms.authorized_members(room, &[sid]) {
+            live.overflow.clear();
+            return None;
+        }
+        let (_, command) = live.overflow.pop_first()?;
+        if !live.overflow.is_empty() {
+            live.overflow_ready.notify_one();
+        }
+        Some(command)
     }
 
     pub(crate) async fn update_channel(
@@ -879,7 +947,7 @@ impl SessionManager {
         tokio::task::spawn_blocking(move || {
             // Serialize with admission and wake, including the gap between binding a
             // member in comms and publishing its managed session.
-            let _wake = sessions.wake_lock.lock().unwrap();
+            let _wake = sessions.gate();
             let inner = sessions.inner.lock().unwrap();
             let id = caller_id.as_deref();
             let caller = id.and_then(|id| inner.sessions.get(id)).map(|e| &e.summary);
@@ -1142,6 +1210,7 @@ impl SessionManager {
     ) -> Result<SessionSummary, String> {
         use crate::capabilities::workspaces::Caller;
         use crate::pool::{Acquire, Claimant};
+        drop(self.admit()?);
         let driver = InteractiveDriver::parse(&opts.driver)?;
         let caller = || match admission {
             SessionAdmission::LocalAdmin => Ok(Caller::Admin),
@@ -1234,6 +1303,7 @@ impl SessionManager {
         opts: StartSessionOpts,
         admission: SessionAdmission,
     ) -> Result<SessionSummary, String> {
+        drop(self.admit()?);
         self.pool.reject_bare(Path::new(opts.cwd.trim()))?;
         let driver = InteractiveDriver::parse(&opts.driver)?;
         self.start_prepared(
@@ -1304,9 +1374,7 @@ impl SessionManager {
 
         // Never let deletion or a visibility change interleave with binding a
         // member and publishing its session.
-        let admission_guard = requested_channel
-            .as_ref()
-            .map(|_| self.wake_lock.lock().unwrap());
+        let _admission_guard = self.admit()?;
         if let Some(ch_ref) = requested_channel {
             let private_invite =
                 admission == SessionAdmission::LocalAdmin && self.comms.is_private_room(&ch_ref);
@@ -1370,10 +1438,7 @@ impl SessionManager {
                 writer,
                 push_guard,
             },
-            LaunchMode::Fresh {
-                registration,
-                _admission_guard: admission_guard,
-            },
+            LaunchMode::Fresh { registration },
         )
     }
 
@@ -1412,7 +1477,7 @@ impl SessionManager {
         self.ensure_channel_router();
         // Claim the detached -> live transition across spawn. Simultaneous user
         // resume and room wake must not open two writers on the native fork.
-        let guard = self.wake_lock.lock().unwrap();
+        let guard = self.admit()?;
         self.wake_session_locked(
             &guard,
             session_id,
@@ -1426,13 +1491,22 @@ impl SessionManager {
 
     fn wake_session_locked(
         self: &Arc<Self>,
-        _guard: &std::sync::MutexGuard<'_, ()>,
+        guard: &std::sync::MutexGuard<'_, Phase>,
         session_id: &str,
         intent: WakeIntent<'_>,
     ) -> Result<SessionSummary, String> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("Daemon stopping".into());
+        if !guard.running() {
+            return Err("daemon draining; retry after restart".into());
         }
+        self.resume_locked(session_id, intent, None)
+    }
+
+    fn resume_locked(
+        self: &Arc<Self>,
+        session_id: &str,
+        intent: WakeIntent<'_>,
+        handoff: Option<Handoff>,
+    ) -> Result<SessionSummary, String> {
         let (mut summary, system_prompt, resume_handle, strict_native, retry) = {
             let inner = self.inner.lock().unwrap();
             let entry = inner
@@ -1539,6 +1613,7 @@ impl SessionManager {
                 handle: resume_handle,
                 strict_native,
                 retry,
+                handoff,
             },
         )
     }
@@ -1546,7 +1621,7 @@ impl SessionManager {
     fn launch(
         self: &Arc<Self>,
         launch: Launch,
-        mut mode: LaunchMode<'_>,
+        mut mode: LaunchMode,
     ) -> Result<SessionSummary, String> {
         let Launch {
             driver,
@@ -1618,10 +1693,10 @@ impl SessionManager {
             self.comms
                 .register_workbench_skills(&session_id, channel, skills);
         }
-        let (summary, generation, inbox) = {
+        let (summary, generation, inbox, init) = {
             let mut inner = self.inner.lock().unwrap();
-            let retry = match &mut mode {
-                LaunchMode::Resume { retry, .. } => retry.take(),
+            let (retry, handoff) = match mode {
+                LaunchMode::Resume { retry, handoff, .. } => (retry, handoff),
                 LaunchMode::Fresh { .. } => {
                     inner.order.push(session_id.clone());
                     inner.sessions.insert(
@@ -1639,7 +1714,7 @@ impl SessionManager {
                             pending_permissions: HashMap::new(),
                         },
                     );
-                    None
+                    (None, None)
                 }
             };
             let entry = inner
@@ -1649,18 +1724,44 @@ impl SessionManager {
             entry.summary.cwd = summary.cwd;
             entry.summary.status = SessionStatus::Starting;
             entry.summary.last_error = None;
-            let inbox = entry.runtime.attach(retry);
+            let inbox = entry
+                .runtime
+                .attach(retry.map(|cmd| self.admitted(&session_id, cmd)));
+            let init = if let Some(Handoff {
+                init,
+                pending,
+                overflow,
+            }) = handoff
+            {
+                // The old bounded inbox is fenced and the new one still private.
+                // Transfer every command, including durable notice reservations.
+                let live = entry.runtime.live.as_mut().unwrap();
+                for cmd in pending {
+                    if let SessionCommand::Coordinate(key) = &cmd.command {
+                        live.queued.insert(key.clone());
+                    }
+                    live.cmd_tx.try_send(cmd).expect("handoff fits empty inbox");
+                }
+                if !overflow.is_empty() {
+                    live.overflow = overflow;
+                    live.overflow_ready.notify_one();
+                }
+                init.set(DrainPhase::Initializing, None);
+                init
+            } else {
+                self.drain.ticket(&session_id, DrainPhase::Initializing)
+            };
             if !entry.runtime.recovering() {
                 entry.summary.interrupted_turn_seq = None;
             }
             entry.persist(self.store.as_deref());
             self.comms
                 .register_managed(&session_id, entry.summary.channel_id.as_deref());
-            (entry.summary.clone(), entry.runtime.generation, inbox)
+            (entry.summary.clone(), entry.runtime.generation, inbox, init)
         };
-        drop(mode); // Fresh room admission is now visible; wake retains its own lock.
         self.comms.coordination_ready.notify_one();
-        proc.child().supervise(&writer);
+        proc.child()
+            .supervise_group(&writer, Some(self.drain.owner()));
         let exit = RuntimeExit {
             sessions: self.clone(),
             id: session_id.clone(),
@@ -1675,12 +1776,12 @@ impl SessionManager {
         );
         #[cfg(test)]
         assert!(is_resume || !self.panic_before_supervisor.load(Ordering::Relaxed));
-        tokio::spawn(Self::run_session(
+        self.drain.supervise(Self::run_session(
             exit,
             summary.clone(),
             spawn_env,
             proc,
-            inbox,
+            (inbox, init),
             push_guard,
             is_resume,
         ));
@@ -1725,7 +1826,7 @@ impl SessionManager {
         summary: SessionSummary,
         spawn_env: InteractiveSpawnEnv,
         mut proc: InteractiveBackend,
-        inbox: Inbox,
+        (inbox, init): (Inbox, Ticket),
         push_guard: Option<PushGuard>,
         is_resume: bool,
     ) {
@@ -1747,6 +1848,7 @@ impl SessionManager {
         } = summary;
         let cwd_path = PathBuf::from(cwd);
         let Inbox {
+            overflow_ready,
             mut cmd_rx,
             mut perm_reply_rx,
             mut cancel_rx,
@@ -1807,6 +1909,7 @@ impl SessionManager {
 
         let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
         mgr.set_status(&session_id, SessionStatus::Idle, None);
+        drop(init);
         mgr.comms.coordination_ready.notify_one();
         // Native context from outside Cant has no room primer. The imported
         // block is not a turn: only a fresh prompt consumes the first primer.
@@ -1823,7 +1926,10 @@ impl SessionManager {
         let mut skill_notice = spawn_env.workbench_skills.notice.as_deref();
 
         loop {
-            let cmd = tokio::select! {
+            let Admitted {
+                command: cmd,
+                ticket,
+            } = tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 _ = proc.child().wait(), if mgr.pool.subscribe().is_ok() => {
@@ -1836,8 +1942,15 @@ impl SessionManager {
                     Some(c) => c,
                     None => break,
                 },
+                _ = overflow_ready.notified() => match mgr.take_overflow(&session_id, runtime_gen) {
+                    Some(c) => c,
+                    None => continue,
+                },
             };
 
+            if !mgr.continuing(&mut mgr.gate()) {
+                break;
+            }
             mgr.comms.coordination_ready.notify_one();
             let replay = (replay_pending && !matches!(cmd, SessionCommand::SetModel { .. }))
                 .then(|| mgr.build_resume_replay_preamble(&session_id))
@@ -1905,6 +2018,7 @@ impl SessionManager {
                         },
                     };
 
+                    ticket.set(DrainPhase::Running, Some(turn_seq));
                     let prompt = match channel_id.as_deref() {
                         Some(room) => format!("{}\n{prompt}", audience.instruction(room)),
                         None => prompt,
@@ -2077,6 +2191,7 @@ impl SessionManager {
                         )
                         .await;
 
+                    ticket.set(DrainPhase::Finalizing, Some(turn_seq));
                     drop(reply_turn);
                     mgr.clear_pending_permissions(&session_id, stamp);
 
@@ -2128,6 +2243,7 @@ impl SessionManager {
                     model,
                     reply,
                 } => {
+                    ticket.set(DrainPhase::Running, None);
                     let switched_driver = requested_driver.filter(|d| *d != current_driver);
                     if let (InteractiveBackend::Agy(agy), None) = (&mut proc, switched_driver) {
                         match agy.set_model(&model, &stop).await {
@@ -2167,7 +2283,12 @@ impl SessionManager {
                     } else {
                         let _ = proc.shutdown().await;
                         drop(push_guard);
-                        let hibernated_summary = {
+                        let mut gate = mgr.gate();
+                        if !mgr.continuing(&mut gate) {
+                            let _ = reply.send(Err("Daemon stopping".into()));
+                            return;
+                        }
+                        let (hibernated_summary, overflow) = {
                             let mut inner = mgr.inner.lock().unwrap();
                             let Some(entry) = inner.sessions.get_mut(&session_id) else {
                                 let _ = reply.send(Err(format!("Unknown session '{session_id}'.")));
@@ -2180,33 +2301,31 @@ impl SessionManager {
                                 let _ = reply.send(Err("Session stopped".into()));
                                 return;
                             }
-                            entry.runtime.live = None;
+                            let Some(live) = entry.runtime.live.take() else {
+                                let _ = reply.send(Err("Session detached".into()));
+                                return;
+                            };
                             entry.summary.status = SessionStatus::Hibernated;
                             entry.change_model(switched_driver, model);
                             entry.persist(mgr.store.as_deref());
-                            entry.summary.clone()
+                            (entry.summary.clone(), live.overflow)
                         };
                         let switch_mode = if switched_driver.is_some() {
                             ModelSwitchMode::Handoff
                         } else {
                             ModelSwitchMode::Resumed
                         };
-                        match mgr.wake_session(&session_id, false) {
+                        let mut pending = Vec::new();
+                        while let Ok(command) = cmd_rx.try_recv() {
+                            pending.push(command);
+                        }
+                        let handoff = Handoff {
+                            init: ticket,
+                            pending,
+                            overflow,
+                        };
+                        match mgr.resume_locked(&session_id, WakeIntent::Resume, Some(handoff)) {
                             Ok(summary) => {
-                                let new_cmd_tx = {
-                                    let inner = mgr.inner.lock().unwrap();
-                                    inner
-                                        .sessions
-                                        .get(&session_id)
-                                        .and_then(|e| e.runtime.commands())
-                                };
-                                if let Some(tx) = new_cmd_tx {
-                                    while let Ok(pending) = cmd_rx.try_recv() {
-                                        if !matches!(pending, SessionCommand::Coordinate(_)) {
-                                            let _ = tx.try_send(pending);
-                                        }
-                                    }
-                                }
                                 let _ = reply.send(Ok((summary, switch_mode)));
                             }
                             Err(err) => {
@@ -2231,6 +2350,7 @@ impl SessionManager {
     }
 
     pub async fn prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<(), String> {
+        drop(self.admit()?);
         if prompt.trim().is_empty() {
             return Err("Prompt cannot be empty.".into());
         }
@@ -2264,14 +2384,16 @@ impl SessionManager {
                 .commands()
                 .ok_or_else(|| format!("Session '{session_id}' failed to wake."))?
         };
-        cmd_tx
-            .send(SessionCommand::Prompt {
+        self.enqueue(
+            session_id,
+            cmd_tx,
+            SessionCommand::Prompt {
                 source_seq: None,
                 prompt,
                 audience: TurnAudience::Coordination,
-            })
-            .await
-            .map_err(|_| format!("Session '{session_id}' is no longer running."))
+            },
+        )
+        .await
     }
 
     pub fn respond_permission(
@@ -2457,6 +2579,7 @@ impl SessionManager {
         model: &str,
         force: bool,
     ) -> Result<(SessionSummary, ModelSwitchMode), String> {
+        drop(self.admit()?);
         let clean = model.trim();
         if clean.is_empty() {
             return Err("Model cannot be empty.".into());
@@ -2512,7 +2635,7 @@ impl SessionManager {
         };
 
         enum Target {
-            Live(mpsc::Sender<SessionCommand>),
+            Live(mpsc::Sender<Admitted>),
             Detached {
                 summary: Box<SessionSummary>,
                 reannounce: Option<(PathBuf, String, Option<String>)>,
@@ -2522,7 +2645,7 @@ impl SessionManager {
         let target = {
             // A detached switch must not rewrite the driver between wake's snapshot
             // and attach. Neither lock may span the catalog probe or command awaits.
-            let _wake = self.wake_lock.lock().unwrap();
+            let _wake = self.admit()?;
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -2591,14 +2714,16 @@ impl SessionManager {
             }
             Target::Live(cmd_tx) => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                cmd_tx
-                    .send(SessionCommand::SetModel {
+                self.enqueue(
+                    session_id,
+                    cmd_tx,
+                    SessionCommand::SetModel {
                         driver: requested_driver,
                         model: resolved_model,
                         reply: reply_tx,
-                    })
-                    .await
-                    .map_err(|_| format!("Session '{session_id}' is no longer running."))?;
+                    },
+                )
+                .await?;
                 reply_rx.await.map_err(|_| {
                     format!("Session '{session_id}' exited before confirming model switch.")
                 })?
@@ -2608,7 +2733,7 @@ impl SessionManager {
 
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
         // Do not let a concurrent wake republish this session after revocation.
-        let _wake = self.wake_lock.lock().unwrap();
+        let _wake = self.gate();
         let (stop, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
             inner.previews.remove_session(session_id);
@@ -2650,7 +2775,7 @@ impl SessionManager {
         expected_name: &str,
         archived_at: u64,
     ) -> Result<(), String> {
-        let _wake = self.wake_lock.lock().unwrap();
+        let _wake = self.gate();
         let removed = {
             let mut inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
@@ -2718,7 +2843,7 @@ impl SessionManager {
 
     /// Clear a single agent session's conversation context and leave it hibernated for a clean next wake.
     pub fn reset_session(&self, session_id: &str) -> Result<SessionSummary, String> {
-        let _wake = self.wake_lock.lock().unwrap();
+        let _wake = self.gate();
         let (stop, resolved_perms, channel_id, summary) = {
             let mut inner = self.inner.lock().unwrap();
             let entry = inner
@@ -2779,7 +2904,7 @@ impl SessionManager {
         viewer: &str,
         channel_id: &str,
     ) -> Result<(ChannelSummary, Vec<String>, Vec<SessionSummary>), String> {
-        let _wake = self.wake_lock.lock().unwrap();
+        let _wake = self.gate();
         let (channel, pruned_entries, pruned_ids, reset_stops, reset_perms, reset_summaries) = {
             let mut inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
@@ -2897,7 +3022,7 @@ impl SessionManager {
     }
 
     fn remove_session_as(&self, caller: RemovalCaller<'_>, session_id: &str) -> Result<(), String> {
-        let _wake = self.wake_lock.lock().unwrap();
+        let _wake = self.gate();
         let entry = {
             let mut inner = self.inner.lock().unwrap();
             let unknown = || format!("Unknown session '{session_id}'.");
@@ -3082,28 +3207,6 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
         Ok((entry.summary.clone(), entry.turns.clone()))
-    }
-
-    pub fn shutdown_all(&self) {
-        // Mark shutting down so live backends cancel cleanly without flipping persisted sessions
-        // to `Stopped` (next boot reconciles idle -> Hibernated and in-flight -> Interrupted).
-        {
-            let _wake = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.shutting_down.store(true, Ordering::SeqCst);
-        }
-        self.comms.coordination_ready.notify_one();
-        self.pool.stop_admission();
-        let stops: Vec<CancellationToken> = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .sessions
-                .values()
-                .filter_map(|entry| entry.runtime.live.as_ref().map(|live| live.stop.clone()))
-                .collect()
-        };
-        for stop in stops {
-            stop.cancel();
-        }
     }
 
     fn set_status(&self, session_id: &str, status: SessionStatus, last_error: Option<String>) {
