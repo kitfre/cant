@@ -644,7 +644,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_watch".into(),
             api_path: vec!["room".into(), "watch".into()],
-            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches #:equals / #:in / #:when-field.".into(),
+            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches #:equals / #:in / #:when-field. Managed sessions keep the first once-only match; repeating matches waiting for a turn coalesce to the newest change plus a count.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -669,7 +669,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_unwatch".into(),
             api_path: vec!["room".into(), "unwatch".into()],
-            description: "Remove a previously registered room watch by ID (or '*' to clear all your watches in the room).".into(),
+            description: "Remove a previously registered room watch by ID (or '*' to clear all your watches in the room), including pending matches not yet claimed.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

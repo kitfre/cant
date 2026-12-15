@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -372,6 +372,37 @@ CREATE TABLE pool_bindings (
 );
 "#;
 
+const MIGRATION_V12: &str = r#"
+ALTER TABLE sessions ADD COLUMN recovery_attempted_seq INTEGER;
+ALTER TABLE room_env_watches ADD COLUMN managed_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE;
+UPDATE room_env_watches SET managed_session_id = watcher_session_id
+WHERE watcher_session_id IN (SELECT id FROM sessions);
+ALTER TABLE sessions ADD COLUMN left_room INTEGER NOT NULL DEFAULT 0;
+CREATE VIEW coordination_owners AS
+    SELECT s.id FROM sessions s LEFT JOIN channels c ON c.id=s.channel_id
+    WHERE s.status!='stopped' AND (s.channel_id IS NULL OR c.closed=0);
+CREATE TABLE coordination (
+    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    cause TEXT NOT NULL,
+    child_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(channel_id, recipient, cause)
+);
+-- Distinguish explicit departures from legacy missing public memberships.
+CREATE TRIGGER bound_membership AFTER UPDATE OF members_json ON channels
+WHEN old.members_json != new.members_json BEGIN
+    UPDATE sessions SET left_room = id NOT IN (SELECT value FROM json_each(new.members_json))
+    WHERE channel_id = new.id AND (id IN (SELECT value FROM json_each(old.members_json))
+        OR id IN (SELECT value FROM json_each(new.members_json)));
+END;
+CREATE TRIGGER stop_coordination AFTER UPDATE OF status ON sessions WHEN new.status='stopped' BEGIN
+    DELETE FROM room_env_watches WHERE managed_session_id = new.id;
+    DELETE FROM coordination WHERE recipient = new.id OR child_id = new.id;
+END;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -521,6 +552,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v11 migration", e))?;
     }
+    if version < 12 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v12 migration", e))?;
+        tx.execute_batch(MIGRATION_V12)
+            .map_err(|e| classify_migration_error("apply v12 migration", e))?;
+        tx.pragma_update(None, "user_version", 12u32)
+            .map_err(|e| classify_migration_error("set user_version v12", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v12 migration", e))?;
+    }
     Ok(())
 }
 
@@ -645,7 +687,7 @@ mod tests {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            11
+            CURRENT_SCHEMA_VERSION
         );
         assert_eq!(
             conn.query_row("SELECT value FROM meta WHERE key='demo'", [], |r| r
@@ -657,6 +699,41 @@ mod tests {
         assert!(conn
             .execute_batch("INSERT INTO pool_slots VALUES ('slot-b','repo',1,1,'{}');")
             .is_err());
+    }
+
+    #[test]
+    fn migrates_v11_with_parked_session() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO sessions(id, driver, cwd, interrupted_turn_seq, created_at, updated_at)
+             VALUES ('demo','pi','/workspace/demo',3,1,1); PRAGMA user_version=11;",
+        )
+        .unwrap();
+        run_migrations(&mut conn, 11).unwrap();
+        let migrated: (u64, Option<u64>, bool, u64) = conn
+            .query_row(
+                "SELECT interrupted_turn_seq, recovery_attempted_seq, left_room,
+                    (SELECT count(*) FROM coordination) FROM sessions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(migrated, (3, None, false, 0));
     }
 
     #[test]
@@ -725,6 +802,7 @@ mod tests {
             (5, Coordination), // missing
         ] {
             store.send(StoreOp::ClaimTurn {
+                parked: None,
                 session_id: "peer".into(),
                 turn_seq: seq,
                 daemon_epoch_id: "previous".into(),

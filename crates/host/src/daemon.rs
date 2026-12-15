@@ -267,6 +267,7 @@ pub async fn run_daemon_with_guard(
         .map_err(|e| e.to_string())?;
     // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
     manager.sessions().start_channel_router();
+    manager.sessions().start_boot_recovery(shutdown.clone());
     // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
     if manager.store().is_persistent() {
         let gc_store = Arc::clone(manager.store());

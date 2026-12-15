@@ -140,12 +140,49 @@ pub(super) fn delete_channel_and_fts(conn: &Connection, channel_id: &str) -> Res
     Ok(())
 }
 
+// Recovery keys are aggregates, so a child FK cannot express this cascade.
+// Rewrite only affected lists, retaining other owners' interrupted children.
+pub(super) fn prune_recovery_child(
+    conn: &Connection,
+    sid: &str,
+    room: Option<&str>,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE coordination SET payload=json_set(payload, '$.Recovered.children',
+            (SELECT json_group_array(json(value)) FROM json_each(payload, '$.Recovered.children')
+             WHERE json_extract(value,'$.id') != ?1 AND json_extract(value,'$.parent') != ?1))
+         WHERE cause LIKE 'recovery:%' AND (?2 IS NULL OR channel_id=?2)
+         AND EXISTS (SELECT 1 FROM json_each(payload, '$.Recovered.children')
+            WHERE json_extract(value,'$.id')=?1 OR json_extract(value,'$.parent')=?1)",
+        params![sid, room],
+    )
+    .map_err(|e| format!("prune recovery: {e}"))?;
+    conn.execute(
+        "DELETE FROM coordination WHERE cause LIKE 'recovery:%'
+         AND json_array_length(payload,'$.Recovered.children')=0",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(super) fn reset_session_tx(
     conn: &Connection,
     session_id: &str,
     status: &str,
     updated_at: u64,
 ) -> Result<(), String> {
+    prune_recovery_child(conn, session_id, None)?;
+    conn.execute(
+        "DELETE FROM coordination WHERE recipient = ?1 OR child_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("reset coordination: {e}"))?;
+    conn.execute(
+        "DELETE FROM room_env_watches WHERE watcher_session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("reset watches: {e}"))?;
     conn.execute(
         "DELETE FROM session_turns WHERE session_id = ?1",
         params![session_id],
@@ -167,6 +204,7 @@ pub(super) fn reset_session_tx(
             driver_handle_json = NULL,
             in_flight_turn_seq = NULL,
             interrupted_turn_seq = NULL,
+            recovery_attempted_seq = NULL,
             resume_mode = NULL,
             last_error = NULL,
             updated_at = ?3
@@ -205,6 +243,11 @@ pub(super) fn reset_channel_tx(
         params![channel_id],
     )
     .map_err(|e| format!("delete room env changes: {e}"))?;
+    conn.execute(
+        "DELETE FROM coordination WHERE channel_id = ?1",
+        params![channel_id],
+    )
+    .map_err(|e| format!("reset coordination: {e}"))?;
     conn.execute(
         "DELETE FROM room_env_watches WHERE channel_id = ?1",
         params![channel_id],
@@ -303,6 +346,7 @@ pub fn run_gc(
                  JOIN sessions s ON s.id = t.session_id
                  LEFT JOIN channels c ON c.id = s.channel_id
                  WHERE t.text_blob_hash IS NOT NULL
+                   AND t.seq IS NOT s.interrupted_turn_seq AND t.seq IS NOT s.in_flight_turn_seq
                    AND t.timestamp_ms < ?1
                    AND COALESCE(c.pinned, 0) = 0",
                 params![cutoff],
@@ -331,6 +375,7 @@ pub fn run_gc(
                      JOIN sessions s ON s.id = t.session_id
                      LEFT JOIN channels c ON c.id = s.channel_id
                      WHERE t.text_blob_hash IS NOT NULL
+                   AND t.seq IS NOT s.interrupted_turn_seq AND t.seq IS NOT s.in_flight_turn_seq
                        AND t.timestamp_ms < ?1
                        AND COALESCE(c.pinned, 0) = 0
                  )",

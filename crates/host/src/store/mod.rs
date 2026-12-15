@@ -15,6 +15,7 @@ use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
+use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey};
 use crate::config::PersistenceConfig;
 use crate::now_ms;
 use crate::sessions::TurnAudience;
@@ -85,6 +86,7 @@ pub struct PersistedChannel {
     pub bindings: Vec<RoomBinding>,
     pub changelog: Vec<RoomEnvChange>,
     pub watches: Vec<PersistedWatch>,
+    pub(crate) pending: Vec<(NoticeKey, Coordination)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,6 +111,8 @@ pub struct SessionRow {
 
 #[derive(Debug, Clone)]
 pub struct PersistedSession {
+    pub(crate) left_room: bool,
+    pub(crate) recovery_attempted_seq: Option<u64>,
     pub imported_through: Option<u64>,
     pub interrupted_audience: TurnAudience,
     pub row: SessionRow,
@@ -129,6 +133,13 @@ pub struct EpochReconciliation {
 
 #[derive(Debug, Clone)]
 pub enum StoreOp {
+    Atomic(Vec<StoreOp>),
+    LeaveRoom(ChannelRow, String),
+    ForgetNotices(String),
+    FenceRecovery(String, Vec<InterruptedChild>),
+    PutNotice(NoticeKey, Box<Coordination>),
+    DisarmWatch(NoticeKey),
+    DeleteNotice(NoticeKey, u64),
     SetNextChannelNum(u64),
     UpsertChannel(ChannelRow),
     /// Upsert and revoke non-member watches in the same transaction.
@@ -183,12 +194,17 @@ pub enum StoreOp {
         timestamp_ms: u64,
     },
     ClaimTurn {
+        parked: Option<u64>,
         session_id: String,
         turn_seq: u64,
         daemon_epoch_id: String,
     },
     ReleaseTurnClaim {
         session_id: String,
+        turn_seq: u64,
+        epoch: String,
+        status: SessionStatus,
+        error: Option<String>,
     },
     UpdateDriverHandle {
         session_id: String,
@@ -799,8 +815,103 @@ fn str_to_op(s: &str) -> RoomChangeOp {
     }
 }
 
+// SQLite triggers may return success with zero affected rows (RAISE(IGNORE)).
+// Never let a dependent write commit unless its prerequisite actually happened.
+fn require_one(rows: usize, operation: &str) -> Result<(), String> {
+    if rows == 1 {
+        Ok(())
+    } else {
+        Err(format!("{operation}: expected one row, got {rows}"))
+    }
+}
+
 fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), String> {
     match op {
+        StoreOp::LeaveRoom(row, sid) => {
+            gc::prune_recovery_child(conn, sid, Some(&row.id))?;
+            apply_op(conn, blobs, &StoreOp::UpsertChannel(row.clone()))?;
+            conn.execute(
+                "UPDATE sessions SET left_room=1 WHERE id=?1 AND channel_id=?2",
+                params![sid, row.id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM room_env_watches WHERE watcher_session_id=?2 AND
+                (channel_id=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND channel_id=?1))",
+                params![row.id, sid],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM coordination WHERE (recipient=?2 OR child_id=?2) AND
+                (channel_id=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND channel_id=?1))",
+                params![row.id, sid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        StoreOp::ForgetNotices(sid) => {
+            gc::prune_recovery_child(conn, sid, None)?;
+            conn.execute(
+                "DELETE FROM coordination WHERE recipient=?1 OR child_id=?1",
+                params![sid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        StoreOp::Atomic(ops) => {
+            for op in ops {
+                apply_op(conn, blobs, op)?;
+            }
+        }
+        StoreOp::DisarmWatch(key) => {
+            let n = conn
+                .execute(
+                    "DELETE FROM room_env_watches WHERE channel_id=?1 AND watch_id=?2
+                 AND watcher_session_id=?3 AND once=1",
+                    params![key.room, key.cause, key.recipient],
+                )
+                .map_err(|e| e.to_string())?;
+            require_one(n, "disarm watch")?;
+        }
+        StoreOp::FenceRecovery(room, children) => {
+            // All or nothing: stale snapshots cannot spend a recovery attempt.
+            for child in children {
+                let n = conn
+                    .execute(
+                        "UPDATE sessions SET recovery_attempted_seq = ?2
+                        WHERE id = ?1 AND interrupted_turn_seq = ?2 AND channel_id = ?3
+                        AND parent_session_id = ?4 AND status = 'interrupted' AND role = 'peer'
+                        AND recovery_attempted_seq IS NOT ?2",
+                        params![child.id, child.seq, room, child.parent],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if n != 1 {
+                    return Err("Recovery snapshot changed".into());
+                }
+            }
+        }
+        StoreOp::PutNotice(key, notice) => {
+            let child = match notice.as_ref() {
+                Coordination::ChildEnded { child_id, .. } => Some(child_id),
+                _ => None,
+            };
+            let json = serde_json::to_string(notice).map_err(|e| e.to_string())?;
+            let n = conn.execute(
+                "INSERT INTO coordination(channel_id, recipient, cause, revision, payload, child_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(channel_id, recipient, cause) DO UPDATE
+                SET revision=excluded.revision, payload=excluded.payload",
+                params![key.room, key.recipient, key.cause, notice.revision(), json, child],
+            )
+            .map_err(|e| e.to_string())?;
+            require_one(n, "put notice")?;
+        }
+        StoreOp::DeleteNotice(key, revision) => {
+            let n = conn.execute(
+                "DELETE FROM coordination WHERE channel_id=?1 AND recipient=?2 AND cause=?3 AND revision=?4",
+                params![key.room,key.recipient,key.cause,revision],
+            ).map_err(|e|e.to_string())?;
+            if n != 1 {
+                return Err("Pending notice changed".into());
+            }
+        }
         StoreOp::SetNextChannelNum(n) => {
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES ('next_channel_num', ?1)
@@ -862,6 +973,18 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
+            if row.closed {
+                conn.execute(
+                    "DELETE FROM room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)",
+                    params![row.id],
+                ).map_err(|e| e.to_string())?;
+                conn.execute(
+                    "DELETE FROM coordination WHERE channel_id=?1
+                     OR recipient IN (SELECT id FROM sessions WHERE channel_id=?1)",
+                    params![row.id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
             if matches!(op, StoreOp::PrivatizeChannel(_)) {
                 conn.execute(
                     "DELETE FROM room_env_watches WHERE channel_id = ?1
@@ -869,6 +992,12 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     params![row.id, members_json],
                 )
                 .map_err(|e| format!("revoke non-member watches for {}: {e}", row.id))?;
+                conn.execute(
+                    "DELETE FROM coordination WHERE channel_id=?1
+                     AND recipient NOT IN (SELECT value FROM json_each(?2))",
+                    params![row.id, members_json],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         StoreOp::SetWorkbenchSkills {
@@ -1015,8 +1144,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             conn.execute(
                 "INSERT OR REPLACE INTO room_env_watches(
                     channel_id, watch_id, watcher_session_id, watcher_handle,
-                    pattern_json, filter_json, once, note
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    pattern_json, filter_json, once, note, managed_session_id
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,(SELECT id FROM sessions WHERE id=?3))",
                 params![
                     channel_id,
                     watch.watch_id,
@@ -1029,19 +1158,21 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert room watch: {e}"))?;
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE channels SET next_watch_seq = MAX(next_watch_seq, ?2) WHERE id = ?1",
                 params![channel_id, *next_watch_seq as i64],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         StoreOp::DeleteRoomWatch {
             channel_id,
             watch_id,
         } => {
-            let _ = conn.execute(
+            conn.execute(
                 "DELETE FROM room_env_watches WHERE channel_id = ?1 AND watch_id = ?2",
                 params![channel_id, watch_id],
-            );
+            )
+            .map_err(|e| e.to_string())?;
         }
         StoreOp::UpsertSession(row) => {
             let available_models_json: Option<String> = if row.summary.available_models.is_empty() {
@@ -1097,6 +1228,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
         }
         StoreOp::DeleteSession(session_id) => {
+            gc::prune_recovery_child(conn, session_id, None)?;
             conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                 .map_err(|e| format!("delete session {session_id}: {e}"))?;
         }
@@ -1110,8 +1242,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             if let Some(ref h) = payload.blob_hash {
                 record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
             }
-            conn.execute(
-                "INSERT OR REPLACE INTO session_turns(
+            let n = conn.execute(
+                "INSERT INTO session_turns(
                     session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
@@ -1126,10 +1258,12 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
-            let _ = conn.execute(
+            require_one(n, "insert turn")?;
+            let n = conn.execute(
                 "UPDATE sessions SET next_turn_seq = MAX(next_turn_seq, ?2), updated_at = ?3 WHERE id = ?1",
                 params![session_id, *next_turn_seq as i64, turn.timestamp_ms as i64],
-            );
+            ).map_err(|e| e.to_string())?;
+            require_one(n, "advance turn sequence")?;
         }
         StoreOp::InsertActivity {
             session_id,
@@ -1176,20 +1310,34 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             .map_err(|e| format!("insert activity {session_id}: {e}"))?;
         }
         StoreOp::ClaimTurn {
+            parked,
             session_id,
             turn_seq,
             daemon_epoch_id,
         } => {
-            let _ = conn.execute(
-                "UPDATE sessions SET in_flight_turn_seq = ?2, daemon_epoch_id = ?3, updated_at = ?4 WHERE id = ?1",
-                params![session_id, *turn_seq as i64, daemon_epoch_id, now_ms() as i64],
-            );
+            let n = conn.execute(
+                "UPDATE sessions SET in_flight_turn_seq = ?2, daemon_epoch_id = ?3,
+                    updated_at = ?4, status='running', last_error=NULL,
+                    interrupted_turn_seq = ?5 WHERE id = ?1 AND status != 'stopped' AND in_flight_turn_seq IS NULL",
+                params![session_id, *turn_seq as i64, daemon_epoch_id, now_ms() as i64, parked],
+            ).map_err(|e|e.to_string())?;
+            if n != 1 {
+                return Err("Missing turn claimant".into());
+            }
         }
-        StoreOp::ReleaseTurnClaim { session_id } => {
-            let _ = conn.execute(
-                "UPDATE sessions SET in_flight_turn_seq = NULL, interrupted_turn_seq = NULL, updated_at = ?2 WHERE id = ?1",
-                params![session_id, now_ms() as i64],
-            );
+        StoreOp::ReleaseTurnClaim {
+            session_id,
+            turn_seq,
+            epoch,
+            status,
+            error,
+        } => {
+            let n = conn.execute(
+                "UPDATE sessions SET in_flight_turn_seq=NULL, updated_at=?2, status=?3, last_error=?4
+                 WHERE id=?1 AND in_flight_turn_seq=?5 AND daemon_epoch_id=?6 AND status!='stopped'",
+                params![session_id,now_ms() as i64,status_to_str(*status),error,turn_seq,epoch],
+            ).map_err(|e| e.to_string())?;
+            require_one(n, "release turn claim")?;
         }
         StoreOp::UpdateDriverHandle {
             session_id,
@@ -1243,10 +1391,11 @@ fn insert_room_change(
         ],
     )
     .map_err(|e| format!("insert room_env_change: {e}"))?;
-    let _ = conn.execute(
+    conn.execute(
         "UPDATE channels SET env_rev = MAX(env_rev, ?2), updated_at = ?3 WHERE id = ?1",
         params![channel_id, env_rev as i64, change.timestamp_ms as i64],
-    );
+    )
+    .map_err(|e| e.to_string())?;
     // Keep changelog bounded per channel.
     let min_keep = env_rev.saturating_sub(MAX_PERSISTED_CHANGELOG as u64) as i64;
     if min_keep > 0 {
@@ -1334,8 +1483,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             Ok((row, r.get(19)?))
         })
         .map_err(|e| format!("query channels: {e}"))?
-        .flatten()
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     drop(ch_stmt);
 
     let mut channels = Vec::with_capacity(rows.len());
@@ -1437,7 +1586,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             let mut stmt = conn
                 .prepare(
                     "SELECT watch_id, watcher_session_id, watcher_handle, pattern_json, filter_json, once, note
-                     FROM room_env_watches WHERE channel_id = ?1",
+                     FROM room_env_watches WHERE channel_id = ?1 AND (managed_session_id IS NULL
+                         OR managed_session_id IN (SELECT id FROM coordination_owners))",
                 )
                 .map_err(|e| format!("prepare load watches: {e}"))?;
             let out: Vec<PersistedWatch> = stmt
@@ -1453,12 +1603,33 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     })
                 })
                 .map_err(|e| format!("query watches: {e}"))?
-                .flatten()
-                .collect();
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
             out
         };
 
+        let mut stmt = conn
+            .prepare(
+                "SELECT recipient, cause, payload FROM coordination WHERE channel_id=?1
+                AND recipient IN (SELECT id FROM coordination_owners)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut pending = Vec::new();
+        let mut rows = stmt.query([&cid]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let key = NoticeKey {
+                room: cid.clone(),
+                recipient: row.get(0).map_err(|e| e.to_string())?,
+                cause: row.get(1).map_err(|e| e.to_string())?,
+            };
+            let payload: String = row.get(2).map_err(|e| e.to_string())?;
+            pending.push((
+                key,
+                serde_json::from_str(&payload).map_err(|e| e.to_string())?,
+            ));
+        }
         channels.push(PersistedChannel {
+            pending,
             workbench_skills: skills
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -1482,11 +1653,12 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
             "SELECT id, channel_id, parent_session_id, driver, cwd, model, available_models_json,
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
-                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
+                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
+                    left_room, recovery_attempted_seq
              FROM sessions ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load sessions: {e}"))?;
-    let rows: Vec<SessionRow> = stmt
+    let rows = stmt
         .query_map([], |r| {
             let available_models: Vec<ModelOption> = r
                 .get::<_, Option<String>>(6)?
@@ -1499,37 +1671,41 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                 "context_replay" => Some(ResumeMode::ContextReplay),
                 _ => None,
             });
-            Ok(SessionRow {
-                summary: SessionSummary {
-                    id: r.get(0)?,
-                    channel_id: r.get(1)?,
-                    parent_session_id: r.get(2)?,
-                    driver: r.get(3)?,
-                    cwd: r.get(4)?,
-                    model: r.get(5)?,
-                    available_models,
-                    handle: r.get(7)?,
-                    role: str_to_role(&r.get::<_, String>(8)?),
-                    status: str_to_status(&r.get::<_, String>(9)?),
-                    last_error: r.get(16)?,
-                    resume_mode: parsed_resume_mode,
+            Ok((
+                r.get::<_, bool>(20)?,
+                r.get::<_, Option<u64>>(21)?,
+                SessionRow {
+                    summary: SessionSummary {
+                        id: r.get(0)?,
+                        channel_id: r.get(1)?,
+                        parent_session_id: r.get(2)?,
+                        driver: r.get(3)?,
+                        cwd: r.get(4)?,
+                        model: r.get(5)?,
+                        available_models,
+                        handle: r.get(7)?,
+                        role: str_to_role(&r.get::<_, String>(8)?),
+                        status: str_to_status(&r.get::<_, String>(9)?),
+                        last_error: r.get(16)?,
+                        resume_mode: parsed_resume_mode,
+                        interrupted_turn_seq,
+                        last_turn_metrics: None,
+                    },
+                    daemon_epoch_id: r.get(10)?,
+                    driver_handle_json: r.get(11)?,
+                    in_flight_turn_seq: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
                     interrupted_turn_seq,
-                    last_turn_metrics: None,
+                    resume_mode,
+                    system_prompt: r.get(15)?,
+                    next_turn_seq: r.get::<_, i64>(17)?.max(0) as u64,
+                    created_at: r.get::<_, i64>(18)?.max(0) as u64,
+                    updated_at: r.get::<_, i64>(19)?.max(0) as u64,
                 },
-                daemon_epoch_id: r.get(10)?,
-                driver_handle_json: r.get(11)?,
-                in_flight_turn_seq: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64),
-                interrupted_turn_seq,
-                resume_mode,
-                system_prompt: r.get(15)?,
-                next_turn_seq: r.get::<_, i64>(17)?.max(0) as u64,
-                created_at: r.get::<_, i64>(18)?.max(0) as u64,
-                updated_at: r.get::<_, i64>(19)?.max(0) as u64,
-            })
+            ))
         })
         .map_err(|e| format!("query sessions: {e}"))?
-        .flatten()
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     drop(stmt);
 
     let mut imports = conn
@@ -1543,7 +1719,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         .collect::<Result<HashMap<_, _>, _>>()
         .map_err(|e| format!("read imported sessions: {e}"))?;
     let mut sessions = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (left_room, recovery_attempted_seq, row) in rows {
         let sid = row.summary.id.clone();
         let mut interrupted_audience = TurnAudience::Coordination;
         let turns = {
@@ -1573,12 +1749,14 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     Ok(turn)
                 })
                 .map_err(|e| format!("query turns: {e}"))?
-                .flatten()
-                .collect();
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
             out
         };
         let activities = load_activities(conn, blobs, &sid, 200)?;
         sessions.push(PersistedSession {
+            left_room,
+            recovery_attempted_seq,
             imported_through: imported.get(&sid).copied(),
             interrupted_audience,
             row,
@@ -1639,16 +1817,22 @@ fn reconcile_epoch(
     let tx = conn
         .transaction()
         .map_err(|e| format!("begin reconcile_epoch: {e}"))?;
+    tx.execute_batch(
+        "DELETE FROM room_env_watches WHERE managed_session_id IS NOT NULL
+             AND managed_session_id NOT IN (SELECT id FROM coordination_owners);
+         DELETE FROM coordination WHERE recipient NOT IN (SELECT id FROM coordination_owners);",
+    )
+    .map_err(|e| format!("prune orphan coordination: {e}"))?;
     let interrupted = tx
         .execute(
             "UPDATE sessions
              SET status = 'interrupted',
-                 interrupted_turn_seq = in_flight_turn_seq,
+                 interrupted_turn_seq = COALESCE(interrupted_turn_seq, in_flight_turn_seq),
                  in_flight_turn_seq = NULL,
                  last_error = COALESCE(last_error, 'Interrupted by daemon restart')
              WHERE COALESCE(daemon_epoch_id, '') != ?1
                AND status NOT IN ('stopped', 'error')
-               AND in_flight_turn_seq IS NOT NULL",
+               AND (in_flight_turn_seq IS NOT NULL OR (interrupted_turn_seq IS NOT NULL AND status != 'interrupted'))",
             params![current_epoch],
         )
         .map_err(|e| format!("reconcile interrupted: {e}"))?;

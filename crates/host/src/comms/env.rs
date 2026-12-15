@@ -137,7 +137,7 @@ pub struct RoomBindingManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum WatchPattern {
     Any,
     Namespace(String),
@@ -269,7 +269,7 @@ pub struct RoomSetOpts {
 }
 
 /// Revisioned shared room environment owned by a single `ChannelRecord`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RoomEnv {
     rev: u64,
     // Computations can retain an immutable input across writes without copying it under lock.
