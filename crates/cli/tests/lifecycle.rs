@@ -574,7 +574,7 @@ fn pool_config_rejects_invalid_edits_without_writing() {
 }
 
 #[test]
-fn pool_live_status_refresh_land_and_confirmed_discard() {
+fn pool_live_status_refresh_land_discard_and_reset() {
     use std::process::Stdio;
     let dir = TestDir::new("pool-live");
     let root = dir.0.canonicalize().unwrap();
@@ -619,7 +619,7 @@ fn pool_live_status_refresh_land_and_confirmed_discard() {
     let rpc = |request| {
         exchange(&socket, json!({"type":"workspace_pool", "request":request})).0["reply"].clone()
     };
-    for action in ["land", "discard"] {
+    for action in ["land", "discard", "reset"] {
         let reply = rpc(
             json!({"op":"acquire","repo":repo,"task":"check demo","client":"tester","runId":"run-1"}),
         );
@@ -665,6 +665,15 @@ fn pool_live_status_refresh_land_and_confirmed_discard() {
         }));
         let snapshot: Value = serde_json::from_str(&run(&["status", "--json"])).unwrap();
         let version = snapshot["repos"][0]["slots"][0]["version"].to_string();
+        if action == "reset" {
+            let mut cmd = pool_command(&root);
+            cmd.args(["pool", action, slot, "--version", &version]);
+            assert_eq!(cmd.output().unwrap().status.code(), Some(2));
+            assert!(checkout.join(action).exists());
+            assert!(run(&[action, slot, "--version", &version, "--confirm"]).contains("idle"));
+            assert!(!checkout.join(action).exists());
+            continue;
+        }
         if action == "land" {
             let attempt = |args: &[&str]| {
                 pool_command(&root)

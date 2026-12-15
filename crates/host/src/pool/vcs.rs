@@ -164,11 +164,35 @@ pub(super) async fn run(cwd: &Path, vcs: Vcs, args: &[&str]) -> Result<Output> {
     run_as(cwd, vcs, args, Some(author::operator(vcs).await)).await
 }
 
+impl overlay::Reservation {
+    pub(super) async fn run(&self, path: &Path, vcs: Vcs, args: &[&str]) -> Result<String> {
+        execute(
+            path,
+            vcs,
+            args,
+            Some(author::operator(vcs).await),
+            Some(self),
+        )
+        .await?
+        .success()
+    }
+}
+
 pub(super) async fn run_as(
     cwd: &Path,
     vcs: Vcs,
     args: &[&str],
     author: Option<&author::Author>,
+) -> Result<Output> {
+    execute(cwd, vcs, args, author, None).await
+}
+
+async fn execute(
+    cwd: &Path,
+    vcs: Vcs,
+    args: &[&str],
+    author: Option<&author::Author>,
+    held: Option<&overlay::Reservation>,
 ) -> Result<Output> {
     let path = env::var_os("PATH").ok_or(PoolError::Unsupported)?;
     let bin = |name| executable(&path, name).ok_or(PoolError::Unsupported);
@@ -177,8 +201,7 @@ pub(super) async fn run_as(
         Vcs::Git => git.clone(),
         Vcs::Jj => bin("jj")?,
     });
-    cmd.current_dir(cwd)
-        .env_clear()
+    cmd.env_clear()
         .env("PATH", git.parent().ok_or(PoolError::Unsafe)?)
         .envs([
             ("LC_ALL", "C"),
@@ -225,6 +248,11 @@ pub(super) async fn run_as(
             "--config",
             "signing.behavior='drop'",
         ]);
+    }
+    if let Some(reservation) = held {
+        reservation.pin_cwd(cwd, &mut cmd)?;
+    } else {
+        cmd.current_dir(cwd);
     }
     let mut child = safe(
         cmd.args(args)
@@ -311,11 +339,11 @@ impl Repository {
         &self,
         slot: &SlotRecord,
         name: &str,
-        fresh: bool,
+        fresh: Option<&overlay::Reservation>,
     ) -> Result<Observed> {
         self.registration(slot)?;
         let mut obs = match self.vcs {
-            Vcs::Git => git::inspect(self, slot, name, fresh).await?,
+            Vcs::Git => git::inspect(self, slot, name, fresh.is_some()).await?,
             Vcs::Jj => jj::inspect(self, slot, name, fresh).await?,
         };
         overlay::inspect(self, slot, &mut obs).await?;
@@ -328,7 +356,7 @@ impl Repository {
     pub(super) async fn recheck(&self, slot: &SlotRecord) -> Result<()> {
         self.validate().await?;
         if !self
-            .observe(slot, &anchor(slot)?.base_ref, false)
+            .observe(slot, &anchor(slot)?.base_ref, None)
             .await?
             .same_work(previous(slot)?)
         {
@@ -387,22 +415,34 @@ impl PoolBackend for VcsBackend {
         repo.validate().await?;
         ensure(repo.target(&base.name).await? == base.rev)?;
         overlay::incoming(repo, &base.rev, true).await?;
-        if slot.anchor.is_some() {
+        let reset = slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset);
+        if reset {
+            anchor(slot)?;
+            repo.registration(slot)?;
+        } else if slot.anchor.is_some() {
             repo.recheck(slot).await?;
         }
         overlay::siblings(repo, true)?;
         ensure(slot.path == repo.bucket.join(format!("slot-{}", slot.index)))?;
         let reservation =
             overlay::Reservation::acquire(&slot.path, slot.anchor.as_ref().map(|a| &a.identity))?;
-        match repo.vcs {
-            Vcs::Git => git::provision(repo, slot, base, &reservation).await?,
-            Vcs::Jj => jj::provision(repo, slot, base, &reservation).await?,
+        match (repo.vcs, reset) {
+            (Vcs::Git, true) => git::reset(repo, slot, base, &reservation).await?,
+            (Vcs::Jj, true) => jj::reset(repo, slot, base, &reservation).await?,
+            (Vcs::Git, false) => git::provision(repo, slot, base, &reservation).await?,
+            (Vcs::Jj, false) => jj::provision(repo, slot, base, &reservation).await?,
         }
+        reservation.verify(&slot.path)?;
         repo.registration(slot)?;
         let mut prepared = slot.clone();
         prepared.overlay_manifest = overlay::install(repo, slot, &reservation).await?;
         reservation.verify(&slot.path)?;
-        let observed = repo.observe(&prepared, &base.name, true).await?;
+        let observed = repo
+            .observe(&prepared, &base.name, Some(&reservation))
+            .await?;
         reservation.verify(&slot.path)?;
         let identity = reservation.identity;
         let (sccache, env) = slot_sccache(repo.sccache, &[]);
@@ -416,7 +456,7 @@ impl PoolBackend for VcsBackend {
     }
     async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed> {
         repo.validate().await?;
-        repo.observe(slot, &anchor(slot)?.base_ref, false).await
+        repo.observe(slot, &anchor(slot)?.base_ref, None).await
     }
     async fn land(&self, repo: &Repository, j: &mut Journal) -> Result<Observed> {
         match repo.vcs {

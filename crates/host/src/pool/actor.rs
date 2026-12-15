@@ -525,6 +525,31 @@ impl Actor {
                 };
                 (&fence.slot, op)
             }
+            Action::Reset(id, version) => {
+                let slot = &self.slots[self.locate(id)?];
+                if slot.busy {
+                    return Err(PoolError::Busy);
+                }
+                if slot.version != *version
+                    || !matches!(
+                        slot.state,
+                        SlotState::Dirty {
+                            reason: DirtyReason::Unsafe
+                                | DirtyReason::WriterUnverified
+                                | DirtyReason::Incomplete
+                                | DirtyReason::Drift
+                                | DirtyReason::Edits
+                                | DirtyReason::Conflict,
+                            ..
+                        }
+                    )
+                {
+                    return Err(PoolError::Changed);
+                }
+                // Even an interrupted checkout must have a durable identity.
+                slot.verify(&self.root, &self.repo, self.backend.as_ref())?;
+                (id, Operation::Reset)
+            }
             Action::Refresh(id, version) => {
                 let slot = &self.slots[self.locate(id)?];
                 if version.is_some_and(|v| v != slot.version) {
@@ -549,6 +574,12 @@ impl Actor {
         tx: &Latest,
     ) -> Result<usize> {
         let (mut slot, kind) = self.select(action)?;
+        if kind == Operation::Reset {
+            // Atomically supersede any stale intent and revoke old cleanup
+            // credentials. A crash never turns partial cleanup into reuse.
+            slot.dirty(DirtyReason::Incomplete);
+            slot.lease_hash = None;
+        }
         slot.busy = true;
         slot.pending = Some(Intent {
             op_id: Uuid::new_v4().to_string(),
@@ -619,24 +650,29 @@ impl Actor {
             let backend = self.backend.clone();
             let repo = self.repo.clone();
             let root = self.root.clone();
-            let base = if let Action::Acquire(args) = &action {
+            let base = if matches!(action, Action::Acquire(_) | Action::Reset(..)) {
                 if reply.is_closed() {
                     continue;
                 }
                 let store = self.store.clone();
                 let preflight = async {
                     root.verify()?;
-                    if let Claimant::Session {
-                        session_id,
-                        bind_cwd: true,
-                        ..
-                    } = &args.claimant
-                    {
-                        if store.pool_binding(session_id.clone()).await?.is_some() {
-                            return Err(PoolError::StaleLease);
+                    let requested = if let Action::Acquire(args) = &action {
+                        if let Claimant::Session {
+                            session_id,
+                            bind_cwd: true,
+                            ..
+                        } = &args.claimant
+                        {
+                            if store.pool_binding(session_id.clone()).await?.is_some() {
+                                return Err(PoolError::StaleLease);
+                            }
                         }
+                        args.base_ref.as_deref()
+                    } else {
+                        None
                     }
-                    let requested = args.base_ref.as_deref().or(repo.config.base_ref.as_deref());
+                    .or(repo.config.base_ref.as_deref());
                     let base = backend.preflight(&repo, requested).await?;
                     if !crate::config::valid_base_ref(&base.name)
                         || requested.is_some_and(|name| name != base.name)
@@ -709,7 +745,7 @@ impl Actor {
                 PoolError::Changed | PoolError::Conflict | PoolError::Unsupported
             ) && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
                 && slot.anchor.is_some();
-            if !unverified && !unchanged {
+            if intent.kind == Operation::Reset || (!unverified && !unchanged) {
                 slot.dirty(DirtyReason::Incomplete);
                 slot.pending = Some(intent.clone());
             }
@@ -889,7 +925,8 @@ impl Journal {
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Ok(None);
         }
-        if self.slot.anchor.is_some() {
+        // Reset replaces the old lineage proof, never the registered directory.
+        if self.slot.anchor.is_some() && !matches!(action, Action::Reset(..)) {
             let obs = match backend.inspect(repo, &self.slot).await {
                 Ok(obs) => obs,
                 Err(e) => {
@@ -909,7 +946,7 @@ impl Journal {
                 return Err(PoolError::Changed);
             }
         }
-        if let Action::Acquire(args) = action {
+        if matches!(action, Action::Acquire(_) | Action::Reset(..)) {
             let base = base.ok_or(PoolError::RecoveryRequired)?;
             let provisioned = backend.provision(repo, self, &base).await?;
             let obs = provisioned.observed;
@@ -920,63 +957,75 @@ impl Journal {
             {
                 return Err(PoolError::Unsafe);
             }
-            let owner = args.claimant.owner()?;
-            let binding = match args.claimant {
-                Claimant::Session {
-                    session_id,
-                    bind_cwd: true,
-                    ..
-                } => Some(session_id),
-                Claimant::External { ttl_ms, .. } => {
-                    self.slot.deadline = Some(Instant::now() + ttl(ttl_ms)?);
-                    None
-                }
-                _ => None,
-            };
-            let lease_id = LeaseId(format!("cant_lease_{}", Uuid::new_v4().simple()));
-            self.slot.lease_hash = Some(*hash(&lease_id).as_bytes());
-            let replaced = self
+            if self
                 .slot
                 .anchor
                 .as_ref()
-                .is_some_and(|a| a.identity != provisioned.identity);
+                .is_some_and(|a| a.identity != provisioned.identity)
+            {
+                return Err(PoolError::RecoveryRequired);
+            }
+            let grant = if let Action::Acquire(args) = action {
+                let owner = args.claimant.owner()?;
+                let binding = match args.claimant {
+                    Claimant::Session {
+                        session_id,
+                        bind_cwd: true,
+                        ..
+                    } => Some(session_id),
+                    Claimant::External { ttl_ms, .. } => {
+                        self.slot.deadline = Some(Instant::now() + ttl(ttl_ms)?);
+                        None
+                    }
+                    _ => None,
+                };
+                let lease_id = LeaseId(format!("cant_lease_{}", Uuid::new_v4().simple()));
+                self.slot.lease_hash = Some(*hash(&lease_id).as_bytes());
+                self.slot.state = SlotState::Leased {
+                    owner,
+                    task: args.task,
+                    base_ref: base.name.clone(),
+                    base_rev: obs.head.clone(),
+                    leased_at_ms: now_ms(),
+                };
+                Some(Grant {
+                    credential: LeaseGrant {
+                        slot_id: self.slot.id.clone(),
+                        path: self.slot.path.clone(),
+                        lease_id,
+                        base_rev: obs.head.clone(),
+                        env: provisioned.env,
+                        expires_at_ms: self.slot.expiry(),
+                    },
+                    binding,
+                })
+            } else {
+                None
+            };
+            let (last_owner, task) = self.slot.owner_task();
             self.slot.anchor = Some(Anchor {
-                bound_session: binding.is_some(),
+                bound_session: grant.as_ref().is_some_and(|g| g.binding.is_some()),
                 identity: provisioned.identity,
-                base_ref: base.name.clone(),
+                base_ref: base.name,
                 base_rev: obs.head.clone(),
                 expected_head: obs.head.clone(),
                 cursor: obs.cursor.clone(),
-                last_owner: owner.clone(),
-                task: args.task.clone(),
+                last_owner,
+                task,
             });
-            self.slot.state = SlotState::Leased {
-                owner,
-                task: args.task,
-                base_ref: base.name,
-                base_rev: obs.head.clone(),
-                leased_at_ms: now_ms(),
-            };
             self.slot.sccache = provisioned.sccache;
             self.slot.overlay_manifest = provisioned.overlay_manifest;
-            self.slot.observed = Some(obs.clone());
+            self.slot.observed = Some(obs);
             self.slot.observed_at_ms = Some(now_ms());
-            if replaced || self.slot.verify(root, repo, backend).is_err() {
+            if self.slot.verify(root, repo, backend).is_err() {
                 self.slot.dirty(DirtyReason::WriterUnverified);
                 self.slot.lease_hash = None;
                 return Err(PoolError::RecoveryRequired);
             }
-            return Ok(Some(Grant {
-                credential: LeaseGrant {
-                    slot_id: self.slot.id.clone(),
-                    path: self.slot.path.clone(),
-                    lease_id,
-                    base_rev: obs.head,
-                    env: provisioned.env,
-                    expires_at_ms: self.slot.expiry(),
-                },
-                binding,
-            }));
+            if grant.is_none() {
+                self.slot.state = SlotState::Idle;
+            }
+            return Ok(grant);
         }
         let observed = match action {
             Action::Land(..) => {

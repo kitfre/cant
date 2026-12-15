@@ -6,6 +6,18 @@ use std::{collections::BTreeSet, fs};
 async fn jj(p: &Path, args: &[&str]) -> Result<String> {
     run(p, Vcs::Jj, args).await?.success()
 }
+// Unlike pinned graph queries, these commands can snapshot the disk into
+// the shared store. Never snapshot orphaned overlay staging bytes.
+async fn snapshotting(
+    repo: &Repository,
+    slot: &SlotRecord,
+    held: &overlay::Reservation,
+    args: &[&str],
+) -> Result<()> {
+    held.reject_staging(repo).await?;
+    held.run(&slot.path, Vcs::Jj, args).await?;
+    Ok(())
+}
 async fn at(p: &Path, op: &str, args: &[&str]) -> Result<String> {
     let mut cmd = vec!["--ignore-working-copy", "--at-op", op];
     cmd.extend(args);
@@ -104,17 +116,18 @@ fn field<'a>(buf: &mut &'a [u8], tag: u8) -> Result<&'a [u8]> {
     }
     Err(PoolError::Unsafe)
 }
+fn checkout_op(p: &Path, workspace: &str) -> Result<[u8; 64]> {
+    let checkout = metadata_bytes(&p.join(".jj/working_copy/checkout"))?;
+    let mut data = checkout.as_slice();
+    let op = safe(field(&mut data, 18)?.try_into())?;
+    ensure(field(&mut data, 26)? == workspace.as_bytes() && data.is_empty())?;
+    Ok(op)
+}
 pub(super) fn registration(repo: &Repository, s: &SlotRecord) -> Result<()> {
     let root = repo.store()?;
     ensure(store(&s.path)? == root && absent(&s.path.join(".git")))?;
     let w = workspace(repo, s);
-    let checkout = metadata_bytes(&s.path.join(".jj/working_copy/checkout"))?;
-    let mut data = checkout.as_slice();
-    ensure(
-        field(&mut data, 18)?.len() == 64
-            && field(&mut data, 26)? == w.as_bytes()
-            && data.is_empty(),
-    )?;
+    checkout_op(&s.path, &w)?;
     let index = metadata_bytes(&root.join("workspace_store/index"))?;
     let mut data = index.as_slice();
     let mut found = false;
@@ -201,8 +214,7 @@ pub(super) async fn provision(
         )
         .await?;
     } else if previous(s)?.head != base.rev || !scratch_author_matches(&s.path, &op).await? {
-        reservation.verify(&s.path)?;
-        jj(&s.path, &["new", &id(&base.rev)]).await?;
+        snapshotting(repo, s, reservation, &["new", &id(&base.rev)]).await?;
     }
     reservation.verify(&s.path)?;
     ensure(
@@ -535,8 +547,9 @@ pub(super) async fn inspect(
     repo: &Repository,
     s: &SlotRecord,
     name: &str,
-    fresh: bool,
+    reservation: Option<&overlay::Reservation>,
 ) -> Result<Observed> {
+    let fresh = reservation.is_some();
     let p = &s.path;
     let before = live(p).await?;
     let interrupted = !fresh
@@ -555,7 +568,15 @@ pub(super) async fn inspect(
     }
     repo.registration(s)?;
     ensure(live(p).await? == before)?;
-    jj(p, &["util", "snapshot"]).await?;
+    let existing;
+    let held = match reservation {
+        Some(held) => held,
+        None => {
+            existing = overlay::Reservation::existing(s)?;
+            &existing
+        }
+    };
+    snapshotting(repo, s, held, &["util", "snapshot"]).await?;
     repo.registration(s)?;
     let op = live(p).await?;
     // An identical pinned operation proves the graph is unchanged. If jj
@@ -798,18 +819,91 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
         .await?;
     repo.registration(&s)?;
     ensure(live(p).await? == q)?;
+    let held = overlay::Reservation::existing(&s)?;
     if !ff {
-        jj(p, &["workspace", "update-stale"]).await?;
+        snapshotting(repo, &s, &held, &["workspace", "update-stale"]).await?;
     }
     ensure(live(p).await? == q)?;
-    repo.observe(&s, name, true).await
+    repo.observe(&s, name, Some(&held)).await
 }
+// Snapshotting a shared @ can rewrite another workspace or move a bookmark.
+// Reset needs no proof of its ancestry, but it must still be a private tip.
+async fn private_tip(p: &Path, op: &str, w: &str) -> Result<Revision> {
+    let set = format!("(@ & visible_heads()) ~ ({PROTECTED})");
+    let row = log(
+        p,
+        op,
+        &set,
+        r#"commit_id ++ " " ++ working_copies.map(|w| w.name()).join(",")"#,
+    )
+    .await?;
+    let (commit, copies) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+    ensure(copies == w)?;
+    revision(commit)
+}
+
+pub(super) async fn reset(
+    repo: &Repository,
+    s: &SlotRecord,
+    base: &Base,
+    held: &overlay::Reservation,
+) -> Result<()> {
+    use std::fmt::Write;
+    let p = &s.path;
+    let w = workspace(repo, s);
+    let op = live(p).await?;
+    let tip = private_tip(p, &op, &w).await?;
+    let mut checkout = String::with_capacity(128);
+    for byte in checkout_op(p, &w)? {
+        write!(checkout, "{byte:02x}").unwrap();
+    }
+    let old = private_tip(p, &checkout, &w).await?;
+    overlay::protect_cache(repo, p, &base.rev).await?;
+    overlay::check_rules(repo, p, true).await?;
+    if old != tip {
+        // update-stale snapshots at the checkout operation *and* at the
+        // current operation. Never merge edits from a stale checkout.
+        overlay::inventory(
+            repo,
+            s,
+            &old,
+            Some(&checkout),
+            overlay::Inventory::Clean,
+            "",
+        )
+        .await?;
+        overlay::incoming(repo, &tip, false).await?;
+        overlay::protect_cache(repo, p, &tip).await?;
+        repo.registration(s)?;
+        ensure(live(p).await? == op)?;
+        snapshotting(repo, s, held, &["workspace", "update-stale"]).await?;
+        repo.registration(s)?;
+        ensure(live(p).await? == op)?;
+        overlay::check_rules(repo, p, true).await?;
+    }
+    overlay::inventory(
+        repo,
+        s,
+        &tip,
+        Some(&op),
+        overlay::Inventory::BeforeSnapshot,
+        "",
+    )
+    .await?;
+    repo.registration(s)?;
+    ensure(bookmark(p, &op, &base.name).await? == base.rev && live(p).await? == op)?;
+    // Never abandon the previous stack. A new scratch establishes the next
+    // proof interval without moving any shared bookmark.
+    snapshotting(repo, s, held, &["new", &id(&base.rev)]).await
+}
+
 pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
     let t = &previous(s)?.target;
     let p = &s.path;
     let op = live(p).await?;
     exclusive(p, &op, t, &workspace(repo, s)).await?;
     // Leave the old stack recoverable. Do not abandon shared history.
-    jj(p, &["new", &id(t)]).await?;
-    repo.observe(s, &anchor(s)?.base_ref, true).await
+    let held = overlay::Reservation::existing(s)?;
+    snapshotting(repo, s, &held, &["new", &id(t)]).await?;
+    repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
 }

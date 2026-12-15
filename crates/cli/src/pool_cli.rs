@@ -28,6 +28,19 @@ pub(super) enum PoolCommand {
     Add(Add),
     /// Unregister a repository without deleting its checkouts (offline)
     Remove { repo: PathBuf },
+    /// Reclaim a released dirty or quarantined slot as idle at the current baseRef
+    ///
+    /// Discards local work but keeps ignored target/ build caches. Old jj commits
+    /// remain recoverable in the operation log. Stop all writers first.
+    Reset {
+        slot_id: String,
+        /// Exact version from the reviewed snapshot
+        #[arg(long)]
+        version: u64,
+        /// Confirm destructive reset and attest all external writers have stopped
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// Recheck a slot after manual cleanup
     Refresh { slot_id: String },
     /// Land the reviewed version of a released slot
@@ -255,6 +268,15 @@ async fn execute(
         },
         PoolCommand::Refresh { slot_id } => PoolRequest::Refresh {
             slot_id: SlotId(slot_id),
+        },
+        PoolCommand::Reset {
+            slot_id,
+            version,
+            confirm,
+        } => PoolRequest::Reset {
+            slot_id: SlotId(slot_id),
+            expected_version: SlotVersion(version),
+            confirmed: confirm,
         },
         PoolCommand::Land(review) => {
             let (session_id, lease_id) = review.owner.credentials()?;

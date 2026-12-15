@@ -68,7 +68,19 @@ In jj, you can rewrite your own private linear stack (including `squash`, `split
 
 After preserving any work and correcting the cause, run `cant pool refresh "$slot"` or `(workspaces/refresh slot)` and inspect the new state and version. A successful proof can return a previously `unsafe` slot to `idle`, `ready_to_land`, or ordinary edits/conflict. Only ready work or edits/conflict can be discarded. Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Steel: `#:expected-version`, `#:confirm #t`, and exactly one of `#:session-id` or `#:lease-id`).
 
-Neither refresh nor discard bypasses a broken proof. For example, a missing or merged jj operation interval, or more than 1,024 operations since the last verified checkpoint, can prevent recovery even with a clean checkout. Preserve the checkout and journal for manual recovery; there is no force-reset command.
+Neither refresh nor discard bypasses a broken proof. For example, a missing or merged jj operation interval, or more than 1,024 operations since the last verified checkpoint, can prevent recovery even with a clean checkout.
+
+### Operator reset
+
+If you intend to **discard the slot's work**, stop all writers (including external processes), preserve anything needed, and review `cant pool status --json`. For an interrupted land, check the destination first: reset does not undo or replay publication. Use the exact slot ID and version you reviewed:
+
+```sh
+cant pool reset "$slot" --version "$version" --confirm
+```
+
+Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Steel and MCP expose no reset operation; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots (except `missing`). Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
+
+Reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
 
 ## Local socket
 
@@ -81,5 +93,6 @@ Use `session_start_pooled` with the usual session fields, source `cwd` and `work
 - `release`: `slotId`, `leaseId`. External release attests all writers exited. Keep the token privately through cleanup; only its hash is persisted.
 - `land` / `discard`: `slotId`, `expectedVersion`, and exactly one of `leaseId` or bound `sessionId`. Discard also requires `confirm: true`.
 - `refresh`: `slotId`.
+- `reset` (operator only): `slotId`, `expectedVersion`, `confirmed: true`. No lease or session ID. See the recovery precautions above.
 
 An unscoped `subscribe` with `include_workspace_pool: true` receives an initial `workspace_pool_updated` event after `ok`, then coalesced full snapshots. Compare `epoch` and `rev`, not arrival order across RPCs. Other subscriptions are unchanged. Never log, publish or paste a grant into room messages.

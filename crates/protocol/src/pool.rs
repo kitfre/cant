@@ -245,6 +245,11 @@ pub enum PoolRequest {
         expected_version: SlotVersion,
         confirm: bool,
     },
+    Reset {
+        slot_id: SlotId,
+        expected_version: SlotVersion,
+        confirmed: bool,
+    },
     Refresh {
         slot_id: SlotId,
     },

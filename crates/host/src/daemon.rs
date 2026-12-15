@@ -879,12 +879,24 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             },
             DaemonRequest::WorkspacePool { request } => {
                 use crate::capabilities::workspaces::{dispatch, Caller};
-                let reply = dispatch(manager.sessions(), manager.comms(), Caller::Admin, request)
-                    .await
-                    .unwrap_or_else(|code| cant_protocol::pool::PoolReply::Failed {
-                        code,
-                        message: code.to_string(),
-                    });
+                use cant_protocol::pool::{PoolReply, PoolRequest};
+                let sessions = manager.sessions();
+                let reply = match request {
+                    PoolRequest::Reset {
+                        slot_id,
+                        expected_version,
+                        confirmed,
+                    } => sessions
+                        .pool()
+                        .reset(sessions, slot_id, expected_version, confirmed)
+                        .await
+                        .map(|slot| PoolReply::Updated { slot }),
+                    request => dispatch(sessions, manager.comms(), Caller::Admin, request).await,
+                }
+                .unwrap_or_else(|code| PoolReply::Failed {
+                    code,
+                    message: code.to_string(),
+                });
                 DaemonResponse::WorkspacePool { reply }
             }
             DaemonRequest::GetAgentProfiles => {

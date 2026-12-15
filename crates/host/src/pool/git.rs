@@ -206,10 +206,15 @@ async fn detached(p: &Path) -> Result<()> {
             == 1,
     )
 }
-async fn checkout(p: &Path, to: &Revision) -> Result<()> {
+async fn checkout(p: &Path, to: &Revision, held: &overlay::Reservation) -> Result<()> {
     detached(p).await?;
     if head(p).await? != *to {
-        git(p, &["checkout", "--detach", "--no-overwrite-ignore", &to.0]).await?;
+        held.run(
+            p,
+            Vcs::Git,
+            &["checkout", "--detach", "--no-overwrite-ignore", &to.0],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -236,7 +241,7 @@ pub(super) async fn provision(
         )
         .await?;
     } else {
-        checkout(&s.path, &base.rev).await?;
+        checkout(&s.path, &base.rev, reservation).await?;
     }
     reservation.verify(&s.path)
 }
@@ -338,7 +343,7 @@ async fn pin(s: &SlotRecord, h: &Revision, ahead: u32, fresh: bool) -> Result<()
                     s.pending.as_ref().map(|i| i.phase),
                     Some(Phase::Publishing | Phase::Published)
                 ))?;
-                unpin(s, h).await?;
+                unpin(s, h, &overlay::Reservation::existing(s)?).await?;
             }
         }
         1 if ahead > 0 => {
@@ -350,10 +355,11 @@ async fn pin(s: &SlotRecord, h: &Revision, ahead: u32, fresh: bool) -> Result<()
     }
     Ok(())
 }
-async fn unpin(s: &SlotRecord, h: &Revision) -> Result<()> {
+async fn unpin(s: &SlotRecord, h: &Revision, held: &overlay::Reservation) -> Result<()> {
     check_ref_paths(&s.path, &pin_name(s))?;
-    git(
+    held.run(
         &s.path,
+        Vcs::Git,
         &["update-ref", "--no-deref", "-d", &pin_name(s), &h.0],
     )
     .await?;
@@ -558,9 +564,10 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
         .await?;
     repo.registration(&s)?;
     ensure(head(&s.path).await? == *h && status(&s.path).await?.is_empty())?;
-    checkout(&s.path, &c).await?;
-    unpin(&s, h).await?;
-    repo.observe(&s, name, true).await
+    let held = overlay::Reservation::existing(&s)?;
+    checkout(&s.path, &c, &held).await?;
+    unpin(&s, h, &held).await?;
+    repo.observe(&s, name, Some(&held)).await
 }
 // Use literal file pathspecs, never `clean .` or a directory preview that
 // implicitly grants permission to remove an entire unreviewed subtree.
@@ -579,6 +586,43 @@ async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
         .collect()
 }
 
+pub(super) async fn reset(
+    repo: &Repository,
+    s: &SlotRecord,
+    base: &Base,
+    held: &overlay::Reservation,
+) -> Result<()> {
+    let p = &s.path;
+    detached(p).await?;
+    let current = head(p).await?;
+    // Ignore the old lineage, not admin-file safety, index flags, or the
+    // inventory. A restore must never touch tracked target/ or overlay files.
+    reflog(s, &current, true)?;
+    overlay::incoming(repo, &current, false).await?;
+    overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, "").await?;
+    let allowed = removals(repo, p).await?;
+    let name = pin_name(s);
+    check_ref_paths(p, &name)?;
+    let pin = run(p, Vcs::Git, &["rev-parse", "--verify", "-q", &name]).await?;
+    let pinned = match pin.code {
+        0 => {
+            let rev = revision(pin.out.trim())?;
+            ensure(rev == current || s.observed.as_ref().is_some_and(|o| o.head == rev))?;
+            ensure(run(p, Vcs::Git, &["symbolic-ref", "-q", &name]).await?.code == 1)?;
+            Some(rev)
+        }
+        1 => None,
+        _ => return Err(PoolError::Unsafe),
+    };
+    repo.registration(s)?;
+    ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;
+    restore(repo, s, &base.rev, allowed, held).await?;
+    if let Some(rev) = pinned {
+        unpin(s, &rev, held).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
     let obs = previous(s)?;
     let p = &s.path;
@@ -589,18 +633,50 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
     overlay::incoming(repo, &obs.head, false).await?;
     let allowed = removals(repo, p).await?;
     repo.recheck(s).await?;
-    git(
-        p,
-        &[
-            "restore",
-            "--source=HEAD",
-            "--staged",
-            "--worktree",
-            "--",
-            ".",
-        ],
-    )
-    .await?;
+    let held = overlay::Reservation::existing(s)?;
+    restore(repo, s, &obs.target, allowed, &held).await?;
+    if obs.ahead > 0 {
+        unpin(s, &obs.head, &held).await?;
+    }
+    repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
+}
+
+async fn restore(
+    repo: &Repository,
+    s: &SlotRecord,
+    target: &Revision,
+    mut allowed: Vec<String>,
+    held: &overlay::Reservation,
+) -> Result<()> {
+    let p = &s.path;
+    detached(p).await?;
+    // An empty tree with only untracked files has no restore pathspec.
+    if status(p)
+        .await?
+        .split_terminator('\0')
+        .any(|row| !row.starts_with("? "))
+    {
+        // A staged deletion can leave a HEAD file on disk as untracked.
+        // Restore re-tracks it. Only the remaining exact set may be cleaned.
+        if !allowed.is_empty() {
+            let tree = git(p, &["ls-tree", "-rz", "--name-only", "HEAD"]).await?;
+            let tracked: std::collections::BTreeSet<_> = tree.split_terminator('\0').collect();
+            allowed.retain(|path| !tracked.contains(path.as_str()));
+        }
+        held.run(
+            p,
+            Vcs::Git,
+            &[
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                ".",
+            ],
+        )
+        .await?;
+    }
     repo.registration(s)?;
     detached(p).await?;
     ensure(removals(repo, p).await? == allowed)?;
@@ -614,12 +690,8 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
                 .eq(files.iter().map(|name| format!("Would remove {name}"))),
         )?;
         clean[2] = "-f";
-        git(p, &clean).await?;
+        held.run(p, Vcs::Git, &clean).await?;
     }
     ensure(status(p).await?.is_empty())?;
-    checkout(p, &obs.target).await?;
-    if obs.ahead > 0 {
-        unpin(s, &obs.head).await?;
-    }
-    repo.observe(s, &anchor(s)?.base_ref, true).await
+    checkout(p, target, held).await
 }

@@ -95,6 +95,78 @@ async fn released(mgr: &ReplManager) -> SlotSummary {
 }
 
 #[tokio::test]
+async fn reset_waits_for_timed_out_writer_and_live_binding_not_historical_provenance() {
+    let (f, r) = init("git");
+    let (mgr, ctx) = manager(&f);
+    assert!(ctx
+        .catalog
+        .get_by_tool_name("__cant_workspaces_reset")
+        .is_none());
+    let sessions = mgr.sessions();
+    let runtime = sessions.pool();
+    runtime.boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    // Independently hold a live session and its bound grant so release can
+    // finish before either the driver or a blocking writer has exited.
+    let pool = runtime.manager().unwrap();
+    for hold_writer in [false, true] {
+        let s = sessions
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+        let grant = pool
+            .acquire(Acquire {
+                repo: pool.snapshot().repos[0].id.clone(),
+                ..session(&s.id)
+            })
+            .await
+            .unwrap();
+        let grant = runtime.register(&s.id, grant, true).unwrap();
+        let writer = hold_writer.then(|| {
+            runtime
+                .command(&s.id, &grant.path, &mut Default::default())
+                .unwrap()
+        });
+        put(&grant.path, "base", "keep");
+        runtime.close_session(&s.id);
+        let dirty = released(&mgr).await;
+        let reset = || runtime.reset(sessions, dirty.id.clone(), dirty.version, true);
+        if hold_writer {
+            assert!(matches!(
+                dirty.state,
+                SlotState::Dirty {
+                    reason: DirtyReason::WriterUnverified,
+                    ..
+                }
+            ));
+            sessions.stop_session(&s.id).unwrap();
+            assert_eq!(reset().await, Err(PoolError::Busy));
+            drop(writer);
+        } else {
+            assert!(matches!(
+                dirty.state,
+                SlotState::Dirty {
+                    reason: DirtyReason::Edits,
+                    ..
+                }
+            ));
+            assert_eq!(reset().await, Err(PoolError::Busy));
+            sessions.stop_session(&s.id).unwrap();
+        }
+        assert_eq!(get(&grant.path, "base"), "keep");
+        assert_eq!(reset().await.unwrap().state, SlotState::Idle);
+        assert!(runtime.is_bound(&s.id));
+    }
+    drop(pool);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
     let (mut f, r) = init("git");
     f.config.pool.slots = 1;

@@ -75,6 +75,48 @@ pub(super) struct Reservation {
     pub identity: SlotIdentity,
 }
 impl Reservation {
+    pub fn existing(slot: &SlotRecord) -> Result<Self> {
+        Self::acquire(&slot.path, Some(&anchor(slot)?.identity))
+    }
+
+    pub fn pin_cwd(&self, path: &Path, cmd: &mut tokio::process::Command) -> Result<()> {
+        self.verify(path)?;
+        let dir = safe(self.dir.try_clone())?;
+        // SAFETY: the command owns the fd through exec. The child calls only
+        // async-signal-safe fchdir, never resolving the slot by name again.
+        unsafe {
+            cmd.pre_exec(move || rustix::process::fchdir(&dir).map_err(Into::into));
+        }
+        Ok(())
+    }
+
+    // A crash can leave unignored copy bytes next to an intact old overlay.
+    // Check the parent itself, not just the manifest or tracked paths.
+    pub async fn reject_staging(&self, repo: &Repository) -> Result<()> {
+        if repo.config.overlay.is_empty() {
+            return Ok(());
+        }
+        let dir = safe(self.dir.try_clone())?;
+        let parents = repo
+            .config
+            .overlay
+            .iter()
+            .map(|e| e.path.parent().map(Path::to_owned).ok_or(PoolError::Unsafe))
+            .collect::<Result<Paths>>()?;
+        blocking(move || {
+            for path in parents {
+                let parent = descend(&dir, &path, false)?;
+                ensure(
+                    !names(&parent)?
+                        .iter()
+                        .any(|n| n.as_os_str().as_encoded_bytes().starts_with(b".cant-")),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub fn acquire(path: &Path, expected: Option<&SlotIdentity>) -> Result<Self> {
         let dir = if expected.is_none() {
             let parent = root(path.parent().ok_or(PoolError::Unsafe)?)?;
@@ -395,6 +437,26 @@ pub(super) async fn incoming(repo: &Repository, rev: &Revision, source: bool) ->
     }
     Ok(())
 }
+// jj snapshots before switching commits. A warm build directory must be
+// ignored both on disk and by the tree we're about to materialize.
+pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -> Result<()> {
+    let target = Path::new("target");
+    if absent(&p.join(target)) {
+        return Ok(());
+    }
+    ensure(safe(p.join(target).symlink_metadata())?.is_dir())?;
+    let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
+    let rules = git::git(
+        &repo.source,
+        &[&dir, "cat-file", "blob", &format!("{}:.gitignore", rev.0)],
+    )
+    .await?;
+    for bytes in [metadata_bytes(&p.join(".gitignore"))?, rules.into_bytes()] {
+        ensure(ignored(&[(PathBuf::new(), matcher(&bytes)?)], target, true))?;
+    }
+    Ok(())
+}
+
 // jj util snapshot can write new files into the shared object store. Check
 // effective on-disk rules *before* snapshotting, not only the revision's
 // rules: a local edit to .gitignore must not accidentally commit a secret.
@@ -536,7 +598,7 @@ fn walk(
     dir: &File,
     path: &Path,
     entries: &[OverlayEntry],
-    known: &mut Paths,
+    mut known: Option<&mut Paths>,
     expected: Option<&Blobs>,
     h: &mut blake3::Hasher,
 ) -> Result<()> {
@@ -556,9 +618,13 @@ fn walk(
         hash_field(h, p.as_os_str().as_encoded_bytes());
         h.update(&m.mode().to_le_bytes());
         if m.is_dir() {
-            walk(&f, &p, entries, known, expected, h)?;
+            walk(&f, &p, entries, known.as_deref_mut(), expected, h)?;
         } else {
-            ensure(m.is_file() && m.nlink() == 1 && known.remove(&p))?;
+            ensure(
+                m.is_file()
+                    && m.nlink() == 1
+                    && known.as_mut().is_none_or(|paths| paths.remove(&p)),
+            )?;
             h.update(&m.len().to_le_bytes());
             if let Some(expected) = expected {
                 // jj may trust cached stat information. Hash the actual bytes
@@ -585,11 +651,44 @@ fn walk(
     Ok(())
 }
 pub(super) async fn inspect(repo: &Repository, s: &SlotRecord, obs: &mut Observed) -> Result<()> {
+    let mode = if obs.dirty.is_none() {
+        Inventory::Clean
+    } else {
+        Inventory::Dirty
+    };
+    obs.fingerprint = inventory(
+        repo,
+        s,
+        &obs.head,
+        obs.verified_op.as_deref(),
+        mode,
+        &obs.fingerprint,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) enum Inventory {
+    Clean,
+    Dirty,
+    // New regular files are allowed only before snapshotting a private jj scratch.
+    BeforeSnapshot,
+}
+
+pub(super) async fn inventory(
+    repo: &Repository,
+    s: &SlotRecord,
+    head: &Revision,
+    op: Option<&str>,
+    mode: Inventory,
+    seed: &str,
+) -> Result<String> {
     // Validate HEAD separately from the index (which may contain staged
     // deletions). Never restore a tracked file over a managed destination.
-    let head = tree(repo, &obs.head).await?;
-    let mut known = tracked(repo, &s.path, obs.verified_op.as_deref()).await?;
-    let expected = (repo.vcs == Vcs::Jj && obs.dirty.is_none()).then_some(head.blobs);
+    let head = tree(repo, head).await?;
+    let mut known = tracked(repo, &s.path, op).await?;
+    let clean = matches!(mode, Inventory::Clean);
+    let expected = (repo.vcs == Vcs::Jj && clean).then_some(head.blobs);
     if repo.vcs == Vcs::Git {
         let managed = repo
             .config
@@ -610,9 +709,8 @@ pub(super) async fn inspect(repo: &Repository, s: &SlotRecord, obs: &mut Observe
     let slot = s.path.clone();
     let manifest = s.overlay_manifest.clone();
     let mut h = blake3::Hasher::new();
-    hash_field(&mut h, obs.fingerprint.as_bytes());
-    let clean = obs.dirty.is_none();
-    obs.fingerprint = blocking(move || {
+    hash_field(&mut h, seed.as_bytes());
+    blocking(move || {
         let dest = root(&slot)?;
         ensure(entries.len() == manifest.len())?;
         for e in &entries {
@@ -627,13 +725,12 @@ pub(super) async fn inspect(repo: &Repository, s: &SlotRecord, obs: &mut Observe
             &dest,
             Path::new(""),
             &entries,
-            &mut known,
+            (!matches!(mode, Inventory::BeforeSnapshot)).then_some(&mut known),
             expected.as_ref(),
             &mut h,
         )?;
         ensure(!clean || known.is_empty())?;
         Ok(h.finalize().to_hex().to_string())
     })
-    .await?;
-    Ok(())
+    .await
 }

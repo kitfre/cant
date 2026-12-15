@@ -72,7 +72,10 @@ impl PoolBackend for Fake {
         }
     }
     async fn provision(&self, _: &Repository, j: &mut Journal, base: &Base) -> Result<Provisioned> {
-        assert_eq!(j.slot().pending.as_ref().unwrap().kind, Operation::Acquire);
+        assert!(matches!(
+            j.slot().pending.as_ref().unwrap().kind,
+            Operation::Acquire | Operation::Reset
+        ));
         assert_eq!(j.slot().pending.as_ref().unwrap().phase, Phase::Prepared);
         fs::create_dir_all(&j.slot().path).unwrap();
         let identity = SlotIdentity::capture(&j.slot().path)?;
@@ -546,6 +549,114 @@ async fn mutation_requires_current_token_version_head_and_fingerprint() {
     );
     assert_eq!(f.backend.mutations.load(Ordering::SeqCst), 2);
     pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reset_only_accepts_confirmed_exact_dirty_version() {
+    let f = Fixture::new();
+    let pool = f.start(1).await;
+    let g = pool.acquire(acquire()).await.unwrap();
+    let reset = |version, confirmed| pool.reset(g.slot_id.clone(), version, confirmed);
+    let leased = pool.snapshot().repos[0].slots[0].clone();
+    assert_eq!(reset(leased.version, true).await, Err(PoolError::Changed));
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .insert(g.slot_id.clone(), observation("work", 1));
+    let ready = release(&pool, &g).await.unwrap();
+    assert!(matches!(ready.state, SlotState::ReadyToLand { .. }));
+    assert_eq!(reset(ready.version, true).await, Err(PoolError::Changed));
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .get_mut(&g.slot_id)
+        .unwrap()
+        .dirty = Some(DirtyReason::Edits);
+    let dirty = pool.refresh(g.slot_id.clone()).await.unwrap();
+    assert_eq!(
+        reset(dirty.version, false).await,
+        Err(PoolError::InvalidRequest)
+    );
+    assert_eq!(reset(ready.version, true).await, Err(PoolError::Changed));
+    assert_eq!(pool.snapshot().repos[0].slots[0], dirty);
+    let idle = reset(dirty.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(reset(idle.version, true).await, Err(PoolError::Changed));
+    assert!(f.record().lease_hash.is_none());
+}
+
+#[test]
+fn reset_prepared_at_crash_stays_quarantined_on_reboot() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let f = Fixture::new();
+    // Drop the executor with the backend suspended after the real reserve CAS.
+    let prepared = runtime().block_on(async {
+        let pool = f.start(1).await;
+        let g = pool.acquire(acquire()).await.unwrap();
+        let dirty = pool.release(g.slot_id.clone(), g.lease_id, WriterStatus::Unverified).await.unwrap();
+        f.backend.pause.store(true, Ordering::SeqCst);
+        tokio::select! {
+            result = pool.reset(g.slot_id, dirty.version, true) => panic!("unexpected reset result: {result:?}"),
+            _ = f.backend.entered.notified() => (),
+        }
+        assert!(pool.snapshot().repos[0].slots[0].busy);
+        let intent = f.record().pending.unwrap();
+        assert_eq!((intent.kind, intent.phase), (Operation::Reset, Phase::Prepared));
+        intent.op_id
+    });
+    runtime().block_on(async {
+        let pool = f.start(1).await;
+        let slot = &pool.snapshot().repos[0].slots[0];
+        assert!(!slot.busy);
+        assert!(matches!(
+            slot.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Incomplete,
+                ..
+            }
+        ));
+        assert_eq!(f.record().pending.unwrap().op_id, prepared);
+        assert_eq!(
+            pool.acquire(acquire()).await.unwrap_err(),
+            PoolError::Exhausted
+        );
+        pool.shutdown().await.unwrap();
+    });
+}
+
+#[tokio::test]
+async fn reset_supersedes_stale_intent_only_after_identity_check() {
+    let (f, g) = interrupted_land().await;
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .get_mut(&g.slot_id)
+        .unwrap()
+        .target = Revision("moved".into());
+    let pool = f.start(1).await;
+    let dirty = f.record();
+    assert!(dirty.pending.is_some());
+    let saved = f.dir.path().join("saved");
+    fs::rename(&g.path, &saved).unwrap();
+    fs::create_dir(&g.path).unwrap();
+    assert_eq!(
+        pool.reset(g.slot_id.clone(), dirty.version, true).await,
+        Err(PoolError::Unsafe)
+    );
+    assert_eq!(f.record().pending.unwrap().kind, Operation::Land);
+    fs::rename(saved, &g.path).unwrap();
+    let idle = pool.reset(g.slot_id, dirty.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert!(f.record().pending.is_none());
+    assert_eq!(f.backend.mutations.load(Ordering::SeqCst), 0);
 }
 
 async fn interrupted_land() -> (Fixture, LeaseGrant) {

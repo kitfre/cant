@@ -63,6 +63,7 @@ pub(super) enum Action {
     Release(SlotId, LeaseId, WriterStatus),
     Land(Cleanup, Revision),
     Discard(Cleanup),
+    Reset(SlotId, SlotVersion),
     Refresh(SlotId, Option<SlotVersion>),
 }
 
@@ -228,7 +229,7 @@ impl WorkspacePoolManager {
 
     async fn update(&self, action: Action) -> Result<SlotSummary> {
         let slot = match &action {
-            Action::Release(id, ..) | Action::Refresh(id, _) => id,
+            Action::Release(id, ..) | Action::Refresh(id, _) | Action::Reset(id, _) => id,
             Action::Land(fence, _) | Action::Discard(fence) => &fence.slot,
             Action::Acquire(_) => unreachable!(),
         };
@@ -256,6 +257,19 @@ impl WorkspacePoolManager {
             return Err(PoolError::InvalidRequest);
         }
         self.update(Action::Discard(fence.into())).await
+    }
+
+    // Production callers must go through PoolRuntime's writer fence.
+    pub(super) async fn reset(
+        &self,
+        slot: SlotId,
+        version: SlotVersion,
+        confirmed: bool,
+    ) -> Result<SlotSummary> {
+        if !confirmed {
+            return Err(PoolError::InvalidRequest);
+        }
+        self.update(Action::Reset(slot, version)).await
     }
 
     pub async fn refresh(&self, slot: SlotId) -> Result<SlotSummary> {

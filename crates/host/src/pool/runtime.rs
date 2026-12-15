@@ -35,6 +35,8 @@ struct State {
     manager: Option<WorkspacePoolManager>,
     bindings: HashMap<String, (SlotId, SlotVersion)>,
     active: HashMap<SlotId, Arc<Lease>>,
+    // A timed-out drain can leave writer tokens alive after quarantine.
+    draining: HashMap<SlotId, TaskTracker>,
     aliases: HashMap<SlotId, (String, LeaseId, LeaseId)>,
 }
 
@@ -224,6 +226,55 @@ impl PoolRuntime {
         Ok(grant)
     }
 
+    pub(crate) async fn reset(
+        &self,
+        sessions: &crate::sessions::SessionManager,
+        slot: SlotId,
+        version: SlotVersion,
+        confirmed: bool,
+    ) -> Result<SlotSummary> {
+        let manager = self.manager()?;
+        // Fence the generation *before* checking writers. Installing another
+        // supervisor would require a new grant, invalidating the actor fence.
+        let snapshot = manager.snapshot();
+        let current = snapshot
+            .repos
+            .iter()
+            .flat_map(|r| &r.slots)
+            .find(|s| s.id == slot)
+            .ok_or(PoolError::NotFound)?;
+        if current.busy {
+            return Err(PoolError::Busy);
+        }
+        if current.version != version || !matches!(current.state, SlotState::Dirty { .. }) {
+            return Err(PoolError::Changed);
+        }
+        let bindings: Vec<_> = {
+            let mut state = self.state.lock().unwrap();
+            state.draining.retain(|_, writers| !writers.is_empty());
+            if state.active.contains_key(&slot) || state.draining.contains_key(&slot) {
+                return Err(PoolError::Busy);
+            }
+            state
+                .bindings
+                .iter()
+                .filter(|(_, (id, _))| id == &slot)
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        // Historical bindings prevent stale wakes permanently. Only *live*
+        // sessions veto recovery. Never nest runtime and session locks.
+        if bindings
+            .iter()
+            .any(|sid| sessions.live_summary(sid).is_some())
+        {
+            return Err(PoolError::Busy);
+        }
+        let updated = manager.reset(slot, version, confirmed).await?;
+        self.prune_idle_alias(&updated);
+        Ok(updated)
+    }
+
     pub(crate) fn prune_idle_alias(&self, slot: &SlotSummary) {
         if !matches!(slot.state, SlotState::Idle) {
             return;
@@ -375,6 +426,9 @@ impl PoolRuntime {
             let manager = {
                 let mut state = pool.state.lock().unwrap();
                 state.active.remove(slot);
+                if !lease.writers.is_empty() {
+                    state.draining.insert(slot.clone(), lease.writers.clone());
+                }
                 state.manager.clone().ok_or(PoolError::Busy)?
             };
             let result = manager

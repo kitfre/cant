@@ -244,6 +244,8 @@ pub(crate) async fn dispatch(
                 runtime.release(sid, &slot_id, &lease_id).await?
             }
         },
+        // Reset is handled only at the local operator socket boundary.
+        PoolRequest::Reset { .. } => return Err(PoolError::Unsafe),
         PoolRequest::Refresh { slot_id } => {
             let slot = find(&slot_id)?;
             if !caller.cleanup(slot)

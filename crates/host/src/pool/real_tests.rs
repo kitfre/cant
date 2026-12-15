@@ -96,6 +96,285 @@ fn ready(s: &SlotSummary) -> Revision {
 }
 
 #[tokio::test]
+async fn reset_jj_unsafe_stale_scratch_then_reuse_and_land() {
+    if !jj_available() {
+        return;
+    }
+    let (mut f, r) = init("no-colocate");
+    put(&r, ".env", "before");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry(".env", OverlayMode::Copy));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    release(&pool, &g).await.unwrap();
+    put(&r, "base", "upstream\n");
+    cmd(&r, "jj squash");
+    let tip = jj_rev(&r, "trunk");
+    assert_ne!(tip, g.base_rev.0);
+    assert_eq!(
+        pool.refresh(g.slot_id.clone()).await,
+        Err(PoolError::Changed)
+    );
+    let dirty = &pool.snapshot().repos[0].slots[0];
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Unsafe,
+            ..
+        }
+    ));
+    assert_eq!(get(p, "base"), "original\n");
+    put(&r, ".env", "after");
+    let old = jj_rev(p, "@");
+    let idle = pool
+        .reset(g.slot_id.clone(), dirty.version, true)
+        .await
+        .unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(idle.base_rev, Some(Revision(tip.clone())));
+    assert_eq!(idle.head_rev, idle.base_rev);
+    assert_eq!(jj_rev(p, "@-"), tip);
+    assert_ne!(jj_rev(p, "@"), old);
+    assert_eq!(get(p, "base"), "upstream\n");
+    assert_eq!(get(p, ".env"), "after");
+    assert_eq!(get(p, "target/warm"), "kept");
+    let record = f.record();
+    let op = jj::live(p).await.unwrap();
+    assert_eq!(record.observed.unwrap().verified_op, Some(op.clone()));
+    assert_eq!(record.anchor.unwrap().cursor, op);
+    let next = grant(&pool).await.unwrap();
+    assert_eq!(next.slot_id, g.slot_id);
+    put(p, "change", "work");
+    cmd(p, "jj commit -m change");
+    let released = release(&pool, &next).await.unwrap();
+    let head = ready(&released);
+    let landed = pool
+        .land(fence(&next, released.version), head.clone())
+        .await
+        .unwrap();
+    assert_eq!(landed.state, SlotState::Idle);
+    assert_eq!(jj_rev(&r, "trunk"), head.0);
+}
+
+#[tokio::test]
+async fn reset_jj_never_snapshots_interrupted_overlay_staging() {
+    if !jj_available() {
+        return;
+    }
+    let (mut f, r) = init("colocate");
+    fs::create_dir(r.join("config")).unwrap();
+    put(&r, "config/.env", "old overlay");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry("config/.env", OverlayMode::Copy));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    let mut slot = pool
+        .release(g.slot_id.clone(), g.lease_id, WriterStatus::Unverified)
+        .await
+        .unwrap();
+    // Interrupted install: the old private copy still matches its manifest,
+    // but a sibling staging entry contains the new ignored source bytes.
+    put(&r, "config/.env", "new overlay bytes");
+    let blob = cmd(&r, "git hash-object --no-filters config/.env");
+    let op = jj::live(p).await.unwrap();
+    let stage = p
+        .join("config")
+        .join(format!(".cant-{}", uuid::Uuid::new_v4()));
+    for directory in [false, true] {
+        if directory {
+            fs::remove_file(&stage).unwrap();
+            fs::create_dir(&stage).unwrap();
+            put(&stage, "data", "new overlay bytes");
+        } else {
+            fs::write(&stage, "new overlay bytes").unwrap();
+        }
+        assert_eq!(
+            pool.reset(g.slot_id.clone(), slot.version, true).await,
+            Err(PoolError::Unsafe)
+        );
+        assert_eq!(jj::live(p).await.unwrap(), op);
+        assert_eq!(get(p, "config/.env"), "old overlay");
+        assert_eq!(
+            vcs::run(&r, Vcs::Git, &["cat-file", "-e", &blob])
+                .await
+                .unwrap()
+                .code,
+            1
+        );
+        slot = pool.snapshot().repos[0].slots[0].clone();
+        assert!(matches!(
+            slot.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Incomplete,
+                ..
+            }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn reset_mutation_cannot_follow_replacement_after_reservation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("slot-1");
+    let held = overlay::Reservation::acquire(&path, None).unwrap();
+    put(&path, "sentinel", "original");
+    let mut child = tokio::process::Command::new("/bin/cat");
+    child.arg("sentinel");
+    held.pin_cwd(&path, &mut child).unwrap();
+    fs::rename(&path, tmp.path().join("moved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    cmd(&path, "git init -b trunk");
+    put(&path, "sentinel", "replacement");
+    // An already-configured child uses the held fd even after the final
+    // identity check. A newly requested mutation refuses the changed name.
+    let out = child.output().await.unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"original");
+    assert_eq!(
+        held.run(&path, Vcs::Git, &["clean", "-f", "--", "sentinel"])
+            .await,
+        Err(PoolError::Unsafe)
+    );
+    assert_eq!(get(&path, "sentinel"), "replacement");
+}
+
+#[tokio::test]
+async fn reset_git_retracks_cached_deletion_and_cleans_only_untracked() {
+    let (f, _) = init("git");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    cmd(p, "git rm --cached base");
+    put(p, "base", "local");
+    put(p, "extra", "untracked");
+    let dirty = release(&pool, &g).await.unwrap();
+    let idle = pool.reset(g.slot_id, dirty.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(cmd(p, "git ls-files base"), "base");
+    assert_eq!(get(p, "base"), "original\n");
+    assert!(!p.join("extra").exists());
+    assert_eq!(get(p, "target/warm"), "kept");
+}
+
+#[tokio::test]
+async fn reset_git_quarantine_restores_detached_base_and_preserves_cache() {
+    let (mut f, r) = init("git");
+    put(&r, ".env", "before");
+    f.config
+        .pool
+        .repos
+        .get_mut(&r)
+        .unwrap()
+        .overlay
+        .push(entry(".env", OverlayMode::Copy));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    put(p, "base", "staged");
+    cmd(p, "git add base");
+    put(p, "extra", "untracked");
+    let dirty = pool
+        .release(
+            g.slot_id.clone(),
+            g.lease_id.clone(),
+            WriterStatus::Unverified,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::WriterUnverified,
+            ..
+        }
+    ));
+    put(&r, "base", "upstream");
+    cmd(&r, "git commit -am advance");
+    put(&r, ".env", "after");
+    let tip = cmd(&r, "git rev-parse trunk");
+    let mut watch = pool.subscribe();
+    let idle = pool
+        .reset(g.slot_id.clone(), dirty.version, true)
+        .await
+        .unwrap();
+    watch.changed().await.unwrap();
+    assert_eq!(watch.borrow().repos[0].slots[0], idle);
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(idle.head_rev, Some(Revision(tip)));
+    assert_eq!(idle.head_rev, idle.base_rev);
+    assert_eq!(get(p, "target/warm"), "kept");
+    assert_eq!(get(p, "base"), "upstream");
+    assert_eq!(get(p, ".env"), "after");
+    assert!(!p.join("extra").exists());
+    assert_eq!(cmd(p, "git rev-parse --abbrev-ref HEAD"), "HEAD");
+    pool.shutdown().await.unwrap();
+    let pool = start(&f).await;
+    assert_eq!(grant(&pool).await.unwrap().slot_id, g.slot_id);
+}
+
+#[tokio::test]
+async fn reset_git_reflog_drift_clears_only_the_slot_pin() {
+    let (f, r) = init("git");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "work");
+    cmd(&g.path, "git commit -am local");
+    let head = ready(&release(&pool, &g).await.unwrap());
+    let pin = format!("refs/cant/pool/{}", g.slot_id.0);
+    assert_eq!(cmd(&r, &format!("git rev-parse {pin}")), head.0);
+    cmd(&g.path, "git checkout --detach trunk");
+    assert_eq!(
+        pool.refresh(g.slot_id.clone()).await,
+        Err(PoolError::Changed)
+    );
+    let dirty = &pool.snapshot().repos[0].slots[0];
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Unsafe,
+            ..
+        }
+    ));
+    let idle = pool.reset(g.slot_id, dirty.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert!(cmd(&r, &format!("git for-each-ref {pin}")).is_empty());
+    assert_eq!(cmd(&r, "git rev-parse trunk"), g.base_rev.0);
+}
+
+#[tokio::test]
+async fn reset_refuses_symlinked_slot_without_touching_checkout() {
+    let (f, _) = init("git");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "keep");
+    let dirty = release(&pool, &g).await.unwrap();
+    let moved = f.dir.path().join("moved");
+    fs::rename(&g.path, &moved).unwrap();
+    symlink(&moved, &g.path).unwrap();
+    assert_eq!(
+        pool.reset(g.slot_id, dirty.version, true).await,
+        Err(PoolError::Unsafe)
+    );
+    assert_eq!(get(&moved, "base"), "keep");
+    assert_eq!(pool.snapshot().repos[0].slots[0], dirty);
+}
+
+#[tokio::test]
 async fn git_warm_reuse_dirty_discard_and_ff() {
     let (f, r) = init("git");
     let pool = start(&f).await;
@@ -650,6 +929,13 @@ async fn jj_never_snapshots_overlay_after_ignore_rule_removed() {
     put(&g.path, ".gitignore", "");
     assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
     assert_eq!(jj::live(&g.path).await.unwrap(), op);
+    let version = pool.snapshot().repos[0].slots[0].version;
+    assert_eq!(
+        pool.reset(g.slot_id, version, true).await,
+        Err(PoolError::Unsafe)
+    );
+    assert_eq!(jj::live(&g.path).await.unwrap(), op);
+    assert_eq!(get(&g.path, ".env"), "sample");
 }
 
 #[tokio::test]
@@ -709,6 +995,13 @@ async fn jj_refuses_shared_scratch_before_rewriting_peer() {
     let op = jj::live(p).await.unwrap();
     put(p, "base", "unsnapshotted");
     assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert_eq!(jj::live(p).await.unwrap(), op);
+    assert_eq!(tip(), old);
+    let version = pool.snapshot().repos[0].slots[0].version;
+    assert_eq!(
+        pool.reset(g.slot_id, version, true).await,
+        Err(PoolError::Unsafe)
+    );
     assert_eq!(jj::live(p).await.unwrap(), op);
     assert_eq!(tip(), old);
     assert_eq!(

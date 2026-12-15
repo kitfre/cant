@@ -108,6 +108,7 @@ pub enum Operation {
     Release,
     Land,
     Discard,
+    Reset,
     Refresh,
 }
 
