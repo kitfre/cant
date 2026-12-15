@@ -1,6 +1,7 @@
 //! Local Unix-socket daemon (`cant daemon`) with request/response RPC,
 //! live event subscriptions (`Subscribe`), and bidirectional reverse-RPC (`AttachAdapter`).
 
+use crate::comms::env::CasExpectation;
 use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
 use crate::sessions::DocumentCaller;
@@ -420,6 +421,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         let compute_data = match req {
             DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
             _ => None,
+        };
+        let expectation = match req {
+            DaemonRequest::RoomEnvCompareAndSet { expected_rev, .. } => {
+                expected_rev.map_or(CasExpectation::Absent, CasExpectation::Rev)
+            }
+            _ => CasExpectation::Any,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
         let mut ack = None;
@@ -1215,26 +1222,28 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 doc,
                 shared,
                 session_id,
+            }
+            | DaemonRequest::RoomEnvCompareAndSet {
+                channel,
+                name,
+                value,
+                doc,
+                shared,
+                session_id,
+                ..
             } => {
-                let caller_id = session_id.as_deref().unwrap_or("human");
                 let opts = crate::comms::env::RoomSetOpts {
                     name,
                     kind: cant_protocol::daemon::RoomBindingKind::Value { value },
                     doc,
                     shared,
-                    based_on: None,
+                    expectation,
                 };
                 match manager
                     .comms()
-                    .room_env_set(caller_id, Some(&channel), opts)
+                    .room_env_set_snapshot(session_id.as_deref(), &channel, opts)
                 {
-                    Ok((ch_id, _, _)) => match manager
-                        .comms()
-                        .room_env_snapshot(session_id.as_deref(), &ch_id)
-                    {
-                        Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
-                        Err(message) => DaemonResponse::Error { message },
-                    },
+                    Ok(snapshot) => DaemonResponse::RoomEnv { snapshot },
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
@@ -2260,6 +2269,21 @@ mod tests {
         Arc::new(ReplManager::for_test())
     }
 
+    async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+        let (server, client) = UnixStream::pair().unwrap();
+        let sd = CancellationToken::new();
+        let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
+        let (r, mut w) = client.into_split();
+        let payload = format!("{}\n", serde_json::to_string(req).unwrap());
+        w.write_all(payload.as_bytes()).await.unwrap();
+        w.shutdown().await.unwrap();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        task.await.unwrap();
+        serde_json::from_str(line.trim_end()).unwrap()
+    }
+
     fn summary(session_id: &str, id: &str, status: &str) -> JobSummary {
         JobSummary {
             id: id.into(),
@@ -2820,6 +2844,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_env_cas_guards_create_and_update_over_the_socket() {
+        use crate::comms::SessionAdmission;
+        use cant_protocol::daemon::{HarnessKind, RoomBindingKind, RoomEnvSnapshot};
+        use serde_json::json;
+
+        let manager = test_manager();
+        let hub = manager.comms();
+        let cwd = Path::new("/workspace/demo");
+        let room = hub
+            .open_private_room("editor", "author", cwd, Some("drafts"), Default::default())
+            .unwrap()
+            .id;
+        hub.bind_new_session(
+            "publisher",
+            cwd,
+            HarnessKind::Pi,
+            None,
+            &room,
+            SessionAdmission::LocalAdmin,
+        )
+        .unwrap();
+        let snapshot = || hub.room_env_snapshot(Some("editor"), &room).unwrap();
+        let cas = |session: &str, expected_rev, text: &str| DaemonRequest::RoomEnvCompareAndSet {
+            channel: room.clone(),
+            name: "notes".into(),
+            value: json!([text]),
+            doc: None,
+            shared: true,
+            expected_rev,
+            session_id: Some(session.into()),
+        };
+        let saved = |response| -> RoomEnvSnapshot {
+            match response {
+                DaemonResponse::RoomEnv { snapshot } => snapshot,
+                other => panic!("expected RoomEnv, got {other:?}"),
+            }
+        };
+
+        let empty = snapshot();
+        for invalid in [
+            cas("outsider", None, "denied"),
+            cas("editor", Some(0), "zero"),
+            cas("editor", Some(1), "missing"),
+        ] {
+            assert!(matches!(
+                rpc(&manager, &invalid).await,
+                DaemonResponse::Error { .. }
+            ));
+            assert_eq!(snapshot(), empty);
+        }
+        let created = saved(rpc(&manager, &cas("editor", None, "draft")).await);
+        let first = &created.bindings[0];
+        assert_eq!(first.key, "room/notes");
+        assert_eq!(first.owner_session_id, "editor");
+        let updated = saved(rpc(&manager, &cas("editor", Some(first.rev), "ready")).await);
+        let second = &updated.bindings[0];
+        assert_eq!(second.rev, first.rev + 1);
+        assert_eq!(
+            second.kind,
+            RoomBindingKind::Value {
+                value: json!(["ready"])
+            }
+        );
+
+        // An unconditional write from another session invalidates both stale and create-only edits.
+        let other = saved(
+            rpc(
+                &manager,
+                &DaemonRequest::RoomEnvSet {
+                    channel: room.clone(),
+                    name: "notes".into(),
+                    value: json!(["published"]),
+                    doc: None,
+                    shared: true,
+                    session_id: Some("publisher".into()),
+                },
+            )
+            .await,
+        );
+        assert_eq!(other.bindings[0].rev, second.rev + 1);
+        for expected in [None, Some(second.rev)] {
+            let result = rpc(&manager, &cas("editor", expected, "lost update")).await;
+            assert!(
+                matches!(result, DaemonResponse::Error { message } if message.contains("Conflict writing 'room/notes'"))
+            );
+            assert_eq!(snapshot(), other);
+        }
+    }
+
+    #[tokio::test]
     async fn daemon_room_update_and_workspace_rpcs_emit_channel_updated_events() {
         use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace};
 
@@ -2849,21 +2963,6 @@ mod tests {
             serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
             DaemonResponse::Ok
         ));
-
-        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
-            let (server, client) = UnixStream::pair().unwrap();
-            let sd = CancellationToken::new();
-            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
-            let (r, mut w) = client.into_split();
-            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
-            w.write_all(payload.as_bytes()).await.unwrap();
-            w.shutdown().await.unwrap();
-            let mut reader = BufReader::new(r);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let _ = task.await;
-            serde_json::from_str(line.trim_end()).unwrap()
-        }
 
         let open_resp = rpc(
             &manager,
@@ -3361,21 +3460,6 @@ mod tests {
 
     #[tokio::test]
     async fn channel_prompts_rpc_sets_updates_and_clears_prompts() {
-        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
-            let (server, client) = UnixStream::pair().unwrap();
-            let sd = CancellationToken::new();
-            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
-            let (r, mut w) = client.into_split();
-            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
-            w.write_all(payload.as_bytes()).await.unwrap();
-            w.shutdown().await.unwrap();
-            let mut reader = BufReader::new(r);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let _ = task.await;
-            serde_json::from_str(line.trim_end()).unwrap()
-        }
-
         let manager = test_manager();
         let open_resp = rpc(
             &manager,
@@ -3458,21 +3542,6 @@ mod tests {
         use crate::config::PersistenceConfig;
         use crate::store::{SessionRow, StateStore, StoreOp};
         use cant_protocol::daemon::{AgentRole, SessionStatus, SessionSummary};
-
-        async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
-            let (server, client) = UnixStream::pair().unwrap();
-            let sd = CancellationToken::new();
-            let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
-            let (r, mut w) = client.into_split();
-            let payload = format!("{}\n", serde_json::to_string(req).unwrap());
-            w.write_all(payload.as_bytes()).await.unwrap();
-            w.shutdown().await.unwrap();
-            let mut reader = BufReader::new(r);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let _ = task.await;
-            serde_json::from_str(line.trim_end()).unwrap()
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let cfg = PersistenceConfig {

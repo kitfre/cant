@@ -1103,6 +1103,22 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Distinct RPC so an older daemon cannot silently perform an unconditional write.
+    RoomEnvCompareAndSet {
+        channel: String,
+        name: String,
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        doc: Option<String>,
+        #[serde(default)]
+        shared: bool,
+        /// Missing or null requires absence. Otherwise match the exact positive binding
+        /// revision, not the room revision. Zero is invalid.
+        #[serde(default)]
+        expected_rev: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// Subscribe to real-time job lifecycle & output events for a session (or all if omitted).
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1528,6 +1544,29 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn room_env_compare_and_set_has_a_distinct_wire_tag_and_defaults_to_absent() {
+        use super::DaemonRequest;
+        use serde_json::json;
+
+        let mut wire = json!({"type":"room_env_compare_and_set", "channel":"ch-1",
+            "name":"room/notes", "value":["draft"]});
+        let parsed: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            parsed,
+            DaemonRequest::RoomEnvCompareAndSet {
+                expected_rev: None,
+                shared: false,
+                ..
+            }
+        ));
+
+        wire["expected_rev"] = json!(4);
+        wire["shared"] = json!(true);
+        let parsed: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
 
     #[test]
     fn room_document_wire_uses_nested_action_and_result() {

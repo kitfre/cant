@@ -1,6 +1,6 @@
 //! Steel capabilities for shared room environments (`room/*`).
 
-use super::env::{RoomSetOpts, RoomWatchFilter};
+use super::env::{CasExpectation, RoomSetOpts, RoomWatchFilter};
 use super::CommsHub;
 use crate::capability::{
     opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
@@ -94,7 +94,7 @@ impl Capability for RoomSet {
                     kind: RoomBindingKind::Value { value },
                     doc,
                     shared,
-                    based_on,
+                    expectation: CasExpectation::from_based_on(based_on),
                 },
             )
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
@@ -137,7 +137,7 @@ impl Capability for RoomSetFn {
                     kind: RoomBindingKind::Fn { source, params },
                     doc,
                     shared,
-                    based_on,
+                    expectation: CasExpectation::from_based_on(based_on),
                 },
             )
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;

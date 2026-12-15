@@ -1,6 +1,6 @@
 use super::*;
 use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
-use crate::comms::OpenChannelOpts;
+use crate::comms::{env::CasExpectation, OpenChannelOpts};
 use crate::jobs::driver::WorkerDriverRegistry;
 use crate::jobs::JobManager;
 use crate::language::StubLang;
@@ -2412,7 +2412,7 @@ done
                 },
                 doc: Some("Peer workstream status".into()),
                 shared: false,
-                based_on: None,
+                expectation: CasExpectation::Any,
             },
         )
         .unwrap();
@@ -2647,7 +2647,7 @@ fn publish_binding(hub: &CommsHub, room: &str, owner: &str, name: &str) -> Strin
             name: name.into(),
             kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(1) },
             shared: false,
-            based_on: None,
+            expectation: CasExpectation::Any,
             doc: None,
         },
     )
@@ -4431,7 +4431,7 @@ async fn delete_archived_channel_checks_identity_and_survives_reopen() {
             name: "example".into(),
             kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(1) },
             shared: true,
-            based_on: None,
+            expectation: CasExpectation::Any,
             doc: None,
         },
     )
@@ -4648,7 +4648,7 @@ async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
                 value: json!({"decisions": ["keep me"]}),
             },
             shared: true,
-            based_on: None,
+            expectation: CasExpectation::Any,
             doc: None,
         },
     )
@@ -4771,7 +4771,7 @@ async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() 
                 value: json!({"decisions": ["throw away"]}),
             },
             shared: true,
-            based_on: None,
+            expectation: CasExpectation::Any,
             doc: None,
         },
     )
@@ -5393,7 +5393,7 @@ done
                     name: "status".into(),
                     kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(1) },
                     shared: false,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                     doc: None,
                 },
             );

@@ -2130,7 +2130,10 @@ mod tests {
 
     #[test]
     fn comms_hub_restart_preserves_ids_messages_board_and_pin_protection() {
-        use crate::comms::{env::RoomSetOpts, CommsHub, OpenChannelOpts};
+        use crate::comms::{
+            env::{CasExpectation, RoomSetOpts},
+            CommsHub, OpenChannelOpts,
+        };
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2169,7 +2172,7 @@ mod tests {
                     },
                     doc: Some("active goal".into()),
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
             )
             .expect("set room/goal");

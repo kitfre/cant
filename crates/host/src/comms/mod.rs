@@ -2947,18 +2947,48 @@ impl CommsHub {
         opts: env::RoomSetOpts,
     ) -> Result<(String, RoomBinding, RoomEnvChange), String> {
         let mut inner = self.inner.lock().unwrap();
-        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let (ch, binding, change) =
+            self.room_env_set_locked(&mut inner, Some(caller_id), channel, opts)?;
+        Ok((ch.id.clone(), binding, change))
+    }
+
+    /// Capture exactly the committed state, before another writer can advance the binding.
+    pub(crate) fn room_env_set_snapshot(
+        &self,
+        session_id: Option<&str>,
+        channel: &str,
+        opts: env::RoomSetOpts,
+    ) -> Result<RoomEnvSnapshot, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let (ch, _, _) = self.room_env_set_locked(&mut inner, session_id, Some(channel), opts)?;
+        Ok(ch.env.snapshot(&ch.id, ch.name.clone()))
+    }
+
+    fn room_env_set_locked<'a>(
+        &self,
+        inner: &'a mut CommsInner,
+        session_id: Option<&str>,
+        channel: Option<&str>,
+        opts: env::RoomSetOpts,
+    ) -> Result<(&'a ChannelRecord, RoomBinding, RoomEnvChange), String> {
+        let caller_id = session_id.unwrap_or("human");
+        let ch_id = Self::resolve_env_channel_locked(inner, caller_id, channel)?;
         let CommsInner {
             peers,
             channels,
             managed,
             ..
-        } = &mut *inner;
+        } = inner;
         let handle = peers.get(caller_id).map_or(caller_id, |p| &p.handle);
         let ch = channels
             .get_mut(&ch_id)
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
         ch.ensure_access(Some(caller_id))?;
+        // An unscoped daemon write is attributed to 'human', but its snapshot
+        // still requires unscoped read access (never allowed for direct threads).
+        if session_id.is_none() {
+            ch.ensure_access(None)?;
+        }
         if ch.closed {
             return Err(format!("Channel '{}' is closed.", ch.display_label()));
         }
@@ -2971,7 +3001,7 @@ impl CommsHub {
             Some(&binding),
             managed,
         )?;
-        Ok((ch_id, binding, change))
+        Ok((ch, binding, change))
     }
 
     // Stage the entire mutation (including retirement of multiple bindings) until

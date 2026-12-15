@@ -259,13 +259,49 @@ pub struct RoomWatchHit {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum CasExpectation {
+    Any,
+    Absent,
+    Rev(u64),
+}
+
+impl CasExpectation {
+    /// Steel's optional `#:based-on` uses zero as the sentinel for a new binding.
+    pub(super) fn from_based_on(based_on: Option<u64>) -> Self {
+        match based_on {
+            None => Self::Any,
+            Some(0) => Self::Absent,
+            Some(rev) => Self::Rev(rev),
+        }
+    }
+
+    fn check(self, key: &str, current: Option<u64>) -> Result<(), String> {
+        let expected = match self {
+            Self::Any => return Ok(()),
+            Self::Absent => None,
+            Self::Rev(0) => return Err("expected_rev must be positive or null for absence.".into()),
+            Self::Rev(rev) => Some(rev),
+        };
+        if expected == current {
+            return Ok(());
+        }
+        let describe = |rev: Option<u64>| rev.map_or_else(|| "absent".into(), |r| format!("r{r}"));
+        Err(format!(
+            "Conflict writing '{key}': expected {}, current is {}. Re-read before overwriting.",
+            describe(expected),
+            describe(current)
+        ))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomSetOpts {
     pub name: String,
     pub kind: RoomBindingKind,
     pub doc: Option<String>,
     pub shared: bool,
-    pub based_on: Option<u64>,
+    pub expectation: CasExpectation,
 }
 
 /// Revisioned shared room environment owned by a single `ChannelRecord`.
@@ -404,20 +440,11 @@ impl RoomEnv {
             kind,
             doc,
             shared,
-            based_on,
+            expectation,
         } = opts;
         let key = RoomBindingKey::for_write(&raw_name, writer_handle, shared)?;
         let existing = self.bindings.get(key.as_str());
-
-        if let Some(expected_rev) = based_on {
-            let actual_rev = existing.map(|b| b.rev).unwrap_or(0);
-            if actual_rev != expected_rev {
-                return Err(format!(
-                    "Conflict writing '{}': expected rev r{expected_rev}, current is r{actual_rev}. Re-read before overwriting.",
-                    key.as_str()
-                ));
-            }
-        }
+        expectation.check(key.as_str(), existing.map(|b| b.rev))?;
 
         let shape = describe_shape(&kind);
         let (op, diff) = match existing {
@@ -1113,7 +1140,7 @@ mod tests {
                         kind,
                         doc: None,
                         shared,
-                        based_on: None,
+                        expectation: CasExpectation::Any,
                     },
                 )
                 .unwrap()
@@ -1217,7 +1244,7 @@ mod tests {
                     },
                     doc: Some("candidate files".into()),
                     shared: false,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 100,
             )
@@ -1236,7 +1263,7 @@ mod tests {
                     },
                     doc: None,
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 200,
             )
@@ -1253,7 +1280,7 @@ mod tests {
                     kind: RoomBindingKind::Value { value: json!([]) },
                     doc: None,
                     shared: false,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 300,
             )
@@ -1279,7 +1306,7 @@ mod tests {
             },
             doc: None,
             shared: true,
-            based_on,
+            expectation: CasExpectation::from_based_on(based_on),
         };
         let (first, _) = env
             .set("s-1", "dev", write("scope", 3, Some(0)), 100)
@@ -1404,7 +1431,7 @@ mod tests {
                 },
                 doc: Some("initial scope".into()),
                 shared: true,
-                based_on: None,
+                expectation: CasExpectation::Any,
             },
             100,
         )
@@ -1436,7 +1463,7 @@ mod tests {
                 },
                 doc: None,
                 shared: true,
-                based_on: None,
+                expectation: CasExpectation::Any,
             },
             200,
         )
@@ -1497,7 +1524,7 @@ mod tests {
                     },
                     doc: None,
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 100,
             )
@@ -1516,7 +1543,7 @@ mod tests {
                     },
                     doc: None,
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 200,
             )
@@ -1564,7 +1591,7 @@ mod tests {
                     },
                     doc: None,
                     shared: false,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 100,
             )
@@ -1582,7 +1609,7 @@ mod tests {
                     },
                     doc: None,
                     shared: false,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 200,
             )
@@ -1615,7 +1642,7 @@ mod tests {
                     kind: RoomBindingKind::Value { value: json!("M3") },
                     doc: None,
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 300,
             )
@@ -1631,7 +1658,7 @@ mod tests {
                     kind: RoomBindingKind::Value { value: json!("M4") },
                     doc: None,
                     shared: true,
-                    based_on: None,
+                    expectation: CasExpectation::Any,
                 },
                 400,
             )
