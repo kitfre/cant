@@ -6,19 +6,19 @@ mod tests;
 use super::{
     build_worker_prompt, kill_pg, ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec,
 };
+use crate::driver_io;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{ffi::OsString, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::BufReader,
     process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 
 const PROMPT_ID: u32 = 5;
-const MAX_FRAME: usize = 8 * 1024 * 1024;
 const CLOSED_STDOUT: &str = "agy ACP closed stdout before replying";
 
 pub struct AgyWorkerDriver {
@@ -87,35 +87,12 @@ impl Drop for Connection {
 impl Connection {
     async fn send(&mut self, mut message: Value) -> Result<(), String> {
         message["jsonrpc"] = json!("2.0");
-        let mut bytes = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("writing agy ACP message: {e}"))
+        driver_io::write(&mut self.stdin, &message, "agy ACP message").await
     }
 
     async fn message(&mut self, progress: &ProgressCallback) -> Result<Value, String> {
         loop {
-            // Keep partial reads on Connection so cancellation can resume framing.
-            (&mut self.stdout)
-                .take((MAX_FRAME - self.frame.len()) as u64)
-                .read_until(b'\n', &mut self.frame)
-                .await
-                .map_err(|e| format!("reading agy ACP message: {e}"))?;
-            if self.frame.last() != Some(&b'\n') {
-                return Err(if self.frame.len() == MAX_FRAME {
-                    "agy ACP exceeded frame limit".into()
-                } else {
-                    CLOSED_STDOUT.into()
-                });
-            }
-            let msg: Value = serde_json::from_slice(&self.frame)
-                .map_err(|e| format!("invalid agy ACP message: {e}"))?;
-            self.frame.clear();
-            if msg["jsonrpc"] != "2.0" {
-                return Err("agy ACP message is missing JSON-RPC 2.0 version".into());
-            }
+            let msg = driver_io::read_acp(&mut self.stdout, &mut self.frame).await?;
             match (msg.get("id"), msg["method"].as_str()) {
                 (Some(id), Some("session/request_permission")) => {
                     let denial =
@@ -357,18 +334,7 @@ impl AgyWorkerDriver {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("starting agy ACP ({:?}): {e}", cmd.as_std().get_program()))?;
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let mut diagnostics = tokio::spawn(async move {
-            let mut buf = [0; 4096];
-            let mut first = Vec::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                first.extend_from_slice(&buf[..n.min(4096 - first.len())]);
-            }
-            String::from_utf8_lossy(&first).trim().to_owned()
-        });
+        let mut diagnostics = driver_io::capture_stderr(&mut child);
         let mut conn = Connection {
             stdin: child.stdin.take().expect("piped stdin"),
             stdout: BufReader::new(child.stdout.take().expect("piped stdout")),

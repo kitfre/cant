@@ -4,6 +4,7 @@ pub mod capability;
 pub mod comms;
 pub mod config;
 pub mod daemon;
+mod driver_io;
 pub mod executor;
 pub mod jobs;
 pub mod language;

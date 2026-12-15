@@ -21,7 +21,7 @@ use cant_protocol::daemon::{
     STEEL,
 };
 use cant_protocol::runner::ReplOrigin;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,17 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReplOp {
+    Eval,
+    Inspect,
+    Search,
+    Describe,
+    History,
+    Reset,
+    Close,
 }
 
 #[derive(Subcommand)]
@@ -677,37 +688,38 @@ async fn main() {
                     }
                     None => None,
                 };
-                let request = match op.as_deref().unwrap_or("eval") {
-                    "eval" => ReplRequest::Eval {
+                let raw = op.as_deref().unwrap_or("eval");
+                let Ok(op) = ReplOp::from_str(raw, false) else {
+                    eprintln!("Unknown --op '{raw}'");
+                    std::process::exit(2);
+                };
+                let request = match op {
+                    ReplOp::Eval => ReplRequest::Eval {
                         code: code.unwrap_or_default(),
                         inputs: BTreeMap::new(),
                     },
-                    "inspect" => ReplRequest::Inspect {
+                    ReplOp::Inspect => ReplRequest::Inspect {
                         name,
                         origin: parsed_origin,
                         offset: None,
                         limit: None,
                     },
-                    "search" => ReplRequest::Search {
+                    ReplOp::Search => ReplRequest::Search {
                         query,
                         origin: parsed_origin,
                         offset: None,
                         limit: None,
                     },
-                    "describe" => ReplRequest::Describe {
+                    ReplOp::Describe => ReplRequest::Describe {
                         name: name.unwrap_or_default(),
                     },
-                    "history" => ReplRequest::History {
+                    ReplOp::History => ReplRequest::History {
                         id: None,
                         offset: None,
                         limit: None,
                     },
-                    "reset" => ReplRequest::Reset,
-                    "close" => ReplRequest::Close,
-                    other => {
-                        eprintln!("Unknown --op '{other}'");
-                        std::process::exit(2);
-                    }
+                    ReplOp::Reset => ReplRequest::Reset,
+                    ReplOp::Close => ReplRequest::Close,
                 };
                 match send_daemon_request(&socket, &DaemonRequest::Repl { key, request }).await {
                     Ok(DaemonResponse::Repl(reply)) => {
@@ -773,6 +785,37 @@ async fn lookup_attached_session(socket: &Path, cwd: &str) -> Result<Option<Stri
     }
 }
 
+fn interactive_request(line: &str) -> Result<ReplRequest, &'static str> {
+    let (word, arg) = line
+        .split_once(' ')
+        .map_or((line, None), |(word, arg)| (word, Some(arg.trim())));
+    Ok(match (word, arg) {
+        (":reset", None) => ReplRequest::Reset,
+        (":vars" | ":inspect", name) => ReplRequest::Inspect {
+            name: name.map(str::to_owned),
+            origin: name.is_none().then_some(ReplOrigin::User),
+            offset: None,
+            limit: None,
+        },
+        (":history", id) => ReplRequest::History {
+            id: id
+                .map(|raw| {
+                    raw.parse::<u64>()
+                        .ok()
+                        .filter(|id| *id > 0)
+                        .ok_or("Expected a positive submission ID.")
+                })
+                .transpose()?,
+            offset: None,
+            limit: None,
+        },
+        _ => ReplRequest::Eval {
+            code: line.into(),
+            inputs: BTreeMap::new(),
+        },
+    })
+}
+
 async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), String> {
     println!(
         "cant interactive REPL (session={}, lang={}, cwd={})",
@@ -830,48 +873,11 @@ async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), St
             continue;
         }
 
-        let req = if trimmed == ":reset" {
-            ReplRequest::Reset
-        } else if trimmed == ":inspect" || trimmed == ":vars" {
-            ReplRequest::Inspect {
-                name: None,
-                origin: Some(ReplOrigin::User),
-                offset: None,
-                limit: None,
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix(":vars ")
-            .or_else(|| trimmed.strip_prefix(":inspect "))
-        {
-            let name = rest.trim();
-            ReplRequest::Inspect {
-                name: (!name.is_empty()).then(|| name.to_string()),
-                origin: name.is_empty().then_some(ReplOrigin::User),
-                offset: None,
-                limit: None,
-            }
-        } else if trimmed == ":history" {
-            ReplRequest::History {
-                id: None,
-                offset: None,
-                limit: None,
-            }
-        } else if let Some(rest) = trimmed.strip_prefix(":history ") {
-            match rest.trim().parse::<u64>() {
-                Ok(id) if id >= 1 => ReplRequest::History {
-                    id: Some(id),
-                    offset: None,
-                    limit: None,
-                },
-                _ => {
-                    eprintln!("Expected a positive submission ID.\n");
-                    continue;
-                }
-            }
-        } else {
-            ReplRequest::Eval {
-                code: trimmed.to_string(),
-                inputs: BTreeMap::new(),
+        let req = match interactive_request(trimmed) {
+            Ok(request) => request,
+            Err(message) => {
+                eprintln!("{message}\n");
+                continue;
             }
         };
 
@@ -897,6 +903,33 @@ async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), St
 mod tests {
     use super::*;
     use cant_protocol::daemon::WorkspaceSummary;
+
+    #[test]
+    fn interactive_inspection_aliases_and_history_keep_their_defaults() {
+        for op in [":vars", ":inspect"] {
+            assert!(matches!(
+                interactive_request(op),
+                Ok(ReplRequest::Inspect {
+                    name: None,
+                    origin: Some(ReplOrigin::User),
+                    ..
+                })
+            ));
+            assert!(matches!(
+                interactive_request(&format!("{op}  demo")),
+                Ok(ReplRequest::Inspect { name: Some(name), origin: None, .. }) if name == "demo"
+            ));
+        }
+        assert!(matches!(
+            interactive_request(":history 3"),
+            Ok(ReplRequest::History { id: Some(3), .. })
+        ));
+        assert!(interactive_request(":history 0").is_err());
+        assert!(matches!(
+            interactive_request(":reset demo"),
+            Ok(ReplRequest::Eval { .. })
+        ));
+    }
 
     fn ws(session_id: &str, cwd: &str, active: bool) -> WorkspaceSummary {
         WorkspaceSummary {

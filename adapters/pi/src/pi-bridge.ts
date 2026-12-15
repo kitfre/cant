@@ -5,6 +5,7 @@ import {
 	getAgentDir,
 	SessionManager,
 	SettingsManager,
+	type AgentSession,
 	type ExtensionContext,
 	type ExtensionToolContext,
 	type ToolLoadout,
@@ -286,58 +287,74 @@ export class PiBridge {
 			...(parentModel ? { model: parentModel } : {}),
 		});
 
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const onAbort = () => {
-			void session.abort();
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		if (spec.timeoutSecs && spec.timeoutSecs > 0) {
-			timer = setTimeout(() => void session.abort(), spec.timeoutSecs * 1000);
-		}
-
-		let finalText = "";
-		const unsubscribe = session.subscribe((event: any) => {
-			if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
-				const delta = String(event.assistantMessageEvent.delta ?? "");
-				finalText += delta;
-				emitProgress(delta);
-			} else if (event.type === "tool_execution_start") {
-				emitProgress(`[tool: ${event.toolName}]\n`);
-			}
-		});
-
-		let unsubComms: (() => void) | undefined;
-		if (spec.channels && spec.channels.length > 0) {
-			unsubComms = await cantClient
-				.subscribe(workerSessionId, (ev) => {
-					if (ev.event !== "channel_message") return;
-					const n = ev.notice;
-					const label = n.channelName ? `#${n.channelName}` : n.channelId;
-					const msg = `[cant channel ${label} from ${n.fromHandle}]\n${n.body}\nReply with: (channels/send "${n.channelId}" "...")`;
-					void session.followUp(msg).catch(() => undefined);
-				})
-				.catch(() => undefined);
-		}
-
-		try {
-			await session.prompt(buildWorkerPrompt(spec));
-			if (signal.aborted) throw new Error("Pi worker cancelled.");
-			const text = finalText.trim();
-			const data = spec.outputSchema ? tryExtractJson(text) : undefined;
-			return { text, ...(data !== undefined ? { data } : {}) };
-		} finally {
-			if (timer) clearTimeout(timer);
-			signal.removeEventListener("abort", onAbort);
-			unsubComms?.();
-			unsubscribe();
-			session.dispose();
-			void cantClient.repl({ sessionId: workerSessionId, cwd: spec.cwd }, { op: "close" }).catch(() => undefined);
-		}
+		return runPreparedWorker(session, cantClient, workerSessionId, spec, emitProgress, signal);
 	}
 
 	dispose(): void {
 		this.setActiveEval();
 		this.handle?.close();
 		this.handle = undefined;
+	}
+}
+
+export async function runPreparedWorker(
+	session: Pick<AgentSession, "abort" | "subscribe" | "followUp" | "prompt" | "dispose">,
+	cantClient: Pick<CantClient, "subscribe" | "repl">,
+	workerSessionId: string,
+	spec: ExternalWorkerSpec,
+	emitProgress: (chunk: string) => void,
+	parentSignal: AbortSignal,
+): Promise<{ text: string; data?: unknown }> {
+	// A timeout during subscription must remain observable even if aborting
+	// an idle session has no effect. Both sources share one abort listener.
+	const deadline = new AbortController();
+	const signal = AbortSignal.any([parentSignal, deadline.signal]);
+	const timer = spec.timeoutSecs && spec.timeoutSecs > 0
+		? setTimeout(() => deadline.abort(new DOMException("Pi worker timed out.", "TimeoutError")), spec.timeoutSecs * 1000)
+		: undefined;
+	const onAbort = () => {
+		void session.abort();
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+
+	let finalText = "";
+	const unsubscribe = session.subscribe((event: any) => {
+		if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
+			const delta = String(event.assistantMessageEvent.delta ?? "");
+			finalText += delta;
+			emitProgress(delta);
+		} else if (event.type === "tool_execution_start") {
+			emitProgress(`[tool: ${event.toolName}]\n`);
+		}
+	});
+
+	let unsubComms: (() => void) | undefined;
+	if (spec.channels && spec.channels.length > 0) {
+		unsubComms = await cantClient
+			.subscribe(workerSessionId, (ev) => {
+				if (ev.event !== "channel_message") return;
+				const n = ev.notice;
+				const label = n.channelName ? `#${n.channelName}` : n.channelId;
+				const msg = `[cant channel ${label} from ${n.fromHandle}]\n${n.body}\nReply with: (channels/send "${n.channelId}" "...")`;
+				void session.followUp(msg).catch(() => undefined);
+			})
+			.catch(() => undefined);
+	}
+
+	try {
+		signal.throwIfAborted();
+		await session.prompt(buildWorkerPrompt(spec));
+		if (parentSignal.aborted) throw new Error("Pi worker cancelled.");
+		signal.throwIfAborted();
+		const text = finalText.trim();
+		const data = spec.outputSchema ? tryExtractJson(text) : undefined;
+		return { text, ...(data !== undefined ? { data } : {}) };
+	} finally {
+		if (timer) clearTimeout(timer);
+		signal.removeEventListener("abort", onAbort);
+		unsubComms?.();
+		unsubscribe();
+		session.dispose();
+		void cantClient.repl({ sessionId: workerSessionId, cwd: spec.cwd }, { op: "close" }).catch(() => undefined);
 	}
 }

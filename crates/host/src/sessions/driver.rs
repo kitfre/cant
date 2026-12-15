@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const THOUGHT_TOOL_NAME: &str = "thought";
 pub(crate) const THOUGHT_MAX_BYTES: usize = 16 * 1024;
 pub(crate) const THOUGHT_EMIT_INTERVAL: Duration = Duration::from_millis(200);
@@ -271,17 +270,66 @@ pub enum InteractiveBackend {
     Codex(CodexAppProcess),
 }
 
-impl InteractiveBackend {
-    pub fn harness_kind(driver: &str) -> HarnessKind {
-        match driver {
-            "pi" => HarnessKind::Pi,
-            "codex" => HarnessKind::Codex,
-            _ => HarnessKind::Antigravity,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InteractiveDriver {
+    Agy,
+    Pi,
+    Codex,
+}
+
+impl InteractiveDriver {
+    pub(super) fn parse(raw: &str) -> Result<Self, String> {
+        Self::from_name(&raw.trim().to_ascii_lowercase())
+    }
+
+    pub(super) fn from_name(name: &str) -> Result<Self, String> {
+        match name {
+            "agy" => Ok(Self::Agy),
+            "pi" => Ok(Self::Pi),
+            "codex" => Ok(Self::Codex),
+            other => Err(format!(
+                "Unsupported interactive session driver '{other}'. Supported drivers: agy, pi, codex."
+            )),
         }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Pi => "pi",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub(super) fn harness_kind(self) -> HarnessKind {
+        match self {
+            Self::Pi => HarnessKind::Pi,
+            Self::Codex => HarnessKind::Codex,
+            Self::Agy => HarnessKind::Antigravity,
+        }
+    }
+}
+
+impl InteractiveBackend {
+    // Direct backend callers historically use exact names, not the normalized
+    // session-start option. Keep their fallback and cwd-first error ordering.
+    pub fn harness_kind(driver: &str) -> HarnessKind {
+        InteractiveDriver::from_name(driver)
+            .unwrap_or(InteractiveDriver::Agy)
+            .harness_kind()
     }
 
     pub fn spawn(
         driver: &str,
+        launch: &InteractiveLaunchConfig,
+        cwd: &Path,
+        env: &InteractiveSpawnEnv,
+    ) -> Result<Self, String> {
+        Self::spawn_resolved(InteractiveDriver::from_name(driver), launch, cwd, env)
+    }
+
+    pub(super) fn spawn_resolved(
+        driver: Result<InteractiveDriver, String>,
         launch: &InteractiveLaunchConfig,
         cwd: &Path,
         env: &InteractiveSpawnEnv,
@@ -298,21 +346,18 @@ impl InteractiveBackend {
                 abs_cwd.display()
             ));
         }
-        match driver {
-            "agy" => Ok(Self::Agy(AgyInteractiveProcess::spawn(
+        match driver? {
+            InteractiveDriver::Agy => Ok(Self::Agy(AgyInteractiveProcess::spawn(
                 &launch.agy,
                 cwd,
                 env,
             )?)),
-            "pi" => Ok(Self::Pi(PiRpcProcess::spawn(&launch.pi, cwd, env)?)),
-            "codex" => Ok(Self::Codex(CodexAppProcess::spawn(
+            InteractiveDriver::Pi => Ok(Self::Pi(PiRpcProcess::spawn(&launch.pi, cwd, env)?)),
+            InteractiveDriver::Codex => Ok(Self::Codex(CodexAppProcess::spawn(
                 &launch.codex,
                 cwd,
                 env,
             )?)),
-            other => Err(format!(
-                "Unsupported interactive session driver '{other}'. Supported drivers: agy, pi, codex."
-            )),
         }
     }
 
@@ -407,6 +452,28 @@ impl InteractiveBackend {
             Self::Pi(p) => p.shutdown().await,
             Self::Codex(p) => p.shutdown().await,
         }
+    }
+}
+
+pub(super) async fn shutdown_gracefully(
+    stdin: &mut tokio::process::ChildStdin,
+    child: &mut crate::pool::runtime::GroupChild,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+) -> String {
+    use tokio::{io::AsyncWriteExt, time::timeout};
+    let _ = stdin.shutdown().await;
+    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        child.start_kill();
+        let _ = timeout(Duration::from_secs(1), child.wait()).await;
+    }
+    if let Some(task) = stderr_task {
+        timeout(Duration::from_millis(250), task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    } else {
+        String::new()
     }
 }
 

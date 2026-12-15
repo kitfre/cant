@@ -370,40 +370,36 @@ impl StateStore {
         Some(dir.join(format!("{session_id}.jsonl")))
     }
 
+    /// Best effort: enqueue without awaiting a commit.
     pub fn send(&self, op: StoreOp) {
         let _ = self.tx.send(StoreCmd::Write(Box::new(op)));
     }
 
-    /// Run a single write in its own transaction and wait for the commit result.
-    pub(crate) fn commit(&self, op: StoreOp) -> Result<(), String> {
+    fn ask<T>(
+        &self,
+        command: impl FnOnce(Sender<Result<T, String>>) -> StoreCmd,
+    ) -> Result<T, String> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(StoreCmd::Commit {
-                op: Box::new(op),
-                reply,
-            })
+            .send(command(reply))
             .map_err(|_| "store actor closed".to_owned())?;
         rx.recv().map_err(|_| "store actor dropped".to_owned())?
     }
 
+    /// Run a single write in its own transaction and wait for the commit result.
+    pub(crate) fn commit(&self, op: StoreOp) -> Result<(), String> {
+        self.ask(|reply| StoreCmd::Commit {
+            op: Box::new(op),
+            reply,
+        })
+    }
+
     pub fn load_comms_snapshot(&self) -> Result<CommsSnapshot, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::LoadComms(reply_tx))
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(StoreCmd::LoadComms)
     }
 
     pub fn load_sessions_snapshot(&self) -> Result<SessionsSnapshot, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::LoadSessions(reply_tx))
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(StoreCmd::LoadSessions)
     }
 
     pub fn load_session_activities(
@@ -411,52 +407,30 @@ impl StateStore {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<PersistedActivity>, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::LoadActivities {
-                session_id: session_id.to_string(),
-                limit,
-                reply: reply_tx,
-            })
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(|reply| StoreCmd::LoadActivities {
+            session_id: session_id.to_string(),
+            limit,
+            reply,
+        })
     }
 
     pub fn reconcile_previous_epoch(&self) -> Result<EpochReconciliation, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::ReconcileEpoch {
-                current_epoch: self.daemon_epoch_id.clone(),
-                reply: reply_tx,
-            })
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(|reply| StoreCmd::ReconcileEpoch {
+            current_epoch: self.daemon_epoch_id.clone(),
+            reply,
+        })
     }
 
     pub fn storage_stats(&self) -> Result<StorageStats, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::Stats(reply_tx))
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(StoreCmd::Stats)
     }
 
     /// Acknowledge only after prior writes have drained and the entire deletion commits.
     pub(crate) fn delete_channel(&self, id: &str) -> Result<(), String> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::DeleteChannel {
-                id: id.to_owned(),
-                reply,
-            })
-            .map_err(|_| "store actor closed".to_owned())?;
-        rx.recv().map_err(|_| "store actor dropped".to_owned())?
+        self.ask(|reply| StoreCmd::DeleteChannel {
+            id: id.to_owned(),
+            reply,
+        })
     }
 
     /// Acknowledge only after prior writes have drained and the session reset commits.
@@ -466,16 +440,12 @@ impl StateStore {
         status: SessionStatus,
         updated_at: u64,
     ) -> Result<(), String> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::ResetSession {
-                session_id: session_id.to_owned(),
-                status,
-                updated_at,
-                reply,
-            })
-            .map_err(|_| "store actor closed".to_owned())?;
-        rx.recv().map_err(|_| "store actor dropped".to_owned())?
+        self.ask(|reply| StoreCmd::ResetSession {
+            session_id: session_id.to_owned(),
+            status,
+            updated_at,
+            reply,
+        })
     }
 
     /// Acknowledge only after prior writes have drained and the room reset commits.
@@ -486,44 +456,25 @@ impl StateStore {
         reset_session_ids: Vec<String>,
         reset_status: SessionStatus,
     ) -> Result<(), String> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::ResetChannel {
-                channel: Box::new(channel),
-                pruned_session_ids,
-                reset_session_ids,
-                reset_status,
-                reply,
-            })
-            .map_err(|_| "store actor closed".to_owned())?;
-        rx.recv().map_err(|_| "store actor dropped".to_owned())?
+        self.ask(|reply| StoreCmd::ResetChannel {
+            channel: Box::new(channel),
+            pruned_session_ids,
+            reset_session_ids,
+            reset_status,
+            reply,
+        })
     }
 
     pub fn run_gc(&self, dry_run: bool) -> Result<GcReport, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::Gc {
-                dry_run,
-                reply: reply_tx,
-            })
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(|reply| StoreCmd::Gc { dry_run, reply })
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCmd::Search {
-                query: query.to_string(),
-                limit,
-                reply: reply_tx,
-            })
-            .map_err(|_| "store actor closed".to_string())?;
-        reply_rx
-            .recv()
-            .map_err(|_| "store actor dropped".to_string())?
+        self.ask(|reply| StoreCmd::Search {
+            query: query.to_string(),
+            limit,
+            reply,
+        })
     }
 
     pub fn flush(&self) {

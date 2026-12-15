@@ -6,11 +6,12 @@ mod turn;
 use super::{
     build_worker_prompt, kill_pg, ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec,
 };
+use crate::driver_io;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{ffi::OsString, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
@@ -51,12 +52,7 @@ impl Drop for Connection {
 }
 impl Connection {
     async fn send(&mut self, msg: Value) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("writing Codex request: {e}"))
+        driver_io::write(&mut self.stdin, &msg, "Codex request").await
     }
     async fn message(&mut self) -> Result<Value, String> {
         loop {

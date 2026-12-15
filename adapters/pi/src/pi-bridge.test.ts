@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ToolLoadout } from "@earendil-works/pi-coding-agent";
 import type { CantClient, ExternalCapabilitySpec } from "./client.ts";
-import { extractMcpCapabilities, PiBridge, sanitizeSegment } from "./pi-bridge.ts";
+import { extractMcpCapabilities, PiBridge, runPreparedWorker, sanitizeSegment } from "./pi-bridge.ts";
 
 function fakeLoadout(
 	tools: Array<{ name: string; label: string; namespace?: string; callable?: boolean; parameters?: object }>,
@@ -116,3 +116,37 @@ test("a tool that stops being callable during attach is absent from the attached
 	await bridge.attach();
 	assert.deepEqual(catalog, []);
 });
+
+for (const reason of ["cancellation", "timeout"]) {
+	test(`${reason} while subscribing cleans up without launching a stale worker prompt`, async (t) => {
+		const controller = new AbortController();
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const abort = t.mock.fn(async () => {});
+		const prompt = t.mock.fn(async () => {});
+		const dispose = t.mock.fn();
+		const unsubscribe = t.mock.fn();
+		const close = t.mock.fn(async () => ({ text: "", isError: false, workspaceId: "demo", generation: 2, status: "ok" }));
+		const session = {
+			abort, subscribe: () => () => {}, followUp: async () => {}, prompt, dispose,
+		};
+		const client = {
+			subscribe: async () => {
+				await Promise.resolve();
+				if (reason === "timeout") t.mock.timers.tick(1000);
+				else controller.abort();
+				return unsubscribe;
+			},
+			repl: close,
+		};
+		const spec = { name: "demo", task: "report", cwd: "/workspace/demo", channels: ["ch-1"], timeoutSecs: 1 };
+		await assert.rejects(
+			runPreparedWorker(session, client, "worker", spec, () => {}, controller.signal),
+			{ name: reason === "timeout" ? "TimeoutError" : "AbortError" },
+		);
+		assert.equal(abort.mock.callCount(), 1);
+		assert.equal(prompt.mock.callCount(), 0);
+		assert.equal(unsubscribe.mock.callCount(), 1);
+		assert.equal(dispose.mock.callCount(), 1);
+		assert.equal(close.mock.callCount(), 1);
+	});
+}

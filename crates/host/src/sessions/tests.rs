@@ -265,6 +265,14 @@ exec sleep 30
     assert!(req1.requested_at_ms.is_some_and(|ms| ms > 0));
     assert_eq!(pending[0], req1);
 
+    // A stale supervisor may not drain a new generation's permissions or detach its driver.
+    let (_, generation) = mgr.live_summary(&started.id).unwrap();
+    for end in [RuntimeEnd::Stopped, RuntimeEnd::Error("old failure".into())] {
+        assert!(!mgr.finish_runtime(&started.id, generation - 1, end));
+        assert_eq!(mgr.list_sessions().1, pending);
+        assert_eq!(mgr.live_summary(&started.id).unwrap().1, generation);
+    }
+
     mgr.respond_permission(&started.id, &req1.request_id, Some("allow_once".into()))
         .unwrap();
 
@@ -2720,10 +2728,10 @@ async fn public_room_membership_survives_driver_shutdown_and_restart() {
         let sid = agent.id;
         let room = agent.channel_id.unwrap();
         wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
-        let commands = match &mgr.inner.lock().unwrap().sessions[&sid].runtime {
-            SessionRuntime::Live { cmd_tx, .. } => cmd_tx.clone(),
-            SessionRuntime::Detached => panic!("expected live driver"),
-        };
+        let commands = mgr.inner.lock().unwrap().sessions[&sid]
+            .runtime
+            .commands()
+            .expect("expected live driver");
         mgr.shutdown_all();
         // Wait for run_session to finish detaching, not merely for cancellation.
         timeout(Duration::from_secs(5), commands.closed())
@@ -3538,6 +3546,75 @@ exec sleep 30
     let (_, turns) = mgr.session_history(&started.id).unwrap();
     assert!(turns.iter().any(|t| t.text.contains("finished")));
     mgr.stop_session(&started.id).unwrap();
+}
+
+#[tokio::test]
+async fn detached_model_switch_waits_for_wake_to_attach() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}\nexec sleep 30"));
+    let mgr = Arc::new(SessionManager::with_agy_launch(
+        Arc::new(CommsHub::new()),
+        fixture.launch_config(),
+    ));
+    let mut events = mgr.subscribe_events();
+    let id = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for_status(&mut events, &id, SessionStatus::Idle).await;
+    mgr.reset_session(&id).unwrap();
+
+    // Pause a wake after its snapshot. The current-thread runtime won't run the
+    // new supervisor until we yield, so the switch must observe Starting.
+    let wake = mgr.wake_lock.lock().unwrap();
+    let (summary, _) = mgr.session_history(&id).unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    let (started, ready) = channel();
+    let (finished, result) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            started.send(()).unwrap();
+            let switch = mgr.set_runtime_with_options(&id, Some("pi"), "demo", true);
+            finished.send(runtime.block_on(switch)).unwrap();
+        });
+        ready.recv().unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        let attached = mgr
+            .launch(
+                Launch {
+                    driver: InteractiveDriver::Agy,
+                    summary,
+                    system_prompt: None,
+                    slot_env: Default::default(),
+                    writer: Default::default(),
+                    push_guard: None,
+                },
+                LaunchMode::Resume {
+                    handle: None,
+                    strict_native: false,
+                    retry: None,
+                },
+            )
+            .unwrap();
+        drop(wake);
+        let err = result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("session is starting"), "{err}");
+        assert_eq!(attached.driver, "agy");
+        assert!(attached.model.is_none());
+    });
+    mgr.stop_session(&id).unwrap();
 }
 
 #[tokio::test]

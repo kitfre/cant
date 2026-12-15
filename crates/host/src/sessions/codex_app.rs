@@ -2,23 +2,20 @@
 
 use super::driver::{
     DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
-    MAX_FRAME,
 };
+use crate::driver_io;
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::Instant;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-const CLOSED_STDOUT: &str = "codex app-server closed stdout before replying";
 
 #[derive(Debug, Clone)]
 pub struct CodexLaunchConfig {
@@ -91,21 +88,7 @@ impl CodexAppProcess {
 
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            let mut captured = Vec::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let room = 4096usize.saturating_sub(captured.len());
-                if room > 0 {
-                    captured.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-            String::from_utf8_lossy(&captured).trim().to_owned()
-        });
+        let stderr_task = driver_io::capture_stderr(&mut child);
 
         Ok(Self {
             child: child.into(),
@@ -119,12 +102,7 @@ impl CodexAppProcess {
     }
 
     async fn send(&mut self, msg: Value) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("writing codex app-server message: {e}"))?;
+        driver_io::write(&mut self.stdin, &msg, "codex app-server message").await?;
         self.stdin
             .flush()
             .await
@@ -132,22 +110,7 @@ impl CodexAppProcess {
     }
 
     async fn read_raw_message(&mut self) -> Result<Value, String> {
-        (&mut self.stdout)
-            .take((MAX_FRAME - self.frame.len()) as u64)
-            .read_until(b'\n', &mut self.frame)
-            .await
-            .map_err(|e| format!("reading codex app-server message: {e}"))?;
-        if self.frame.last() != Some(&b'\n') {
-            return Err(if self.frame.len() == MAX_FRAME {
-                "codex app-server exceeded frame limit".into()
-            } else {
-                CLOSED_STDOUT.into()
-            });
-        }
-        let msg: Value = serde_json::from_slice(&self.frame)
-            .map_err(|e| format!("invalid codex app-server message: {e}"))?;
-        self.frame.clear();
-        Ok(msg)
+        driver_io::read_message(&mut self.stdout, &mut self.frame, "codex app-server").await
     }
 
     async fn request_with_early(
@@ -561,23 +524,12 @@ impl CodexAppProcess {
     }
 
     pub async fn shutdown(mut self) -> String {
-        let _ = self.stdin.shutdown().await;
-        if timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            self.child.start_kill();
-            let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
-        }
-        if let Some(task) = self.stderr_task.take() {
-            timeout(Duration::from_millis(250), task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
+        super::driver::shutdown_gracefully(
+            &mut self.stdin,
+            &mut self.child,
+            self.stderr_task.take(),
+        )
+        .await
     }
 }
 

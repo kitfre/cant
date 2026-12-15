@@ -2,22 +2,21 @@
 
 use super::driver::{
     DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
-    ThoughtBurstTracker, MAX_FRAME,
+    ThoughtBurstTracker,
 };
+use crate::driver_io;
 use cant_protocol::daemon::{ModelOption, PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-const CLOSED_STDOUT: &str = "agy ACP closed stdout before replying";
 
 pub use super::driver::SessionEvent as AcpEvent;
 
@@ -92,21 +91,7 @@ impl AgyInteractiveProcess {
 
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            let mut captured = Vec::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let room = 4096usize.saturating_sub(captured.len());
-                if room > 0 {
-                    captured.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-            String::from_utf8_lossy(&captured).trim().to_owned()
-        });
+        let stderr_task = driver_io::capture_stderr(&mut child);
 
         Ok(Self {
             child: child.into(),
@@ -121,12 +106,7 @@ impl AgyInteractiveProcess {
 
     async fn send(&mut self, mut message: Value) -> Result<(), String> {
         message["jsonrpc"] = json!("2.0");
-        let mut bytes = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("writing agy ACP message: {e}"))?;
+        driver_io::write(&mut self.stdin, &message, "agy ACP message").await?;
         self.stdin
             .flush()
             .await
@@ -134,25 +114,7 @@ impl AgyInteractiveProcess {
     }
 
     async fn read_raw_message(&mut self) -> Result<Value, String> {
-        (&mut self.stdout)
-            .take((MAX_FRAME - self.frame.len()) as u64)
-            .read_until(b'\n', &mut self.frame)
-            .await
-            .map_err(|e| format!("reading agy ACP message: {e}"))?;
-        if self.frame.last() != Some(&b'\n') {
-            return Err(if self.frame.len() == MAX_FRAME {
-                "agy ACP exceeded frame limit".into()
-            } else {
-                CLOSED_STDOUT.into()
-            });
-        }
-        let msg: Value = serde_json::from_slice(&self.frame)
-            .map_err(|e| format!("invalid agy ACP message: {e}"))?;
-        self.frame.clear();
-        if msg["jsonrpc"] != "2.0" {
-            return Err("agy ACP message is missing JSON-RPC 2.0 version".into());
-        }
-        Ok(msg)
+        driver_io::read_acp(&mut self.stdout, &mut self.frame).await
     }
 
     async fn send_rpc(

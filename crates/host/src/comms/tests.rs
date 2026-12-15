@@ -117,6 +117,43 @@ fn reachability_raii_guards_enforce_precedence_and_cleanup() {
 }
 
 #[test]
+fn old_guards_cannot_change_a_replacement_peers_reachability() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let acquire = || {
+        (
+            hub.acquire_push("agent"),
+            hub.acquire_listen("agent"),
+            hub.acquire_active("agent"),
+        )
+    };
+    let old = acquire();
+    hub.detach_peer("agent");
+    let (push, listen, active) = acquire();
+    drop(old);
+
+    let sent = hub
+        .send_to_target("sender", cwd, None, "agent", "hello".into())
+        .unwrap();
+    assert_eq!(sent.deliveries[0].status, DeliveryStatus::Pushed);
+    drop(push);
+    assert_eq!(
+        hub.peer_me("agent", cwd).reachability,
+        PeerReachability::Listening
+    );
+    drop(listen);
+    assert_eq!(
+        hub.peer_me("agent", cwd).reachability,
+        PeerReachability::Active
+    );
+    drop(active);
+    assert_eq!(
+        hub.peer_me("agent", cwd).reachability,
+        PeerReachability::Idle
+    );
+}
+
+#[test]
 fn stale_peers_are_hidden_by_default_unless_push_or_include_stale() {
     let hub = Arc::new(CommsHub::with_stale_after(Duration::from_millis(10)));
     hub.touch_peer("idle-agy", Path::new("/repo/a"), HarnessKind::Antigravity);

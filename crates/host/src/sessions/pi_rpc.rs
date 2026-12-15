@@ -2,9 +2,9 @@
 
 use super::driver::{
     DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
-    MAX_FRAME,
 };
 use super::skills::WorkbenchSkills;
+use crate::driver_io;
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -12,16 +12,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-const CLOSED_STDOUT: &str = "pi RPC closed stdout before replying";
 
 #[derive(Debug, Clone)]
 pub struct PiLaunchConfig {
@@ -167,21 +164,7 @@ impl PiRpcProcess {
 
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            let mut captured = Vec::new();
-            while let Ok(n) = stderr.read(&mut buf).await {
-                if n == 0 {
-                    break;
-                }
-                let room = 4096usize.saturating_sub(captured.len());
-                if room > 0 {
-                    captured.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
-            String::from_utf8_lossy(&captured).trim().to_owned()
-        });
+        let stderr_task = driver_io::capture_stderr(&mut child);
 
         Ok(Self {
             child: child.into(),
@@ -197,12 +180,7 @@ impl PiRpcProcess {
     }
 
     async fn send(&mut self, msg: Value) -> Result<(), String> {
-        let mut bytes = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        self.stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|e| format!("writing pi RPC message: {e}"))?;
+        driver_io::write(&mut self.stdin, &msg, "pi RPC message").await?;
         self.stdin
             .flush()
             .await
@@ -212,18 +190,7 @@ impl PiRpcProcess {
     /// Strict LF-only JSONL record reader (never splits on U+2028/U+2029 inside strings).
     async fn read_raw_record(&mut self) -> Result<Value, String> {
         loop {
-            (&mut self.stdout)
-                .take((MAX_FRAME - self.frame.len()) as u64)
-                .read_until(b'\n', &mut self.frame)
-                .await
-                .map_err(|e| format!("reading pi RPC message: {e}"))?;
-            if self.frame.last() != Some(&b'\n') {
-                return Err(if self.frame.len() == MAX_FRAME {
-                    "pi RPC exceeded frame limit".into()
-                } else {
-                    CLOSED_STDOUT.into()
-                });
-            }
+            driver_io::read_frame(&mut self.stdout, &mut self.frame, "pi RPC").await?;
             let slice = self
                 .frame
                 .strip_suffix(b"\r\n")
@@ -616,23 +583,12 @@ impl PiRpcProcess {
     }
 
     pub async fn shutdown(mut self) -> String {
-        let _ = self.stdin.shutdown().await;
-        if timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .is_err()
-        {
-            self.child.start_kill();
-            let _ = timeout(Duration::from_secs(1), self.child.wait()).await;
-        }
-        if let Some(task) = self.stderr_task.take() {
-            timeout(Duration::from_millis(250), task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
+        super::driver::shutdown_gracefully(
+            &mut self.stdin,
+            &mut self.child,
+            self.stderr_task.take(),
+        )
+        .await
     }
 }
 
@@ -688,6 +644,7 @@ fn extract_pi_tool_result(result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn empty_workbench_skills_need_no_directory_or_arguments() {
@@ -723,7 +680,20 @@ mod tests {
             resume_handle: None,
             strict_native: false,
         };
-        let mut pi = PiRpcProcess::spawn(&launch, cwd.path(), &env).unwrap();
+        use crate::sessions::driver::{InteractiveBackend, InteractiveLaunchConfig};
+        let launch = InteractiveLaunchConfig {
+            pi: launch,
+            ..Default::default()
+        };
+        assert_eq!(
+            InteractiveBackend::harness_kind("pi"),
+            cant_protocol::daemon::HarnessKind::Pi
+        );
+        let InteractiveBackend::Pi(mut pi) =
+            InteractiveBackend::spawn("pi", &launch, cwd.path(), &env).unwrap()
+        else {
+            panic!("expected Pi")
+        };
         let mut arg = String::new();
         pi.stdout.read_to_string(&mut arg).await.unwrap();
         let root = Path::new(&arg);

@@ -1,6 +1,6 @@
 //! Process-local agent views. No room publication, activity payload or durable state.
 
-use super::{SessionEntry, SessionManager, SessionRuntime, SessionStatus, SessionsInner};
+use super::{SessionEntry, SessionManager, SessionStatus, SessionsInner};
 use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, SessionPreview};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -81,8 +81,7 @@ pub(super) fn local_kea_id() -> String {
 
 impl SessionEntry {
     pub(super) fn live_in(&self, room: &ChannelSummary) -> bool {
-        matches!(&self.runtime, SessionRuntime::Live { stop, .. } if !stop.is_cancelled())
-            && self.bound_to(room)
+        self.runtime.active() && self.bound_to(room)
     }
 
     fn bound_to(&self, room: &ChannelSummary) -> bool {
