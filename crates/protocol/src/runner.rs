@@ -12,6 +12,34 @@ pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 
+pub const MAX_PRELUDE_SOURCE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreludeExport {
+    pub name: String,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
+}
+
+/// Host-validated source and metadata, in deterministic installation order by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedPrelude {
+    pub name: String,
+    #[serde(default = "crate::daemon::default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub preview_kinds: Vec<String>,
+    pub source: String,
+    #[serde(default)]
+    pub exports: Vec<PreludeExport>,
+    pub sha256: String,
+}
+
+impl MountedPrelude {
+    pub const CHECK_FLAG: &'static str = "--check-prelude";
+}
+
 /// One-shot Steel process: one JSON request to EOF, one JSON value back on success.
 /// This is deliberately separate from the interactive capability protocol.
 #[derive(Serialize, Deserialize)]
@@ -19,12 +47,14 @@ pub const MAX_INPUTS_BYTES: usize = 256 * 1024;
 pub struct RoomComputation {
     pub source: String,
     pub state: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preludes: Vec<MountedPrelude>,
 }
 
 impl RoomComputation {
     pub const FLAG: &'static str = "--room-compute";
     pub const MAX_STATE_BYTES: usize = 64 * 1024;
-    pub const MAX_RESULT_BYTES: usize = 256 * 1024;
+    pub const MAX_RESULT_BYTES: usize = 512 * 1024;
 
     pub fn valid_state(state: &Value) -> bool {
         state.is_object()
@@ -43,6 +73,8 @@ pub struct RunnerIdentity {
     /// The runner can install additional capability names between submissions.
     #[serde(default)]
     pub additive_bindings: bool,
+    #[serde(default)]
+    pub mounted_preludes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +188,8 @@ pub enum ParentMessage {
         program: Program,
         inputs: BTreeMap<String, String>,
         bindings: Bindings,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preludes: Vec<MountedPrelude>,
     },
     ToolResult {
         #[serde(rename = "runId")]
@@ -244,6 +278,7 @@ mod tests {
                 }),
             },
             inputs: BTreeMap::new(),
+            preludes: vec![],
             bindings: Bindings {
                 api_paths: vec![vec!["files".into(), "read".into()]],
                 spread_api_paths: vec![],
@@ -268,6 +303,7 @@ mod tests {
                 runner: RunnerIdentity {
                     submission_ids: false,
                     additive_bindings: false,
+                    mounted_preludes: false,
                     ..
                 }
             }

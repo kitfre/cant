@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -403,6 +403,18 @@ CREATE TRIGGER stop_coordination AFTER UPDATE OF status ON sessions WHEN new.sta
 END;
 "#;
 
+const MIGRATION_V13: &str = r#"
+CREATE TABLE mounted_preludes (
+    name TEXT PRIMARY KEY,
+    language TEXT NOT NULL,
+    preview_kinds_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    exports_json TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -563,6 +575,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v12 migration", e))?;
     }
+    if version < 13 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v13 migration", e))?;
+        tx.execute_batch(MIGRATION_V13)
+            .map_err(|e| classify_migration_error("apply v13 migration", e))?;
+        tx.pragma_update(None, "user_version", 13u32)
+            .map_err(|e| classify_migration_error("set user_version v13", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v13 migration", e))?;
+    }
     Ok(())
 }
 
@@ -699,6 +722,45 @@ mod tests {
         assert!(conn
             .execute_batch("INSERT INTO pool_slots VALUES ('slot-b','repo',1,1,'{}');")
             .is_err());
+    }
+
+    #[test]
+    fn migrates_v12_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO meta(key,value) VALUES ('demo','retained'); PRAGMA user_version=12;",
+        )
+        .unwrap();
+        run_migrations(&mut conn, 12).unwrap();
+        let row: (String, usize) = conn
+            .query_row(
+                "SELECT value, (SELECT count(*) FROM mounted_preludes) FROM meta WHERE key='demo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("retained".into(), 0));
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[test]

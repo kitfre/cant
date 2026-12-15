@@ -1,0 +1,166 @@
+//! One ordered, durable snapshot per daemon. Readers never wait on the sandbox.
+use super::{compute, SessionManager, StateStore, StoreOp};
+use crate::language::GuestLanguage;
+use cant_protocol::runner::{MountedPrelude, MAX_PRELUDE_SOURCE_BYTES};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, sync::RwLock, time::Duration};
+use tokio::{sync::Mutex, time::timeout};
+
+pub(crate) struct Registry {
+    active: RwLock<Vec<MountedPrelude>>,
+    writer: Mutex<()>,
+}
+
+impl Registry {
+    pub(super) fn new(store: Option<&StateStore>) -> Self {
+        let mut active = Vec::new();
+        if let Some(store) = store {
+            match store.load_preludes() {
+                Ok(rows) => {
+                    for row in rows {
+                        if validate(&row).is_ok_and(|hash| hash == row.sha256) {
+                            active.push(row);
+                        } else {
+                            eprintln!("cant: ignoring invalid stored prelude");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("cant prelude hydrate error: {e}"),
+            }
+        }
+        Self {
+            active: RwLock::new(active),
+            writer: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<MountedPrelude> {
+        self.active.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_test_kind(&self, kind: &str) {
+        self.active.write().unwrap().push(MountedPrelude {
+            name: "demo".into(),
+            language: "steel".into(),
+            preview_kinds: vec![kind.into()],
+            source: "(define demo/value 1)".into(),
+            exports: vec![],
+            sha256: String::new(),
+        });
+    }
+
+    pub(super) fn accepts(&self, kind: &str) -> bool {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .any(|p| p.preview_kinds.iter().any(|k| k == kind))
+    }
+}
+
+fn slug(s: &str, limit: usize, slash: bool) -> bool {
+    s.len() <= limit
+        && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || b"._-".contains(&b)
+                || (slash && b == b'/')
+        })
+}
+
+fn validate(p: &MountedPrelude) -> Result<String, String> {
+    if !slug(&p.name, 64, false) || p.language != "steel" {
+        return Err("Invalid prelude name or language.".into());
+    }
+    if p.source.len() > MAX_PRELUDE_SOURCE_BYTES || p.source.trim().is_empty() {
+        return Err("Expected nonempty Steel source of at most 64 KiB.".into());
+    }
+    if p.preview_kinds.len() > 8 || p.preview_kinds.iter().any(|k| !slug(k, 128, true)) {
+        return Err("Invalid prelude preview kinds.".into());
+    }
+    let mut names = HashSet::new();
+    if p.exports.len() > 128
+        || p.exports.iter().any(|e| {
+            e.name.is_empty()
+                || e.name.len() > 128
+                || !names.insert(&e.name)
+                || !e
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!$%&*+-./:<=>?@^_~".contains(&b))
+                || e.signature.trim().is_empty()
+                || e.signature.len() > 512
+                || e.doc.as_ref().is_some_and(|d| d.len() > 4096)
+        })
+    {
+        return Err("Invalid prelude exports.".into());
+    }
+    let bytes = serde_json::to_vec(&(&p.language, &p.preview_kinds, &p.source, &p.exports))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+impl SessionManager {
+    pub(crate) async fn mount_prelude(
+        &self,
+        steel: &dyn GuestLanguage,
+        mut p: MountedPrelude,
+    ) -> Result<(String, bool), String> {
+        p.sha256 = validate(&p)?;
+        let _guard = self.preludes.writer.lock().await;
+        let mut next = self.preludes.snapshot();
+        match next.binary_search_by(|old| old.name.cmp(&p.name)) {
+            Ok(i) if next[i].sha256 == p.sha256 => return Ok((p.sha256, false)),
+            Ok(i) => next[i] = p.clone(),
+            Err(i) => next.insert(i, p.clone()),
+        }
+        let mut names = HashSet::new();
+        if next
+            .iter()
+            .flat_map(|p| &p.exports)
+            .any(|e| !names.insert(&e.name))
+        {
+            return Err("Prelude export already mounted.".into());
+        }
+        // Leave room for program, inputs and bindings in the 2 MiB Execute frame.
+        if next.len() > 32
+            || serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > 512 * 1024
+        {
+            return Err("Expected at most 32 mounted preludes and 512 KiB combined.".into());
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("Prelude validation requires the Linux sandbox.".into());
+        }
+        let checked = timeout(
+            Duration::from_secs(5),
+            compute::run(steel.runner_command()?, MountedPrelude::CHECK_FLAG, &p, 16),
+        )
+        .await;
+        if !matches!(checked, Ok(Ok(serde_json::Value::Bool(true)))) {
+            return Err("Prelude failed sandbox validation.".into());
+        }
+        if let Some(store) = &self.store {
+            store.commit(StoreOp::MountPrelude(p.clone()))?;
+        }
+        *self.preludes.active.write().unwrap() = next;
+        Ok((p.sha256, true))
+    }
+
+    pub(crate) async fn unmount_prelude(&self, name: String) -> Result<(), String> {
+        if !slug(&name, 64, false) {
+            return Err("Invalid prelude name.".into());
+        }
+        let _guard = self.preludes.writer.lock().await;
+        if let Some(store) = &self.store {
+            store.commit(StoreOp::UnmountPrelude(name.clone()))?;
+        }
+        self.preludes
+            .active
+            .write()
+            .unwrap()
+            .retain(|p| p.name != name);
+        Ok(())
+    }
+}

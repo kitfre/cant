@@ -1030,6 +1030,43 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::ListPreludes => DaemonResponse::Preludes {
+                preludes: manager.sessions().preludes.snapshot(),
+            },
+            DaemonRequest::MountPrelude {
+                name,
+                language,
+                preview_kinds,
+                source,
+                exports,
+            } => {
+                let prelude = cant_protocol::runner::MountedPrelude {
+                    name: name.clone(),
+                    language,
+                    preview_kinds,
+                    source,
+                    exports,
+                    sha256: String::new(),
+                };
+                match manager
+                    .sessions()
+                    .mount_prelude(manager.steel(), prelude)
+                    .await
+                {
+                    Ok((sha256, updated)) => DaemonResponse::PreludeMounted {
+                        name,
+                        sha256,
+                        updated,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::UnmountPrelude { name } => {
+                match manager.sessions().unmount_prelude(name).await {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::SessionPreviews {
                 session_id,
                 channel_id,

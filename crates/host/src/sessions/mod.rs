@@ -14,6 +14,7 @@ use cant_protocol::daemon::DrainPhase;
 use drain::{Drain, Phase, Ticket};
 pub mod driver;
 pub mod pi_rpc;
+mod preludes;
 mod previews;
 pub(crate) mod reply_routes;
 pub mod skills;
@@ -533,6 +534,7 @@ impl Drop for RuntimeExit {
 }
 
 pub struct SessionManager {
+    pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
     wake_lock: Mutex<Phase>,
@@ -658,6 +660,7 @@ impl SessionManager {
         }
         let (event_tx, _) = broadcast::channel(512);
         Self {
+            preludes: preludes::Registry::new(store.as_deref()),
             pool: Default::default(),
             reply_routes: Default::default(),
             wake_lock: Mutex::default(),

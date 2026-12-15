@@ -240,6 +240,13 @@ impl RunnerExecutor {
                 program: execution.program,
                 inputs: execution.inputs,
                 bindings: execution.bindings,
+                preludes: if child.identity.mounted_preludes
+                    && child.identity.program_format == "scheme"
+                {
+                    ctx.sessions.preludes.snapshot()
+                } else {
+                    Vec::new()
+                },
             },
             DEFAULT_MAX_PROTOCOL_BYTES,
         )

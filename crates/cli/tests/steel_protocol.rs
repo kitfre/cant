@@ -28,7 +28,7 @@ impl Runner {
             runner.receive(),
             json!({
                 "type": "ready", "protocolVersion": 1,
-                "runner": {"id": "steel-repl", "programFormat": "scheme", "submissionIds": true, "additiveBindings": true}
+                "runner": {"id": "steel-repl", "programFormat": "scheme", "submissionIds": true, "additiveBindings": true, "mountedPreludes": true}
             })
         );
         runner
@@ -98,7 +98,7 @@ fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
         "(lambda (s) (procedure? tools.files.read))",
         "(lambda (s) (procedure? system/exec))",
         "(lambda (s) (lambda () 1))",
-        "(lambda (s) (make-string 262143 #\\x))",
+        "(lambda (s) (make-string 524287 #\\x))",
         "(lambda (s extra) s)",
         "42 (lambda (s) s)",
     ] {

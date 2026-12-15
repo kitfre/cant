@@ -49,6 +49,7 @@ pub struct Bridge {
     pub input: BufReader<File>,
     pub output: File,
     pub run_id: String,
+    pub installing: bool,
     next_call: usize,
     pub console_bytes: usize,
     pub host_errors: Vec<(String, Value)>,
@@ -59,6 +60,7 @@ impl Bridge {
             input: BufReader::new(input),
             output,
             run_id: String::new(),
+            installing: false,
             next_call: 0,
             console_bytes: 0,
             host_errors: Vec::new(),
@@ -116,6 +118,9 @@ impl Bridge {
         limit: usize,
         budget: Option<usize>,
     ) -> Result<Vec<SteelVal>> {
+        if self.installing {
+            return Err(json::error("No host calls during prelude installation"));
+        }
         if !(1..=16).contains(&limit) {
             return Err(json::error(
                 "parallel-calls #:limit must be an integer from 1 through 16",

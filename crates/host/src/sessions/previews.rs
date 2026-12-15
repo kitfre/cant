@@ -5,9 +5,10 @@ use cant_protocol::daemon::{ChannelKind, ChannelSummary, ReplToolResponse, Sessi
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-const MAX_VIEW_BYTES: usize = 256 * 1024;
+const MAX_VIEW_BYTES: usize = cant_protocol::runner::RoomComputation::MAX_RESULT_BYTES;
 const PER_ROOM: usize = 6;
-const GLOBAL: usize = 64;
+const GLOBAL: usize = 32;
+const REPLY_BUDGET: usize = 3 * MAX_VIEW_BYTES;
 
 // Store compact JSON, not expanded Value trees: at most 16 MiB of documents
 // globally and 1.5 MiB in a reply, leaving space for IDs in the 2 MiB frame.
@@ -47,16 +48,16 @@ impl Previews {
     }
 }
 
-fn encoded_view(reply: &ReplToolResponse) -> Option<Box<[u8]>> {
+fn encoded_view(reply: &ReplToolResponse, accepts: impl FnOnce(&str) -> bool) -> Option<Box<[u8]>> {
     if reply.is_error || reply.status != "ok" {
         return None;
     }
     let raw = reply.raw_value.as_ref()?;
     let view = raw.get("view")?;
-    if raw.get("kind")? != "scheme" || view.get("kind")? != "kea.view/v1" {
+    if raw.get("kind")? != "scheme" || !accepts(view.get("kind")?.as_str()?) {
         return None;
     }
-    // Kea owns the full schema and rendering checks.
+    // The client owns the full schema and rendering checks.
     let bytes = serde_json::to_vec(view).ok()?;
     (bytes.len() <= MAX_VIEW_BYTES).then(|| bytes.into_boxed_slice())
 }
@@ -125,7 +126,7 @@ impl SessionManager {
         call_id: &str,
         reply: &ReplToolResponse,
     ) {
-        let Some(view) = encoded_view(reply) else {
+        let Some(view) = encoded_view(reply, |kind| self.preludes.accepts(kind)) else {
             return;
         };
         let mut inner = self.inner.lock().unwrap();
@@ -183,17 +184,29 @@ impl SessionManager {
         drop(inner);
 
         // Decode outside the sessions lock.
-        entries
-            .into_iter()
-            .map(|snapshot| {
-                Ok(SessionPreview {
-                    session_id: snapshot.session_id.clone(),
-                    call_id: snapshot.call_id.clone(),
-                    revision: snapshot.revision,
-                    view: serde_json::from_slice(&snapshot.view).map_err(|e| e.to_string())?,
-                })
-            })
-            .collect()
+        let mut remaining = REPLY_BUDGET;
+        let mut previews = Vec::new();
+        for snapshot in entries {
+            let view: serde_json::Value =
+                serde_json::from_slice(&snapshot.view).map_err(|e| e.to_string())?;
+            if !view["kind"]
+                .as_str()
+                .is_some_and(|k| self.preludes.accepts(k))
+            {
+                continue;
+            }
+            let Some(rest) = remaining.checked_sub(snapshot.view.len()) else {
+                break;
+            };
+            remaining = rest;
+            previews.push(SessionPreview {
+                session_id: snapshot.session_id.clone(),
+                call_id: snapshot.call_id.clone(),
+                revision: snapshot.revision,
+                view,
+            });
+        }
+        Ok(previews)
     }
 }
 
@@ -204,7 +217,7 @@ mod tests {
 
     #[test]
     fn only_successful_structured_views_within_the_encoded_limit() {
-        let view = json!({"kind":"kea.view/v1","type":"text","text":""});
+        let view = json!({"kind":"demo.card/v1","type":"text","text":""});
         let mut reply = ReplToolResponse {
             text: view.to_string(),
             is_error: false,
@@ -214,25 +227,30 @@ mod tests {
             status: "ok".into(),
             raw_value: None,
         };
-        assert!(encoded_view(&reply).is_none());
+        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
         for invalid in [
             json!({"kind":"other","view":view}),
             json!({"kind":"scheme","preview":view.to_string()}),
-            json!({"kind":"scheme","view":{"kind":"kea.data/v1"}}),
+            json!({"kind":"scheme","view":{"kind":"demo.data/v1"}}),
         ] {
             reply.raw_value = Some(invalid);
-            assert!(encoded_view(&reply).is_none());
+            assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
         }
         let mut exact = view.clone();
         exact["text"] = json!("x".repeat(MAX_VIEW_BYTES - view.to_string().len()));
         reply.raw_value = Some(json!({"kind":"scheme","view":exact}));
         reply.is_error = true;
-        assert!(encoded_view(&reply).is_none());
+        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
         reply.is_error = false;
-        assert_eq!(encoded_view(&reply).unwrap().len(), MAX_VIEW_BYTES);
+        assert_eq!(
+            encoded_view(&reply, |kind| kind == "demo.card/v1")
+                .unwrap()
+                .len(),
+            MAX_VIEW_BYTES
+        );
         reply.raw_value.as_mut().unwrap()["view"]["text"] =
             json!(format!("{}!", exact["text"].as_str().unwrap()));
-        assert!(encoded_view(&reply).is_none());
+        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
     }
 
     #[test]

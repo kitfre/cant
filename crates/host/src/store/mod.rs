@@ -28,6 +28,7 @@ pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
     StorageStatusSummary,
 };
+use cant_protocol::runner::MountedPrelude;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -133,6 +134,8 @@ pub struct EpochReconciliation {
 
 #[derive(Debug, Clone)]
 pub enum StoreOp {
+    MountPrelude(MountedPrelude),
+    UnmountPrelude(String),
     Atomic(Vec<StoreOp>),
     LeaveRoom(ChannelRow, String),
     ForgetNotices(String),
@@ -246,6 +249,7 @@ enum StoreCmd {
         op: Box<StoreOp>,
         reply: Sender<Result<(), String>>,
     },
+    LoadPreludes(Sender<Result<Vec<MountedPrelude>, String>>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
     LoadActivities {
@@ -408,6 +412,10 @@ impl StateStore {
             op: Box::new(op),
             reply,
         })
+    }
+
+    pub(crate) fn load_preludes(&self) -> Result<Vec<MountedPrelude>, String> {
+        self.ask(StoreCmd::LoadPreludes)
     }
 
     pub fn load_comms_snapshot(&self) -> Result<CommsSnapshot, String> {
@@ -607,6 +615,10 @@ fn handle_control(
         }
         StoreCmd::Skills(command) => {
             command.execute(conn);
+            false
+        }
+        StoreCmd::LoadPreludes(reply) => {
+            let _ = reply.send(load_preludes(conn));
             false
         }
         StoreCmd::LoadComms(reply) => {
@@ -827,6 +839,27 @@ fn require_one(rows: usize, operation: &str) -> Result<(), String> {
 
 fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), String> {
     match op {
+        StoreOp::MountPrelude(p) => {
+            conn.execute(
+                "INSERT OR REPLACE INTO mounted_preludes
+                (name, language, preview_kinds_json, source, exports_json, sha256, updated_ms)
+                VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    p.name,
+                    p.language,
+                    serde_json::to_string(&p.preview_kinds).map_err(|e| e.to_string())?,
+                    p.source,
+                    serde_json::to_string(&p.exports).map_err(|e| e.to_string())?,
+                    p.sha256,
+                    now_ms()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        StoreOp::UnmountPrelude(name) => {
+            conn.execute("DELETE FROM mounted_preludes WHERE name=?1", [name])
+                .map_err(|e| e.to_string())?;
+        }
         StoreOp::LeaveRoom(row, sid) => {
             gc::prune_recovery_child(conn, sid, Some(&row.id))?;
             apply_op(conn, blobs, &StoreOp::UpsertChannel(row.clone()))?;
@@ -1422,6 +1455,39 @@ fn optional_json<T: serde::de::DeserializeOwned>(
             })
         })
         .transpose()
+}
+
+fn load_preludes(conn: &Connection) -> Result<Vec<MountedPrelude>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, language, preview_kinds_json, source, exports_json, sha256
+        FROM mounted_preludes ORDER BY name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
+                row.get(5)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| {
+        let (name, language, kinds, source, exports, sha256) = row.map_err(|e| e.to_string())?;
+        Ok(MountedPrelude {
+            name,
+            language,
+            preview_kinds: serde_json::from_str(&kinds).map_err(|e| e.to_string())?,
+            source,
+            exports: serde_json::from_str(&exports).map_err(|e| e.to_string())?,
+            sha256,
+        })
+    })
+    .collect()
 }
 
 fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, String> {

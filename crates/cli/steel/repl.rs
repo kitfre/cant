@@ -20,6 +20,7 @@ use steel::{
 };
 
 mod explore;
+mod mounts;
 mod results;
 
 const MAX_EVALUATIONS: usize = 1000;
@@ -31,6 +32,7 @@ const MACRO_COVERAGE: &str =
 type CurrentInputs = Arc<Mutex<BTreeMap<String, String>>>;
 
 struct Workspace {
+    mounts: mounts::Mounts,
     installed: crate::Installed,
     engine: Engine,
     inputs: CurrentInputs,
@@ -102,6 +104,7 @@ impl Workspace {
             })
             .collect();
         Ok(Self {
+            mounts: mounts::Mounts::default(),
             installed,
             engine,
             inputs: slot,
@@ -187,7 +190,7 @@ impl Workspace {
                 }
                 let values = self.engine.compile_and_run_raw_program(source.to_owned())?;
                 let value = values.last().unwrap_or(&SteelVal::Void);
-                let mut reply = eval_result(value);
+                let mut reply = self.eval_result(value);
                 // Legacy hosts send no submission IDs. Never invent IDs from the
                 // local eval count: host IDs can span resets and runner failures.
                 if let Some(id) = request.submission_id {
@@ -302,6 +305,16 @@ impl Workspace {
                 result["source"] = Value::Null;
             }
         }
+        if let Some(export) = self
+            .mounts
+            .exports
+            .get(name)
+            .filter(|_| result["origin"] == "builtin")
+        {
+            result["signature"] = json!(export.signature);
+            result["documentation"] =
+                json!({"text":export.doc, "provenance":"mounted-prelude", "truncated":false});
+        }
         result
     }
 
@@ -387,23 +400,29 @@ impl Workspace {
         let mut items = Vec::new();
         for name in names {
             let item = self.named(&name, 256, false);
-            if origin == ReplOrigin::User && item["origin"] != "user" {
+            // readable_globals includes historical slots of retired names.
+            if item["kind"] == "missing" || (origin == ReplOrigin::User && item["origin"] != "user")
+            {
                 continue;
             }
             if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                let doc = if request.op == ReplOp::Search {
+                if request.op != ReplOp::Search {
+                    continue;
+                }
+                let matches = |text: &Value| {
+                    text.as_str()
+                        .is_some_and(|s| s.to_lowercase().contains(&query))
+                };
+                let found = if let Some(signature) = item.get("signature") {
+                    matches(signature) || matches(&item["documentation"]["text"])
+                } else {
                     self.engine
                         .extract_value(&name)
                         .ok()
                         .and_then(|v| self.documentation(&name, &v))
-                } else {
-                    None
+                        .is_some_and(|doc| matches(&doc["text"]))
                 };
-                if !doc
-                    .as_ref()
-                    .and_then(|d| d["text"].as_str())
-                    .is_some_and(|text| text.to_lowercase().contains(&query))
-                {
+                if !found {
                     continue;
                 }
             }
@@ -479,15 +498,30 @@ fn size(value: &SteelVal) -> Option<Value> {
     Some(json!({"unit":unit,"value":count}))
 }
 
-fn eval_result(value: &SteelVal) -> Value {
-    let display = json::repl_display(value);
-    let mut reply = json!({"kind":"scheme","preview":display.text,"truncated":display.truncated,"type":json::type_name(value)});
-    // Clients must never reconstruct a view from the lossy Scheme preview.
-    // Only a top-level tagged return opts in; prints and ordinary results stay text-only.
-    if let Some(view) = crate::prelude::view_payload(value) {
-        reply["view"] = view;
+impl Workspace {
+    fn preview(&self, value: &SteelVal) -> Option<Value> {
+        let SteelVal::HashMapV(map) = value else {
+            return None;
+        };
+        let SteelVal::StringV(kind) = map.get(&SteelVal::StringV("kind".into()))? else {
+            return None;
+        };
+        if kind.len() > 128 || !self.mounts.preview_kinds.contains(kind.as_str()) {
+            return None;
+        }
+        serde_json::from_slice(&json::bounded_json(value)?).ok()
     }
-    reply
+
+    fn eval_result(&self, value: &SteelVal) -> Value {
+        let display = json::repl_display(value);
+        let mut reply = json!({"kind":"scheme","preview":display.text,"truncated":display.truncated,"type":json::type_name(value)});
+        // Clients must never reconstruct a view from the lossy Scheme preview.
+        // Only a top-level tagged return opts in; prints and ordinary results stay text-only.
+        if let Some(view) = self.preview(value) {
+            reply["view"] = view;
+        }
+        reply
+    }
 }
 
 pub fn run(input: File, output: File) -> io::Result<()> {
@@ -498,7 +532,7 @@ pub fn run(input: File, output: File) -> io::Result<()> {
     crate::linux_seccomp::install()?;
     wire::write(
         &mut bridge.output,
-        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true,"additiveBindings":true}}),
+        &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}}),
     )?;
     let bridge = Arc::new(Mutex::new(bridge));
     let mut workspace: Option<Workspace> = None;
@@ -514,6 +548,7 @@ pub fn run(input: File, output: File) -> io::Result<()> {
             program,
             inputs,
             bindings,
+            preludes,
         } = message
         else {
             if matches!(message, Message::Shutdown) {
@@ -548,6 +583,11 @@ pub fn run(input: File, output: File) -> io::Result<()> {
         // Only new names are installed. Saved host callbacks retain this
         // bridge, never the old dispatcher; every request carries its current run_id.
         let workspace = workspace.as_mut().unwrap();
+        bridge.lock().unwrap().installing = true;
+        workspace
+            .synchronize(preludes)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        bridge.lock().unwrap().installing = false;
         let result = workspace.execute(&program.repl, &program.source, inputs)?;
         let mut bridge = bridge
             .lock()

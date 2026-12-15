@@ -5,6 +5,7 @@
 
 pub use crate::pool::*;
 use crate::runner::ReplOrigin;
+pub use crate::runner::{MountedPrelude, PreludeExport};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -134,7 +135,7 @@ where
 
 pub const STEEL: &str = "steel";
 
-fn default_language() -> String {
+pub(crate) fn default_language() -> String {
     STEEL.to_string()
 }
 
@@ -764,6 +765,20 @@ pub struct SkillCatalogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonRequest {
+    MountPrelude {
+        name: String,
+        #[serde(default = "default_language")]
+        language: String,
+        #[serde(default)]
+        preview_kinds: Vec<String>,
+        source: String,
+        #[serde(default)]
+        exports: Vec<PreludeExport>,
+    },
+    ListPreludes,
+    UnmountPrelude {
+        name: String,
+    },
     Skills {
         session_id: String,
         request: SkillRequest,
@@ -1364,6 +1379,14 @@ pub struct DrainSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    PreludeMounted {
+        name: String,
+        sha256: String,
+        updated: bool,
+    },
+    Preludes {
+        preludes: Vec<MountedPrelude>,
+    },
     Draining {
         remaining_ms: u64,
         total: usize,
@@ -1598,7 +1621,7 @@ mod tests {
             serde_json::to_value(request).unwrap(),
             json!({"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"})
         );
-        let view = json!({"kind":"kea.view/v1","type":"text","text":"Hello"});
+        let view = json!({"kind":"demo.card/v1","type":"text","text":"Hello"});
         let response = DaemonResponse::SessionPreviews {
             channel_id: "ch-1".into(),
             entries: vec![SessionPreview {

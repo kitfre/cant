@@ -50,60 +50,19 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 
 All `room/*` calls take an optional `#:channel` (defaulting to `CANT_ROOM_CHANNEL` when set by a workbench, or your single joined room).
 
-## Pinning a Kea compute button
+## Pinning a room computation
 
-Use `#:compute` when a button needs to generate a new screen rather than adjust a meter or switch variants. Share a self-contained, one-argument function **only when authorized**. This example writes `room/brew`:
-
-```scheme
-(room/share (brew state)
-  (let ([cups (get (get state 'meters) 'cups)])
-    (view/column
-      (view/progress "Cups" (min 8 (+ cups 1)) 8 #:id "cups")
-      (view/button "Brew" #:id "brew" #:compute (get state 'binding)))))
-```
-
-To use an existing function, skip the write. Read `(define meta (room/get "room/brew" #:meta #t))` and inspect `meta` to confirm `kind` is `"fn"` and the source is the intended version. Pin that same record's `key` and `rev` (also returned by a successful share), **not** the current room revision or a document revision:
+A client can pin a shared function by its exact `room/` key and revision. Use the function's `rev`, not the room or document revision. Only share when authorized. For an existing function, skip the write and review the source in `meta` before pinning:
 
 ```scheme
-(define pin (view/binding (get meta 'key) (get meta 'rev)))
-(view/column
-  (view/progress "Cups" 0 8 #:id "cups")
-  (view/button "Brew" #:id "brew" #:compute pin))
+(room/share (greet state) (obj (message (get state 'label))))
+(define meta (room/get "room/greet" #:meta #t))
+(obj (key (get meta 'key)) (revision (get meta 'rev)))
 ```
 
-- `view/binding` returns just `{key, revision}`, not a view. Use a literal `room/` prefix plus 1–64 ASCII letters, digits, `_` or `-`, and an exact integer revision from 1 to 9007199254740991. Never embed source or pass the metadata envelope. A compute button needs an ID and cannot also ask, adjust or navigate.
-- Only explicit activation runs the pinned function. If it changes or disappears, review and repin deliberately. Unlike `room/use`, computation runs in a fresh Linux sandbox without host tools, Room Env reads, or REPL bindings. It fails closed on unsupported hosts and does not publish the result.
-- Kea passes one active-screen record (≤64 KiB): `screen` (variant ID or null), `control` (button ID), `meters` and `toggles` (current named values, including defaults), `selected` (dataset IDs to row keys), and `binding`. Return one complete view (≤256 KiB) with the next values. Reuse `(get state 'binding)` directly to keep the same pin.
-
-### Reusing a function with current room data
-
-Pin the **code**, name the **input**. For example, suppose `room/recipes` and `room/drinks` each hold a JSON array of rows like `[{"name":"Mint tea"}]`. One function can display either list. The following **writes** `room/show-list` and requires authorization:
-
-```scheme
-(room/share (show-list state)
-  (let ([input-data (get state 'data)])
-    (view/column
-      (view/table (get input-data 'value) #:columns '(name))
-      (view/button "Refresh" #:id "refresh" #:compute (get state 'binding)
-                   #:data (get input-data 'key)))))
-```
-
-Inspect `(define meta (room/get "room/show-list" #:meta #t))` as above, then use an ordinary local function to build both buttons. No helper registration is needed:
-
-```scheme
-(define pin (view/binding (get meta 'key) (get meta 'rev)))
-(define (list-button label id key)
-  (view/button label #:id id #:compute pin #:data key))
-(view/column
-  (list-button "Recipes" "recipes" "room/recipes")
-  (list-button "Drinks" "drinks" "room/drinks"))
-```
-
-`list-button` runs in your REPL to construct records. It is **not** captured by `show-list`; put any helper needed at activation inside the shared function. Each activation of **Refresh** keeps the function pin and asks for the current value of the same key.
-
-- `#:data` is optional and only valid with `#:compute`. Use a different key from the function, with the same strict `room/` syntax. No aliases, personal bindings, functions as data, documents or other rooms.
-- Constructing or displaying a button reads nothing. On explicit activation, Cant checks access to the open room and resolves the pinned function and current shared value together. A missing or invalid input fails; it never falls back to running without data.
-- Only Cant adds `state.data = {key, revision, value}`. `value` is JSON (even null), not source to evaluate. The 64 KiB compact JSON limit includes this entire record. Without `#:data`, the field is absent. The sandbox cannot query the room or call host tools.
+- A changed or missing pin fails. Each invocation runs in a fresh sandbox with built-ins and active client-mounted preludes, not your workspace bindings, history or host capabilities. Define private helpers inside the shared function.
+- The client supplies a JSON object. When it also requests a shared data key, Cant adds the current `state.data = {key, revision, value}`. The value is JSON, not code. The complete input is limited to 64 KiB; the result must be JSON-safe and at most 512 KiB.
+- Rendering and control constructors depend on the client. Use `op=search` or `op=describe` for the mounted helpers and consult the client's skill for interaction details.
 
 ## Reading published room documents
 
@@ -119,7 +78,7 @@ A private preview is not a room document. After someone explicitly publishes in 
 (get saved "text")
 ```
 
-Metadata fields are `id`, `title`, `revision`, `author` (source session ID or null) and `restored_from` (revision or null). Revisions start at 1; only the latest 20 are retained. Pass the listed revision to read exactly that snapshot. A saved `kea.view/v1` record can be returned directly as a view or reused as data without evaluating source text.
+Metadata fields are `id`, `title`, `revision`, `author` (source session ID or null) and `restored_from` (revision or null). Revisions start at 1; only the latest 20 are retained. Pass the listed revision to read exactly that snapshot. A saved record with a currently registered preview kind can be returned directly or reused as data without evaluating source text.
 
 These reads are separate from Room Env: no deltas, watches or stale-read tracking. Steel cannot write or restore a published document; `room/set` and `room/share` only update bindings.
 

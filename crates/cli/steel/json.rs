@@ -210,6 +210,69 @@ pub fn to_json_at(value: &SteelVal, root: &str) -> Result<Value> {
     convert(value, 0, &mut remaining, root)
 }
 
+/// Preview/computation output has a separate wire budget. Stream into a fixed
+/// buffer: shared subtrees and escaped strings must not grow an intermediate
+/// JSON tree without bound. Never follow mutable references or custom printers.
+pub fn bounded_json(value: &SteelVal) -> Option<Vec<u8>> {
+    use std::io::Write;
+    fn array<'a>(
+        items: impl Iterator<Item = &'a SteelVal>,
+        depth: usize,
+        left: &mut usize,
+        out: &mut &mut [u8],
+    ) -> Option<()> {
+        out.write_all(b"[").ok()?;
+        for (i, child) in items.enumerate() {
+            if i != 0 {
+                out.write_all(b",").ok()?;
+            }
+            write(child, depth + 1, left, out)?;
+        }
+        out.write_all(b"]").ok()
+    }
+    fn write(value: &SteelVal, depth: usize, left: &mut usize, out: &mut &mut [u8]) -> Option<()> {
+        budget(depth, left, "result").ok()?;
+        match value {
+            SteelVal::StringV(s) => {
+                if s.len() > out.len() {
+                    return None;
+                }
+                serde_json::to_writer(out, s.as_str()).ok()?;
+            }
+            SteelVal::HashMapV(map) => {
+                out.write_all(b"{").ok()?;
+                for (i, (key, child)) in map.iter().enumerate() {
+                    let SteelVal::StringV(key) = key else {
+                        return None;
+                    };
+                    if i != 0 {
+                        out.write_all(b",").ok()?;
+                    }
+                    if key.len() > out.len() {
+                        return None;
+                    }
+                    serde_json::to_writer(&mut *out, key.as_str()).ok()?;
+                    out.write_all(b":").ok()?;
+                    write(child, depth + 1, left, out)?;
+                }
+                out.write_all(b"}").ok()?;
+            }
+            SteelVal::ListV(v) => array(v.iter(), depth, left, out)?,
+            SteelVal::VectorV(v) => array(v.iter(), depth, left, out)?,
+            // Reuse the ordinary JSON boundary's strict numeric and null policy.
+            scalar => serde_json::to_writer(out, &to_json(scalar).ok()?).ok()?,
+        }
+        Some(())
+    }
+    let mut bytes = vec![0; cant_protocol::runner::RoomComputation::MAX_RESULT_BYTES];
+    let mut out = bytes.as_mut_slice();
+    let mut left = MAX_NODES;
+    write(value, 0, &mut left, &mut out)?;
+    let remaining = out.len();
+    bytes.truncate(bytes.len() - remaining);
+    Some(bytes)
+}
+
 fn kind(value: &SteelVal) -> &'static str {
     match value {
         SteelVal::Closure(_)

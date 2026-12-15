@@ -166,21 +166,21 @@ You can check the arguments for any capability with `(capabilities/describe 'fil
 
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
-## Agent view snapshots
+## Client-mounted Steel preludes and previews
 
-Steel `view/*` constructors return immutable data, not UI commands. For example, `(view/frame "Pack" (view/grid 2 (view/progress "Space" 3 8) (view/button "Sort")))` describes a responsive mockup. `view/spacer` adds blank rows and `view/style` wraps a view with presentation options, e.g. `(view/style (view/text "Ready") #:tone 'mint #:border 'round)`. Return one complete view as the final expression to present it.
+Trusted local clients can install pure Steel helpers across workspaces using the daemon socket. For example:
 
-Kea's terminal can interpret a small set of declarative actions. `(view/button "Map" #:id "go" #:target "map")` selects a variant. `(view/toggle "Lantern" #:id "lamp" #:checked #f)` keeps local state. Pair `(view/progress "HP" 50 100 #:id "hp")` with `(view/button "Rest" #:id "rest" #:adjust (obj (hp 5)))` for bounded adjustments. `#:ask #t` instead prepares an editable room draft from an agent preview. Add `#:id` to keyed `view/data` to link a table and chart; named row keys must be ID strings or safe integers. IDs use the variant syntax and are unique per screen except for this identical dataset pair. Final preview validation resolves targets and meter references. These are data, not callbacks or permissions.
+```json
+{"type":"mount_prelude","name":"demo.card","language":"steel","preview_kinds":["demo.card/v1"],"source":"(define (demo/card label) (obj (kind \"demo.card/v1\") (text label)))","exports":[{"name":"demo/card","signature":"(demo/card label)","doc":"Build a labeled card."}]}
+```
 
-For a computed next screen, `(view/button "Brew" #:id "brew" #:compute (view/binding "room/brew" 12))` pins revision 12 of a shared Steel function. Use the function's actual `rev`, not the room or document revision. The button requires an ID and no other action. Only explicit activation runs the function, in a fresh sandbox without host capabilities. A missing or changed binding fails rather than running newer code.
+The host hashes the language, preview kinds, source and exports, checks changed source in a fresh Linux sandbox without host capabilities, then saves it. The `prelude_mounted` reply includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` returns the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes a mount. Use distinct names for helpers, including internal definitions. Only install trusted source: the check is not a proof of purity. Mounts run in live workspaces on the next request and in fresh room computations. Existing user closures may retain previous bindings.
 
-Reuse ordinary Steel functions to build buttons for different inputs. Given a reviewed `pin`, `(view/button "Refresh recipes" #:id "refresh" #:compute pin #:data "room/recipes")` names one shared JSON value in the same room. **Code is pinned; data is current at activation.** Rendering fetches nothing. Cant supplies the value and its revision, not general Room Env access. Omit `#:data` for screen state alone. [Pin a function and reuse it with different inputs](skills/steel/references/room-env.md#pinning-a-kea-compute-button).
+Names match `[a-z][a-z0-9._-]{0,63}`. Each mount supports up to 64 KiB of source, 8 preview kinds and 128 documented exports; the full set is limited to 32 mounts and 512 KiB of encoded JSON. `describe` and `search` expose signatures and docs. Mounted bindings are excluded from the default user inventory.
 
-For terminal mockups, `(view/viewport child #:width 36 #:height 8)` requests a size in cells (8–240 columns, 2–100 rows). Pass `(view/variant "day" "Daylight" child)` records to a single top-level `(view/variants ...)` to compare 1–8 alternatives. IDs are unique case-sensitive strings of 1–64 ASCII letters, digits, hyphens or underscores. Preserve IDs across edits. Variant records are not standalone views and count toward the shared document limits. Themes and components can be ordinary Steel records and functions.
+A successful top-level Steel record with a registered string `kind` can carry a structured JSON preview independent of display truncation. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. No room post or Room Env binding is created.
 
-When a live, directly room-bound session returns a successful top-level Steel `kea.view/v1` value, Cant caches its structured document before emitting the normal REPL completion activity. The trusted local Kea client can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. No agent-facing capability, room post or Room Env binding is created. The same-user management socket is the trust boundary, not authentication by session ID.
-
-Snapshots are in memory only: up to 256 KiB each, six per room across sessions, 64 overall. Ordinary REPL text and activity history retain their existing behavior. Clients must validate the document before rendering it and never execute text to reconstruct it.
+The trusted local viewer can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. The same-user management socket is the trust boundary, not authentication by session ID.
 
 ## Published room documents
 
@@ -189,14 +189,14 @@ A preview stays private until someone explicitly publishes it in Kea. Published 
 The trusted local Kea client uses the same identity and exact room ID checks as previews. For example:
 
 ```json
-{"type":"room_document","session_id":"kea-demo","channel_id":"ch-1","request":{"action":"create","id":"map","title":"Map","author":null,"value":{"kind":"kea.view/v1","type":"text","text":"North"}}}
+{"type":"room_document","session_id":"kea-demo","channel_id":"ch-1","request":{"action":"create","id":"map","title":"Map","author":null,"value":{"kind":"demo.card/v1","type":"text","text":"North"}}}
 ```
 
 The response echoes `channel_id` with a `reply` tagged by `result`. `list` and `history` (by `id`) return metadata `entries`; `get` (by `id`, optional `revision`) returns `document` with `meta` and `value`.
 
 Writes require persistence. `create` starts at revision 1. `update` sends `id`, `expected` head revision, `author` and `value`; `restore` sends `id`, `expected` and an older retained `from` revision. Both append a revision without changing the title. Writes return `saved` with `meta` or `conflict` with `current`; other failures use the ordinary error response. `author` is the live, directly room-bound source session ID, not the publisher; use null for direct edits. Restore preserves the source credit.
 
-Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of compact JSON per value). IDs use the variant ID syntax above. Titles must be trimmed, nonblank and at most 80 characters, without controls or bidi marks.
+Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of compact JSON per value). IDs are 1–64 ASCII letters, digits, hyphens or underscores. Titles must be trimmed, nonblank and at most 80 characters, without controls or bidi marks.
 
 ## Reply-client capabilities
 

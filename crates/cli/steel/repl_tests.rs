@@ -41,24 +41,103 @@ fn metadata(w: &mut Workspace, name: &str) -> Value {
     .unwrap()
 }
 
+fn mounted() -> cant_protocol::runner::MountedPrelude {
+    serde_json::from_value(json!({
+        "name":"demo.card", "sha256":"v1", "preview_kinds":["demo.card/v1"],
+        "source":r#"(define demo/tag "demo.card/v1")
+          (define (demo/text label) (obj (kind demo/tag) (type "text") (text label)))
+          (define-syntax demo/one (syntax-rules () ((_) 1)))"#,
+        "exports":[{"name":"demo/text", "signature":"(demo/text label)", "doc":"Display a quokka."}]
+    }))
+    .unwrap()
+}
+
 #[test]
-fn view_payload_survives_truncation_but_never_promotes_text_or_nested_results() {
+fn mounted_baseline_docs_update_and_retirement_preserve_user_bindings() {
     let mut w = fixture();
+    eval(&mut w, "(define unrelated 12)").unwrap();
+    w.synchronize(vec![mounted()]).unwrap();
+    assert_eq!(eval(&mut w, "(demo/one)").unwrap()["preview"], "1");
+    let inspect = submit(
+        &mut w,
+        json!({"op":"inspect", "origin":"user"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(inspect["total"], 1, "{inspect}");
+    let desc = submit(
+        &mut w,
+        json!({"op":"describe", "name":"demo/text"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(desc["origin"], "builtin");
+    assert_eq!(desc["signature"], "(demo/text label)");
+    assert_eq!(desc["documentation"]["text"], "Display a quokka.");
+    let found = submit(
+        &mut w,
+        json!({"op":"search", "query":"quokka"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(found["items"][0]["name"], "demo/text");
+    eval(&mut w, "(define demo/tag 42) (define saved demo/text)").unwrap();
+    let mut next = mounted();
+    next.source = "(define (demo/text label) (+ label 2))".into();
+    next.sha256 = "v2".into();
+    w.synchronize(vec![next]).unwrap();
+    assert_eq!(eval(&mut w, "(demo/text 5)").unwrap()["preview"], "7");
+    assert_eq!(metadata(&mut w, "demo/one")["kind"], "missing");
+    w.synchronize(vec![]).unwrap();
+    assert_eq!(metadata(&mut w, "demo/text")["kind"], "missing");
+    assert!(eval(&mut w, "(demo/text 5)").is_err());
+    assert_eq!(
+        eval(&mut w, "(+ unrelated demo/tag)").unwrap()["preview"],
+        "54"
+    );
+    assert!(eval(&mut w, "(saved 1)").unwrap().get("view").is_none());
+}
+
+#[test]
+fn mounted_updates_leave_earlier_definitions_and_failed_slots_alone() {
+    let mut w = fixture();
+    eval(&mut w, "(define (demo/text x) (+ x 1))").unwrap();
+    assert!(eval(&mut w, "(error \"stop\") (define pending 1)").is_err());
+    w.synchronize(vec![mounted()]).unwrap();
+    assert_eq!(metadata(&mut w, "demo/text")["origin"], "user");
+    assert_eq!(eval(&mut w, "(demo/text 3)").unwrap()["preview"], "4");
+    w.synchronize(vec![]).unwrap();
+    assert_eq!(eval(&mut w, "(demo/text 4)").unwrap()["preview"], "5");
+}
+
+#[test]
+fn mounted_preview_survives_truncation_but_never_promotes_text_or_nested_results() {
+    let mut w = fixture();
+    w.synchronize(vec![mounted()]).unwrap();
     let result = eval(
         &mut w,
-        "(define label (make-string 40000 #\\x)) (view/text label)",
+        "(define label (make-string 40000 #\\x)) (demo/text label)",
     )
     .unwrap();
     assert_eq!(result["truncated"], true);
     assert_eq!(
         result["view"],
-        json!({"kind":"kea.view/v1", "type":"text", "text":"x".repeat(40000)})
+        json!({"kind":"demo.card/v1", "type":"text", "text":"x".repeat(40000)})
     );
     for code in [
-        r#""kea.view/v1""#,
-        "(list (view/text label))",
-        "(obj (kind \"kea.view/v1\") (callback (lambda () 1)))",
-        "(obj (kind \"kea.view/v1\") (text (make-string 270000 #\\a)))",
+        r#""demo.card/v1""#,
+        r#"(obj (kind "other.card/v1"))"#,
+        "(obj (nested (demo/text label)))",
+        "(demo/text (let ((b (box 1))) (set-box! b b) b))",
+        "(print (demo/text label))",
+        "(demo/text (let loop ((n 70) (v 1)) (if (= n 0) v (loop (- n 1) (list v)))))",
+        "(demo/text (let loop ((n 30) (v 1)) (if (= n 0) v (loop (- n 1) (list v v)))))",
+        "(list (demo/text label))",
+        "(obj (kind \"demo.card/v1\") (callback (lambda () 1)))",
+        "(obj (kind \"demo.card/v1\") (text (make-string 530000 #\\a)))",
     ] {
         assert!(eval(&mut w, code).unwrap().get("view").is_none(), "{code}");
     }

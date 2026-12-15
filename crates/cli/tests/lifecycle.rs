@@ -899,21 +899,91 @@ fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn mounted_preludes_are_checked_durable_and_sync_to_idle_workspaces() {
+    let (_dir, socket, _) = compute_daemon("mounted-prelude");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let list = || rpc(json!({"type":"list_preludes"}))["preludes"].clone();
+    let mut mount = json!({"type":"mount_prelude", "name":"demo.card", "sha256":"client-supplied",
+        "preview_kinds":["demo.card/v1"],
+        "source":r#"(define (demo/card x) (obj (kind "demo.card/v1") (n (+ x 1))))"#,
+        "exports":[{"name":"demo/card","signature":"(demo/card x)","doc":"A number card."}]});
+    assert_eval(
+        eval(&socket, "(define saved-number 8) saved-number"),
+        1,
+        "8",
+    );
+    for patch in [
+        json!({"name":"bad name"}),
+        json!({"language":"lua"}),
+        json!({"preview_kinds":[""]}),
+        json!({"preview_kinds":vec!["tag";9]}),
+        json!({"exports":vec![json!({"name":"x","signature":"x"});129]}),
+        json!({"source":"x".repeat(65537)}),
+        json!({"source":"(define"}),
+        json!({"source":"(error \"bad\")"}),
+        json!({"source":"(files/read \"example.txt\")"}),
+    ] {
+        let mut invalid = mount.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        assert_eq!(rpc(invalid)["type"], "error");
+    }
+    assert_eq!(list(), json!([]));
+    let first = rpc(mount.clone());
+    assert_eq!(first["type"], "prelude_mounted", "{first}");
+    assert_eq!(first["updated"], true);
+    assert_eq!(first["sha256"].as_str().unwrap().len(), 64);
+    let same = rpc(mount.clone());
+    assert_eq!(same["sha256"], first["sha256"]);
+    assert_eq!(same["updated"], false);
+    let call = || eval(&socket, "(demo/card saved-number)")["rawValue"]["view"]["n"].clone();
+    assert_eq!(call(), 9);
+    mount["source"] = json!(mount["source"].as_str().unwrap().replace("x 1", "x 2"));
+    let second = rpc(mount.clone());
+    assert_eq!(second["updated"], true);
+    assert_ne!(second["sha256"], first["sha256"]);
+    assert_eq!(call(), 10);
+    let durable = list();
+    mount["source"] = json!("(error \"reject update\")");
+    assert_eq!(rpc(mount)["type"], "error");
+    cli(&socket, "restart");
+    assert_eq!(list(), durable);
+    assert_eq!(eval(&socket, "(demo/card 1)")["rawValue"]["view"]["n"], 3);
+    assert_eq!(
+        rpc(json!({"type":"unmount_prelude", "name":"demo.card"}))["type"],
+        "ok"
+    );
+    assert_eq!(list(), json!([]));
+    assert_ne!(eval(&socket, "(demo/card 1)")["status"], "ok");
+    assert!(eval(&socket, r#"(obj (kind "demo.card/v1"))"#)["rawValue"]
+        .get("view")
+        .is_none());
+    cli(&socket, "shutdown");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     let (_dir, socket, scratch) = compute_daemon("room-compute");
+    let mounted = exchange(&socket, json!({"type":"mount_prelude", "name":"demo.card",
+        "source":r#"(define (demo/button label pin) (obj (kind "demo.card/v1") (type "button") (label label) (id "grow") (compute pin)))"#})).0;
+    assert_eq!(mounted["type"], "prelude_mounted", "{mounted}");
     let setup = eval(
         &socket,
         r##"
         (channels/open #:name "#garden")
         (define private-value 42)
         (room/share (grow state)
-          (view/button (get state 'label) #:id "grow" #:compute (get state 'binding)))
+          (demo/button (get state 'label) (get state 'binding)))
         (room/share seed 7)
         (room/def (personal state) state)
         (room/share (leak state) private-value)
         (room/share (history-read state) (result 1))
         (room/share (room-read state) (room/get "room/seed"))
         (room/share (spin state) (let loop () (loop)))
+        (room/share (large state) (make-string (get state 'n) #\x))
     "##,
     );
     assert_eq!(setup["status"], "ok", "{setup}");
@@ -927,7 +997,7 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     let request = json!({"type":"room_compute", "channel_id":id, "session_id":"kea-demo",
         "key":"room/grow", "revision":1, "state":{"label":label, "binding":pin}});
     let expected = json!({"type":"room_compute", "channel_id":id, "key":"room/grow", "revision":1,
-        "value":{"kind":"kea.view/v1", "type":"button", "label":label, "id":"grow", "compute":pin}});
+        "value":{"kind":"demo.card/v1", "type":"button", "label":label, "id":"grow", "compute":pin}});
     assert_eq!(rpc(request.clone()), expected);
     for patch in [
         json!({"session_id":"session-a"}),
@@ -950,6 +1020,16 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
             .extend(patch.as_object().unwrap().clone());
         assert_eq!(rpc(invalid)["type"], "error");
     }
+    let mut large = request.clone();
+    large["key"] = json!("room/large");
+    large["revision"] = json!(8);
+    large["state"] = json!({"n":512 * 1024 - 2});
+    assert_eq!(
+        rpc(large.clone())["value"].as_str().unwrap().len(),
+        512 * 1024 - 2
+    );
+    large["state"]["n"] = json!(512 * 1024 - 1);
+    assert_eq!(rpc(large)["type"], "error");
     let mut spin = request.clone();
     spin["key"] = json!("room/spin");
     spin["revision"] = json!(7);

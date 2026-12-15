@@ -1404,7 +1404,7 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         .await
         .unwrap();
     assert_eq!(mgr.room_channel_for_session(&child.id).as_deref(), Some(id));
-    let view = json!({"kind":"kea.view/v1","type":"text","text":"x".repeat(256 * 1024 - 64)});
+    let view = json!({"kind":"demo.card/v1","type":"text","text":"x".repeat(512 * 1024 - 64)});
     let reply = ReplToolResponse {
         text: "truncated".into(),
         is_error: false,
@@ -1415,6 +1415,9 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         raw_value: Some(json!({"kind":"scheme","view":view})),
     };
     let read = || mgr.session_previews(&viewer, id).unwrap();
+    mgr.capture_repl_preview(&a.id, "repl-unregistered", &reply);
+    assert!(read().is_empty());
+    mgr.preludes.register_test_kind("demo.card/v1");
     for sid in [&child.id, &viewer, "cli-demo"] {
         mgr.capture_repl_preview(sid, "repl-skip", &reply);
     }
@@ -1425,13 +1428,13 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
     }
     mgr.capture_repl_preview(&a.id, "repl-new", &reply);
     let entries = read();
-    assert_eq!(entries.len(), 6);
+    assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].session_id, a.id);
     assert_eq!(entries[0].call_id, "repl-new");
     assert_eq!(entries[0].revision, 2);
     assert_eq!(entries[0].view, view);
     assert_eq!(entries[1].revision, 6);
-    assert_eq!(entries[5].call_id, "repl-2");
+    assert_eq!(entries[2].call_id, "repl-5");
     let frame = DaemonResponse::SessionPreviews {
         channel_id: id.into(),
         entries,
@@ -1465,7 +1468,10 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         let mut inner = mgr.inner.lock().unwrap();
         inner.sessions.get_mut(&a.id).unwrap().summary.channel_id = None;
     }
-    assert_eq!(read().len(), 5);
+    assert_eq!(read().len(), 3);
+    mgr.unmount_prelude("demo".into()).await.unwrap();
+    assert!(read().is_empty());
+    mgr.preludes.register_test_kind("demo.card/v1");
     ctx.comms.leave_channel(&b.id, id).unwrap();
     assert!(read().is_empty());
     ctx.comms.close_channel(&viewer, id, None).unwrap();

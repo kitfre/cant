@@ -104,6 +104,8 @@ pub enum Message {
         program: Program,
         inputs: std::collections::BTreeMap<String, String>,
         bindings: Bindings,
+        #[serde(default)]
+        preludes: Vec<cant_protocol::runner::MountedPrelude>,
     },
     ToolResult {
         #[serde(rename = "runId")]

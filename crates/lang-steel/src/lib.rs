@@ -312,7 +312,6 @@ mod tests {
             (["room", "def"], "tools.room.def"),
             (["room", "share"], "tools.room.share"),
             (["room", "use"], "tools.room.use"),
-            (["view", "binding"], "tools.view.binding"),
             (["demo", "read"], "demo/read"),
         ] {
             let projected = lang.project_bindings(&[meta(&path)]);

@@ -113,7 +113,7 @@ mod tests {
         let local = || LocalKea(local_kea_id());
         let reader = || Member("reader".into());
         let call = |caller, request| mgr.room_document(caller, id.clone(), request);
-        let view = json!({"kind":"kea.view/v1","type":"text","text":"North"});
+        let view = json!({"kind":"demo.card/v1","type":"text","text":"North"});
         let create = DocumentRequest::Create {
             id: "map".into(),
             title: "Map".into(),

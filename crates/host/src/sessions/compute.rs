@@ -43,11 +43,23 @@ impl SessionManager {
             .map(|binding| inject_data(&mut state, &binding))
             .transpose()?;
         let command = steel.runner_command()?;
-        let request = RoomComputation { source, state };
-        let value = timeout(Duration::from_secs(5), run(command, request))
-            .await
-            .map_err(|_| "Room computation timed out.")?
-            .map_err(|_| "Room computation failed or returned invalid data.")?;
+        let request = RoomComputation {
+            source,
+            state,
+            preludes: self.preludes.snapshot(),
+        };
+        let value = timeout(
+            Duration::from_secs(5),
+            run(
+                command,
+                RoomComputation::FLAG,
+                request,
+                RoomComputation::MAX_RESULT_BYTES,
+            ),
+        )
+        .await
+        .map_err(|_| "Room computation timed out.")?
+        .map_err(|_| "Room computation failed or returned invalid data.")?;
         Ok((value, provenance))
     }
 }
@@ -70,8 +82,13 @@ fn inject_data(state: &mut Value, binding: &RoomBinding) -> Result<RoomBindingRe
     })
 }
 
-async fn run(mut command: RunnerCommand, request: RoomComputation) -> io::Result<Value> {
-    command.args.push(RoomComputation::FLAG.into());
+pub(super) async fn run(
+    mut command: RunnerCommand,
+    flag: &str,
+    request: impl serde::Serialize,
+    limit: usize,
+) -> io::Result<Value> {
+    command.args.push(flag.into());
     // Private scratch directory, cleared environment, kill-on-drop (including timeout).
     let mut process = command.spawn()?;
     let child = &mut process.child;
@@ -83,10 +100,10 @@ async fn run(mut command: RunnerCommand, request: RoomComputation) -> io::Result
         .stdout
         .take()
         .unwrap()
-        .take(RoomComputation::MAX_RESULT_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .await?;
-    if bytes.len() > RoomComputation::MAX_RESULT_BYTES || !child.wait().await?.success() {
+    if bytes.len() > limit || !child.wait().await?.success() {
         return Err(io::Error::other("Invalid computation result"));
     }
     Ok(serde_json::from_slice(&bytes)?)
