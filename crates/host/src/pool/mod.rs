@@ -1,6 +1,7 @@
 //! Durable workspace leases. A repository has one mutation lane; its timer and
 //! renewals remain live while the backend performs work outside the actor.
 mod actor;
+mod author;
 mod command;
 mod git;
 mod jj;

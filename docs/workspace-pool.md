@@ -27,6 +27,8 @@ Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise 
 
 Use literal local branches/bookmarks. Without a configured base, Cant tries `trunk`, `main`, then `master`. Optional overlays are ignored files at the same relative location. `symlink` overlays and explicitly approved adjacent siblings **write through**. Keep `target/` disposable. Auto sccache injects only `RUSTC_WRAPPER` when an executable is available and no wrapper was specified, even an empty one. Set `sccache` to `off` to opt out.
 
+For scratch changes and replays, the daemon reads only `user.name` and `user.email` from `~/.gitconfig` (or `$XDG_CONFIG_HOME/git/config`) and `$XDG_CONFIG_HOME/jj/config.toml`; the default config directory is `~/.config`. Each tool prefers its own complete identity, then the other tool’s, then `Cant <pool@example.com>`. Git includes and repository-local identities are not used for this lookup. Restart the daemon after changing your identity. Peer commands still use their own environment. On reuse, a clean jj scratch change with a different author is replaced with a fresh one; existing commits retain their authors.
+
 ## `cant pool` CLI
 
 Configure the pool offline, then restart once to apply changes:

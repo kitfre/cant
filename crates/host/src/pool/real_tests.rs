@@ -185,9 +185,93 @@ async fn git_replay_and_conflict() {
             assert_eq!(result.unwrap().state, SlotState::Idle);
             assert_eq!(get(&r, "base"), "local\n");
             assert_eq!(get(p, "upstream"), "upstream\n");
+            let operator = author::operator(Vcs::Git).await;
+            assert_eq!(cmd(p, "git log -1 --format=%ae"), "demo@example.com");
+            assert!(
+                cmd(p, "git log -1 --format=%cn%x00%ce")
+                    == format!("{}\0{}", operator.name, operator.email)
+            );
         }
         assert_eq!(get(p, "target/warm"), "kept");
     }
+}
+
+#[tokio::test]
+async fn jj_pool_scratch_author_survives_peer_commit() {
+    // Isolate both HOME and the daemon's cached identity from parallel tests.
+    let Ok(expected) = std::env::var("CANT_TEST_SCRATCH_AUTHOR") else {
+        if !jj_available() {
+            return;
+        }
+        for (git, jj, expected) in [
+            (false, false, "Cant <pool@example.com>"),
+            (true, false, "Git Operator <git@example.com>"),
+            (true, true, "JJ Operator <jj@example.com>"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let p = home.path();
+            if git {
+                put(
+                    p,
+                    "dotfile",
+                    "[user]\nname = Git Operator\nemail = git@example.com\n[include]\npath = ignored\n",
+                );
+                symlink("dotfile", p.join(".gitconfig")).unwrap();
+                put(
+                    p,
+                    "ignored",
+                    "[user]\nname = Wrong\nemail = wrong@example.com\n",
+                );
+            }
+            if jj {
+                fs::create_dir_all(p.join(".config/jj")).unwrap();
+                put(
+                    p,
+                    ".config/jj/config.toml",
+                    "[user]\nname = 'JJ Operator'\nemail = 'jj@example.com'\n",
+                );
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", p)
+                .env("CANT_TEST_SCRATCH_AUTHOR", expected)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let (f, _) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    assert_eq!(cmd(p, "jj log -G -r @ -T author"), expected);
+    put(p, "base", "local\n");
+    cmd(p, "jj commit -m local"); // peer has a different JJ_USER/JJ_EMAIL
+    assert_eq!(cmd(p, "jj log -G -r @- -T author"), expected);
+    let s = release(&pool, &g).await.unwrap();
+    pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+    assert_eq!(
+        cmd(p, "jj log -G -r @ -T author"),
+        "Demo <demo@example.com>"
+    );
+    let next = grant(&pool).await.unwrap();
+    assert_eq!(&next.path, p);
+    assert_eq!(cmd(p, "jj log -G -r @ -T author"), expected);
+    assert_eq!(cmd(p, "jj log -G -r @- -T author"), expected);
+
+    // A matching clean scratch needs no further replacement.
+    let scratch = cmd(p, "jj log -G -r @ -T commit_id");
+    release(&pool, &next).await.unwrap();
+    let again = grant(&pool).await.unwrap();
+    assert_eq!(cmd(&again.path, "jj log -G -r @ -T commit_id"), scratch);
 }
 
 #[tokio::test]

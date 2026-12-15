@@ -149,6 +149,15 @@ impl Output {
     }
 }
 pub(super) async fn run(cwd: &Path, vcs: Vcs, args: &[&str]) -> Result<Output> {
+    run_as(cwd, vcs, args, Some(author::operator(vcs).await)).await
+}
+
+pub(super) async fn run_as(
+    cwd: &Path,
+    vcs: Vcs,
+    args: &[&str],
+    author: Option<&author::Author>,
+) -> Result<Output> {
     let path = env::var_os("PATH").ok_or(PoolError::Unsupported)?;
     let bin = |name| executable(&path, name).ok_or(PoolError::Unsupported);
     let git = bin("git")?;
@@ -163,12 +172,6 @@ pub(super) async fn run(cwd: &Path, vcs: Vcs, args: &[&str]) -> Result<Output> {
             ("LC_ALL", "C"),
             ("HOME", "/dev/null"),
             ("JJ_CONFIG", "/dev/null"),
-            ("JJ_USER", "Cant"),
-            ("JJ_EMAIL", "pool@example.com"),
-            ("GIT_AUTHOR_NAME", "Cant"),
-            ("GIT_COMMITTER_NAME", "Cant"),
-            ("GIT_AUTHOR_EMAIL", "pool@example.com"),
-            ("GIT_COMMITTER_EMAIL", "pool@example.com"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_ATTR_NOSYSTEM", "1"),
@@ -179,6 +182,14 @@ pub(super) async fn run(cwd: &Path, vcs: Vcs, args: &[&str]) -> Result<Output> {
             ("GIT_PAGER", "cat"),
             ("GIT_ALLOW_PROTOCOL", ""),
         ]);
+    if let Some(author) = author {
+        cmd.env("JJ_USER", &author.name)
+            .env("JJ_EMAIL", &author.email)
+            .env("GIT_AUTHOR_NAME", &author.name)
+            .env("GIT_COMMITTER_NAME", &author.name)
+            .env("GIT_AUTHOR_EMAIL", &author.email)
+            .env("GIT_COMMITTER_EMAIL", &author.email);
+    }
     let settings = [
         ("core.hooksPath", "/dev/null"),
         ("core.fsmonitor", "false"),

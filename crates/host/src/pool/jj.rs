@@ -200,7 +200,7 @@ pub(super) async fn provision(
             ],
         )
         .await?;
-    } else if previous(s)?.head != base.rev {
+    } else if previous(s)?.head != base.rev || !scratch_author_matches(&s.path, &op).await? {
         reservation.verify(&s.path)?;
         jj(&s.path, &["new", &id(&base.rev)]).await?;
     }
@@ -212,6 +212,14 @@ pub(super) async fn provision(
             == string(&s.path)?,
     )?;
     Ok(())
+}
+
+// A peer's `jj commit` leaves a new scratch under the peer's identity. Old
+// pools may also have an untouched placeholder scratch on the same base.
+async fn scratch_author_matches(p: &Path, op: &str) -> Result<bool> {
+    let value = log(p, op, "@", "json(author)").await?;
+    let current: author::Author = safe(serde_json::from_str(&value))?;
+    Ok(&current == author::operator(Vcs::Jj).await)
 }
 
 struct Scratch {

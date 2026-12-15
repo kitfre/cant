@@ -28,6 +28,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 url = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }
