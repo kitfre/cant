@@ -833,6 +833,42 @@ async fn jj_private_rewrites_keep_review_fences_and_land() {
 }
 
 #[tokio::test]
+async fn jj_partial_squash_resolves_hidden_same_operation_predecessors() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    put(p, "first", "local");
+    cmd(p, "jj commit -m first");
+    put(p, "x", "squashed");
+    put(p, "y", "remaining");
+    cmd(p, "jj squash x");
+    cmd(p, "jj commit -m remaining");
+    let s = release(&pool, &g).await.unwrap();
+    let SlotState::ReadyToLand {
+        head_rev,
+        commit_count: 2,
+        ..
+    } = s.state
+    else {
+        panic!("not ready: {:?}", s.state);
+    };
+    assert_eq!(
+        pool.land(fence(&g, s.version), head_rev.clone())
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    assert_eq!(jj_rev(&r, "trunk"), head_rev.0);
+    assert_eq!(cmd(&r, "jj file show -r trunk- x"), "squashed");
+    assert_eq!(cmd(&r, "jj file show -r trunk y"), "remaining");
+}
+
+#[tokio::test]
 async fn jj_rejects_foreign_commits_side_tips_and_shared_rewrites_before_snapshot() {
     if !jj_available() {
         return;
@@ -840,6 +876,7 @@ async fn jj_rejects_foreign_commits_side_tips_and_shared_rewrites_before_snapsho
     for case in [
         "foreign",
         "side",
+        "off-stack-rewrite",
         "other-workspace",
         "protected",
         "foreign-squash",
@@ -860,6 +897,9 @@ async fn jj_rejects_foreign_commits_side_tips_and_shared_rewrites_before_snapsho
             match case {
                 "side" => {
                     cmd(p, "jj new trunk");
+                }
+                "off-stack-rewrite" => {
+                    cmd(p, "jj rebase -r @- -o root()");
                 }
                 "other-workspace" => {
                     cmd(
@@ -980,16 +1020,29 @@ async fn jj_idle_destination_rewrite_then_advance_recovers_on_refresh_boot_and_r
 }
 
 #[tokio::test]
-async fn jj_idle_recovery_rejects_changed_tree_or_unrelated_parent() {
+async fn jj_idle_recovery_rejects_changed_tree_lineage_or_shared_scratch() {
     if !jj_available() {
         return;
     }
-    for case in ["tree", "scratch-parent", "base-parent"] {
+    for case in ["tree", "scratch-parent", "base-parent", "shared"] {
         let (f, r) = init("no-colocate");
         let pool = start(&f).await;
         let g = grant(&pool).await.unwrap();
         release(&pool, &g).await.unwrap();
         match case {
+            "shared" => {
+                cmd(
+                    &r,
+                    "jj --config=user.name=Other metaedit --update-author -r trunk",
+                );
+                // Neither bookmark operation changes the scratch ID. The
+                // interval must still prove exclusive ownership throughout.
+                cmd(
+                    &r,
+                    &format!("jj bookmark create shared -r {}", jj_rev(&g.path, "@")),
+                );
+                cmd(&r, "jj bookmark delete shared");
+            }
             "scratch-parent" => {
                 cmd(&r, "jj new trunk");
                 cmd(&r, "jj bookmark move trunk --to @");

@@ -298,8 +298,11 @@ async fn rewrite(p: &Path, step: &Step<'_>, base: &Revision, w: &str) -> Result<
     let after = exclusive(p, step.op, base, w).await?;
     let range = format!("({}..@)", id(base));
     let prior = format!("at_operation({}, {range})", step.parent);
+    // Reject both a parked old tip and a rewritten successor that escaped
+    // the stack: a rebase can hide every old ID while stranding a new one.
+    let new_visible = format!("(visible() ~ at_operation({}, visible()))", step.parent);
     let unsafe_set = format!(
-        "(roots({range}) ~ {}+) | (({prior} & visible()) ~ {range})",
+        "(roots({range}) ~ {}+) | ((({prior} & visible()) | {new_visible}) ~ {range})",
         id(base)
     );
     ensure(log(p, step.op, &unsafe_set, "commit_id").await?.is_empty())?;
@@ -313,30 +316,40 @@ async fn rewrite(p: &Path, step: &Step<'_>, base: &Revision, w: &str) -> Result<
     if added.is_empty() {
         return Ok(());
     }
-    // Bound the evolution query to the newly introduced stack entries.
-    // Every split/squash input must belong to the previous private stack.
+    // A partial squash can rewrite, then rebase, the source in one op.
+    // Allow at most 16 extra evolution rows for hidden intermediates. jj
+    // emits successors first, so in reverse order each input must already
+    // be proven. A missing row, cycle or foreign leaf fails closed.
     let template = concat!(
-        r#"commit.commit_id() ++ " " ++ operation.id() ++ " " ++ commit.empty() ++ " " ++ "#,
-        r#"predecessors.map(|c| c.commit_id()).join(",") ++ "\n""#,
+        r#"commit.commit_id() ++ " " ++ operation.id() ++ " " ++ commit.hidden() ++ " " ++ "#,
+        r#"commit.empty() ++ " " ++ predecessors.map(|c| c.commit_id()).join(",") ++ "\n""#,
     );
     let set = format!("{range} ~ {prior}");
-    let limit = format!("-n{}", added.len());
+    let limit = format!("-n{}", added.len() + 16);
     let rows = at(
         p,
         step.op,
         &["evolog", "-G", "-r", &set, &limit, "-T", template],
     )
     .await?;
-    for row in rows.lines() {
+    let mut proven = old;
+    for row in rows.lines().rev() {
         let fields = row.split(' ').collect::<Vec<_>>();
-        let [commit, birth, empty, inputs] = fields.as_slice() else {
+        let [commit, birth, hidden, empty, inputs] = fields.as_slice() else {
             return Err(PoolError::Unsafe);
         };
-        ensure(added.remove(commit) && *birth == step.op)?;
+        if *birth != step.op {
+            continue; // prior history never extends the trusted input set
+        }
+        let visible = !safe(hidden.parse::<bool>())?;
+        ensure(added.remove(commit) == visible)?;
         if inputs.is_empty() {
-            ensure(*empty == "true" && after.first().is_some_and(|c| c.commit.0 == *commit))?;
+            // A fresh scratch cannot itself vouch for any other commit.
+            ensure(
+                visible && *empty == "true" && after.first().is_some_and(|c| c.commit.0 == *commit),
+            )?;
         } else {
-            ensure(inputs.split(',').all(|c| old.contains(c)))?;
+            ensure(inputs.split(',').all(|c| proven.contains(c)) && proven.insert(commit))?;
         }
     }
     ensure(added.is_empty())
@@ -391,12 +404,22 @@ async fn idle_rewrite(
     let identity = r#"change_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")"#;
     let original = log(p, checkpoint, &parent, identity).await?;
     ensure(!original.is_empty())?;
+    // For this single-commit stack, exclusivity is exactly a private,
+    // unprotected visible head. Check that and bookmark ancestry even on
+    // unrelated ops; an identical commit ID pins its parents and tree.
+    let set = format!(
+        r#"(@ & visible_heads() & (::exactly(bookmarks(exact:"{}"),1))+) ~ ({PROTECTED})"#,
+        a.base_ref
+    );
+    let tip = r#"commit_id ++ " " ++ working_copies.map(|w| w.name()).join(",")"#;
     let mut cursor = old.cursor.clone();
     for step in chain {
-        let next = scratch(p, step.op).await?;
-        ensure(next.dirty.is_none() && exclusive(p, step.op, &next.head, w).await?.len() == 1)?;
-        ensure(log(p, step.op, &parent, identity).await? == original)?;
-        if next.wc != wc.wc {
+        let row = log(p, step.op, &set, tip).await?;
+        let (commit, copies) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+        ensure(copies == w)?;
+        if commit != wc.wc.0 {
+            let next = scratch(p, step.op).await?;
+            ensure(next.dirty.is_none() && log(p, step.op, &parent, identity).await? == original)?;
             ensure(!step.local && next.head != wc.head)?;
             let template = concat!(
                 r#"operation.id() ++ " " ++ commit.commit_id() ++ " " ++ predecessors.map(|c| "#,
@@ -480,12 +503,13 @@ struct Entry {
     change: String,
 }
 
+const PROTECTED: &str =
+    "bookmarks() | remote_bookmarks() | tags() | immutable() | divergent() | merges()";
+
 // Require the entire mutable descendant set to be exactly this linear stack.
 async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<Entry>> {
     let range = format!("({}..@)", id(t));
-    let protected =
-        "bookmarks() | remote_bookmarks() | tags() | immutable() | divergent() | merges()";
-    let unsafe_set = format!("(roots({range}):: ~ {range}) | ({range} & ({protected}))");
+    let unsafe_set = format!("(roots({range}):: ~ {range}) | ({range} & ({PROTECTED}))");
     ensure(log(p, op, &unsafe_set, "commit_id").await?.is_empty())?;
     let copies = log(
         p,
