@@ -20,7 +20,7 @@ use steel::{
 };
 
 mod explore;
-mod mounts;
+pub(crate) mod mounts;
 mod results;
 
 const MAX_EVALUATIONS: usize = 1000;
@@ -39,7 +39,7 @@ struct Workspace {
     results: results::Results,
     baseline: BTreeMap<String, SteelVal>,
     baseline_slots: BTreeMap<String, usize>,
-    baseline_macros: BTreeMap<String, String>,
+    baseline_macros: BTreeMap<String, steel::parser::span::Span>,
     evaluations: usize,
     submitted_bytes: usize,
 }
@@ -100,7 +100,7 @@ impl Workspace {
             .iter()
             .map(|(name, m)| {
                 // Source IDs/spans are passive metadata, not expansion or AST pretty-printers.
-                (name.resolve().to_string(), format!("{:?}", m.span()))
+                (name.resolve().to_string(), m.span())
             })
             .collect();
         Ok(Self {
@@ -216,17 +216,12 @@ impl Workspace {
 
     fn runtime_origin(&self, name: &str, value: Option<&SteelVal>) -> (&'static str, bool) {
         let builtin = self.baseline_slots.contains_key(name);
-        // Slot identity catches equal-valued redefinitions. For opaque values lacking a
-        // public identity accessor, unchanged slot/type is conservative (in-place mutation
-        // is not a new binding). Never invoke structural equality to refine this.
+        // Slot identity catches equal-valued redefinitions. In-place set! can
+        // change the value without allocating a new slot; check both.
         let unchanged = builtin
             && self.baseline_slots.get(name).copied() == self.current_slot(name)
             && match (self.baseline.get(name), value) {
-                (Some(a), Some(b)) => {
-                    same_identity(a, b)
-                        || (!has_identity(a)
-                            && std::mem::discriminant(a) == std::mem::discriminant(b))
-                }
+                (Some(a), Some(b)) => same_identity(a, b),
                 (None, None) => true,
                 _ => false,
             };
@@ -245,7 +240,7 @@ impl Workspace {
             let unchanged = self
                 .baseline_macros
                 .get(name)
-                .is_some_and(|span| span == &format!("{:?}", m.span()));
+                .is_some_and(|span| span == &m.span());
             let mut value = json!({"kind":"macro","type":"syntax-rules","initialized":true,"origin":if unchanged {"builtin"} else {"user"},"shadowsBuiltin":self.baseline_macros.contains_key(name) && !unchanged});
             if describe {
                 value["source"] = m.span().source_id().and_then(|id| self.engine.get_source(&id)).map(|source| {
@@ -451,40 +446,36 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 // No SteelVal equality: structural/custom equality could execute guest code or walk cycles.
-fn has_identity(value: &SteelVal) -> bool {
-    matches!(
-        value,
-        SteelVal::Closure(_)
-            | SteelVal::BoxedFunction(_)
-            | SteelVal::Custom(_)
-            | SteelVal::FuncV(_)
-            | SteelVal::MutFunc(_)
-            | SteelVal::BuiltIn(_)
-            | SteelVal::Void
-            | SteelVal::BoolV(_)
-            | SteelVal::IntV(_)
-            | SteelVal::NumV(_)
-            | SteelVal::StringV(_)
-            | SteelVal::SymbolV(_)
-    )
+fn same_identity(a: &SteelVal, b: &SteelVal) -> bool {
+    compare_identity(a, b) == Some(true)
 }
 
-fn same_identity(a: &SteelVal, b: &SteelVal) -> bool {
-    match (a, b) {
+// None means Steel exposes no safe identity for this type. Such values
+// cannot be claimed by a mount, or retired on the strength of type alone.
+fn compare_identity(a: &SteelVal, b: &SteelVal) -> Option<bool> {
+    if std::mem::discriminant(a) != std::mem::discriminant(b) {
+        return Some(false);
+    }
+    Some(match (a, b) {
         (SteelVal::Closure(a), SteelVal::Closure(b)) => Gc::ptr_eq(a, b),
         (SteelVal::BoxedFunction(a), SteelVal::BoxedFunction(b)) => Gc::ptr_eq(a, b),
         (SteelVal::Custom(a), SteelVal::Custom(b)) => Gc::ptr_eq(a, b),
+        (SteelVal::StreamV(a), SteelVal::StreamV(b)) => Gc::ptr_eq(a, b),
         (SteelVal::FuncV(a), SteelVal::FuncV(b)) => std::ptr::fn_addr_eq(*a, *b),
         (SteelVal::MutFunc(a), SteelVal::MutFunc(b)) => std::ptr::fn_addr_eq(*a, *b),
         (SteelVal::BuiltIn(a), SteelVal::BuiltIn(b)) => std::ptr::fn_addr_eq(*a, *b),
+        (SteelVal::ListV(a), SteelVal::ListV(b)) => a.ptr_eq(b),
+        (SteelVal::CharV(a), SteelVal::CharV(b)) => a == b,
+        (SteelVal::Rational(a), SteelVal::Rational(b)) => a == b,
         (SteelVal::Void, SteelVal::Void) => true,
         (SteelVal::BoolV(a), SteelVal::BoolV(b)) => a == b,
         (SteelVal::IntV(a), SteelVal::IntV(b)) => a == b,
         (SteelVal::NumV(a), SteelVal::NumV(b)) => a.to_bits() == b.to_bits(),
         (SteelVal::StringV(a), SteelVal::StringV(b))
         | (SteelVal::SymbolV(a), SteelVal::SymbolV(b)) => a == b,
-        _ => false,
-    }
+        // Same variant, excluding FuncV (whose as_ptr_usize panics in 0.8).
+        _ => a.as_ptr_usize()? == b.as_ptr_usize()?,
+    })
 }
 
 fn size(value: &SteelVal) -> Option<Value> {
@@ -583,12 +574,14 @@ pub fn run(input: File, output: File) -> io::Result<()> {
         // Only new names are installed. Saved host callbacks retain this
         // bridge, never the old dispatcher; every request carries its current run_id.
         let workspace = workspace.as_mut().unwrap();
-        bridge.lock().unwrap().installing = true;
-        workspace
-            .synchronize(preludes)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        bridge.lock().unwrap().installing = false;
-        let result = workspace.execute(&program.repl, &program.source, inputs)?;
+        let synced = {
+            let _gate = crate::bridge::Installation::begin(&bridge)?;
+            workspace.synchronize(preludes)
+        };
+        let result = match synced {
+            Ok(()) => workspace.execute(&program.repl, &program.source, inputs)?,
+            Err(error) => Err(error),
+        };
         let mut bridge = bridge
             .lock()
             .map_err(|_| io::Error::other("Protocol lock failed"))?;

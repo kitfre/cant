@@ -1472,6 +1472,7 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
     mgr.unmount_prelude("demo".into()).await.unwrap();
     assert!(read().is_empty());
     mgr.preludes.register_test_kind("demo.card/v1");
+    assert_eq!(read().len(), 3);
     ctx.comms.leave_channel(&b.id, id).unwrap();
     assert!(read().is_empty());
     ctx.comms.close_channel(&viewer, id, None).unwrap();

@@ -1050,7 +1050,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 };
                 match manager
                     .sessions()
-                    .mount_prelude(manager.steel(), prelude)
+                    .mount_prelude(manager.steel(), manager.catalog(), prelude)
                     .await
                 {
                     Ok((sha256, updated)) => DaemonResponse::PreludeMounted {

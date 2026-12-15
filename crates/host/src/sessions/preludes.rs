@@ -1,7 +1,7 @@
 //! One ordered, durable snapshot per daemon. Readers never wait on the sandbox.
 use super::{compute, SessionManager, StateStore, StoreOp};
-use crate::language::GuestLanguage;
-use cant_protocol::runner::{MountedPrelude, MAX_PRELUDE_SOURCE_BYTES};
+use crate::{capability::CapabilityCatalog, language::GuestLanguage};
+use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::RwLock, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
@@ -20,9 +20,12 @@ impl Registry {
                     for row in rows {
                         if validate(&row).is_ok_and(|hash| hash == row.sha256) {
                             active.push(row);
-                        } else {
-                            eprintln!("cant: ignoring invalid stored prelude");
+                            if validate_set(&active).is_ok() {
+                                continue;
+                            }
+                            active.pop();
                         }
+                        eprintln!("cant: ignoring invalid or conflicting stored prelude");
                     }
                 }
                 Err(e) => eprintln!("cant prelude hydrate error: {e}"),
@@ -48,6 +51,15 @@ impl Registry {
             exports: vec![],
             sha256: String::new(),
         });
+    }
+
+    pub(super) fn preview_kinds(&self) -> HashSet<String> {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .flat_map(|p| p.preview_kinds.iter().cloned())
+            .collect()
     }
 
     pub(super) fn accepts(&self, kind: &str) -> bool {
@@ -102,10 +114,27 @@ fn validate(p: &MountedPrelude) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+fn validate_set(next: &[MountedPrelude]) -> Result<(), String> {
+    let mut names = HashSet::new();
+    if next
+        .iter()
+        .flat_map(|p| &p.exports)
+        .any(|e| !names.insert(&e.name))
+    {
+        return Err("Prelude export already mounted.".into());
+    }
+    // Leave room for program, inputs and bindings in the 2 MiB Execute frame.
+    if next.len() > 32 || serde_json::to_vec(next).map_err(|e| e.to_string())?.len() > 512 * 1024 {
+        return Err("Expected at most 32 mounted preludes and 512 KiB combined.".into());
+    }
+    Ok(())
+}
+
 impl SessionManager {
     pub(crate) async fn mount_prelude(
         &self,
         steel: &dyn GuestLanguage,
+        catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
         p.sha256 = validate(&p)?;
@@ -116,26 +145,31 @@ impl SessionManager {
             Ok(i) => next[i] = p.clone(),
             Err(i) => next.insert(i, p.clone()),
         }
-        let mut names = HashSet::new();
-        if next
-            .iter()
-            .flat_map(|p| &p.exports)
-            .any(|e| !names.insert(&e.name))
-        {
-            return Err("Prelude export already mounted.".into());
-        }
-        // Leave room for program, inputs and bindings in the 2 MiB Execute frame.
-        if next.len() > 32
-            || serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() > 512 * 1024
-        {
-            return Err("Expected at most 32 mounted preludes and 512 KiB combined.".into());
-        }
+        validate_set(&next)?;
         if !cfg!(target_os = "linux") {
             return Err("Prelude validation requires the Linux sandbox.".into());
         }
+        let request = PreludeCheck {
+            candidate: p.clone(),
+            siblings: next
+                .iter()
+                .filter(|other| other.name != p.name)
+                .cloned()
+                .collect(),
+            reserved: catalog
+                .metas()
+                .iter()
+                .map(|m| steel.binding_key(&m.api_path))
+                .collect(),
+        };
         let checked = timeout(
             Duration::from_secs(5),
-            compute::run(steel.runner_command()?, MountedPrelude::CHECK_FLAG, &p, 16),
+            compute::run(
+                steel.runner_command()?,
+                MountedPrelude::CHECK_FLAG,
+                request,
+                16,
+            ),
         )
         .await;
         if !matches!(checked, Ok(Ok(serde_json::Value::Bool(true)))) {
@@ -162,5 +196,58 @@ impl SessionManager {
             .unwrap()
             .retain(|p| p.name != name);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PersistenceConfig;
+    use cant_protocol::runner::PreludeExport;
+
+    #[test]
+    fn hydration_skips_malformed_rows_and_export_conflicts_without_losing_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let store = StateStore::open(&cfg).unwrap().0;
+        for (name, binding) in [
+            ("a", "demo/a"),
+            ("b", "demo/b"),
+            ("c", "demo/a"),
+            ("d", "demo/d"),
+        ] {
+            let mut p = MountedPrelude {
+                name: name.into(),
+                language: "steel".into(),
+                preview_kinds: vec![],
+                source: format!("(define {binding} 1)"),
+                exports: vec![PreludeExport {
+                    name: binding.into(),
+                    signature: binding.into(),
+                    doc: None,
+                }],
+                sha256: String::new(),
+            };
+            p.sha256 = validate(&p).unwrap();
+            store.commit(StoreOp::MountPrelude(p)).unwrap();
+        }
+        store.shutdown();
+        rusqlite::Connection::open(dir.path().join("cant.db"))
+            .unwrap()
+            .execute(
+                "UPDATE mounted_preludes SET exports_json = '{' WHERE name = 'b'",
+                [],
+            )
+            .unwrap();
+        let store = StateStore::open(&cfg).unwrap().0;
+        let loaded = Registry::new(Some(&store)).snapshot();
+        assert_eq!(
+            loaded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["a", "d"]
+        );
     }
 }

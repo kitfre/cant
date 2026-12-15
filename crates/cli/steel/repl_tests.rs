@@ -53,6 +53,127 @@ fn mounted() -> cant_protocol::runner::MountedPrelude {
 }
 
 #[test]
+fn reservations_cover_repl_only_globals_and_macros() {
+    let w = fixture();
+    let mut pure = crate::test_engine();
+    pure.register_value("inputs", SteelVal::empty_hashmap());
+    crate::prelude::install(&mut pure).unwrap();
+    let reserved = cant_lang_steel::catalog::native_reservations();
+    for name in w.baseline_slots.keys().chain(w.baseline_macros.keys()) {
+        // Compiler-generated lifted function names vary by engine.
+        if name.starts_with("##") {
+            continue;
+        }
+        if !pure.global_exists(name) && !pure.in_scope_macros().contains_key(&name.as_str().into())
+        {
+            assert!(reserved.contains(name), "unreserved REPL binding: {name}");
+        }
+    }
+}
+
+#[test]
+fn mounted_failed_sync_restores_previous_version_symbols_macros_and_docs() {
+    let mut w = fixture();
+    w.synchronize(vec![mounted()]).unwrap();
+    eval(
+        &mut w,
+        "(define user/value 42) (define (get x y) (error \"shadowed\"))",
+    )
+    .unwrap();
+    let mut update = mounted();
+    update.sha256 = "v2".into();
+    update.source = r#"
+        (define demo/text 1)
+        (define user/value 0)
+        (define-syntax demo/one (syntax-rules () ((_) 2)))
+        (define-syntax demo/extra (syntax-rules () ((_) 3)))
+        (define #%demo/hidden 9)
+        (define demo/fail (get (obj (x 1)) 'x))"#
+        .into();
+    assert!(w.synchronize(vec![update]).is_err());
+    w.synchronize(vec![mounted()]).unwrap();
+    assert_eq!(
+        eval(&mut w, "(+ user/value (demo/one))").unwrap()["preview"],
+        "43"
+    );
+    assert_eq!(eval(&mut w, "(demo/text 1)").unwrap()["view"]["text"], 1);
+    assert_eq!(
+        metadata(&mut w, "demo/text")["signature"],
+        "(demo/text label)"
+    );
+    for name in ["#%demo/hidden", "demo/fail", "demo/extra"] {
+        assert_eq!(metadata(&mut w, name)["kind"], "missing", "{name}");
+    }
+    w.synchronize(vec![]).unwrap();
+    assert_eq!(metadata(&mut w, "demo/text")["kind"], "missing");
+}
+
+#[test]
+fn mounted_hidden_and_previously_uninitialized_names_are_retired() {
+    let mut w = fixture();
+    assert!(eval(&mut w, "(error \"stop\") (define demo/pending 1)").is_err());
+    assert_eq!(metadata(&mut w, "demo/pending")["initialized"], false);
+    let mut p = mounted();
+    p.source = "(define demo/pending 2) (define #%demo/hidden 3)".into();
+    p.exports.clear();
+    w.synchronize(vec![p]).unwrap();
+    assert_eq!(
+        eval(&mut w, "(+ demo/pending #%demo/hidden)").unwrap()["preview"],
+        "5"
+    );
+    for name in ["demo/pending", "#%demo/hidden"] {
+        assert_eq!(metadata(&mut w, name)["origin"], "builtin");
+    }
+    w.synchronize(vec![]).unwrap();
+    for name in ["demo/pending", "#%demo/hidden"] {
+        assert_eq!(metadata(&mut w, name)["kind"], "missing", "{name}");
+        assert!(eval(&mut w, name).is_err());
+    }
+    let search = submit(
+        &mut w,
+        json!({"op":"search", "query":"demo/"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert_eq!(search["total"], 0, "{search}");
+}
+
+#[test]
+fn mounted_ownership_respects_set_and_both_user_namespaces() {
+    let mut w = fixture();
+    eval(
+        &mut w,
+        "(define (demo/proc) 7) (define-syntax demo/macro (syntax-rules () ((_) 11)))",
+    )
+    .unwrap();
+    let p = serde_json::from_value(json!({
+        "name":"demo", "sha256":"v1",
+        "source":"(define demo/list (list 1)) (define demo/hash (obj (n 1))) (define-syntax demo/proc (syntax-rules () ((_) 99))) (define demo/macro 0)",
+        "exports":(["demo/list", "demo/hash", "demo/proc", "demo/macro"].map(|name| json!({"name":name,"signature":name,"doc":"mounted"})))
+    })).unwrap();
+    w.synchronize(vec![p]).unwrap();
+    for name in ["demo/list", "demo/hash"] {
+        assert_eq!(metadata(&mut w, name)["documentation"]["text"], "mounted");
+    }
+    eval(
+        &mut w,
+        "(set! demo/list (list 2)) (set! demo/hash (obj (n 3)))",
+    )
+    .unwrap();
+    for name in ["demo/list", "demo/hash", "demo/proc", "demo/macro"] {
+        let item = metadata(&mut w, name);
+        assert_eq!(item["origin"], "user", "{item}");
+        assert_ne!(item["kind"], "missing", "{item}");
+        assert!(item.get("signature").is_none());
+    }
+    let source = "(+ (demo/proc) (demo/macro) (car demo/list) (get demo/hash 'n))";
+    assert_eq!(eval(&mut w, source).unwrap()["preview"], "23");
+    w.synchronize(vec![]).unwrap();
+    assert_eq!(eval(&mut w, source).unwrap()["preview"], "23");
+}
+
+#[test]
 fn mounted_baseline_docs_update_and_retirement_preserve_user_bindings() {
     let mut w = fixture();
     eval(&mut w, "(define unrelated 12)").unwrap();

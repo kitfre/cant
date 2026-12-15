@@ -899,6 +899,73 @@ fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn failed_live_mount_is_recoverable_in_the_same_generation() {
+    let (_dir, socket, _) = compute_daemon("mount-recover");
+    let rpc = |msg| exchange(&socket, msg).0;
+    assert_eval(
+        eval(
+            &socket,
+            r#"(define saved 40) (define (get x y) (error "shadowed")) saved"#,
+        ),
+        1,
+        "40",
+    );
+    let mounted = rpc(json!({"type":"mount_prelude","name":"demo",
+        "source":"(define demo/partial 1) (define demo/value (get (obj (n 2)) 'n))"}));
+    assert_eq!(mounted["updated"], true, "{mounted}");
+    let failed = eval(&socket, "(define saved 0)");
+    assert_eq!(failed["generation"], 1, "{failed}");
+    assert_eq!(failed["isError"], true, "{failed}");
+    assert_eq!(
+        rpc(json!({"type":"unmount_prelude","name":"demo"}))["type"],
+        "ok"
+    );
+    assert_eval(eval(&socket, "(print saved) (+ saved 2)"), 1, "42");
+    assert_eq!(eval(&socket, "demo/partial")["isError"], true);
+    cli(&socket, "shutdown");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_rejects_private_collisions_and_reserved_repl_names() {
+    let (_dir, socket, _) = compute_daemon("mount-conflicts");
+    let rpc = |msg| exchange(&socket, msg).0;
+    assert_eq!(
+        rpc(json!({"type":"mount_prelude", "name":"aa", "source":"(define demo/private 1)"}))
+            ["updated"],
+        true
+    );
+    for (name, source) in [
+        ("demo/private", "(define demo/private 2)"),
+        (
+            "demo/private",
+            "(define-syntax demo/private (syntax-rules () ((_) 3)))",
+        ),
+        ("result", "(define result 4)"),
+        (
+            "results",
+            "(define-syntax results (syntax-rules () ((_) 5)))",
+        ),
+        ("files/read", "(define files/read 6)"),
+    ] {
+        let reply = rpc(
+            json!({"type":"mount_prelude", "name":"bb", "source":source, "exports":[{"name":name, "signature":name}]}),
+        );
+        assert_eq!(reply["type"], "error", "{source}: {reply}");
+    }
+    assert_eq!(
+        rpc(json!({"type":"list_preludes"}))["preludes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eval(eval(&socket, "demo/private"), 1, "1");
+    cli(&socket, "shutdown");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn mounted_preludes_are_checked_durable_and_sync_to_idle_workspaces() {
     let (_dir, socket, _) = compute_daemon("mounted-prelude");
     let rpc = |msg| exchange(&socket, msg).0;

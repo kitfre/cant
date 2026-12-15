@@ -1,8 +1,7 @@
 //! One invocation per process; never install a bridge, history, or host bindings.
-use crate::{json, linux_seccomp, prelude, process_setup};
+use crate::{json, linux_seccomp, prelude, process_setup, repl::mounts::install_checked};
 use cant_protocol::runner::{
-    MountedPrelude, RoomComputation, DEFAULT_MAX_PROTOCOL_BYTES, MAX_PRELUDE_SOURCE_BYTES,
-    MAX_SOURCE_BYTES,
+    PreludeCheck, RoomComputation, DEFAULT_MAX_PROTOCOL_BYTES, MAX_SOURCE_BYTES,
 };
 use std::{
     fs::File,
@@ -24,20 +23,13 @@ pub fn run(input: File, mut output: File, check: bool) -> Result<(), Box<dyn std
     if bytes.len() > DEFAULT_MAX_PROTOCOL_BYTES {
         return Err("Oversized computation".into());
     }
+    let mut reserved = cant_lang_steel::catalog::native_reservations();
     if check {
-        let p: MountedPrelude = serde_json::from_slice(&bytes)?;
-        if p.source.len() > MAX_PRELUDE_SOURCE_BYTES || p.language != "steel" {
-            return Err("Invalid prelude".into());
-        }
-        let defined = |engine: &Engine, name: &str| {
-            engine.global_exists(name) || engine.in_scope_macros().contains_key(&name.into())
-        };
-        if p.exports.iter().any(|e| defined(&engine, &e.name)) {
-            return Err("Cannot claim built-in exports".into());
-        }
-        engine.compile_and_run_raw_program(p.source)?;
-        if p.exports.iter().any(|e| !defined(&engine, &e.name)) {
-            return Err("Missing prelude export".into());
+        let request: PreludeCheck = serde_json::from_slice(&bytes)?;
+        reserved.extend(request.reserved);
+        install_checked(&mut engine, request.candidate, &reserved)?;
+        for sibling in request.siblings {
+            install_checked(&mut engine, sibling, &reserved)?;
         }
         output.write_all(b"true")?;
         return Ok(());
@@ -51,7 +43,7 @@ pub fn run(input: File, mut output: File, check: bool) -> Result<(), Box<dyn std
         return Err("Invalid computation".into());
     }
     for p in preludes {
-        engine.compile_and_run_raw_program(p.source)?;
+        install_checked(&mut engine, p, &reserved)?;
     }
     // room/share stores a lambda expression. Never interpolate state into guest code.
     let mut values = engine.compile_and_run_raw_program(source)?;

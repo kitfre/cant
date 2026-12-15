@@ -4,7 +4,12 @@ use crate::{
     wire::{self, Message},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, fs::File, io::BufReader};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, BufReader},
+    sync::Mutex,
+};
 use steel::{rvals::Result, SteelVal};
 
 pub const MAX_PARALLEL_BYTES: usize = 1024 * 1024;
@@ -42,6 +47,26 @@ impl Call {
             Some(view) => crate::source::decode(view, &self.request["args"], payload),
             None => json::from_json(&payload),
         }
+    }
+}
+
+/// Never hold the protocol lock while running Steel: even a failed
+/// installation may call back into the bridge.
+pub struct Installation<'a>(&'a Mutex<Bridge>);
+
+impl<'a> Installation<'a> {
+    pub fn begin(bridge: &'a Mutex<Bridge>) -> io::Result<Self> {
+        bridge
+            .lock()
+            .map_err(|_| io::Error::other("Protocol lock failed"))?
+            .installing = true;
+        Ok(Self(bridge))
+    }
+}
+
+impl Drop for Installation<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).installing = false;
     }
 }
 

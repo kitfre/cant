@@ -1476,18 +1476,25 @@ fn load_preludes(conn: &Connection) -> Result<Vec<MountedPrelude>, String> {
             ))
         })
         .map_err(|e| e.to_string())?;
-    rows.map(|row| {
+    let mut loaded = Vec::new();
+    for row in rows {
         let (name, language, kinds, source, exports, sha256) = row.map_err(|e| e.to_string())?;
-        Ok(MountedPrelude {
+        let (Ok(preview_kinds), Ok(exports)) =
+            (serde_json::from_str(&kinds), serde_json::from_str(&exports))
+        else {
+            eprintln!("cant: ignoring prelude with malformed stored JSON");
+            continue;
+        };
+        loaded.push(MountedPrelude {
             name,
             language,
-            preview_kinds: serde_json::from_str(&kinds).map_err(|e| e.to_string())?,
+            preview_kinds,
             source,
-            exports: serde_json::from_str(&exports).map_err(|e| e.to_string())?,
+            exports,
             sha256,
-        })
-    })
-    .collect()
+        });
+    }
+    Ok(loaded)
 }
 
 fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, String> {

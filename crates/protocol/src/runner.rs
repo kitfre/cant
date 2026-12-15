@@ -40,6 +40,18 @@ impl MountedPrelude {
     pub const CHECK_FLAG: &'static str = "--check-prelude";
 }
 
+/// Keep the standalone check wire-compatible with a single mounted prelude.
+/// The candidate must work independently, then coexist with every sibling.
+#[derive(Serialize, Deserialize)]
+pub struct PreludeCheck {
+    #[serde(flatten)]
+    pub candidate: MountedPrelude,
+    #[serde(default)]
+    pub siblings: Vec<MountedPrelude>,
+    #[serde(default)]
+    pub reserved: Vec<String>,
+}
+
 /// One-shot Steel process: one JSON request to EOF, one JSON value back on success.
 /// This is deliberately separate from the interactive capability protocol.
 #[derive(Serialize, Deserialize)]

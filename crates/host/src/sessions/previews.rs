@@ -183,16 +183,16 @@ impl SessionManager {
             .collect();
         drop(inner);
 
-        // Decode outside the sessions lock.
+        // Unmount hides rather than evicts retained snapshots. A remount can
+        // reveal them again until normal eviction. Use one registry revision
+        // for the whole response, decoding outside the sessions lock.
+        let kinds = self.preludes.preview_kinds();
         let mut remaining = REPLY_BUDGET;
         let mut previews = Vec::new();
         for snapshot in entries {
             let view: serde_json::Value =
                 serde_json::from_slice(&snapshot.view).map_err(|e| e.to_string())?;
-            if !view["kind"]
-                .as_str()
-                .is_some_and(|k| self.preludes.accepts(k))
-            {
+            if !view["kind"].as_str().is_some_and(|k| kinds.contains(k)) {
                 continue;
             }
             let Some(rest) = remaining.checked_sub(snapshot.view.len()) else {
