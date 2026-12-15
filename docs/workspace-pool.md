@@ -62,6 +62,14 @@ Prefer `sessions/start` with `#:workspace` ([Steel examples](../skills/steel/ref
 
 Closing blocks new writers, stops process groups, drains the runner, then inspects the slot. Clean work with no pending commits becomes `idle`; committed work can become `ready_to_land`; edits, unsafe state and unverifiable writers stay `dirty`. No reset on exit. In jj, finish commits with a clean scratch change. Review the exact slot version before land or confirmed discard. If it changed, inspect again; never retry blindly. `refresh` can recheck manual cleanup, not clear `writer_unverified` or replay an interrupted mutation. Preserve quarantined trees for operator recovery.
 
+In jj, you can rewrite your own private linear stack (including `squash`, `split`, `describe`, `metaedit` and `abandon`). Leave a clean, empty `@` above the commits to land. Don't switch to another stack, leave a side tip, or rewrite shared changes. An untouched idle scratch can follow a metadata-only rewrite of its parent; if the bookmark then advances, reuse moves the slot to the new tip.
+
+### Recovering an unsafe slot
+
+After preserving any work and correcting the cause, run `cant pool refresh "$slot"` or `(workspaces/refresh slot)` and inspect the new state and version. A successful proof can return a previously `unsafe` slot to `idle`, `ready_to_land`, or ordinary edits/conflict. Only ready work or edits/conflict can be discarded. Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Steel: `#:expected-version`, `#:confirm #t`, and exactly one of `#:session-id` or `#:lease-id`).
+
+Neither refresh nor discard bypasses a broken proof. For example, a missing or merged jj operation interval, or more than 1,024 operations since the last verified checkpoint, can prevent recovery even with a clean checkout. Preserve the checkout and journal for manual recovery; there is no force-reset command.
+
 ## Local socket
 
 Use `session_start_pooled` with the usual session fields, source `cwd` and `workspace: {"task":"demo","baseRef":"trunk"}`. The reply is an ordinary session summary, without a credential. For a bound slot, the local operator or an authorized steward of the bound room can land/discard with the exact last `sessionId` and `expectedVersion`, even after the session is gone. This never applies to standalone acquisitions. A managed standalone handle is valid only for that live session: finish cleanup before exiting. If a handle is lost, preserve the checkout and recover manually; an operator cannot bypass its token with a session ID.

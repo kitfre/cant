@@ -179,6 +179,26 @@ impl SlotRecord {
         backend.verify_registration(repo, self)
     }
 
+    fn record_inspection(&mut self, obs: Observed) -> bool {
+        let idle = matches!(self.state, SlotState::Idle);
+        let mut changed = self.changed(&obs);
+        // jj only admits a different zero-ahead parent after proving an
+        // untouched scratch followed a metadata-only destination rewrite.
+        // Roll its anchor together with the observation, including on boot.
+        if jj::idle_move(self, &obs) {
+            let anchor = self.anchor.as_mut().expect("validated anchor");
+            anchor.base_rev = obs.head.clone();
+            anchor.expected_head = obs.head.clone();
+            anchor.cursor = obs.cursor.clone();
+            changed = false;
+        }
+        self.observe(obs);
+        if changed && idle {
+            self.dirty(DirtyReason::Drift);
+        }
+        changed
+    }
+
     fn changed(&self, obs: &Observed) -> bool {
         let Some(old) = &self.observed else {
             return true;
@@ -280,11 +300,9 @@ impl Actor {
             } else {
                 match backend.inspect(&repo, slot).await {
                     Ok(obs) if Some(&obs) == slot.observed.as_ref() => continue,
-                    Ok(obs) if matches!(slot.state, SlotState::Idle) && slot.changed(&obs) => {
-                        slot.observe(obs);
-                        slot.dirty(DirtyReason::Drift);
+                    Ok(obs) => {
+                        slot.record_inspection(obs);
                     }
-                    Ok(obs) => slot.observe(obs),
                     Err(PoolError::NotFound) => slot.dirty(DirtyReason::Missing),
                     Err(_) => slot.dirty(DirtyReason::Unsafe),
                 }
@@ -871,12 +889,7 @@ impl Journal {
                     return Err(PoolError::Changed);
                 }
             };
-            let changed = self.slot.changed(&obs);
-            let idle = matches!(self.slot.state, SlotState::Idle);
-            self.slot.observe(obs);
-            if changed && idle {
-                self.slot.dirty(DirtyReason::Drift);
-            }
+            let changed = self.slot.record_inspection(obs);
             if matches!(action, Action::Release(..) | Action::Refresh(..)) {
                 return Ok(None);
             }

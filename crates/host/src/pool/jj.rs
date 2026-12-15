@@ -1,7 +1,7 @@
 //! Jujutsu operations share one store, not a working copy. All graph queries
 //! are pinned; the only staged operation ever integrated is the verified Q.
 use super::{vcs::*, *};
-use std::fs;
+use std::{collections::BTreeSet, fs};
 
 async fn jj(p: &Path, args: &[&str]) -> Result<String> {
     run(p, Vcs::Jj, args).await?.success()
@@ -249,62 +249,239 @@ async fn scratch(p: &Path, op: &str) -> Result<Scratch> {
     })
 }
 const STACK: &str = r#"commit_id ++ " " ++ change_id ++ "\n""#;
-// Roll the shared proof checkpoint on every successful observation, even if
-// the slot-local cursor didn't move. A missing, merged or excessively long
-// unverified interval requires manual recovery; never skip a hole in the log.
-async fn lineage(p: &Path, op: &str, a: &Anchor, old: &Observed) -> Result<String> {
-    let checkpoint = old.verified_op.as_deref().unwrap_or(&a.cursor);
+struct Step<'a> {
+    op: &'a str,
+    parent: &'a str,
+    local: bool,
+}
+
+// Require a single, gap-free interval back to the last verified shared op.
+// Compare the workspace in the template, never parse free-form command text.
+async fn interval(p: &Path, op: &str, w: &str, checkpoint: &str) -> Result<String> {
     if op == checkpoint {
-        return Ok(old.cursor.clone());
+        return Ok(String::new());
     }
-    let ops = at(
-        p,
-        op,
-        &[
-            "op",
-            "log",
-            "-G",
-            "-n1025",
-            "-T",
-            r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ "\n""#,
-        ],
-    )
-    .await?;
+    let template = format!(
+        r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ (workspace_name == "{w}@") ++ "\n""#,
+    );
+    at(p, op, &["op", "log", "-G", "-n1025", "-T", &template]).await
+}
+
+fn steps<'a>(ops: &'a str, op: &str, checkpoint: &str) -> Result<Vec<Step<'a>>> {
     let mut chain = Vec::new();
     let mut expected = op;
     for row in ops.lines() {
-        let (current, parent) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+        let (current, rest) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
         ensure(expected == current)?;
-        chain.push(current);
         if current == checkpoint {
-            break;
+            chain.reverse();
+            return Ok(chain);
         }
+        let (parent, local) = rest.split_once(' ').ok_or(PoolError::Unsafe)?;
+        hex_op(parent)?; // rejects merged operations
+        chain.push(Step {
+            op: current,
+            parent,
+            local: safe(local.parse())?,
+        });
         expected = parent;
     }
-    ensure(chain.last() == Some(&checkpoint))?;
-    let mut prev = Vec::new();
+    ensure(op == checkpoint)?;
+    Ok(chain)
+}
+
+// A change ID alone isn't provenance: a slot can check out someone else's
+// unbookmarked change, or leave its own tip behind on another branch.
+async fn rewrite(p: &Path, step: &Step<'_>, base: &Revision, w: &str) -> Result<()> {
+    ensure(step.local)?;
+    let before = exclusive(p, step.parent, base, w).await?;
+    let after = exclusive(p, step.op, base, w).await?;
+    let range = format!("({}..@)", id(base));
+    let prior = format!("at_operation({}, {range})", step.parent);
+    let unsafe_set = format!(
+        "(roots({range}) ~ {}+) | (({prior} & visible()) ~ {range})",
+        id(base)
+    );
+    ensure(log(p, step.op, &unsafe_set, "commit_id").await?.is_empty())?;
+
+    let old: BTreeSet<_> = before.iter().map(|c| c.commit.0.as_str()).collect();
+    let mut added: BTreeSet<_> = after
+        .iter()
+        .map(|c| c.commit.0.as_str())
+        .filter(|c| !old.contains(c))
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    // Bound the evolution query to the newly introduced stack entries.
+    // Every split/squash input must belong to the previous private stack.
+    let template = concat!(
+        r#"commit.commit_id() ++ " " ++ operation.id() ++ " " ++ commit.empty() ++ " " ++ "#,
+        r#"predecessors.map(|c| c.commit_id()).join(",") ++ "\n""#,
+    );
+    let set = format!("{range} ~ {prior}");
+    let limit = format!("-n{}", added.len());
+    let rows = at(
+        p,
+        step.op,
+        &["evolog", "-G", "-r", &set, &limit, "-T", template],
+    )
+    .await?;
+    for row in rows.lines() {
+        let fields = row.split(' ').collect::<Vec<_>>();
+        let [commit, birth, empty, inputs] = fields.as_slice() else {
+            return Err(PoolError::Unsafe);
+        };
+        ensure(added.remove(commit) && *birth == step.op)?;
+        if inputs.is_empty() {
+            ensure(*empty == "true" && after.first().is_some_and(|c| c.commit.0 == *commit))?;
+        } else {
+            ensure(inputs.split(',').all(|c| old.contains(c)))?;
+        }
+    }
+    ensure(added.is_empty())
+}
+
+// A zero-ahead parent change is never admitted by ordinary lineage. Only
+// the proof below can return such an observation to the actor for adoption.
+pub(super) fn idle_move(s: &SlotRecord, obs: &Observed) -> bool {
+    let (Some(a), Some(old)) = (&s.anchor, &s.observed) else {
+        return false;
+    };
+    matches!(
+        s.state,
+        SlotState::Idle
+            | SlotState::Dirty {
+                reason: DirtyReason::Unsafe,
+                ..
+            }
+    ) && old.verified_op.is_some()
+        && obs.verified_op.is_some()
+        && old.ahead == 0
+        && old.dirty.is_none()
+        && old.head == a.expected_head
+        && obs.ahead == 0
+        && obs.dirty.is_none()
+        && obs.head != a.expected_head
+}
+
+// An externally rewritten destination can rebase an idle scratch without
+// changing any files. Prove that exact transition, not a general stale reset.
+async fn idle_rewrite(
+    repo: &Repository,
+    s: &SlotRecord,
+    w: &str,
+    chain: &[Step<'_>],
+) -> Result<String> {
+    let p = &s.path;
+    let a = anchor(s)?;
+    let old = previous(s)?;
+    ensure(!chain.is_empty())?;
+    let checkpoint = old.verified_op.as_deref().ok_or(PoolError::Unsafe)?;
+    let mut wc = scratch(p, checkpoint).await?;
+    ensure(wc.dirty.is_none() && wc.head == old.head)?;
+    let mut disk = old.clone();
+    disk.fingerprint = wc.wc.0.clone();
+    overlay::inspect(repo, s, &mut disk).await?;
+    ensure(old.same_work(&disk))?;
+
+    // Keep the parent on the bookmark's ancestry even after a later fast
+    // forward. Its change ID and its own parents must not change either.
+    let parent = format!(r#"@- & ::exactly(bookmarks(exact:"{}"),1)"#, a.base_ref);
+    let identity = r#"change_id ++ " " ++ parents.map(|c| c.commit_id()).join(",")"#;
+    let original = log(p, checkpoint, &parent, identity).await?;
+    ensure(!original.is_empty())?;
     let mut cursor = old.cursor.clone();
-    for current in chain.into_iter().rev() {
-        let rows = log(p, current, &format!("{}..@", id(&a.expected_head)), STACK).await?;
-        let stack: Vec<_> = rows.lines().rev().map(str::to_owned).collect();
-        ensure(!stack.is_empty())?;
-        if let Some((last, prefix)) = prev.split_last() {
-            ensure(
-                stack.starts_with(prefix)
-                    && stack.get(prefix.len()).is_some_and(|v| {
-                        v.split_once(' ').map(|x| x.1) == last.split_once(' ').map(|x| x.1)
-                    }),
-            )?;
+    for step in chain {
+        let next = scratch(p, step.op).await?;
+        ensure(next.dirty.is_none() && exclusive(p, step.op, &next.head, w).await?.len() == 1)?;
+        ensure(log(p, step.op, &parent, identity).await? == original)?;
+        if next.wc != wc.wc {
+            ensure(!step.local && next.head != wc.head)?;
+            let template = concat!(
+                r#"operation.id() ++ " " ++ commit.commit_id() ++ " " ++ predecessors.map(|c| "#,
+                r#"if(stringify(c.change_id()) == stringify(commit.change_id()), c.commit_id(), "!"))"#,
+                r#".join(",") ++ "\n""#,
+            );
+            let rows = at(
+                p,
+                step.op,
+                &["evolog", "-G", "-r", "@ | @-", "-n2", "-T", template],
+            )
+            .await?;
+            for (new, prior) in [(&next.wc, &wc.wc), (&next.head, &wc.head)] {
+                let expected = format!("{} {} {}", step.op, new.0, prior.0);
+                ensure(rows.lines().any(|row| row == expected))?;
+            }
+            // Both scratch commits are empty, so matching the parent trees
+            // proves both trees unchanged. Do not update-stale over edits.
+            let dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
+            let trees = git::git(
+                &repo.source,
+                &[
+                    &dir,
+                    "rev-parse",
+                    &format!("{}^{{tree}}", wc.head.0),
+                    &format!("{}^{{tree}}", next.head.0),
+                ],
+            )
+            .await?;
+            let (left, right) = trees.trim_end().split_once('\n').ok_or(PoolError::Unsafe)?;
+            ensure(revision(left)? == revision(right)?)?;
+            cursor = step.op.to_owned();
+            wc = next;
         }
-        if !prev.is_empty() && stack != prev {
-            cursor = current.to_owned();
-        }
-        prev = stack;
     }
     Ok(cursor)
 }
+
+async fn lineage(
+    repo: &Repository,
+    s: &SlotRecord,
+    op: &str,
+    w: &str,
+    obs: &Observed,
+) -> Result<String> {
+    let p = &s.path;
+    let a = anchor(s)?;
+    let old = previous(s)?;
+    let checkpoint = old.verified_op.as_deref().unwrap_or(&a.cursor);
+    let ops = interval(p, op, w, checkpoint).await?;
+    let chain = steps(&ops, op, checkpoint)?;
+    if idle_move(s, obs) {
+        return idle_rewrite(repo, s, w, &chain).await;
+    }
+    // The land range must be exactly the audited stack, not a suffix or a
+    // range extended by a rewind of the destination bookmark.
+    let t = &obs.target;
+    let root = format!("roots({}..@)-", id(t));
+    ensure(log(p, op, &root, "commit_id").await? == a.expected_head.0)?;
+    let base = id(&a.base_rev);
+    ensure(
+        log(p, op, &format!("{base} & ::@- & ::{}", id(t)), "commit_id").await? == a.base_rev.0,
+    )?;
+    let mut cursor = old.cursor.clone();
+    if !chain.is_empty() {
+        let mut tip = log(p, checkpoint, "@", "commit_id").await?;
+        for step in chain {
+            let current = log(p, step.op, "@", "commit_id").await?;
+            if current != tip {
+                rewrite(p, &step, &a.expected_head, w).await?;
+                cursor = step.op.to_owned();
+                tip = current;
+            }
+        }
+    }
+    Ok(cursor)
+}
+
+struct Entry {
+    commit: Revision,
+    change: String,
+}
+
 // Require the entire mutable descendant set to be exactly this linear stack.
-async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<String>> {
+async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<Entry>> {
     let range = format!("({}..@)", id(t));
     let protected =
         "bookmarks() | remote_bookmarks() | tags() | immutable() | divergent() | merges()";
@@ -318,11 +495,17 @@ async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<Stri
     )
     .await?;
     ensure(copies == format!("{w}\n"))?;
-    Ok(log(p, op, &range, STACK)
+    log(p, op, &range, STACK)
         .await?
         .lines()
-        .map(str::to_owned)
-        .collect())
+        .map(|row| {
+            let (commit, change) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
+            Ok(Entry {
+                commit: revision(commit)?,
+                change: change.to_owned(),
+            })
+        })
+        .collect()
 }
 pub(super) async fn inspect(
     repo: &Repository,
@@ -339,7 +522,7 @@ pub(super) async fn inspect(
     if interrupted {
         return Err(PoolError::RecoveryRequired);
     }
-    // Refuse a stale WC. Snapshotting can rebase descendants and move refs,
+    // Snapshotting can rebase descendants and move refs,
     // so establish private ownership and overlay safety *before* it runs.
     let proof = prove(repo, s, name, fresh, before.clone()).await?;
     if !repo.config.overlay.is_empty() {
@@ -356,7 +539,7 @@ pub(super) async fn inspect(
     if op == before {
         return Ok(proof);
     }
-    ensure(!fresh)?;
+    ensure(!fresh && !idle_move(s, &proof))?;
     prove(repo, s, name, false, op).await
 }
 async fn prove(
@@ -370,16 +553,6 @@ async fn prove(
     let w = workspace(repo, s);
     let t = bookmark(p, &op, name).await?;
     let wc = scratch(p, &op).await?;
-    let cursor = if fresh {
-        op.clone()
-    } else {
-        let a = anchor(s)?;
-        let b = id(&a.base_rev);
-        ensure(
-            log(p, &op, &format!("{b} & ::@- & ::{}", id(&t)), "commit_id").await? == a.base_rev.0,
-        )?;
-        lineage(p, &op, a, previous(s)?).await?
-    };
     let stack = exclusive(p, &op, &t, &w).await?;
     let ahead = safe(
         stack
@@ -396,8 +569,7 @@ async fn prove(
     )
     .await?
     .is_empty();
-    ensure(live(p).await? == op)?;
-    Ok(Observed {
+    let mut obs = Observed {
         target: t,
         head: wc.head,
         ahead,
@@ -407,9 +579,14 @@ async fn prove(
             wc.dirty
         },
         fingerprint: wc.wc.0,
-        verified_op: Some(op),
-        cursor,
-    })
+        verified_op: Some(op.clone()),
+        cursor: op.clone(),
+    };
+    if !fresh {
+        obs.cursor = lineage(repo, s, &op, &w, &obs).await?;
+    }
+    ensure(live(p).await? == op)?;
+    Ok(obs)
 }
 
 async fn stage(p: &Path, parent: &str, args: &[&str]) -> Result<String> {
@@ -505,14 +682,8 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
     let staged = if ff {
         o.clone()
     } else {
-        let first = revision(
-            stack
-                .last()
-                .and_then(|v| v.split_once(' '))
-                .ok_or(PoolError::Unsafe)?
-                .0,
-        )?;
-        stage(p, &o, &["rebase", "-s", &id(&first), "-o", &id(t)]).await?
+        let first = &stack.last().ok_or(PoolError::Unsafe)?.commit;
+        stage(p, &o, &["rebase", "-s", &id(first), "-o", &id(t)]).await?
     };
     if !log(
         p,
@@ -529,8 +700,8 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
     ensure(
         stack
             .iter()
-            .map(|v| v.split_once(' ').map(|x| x.1))
-            .eq(new.iter().map(|v| v.split_once(' ').map(|x| x.1))),
+            .map(|v| &v.change)
+            .eq(new.iter().map(|v| &v.change)),
     )?;
     let candidate = scratch(p, &staged).await?;
     let c = candidate.head;

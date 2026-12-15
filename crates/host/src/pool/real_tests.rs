@@ -599,6 +599,16 @@ async fn jj_two_workspaces_ff_reuse_and_shared_stack_refusal() {
         pool.snapshot().repos[0].slots[0].state,
         SlotState::Dirty { .. }
     ));
+    cmd(&a.path, "jj bookmark delete shared");
+    let reviewed = pool.refresh(again.slot_id.clone()).await.unwrap();
+    assert_eq!(ready(&reviewed).0, jj_rev(&a.path, "@-"));
+    assert_eq!(
+        pool.discard(fence(&again, reviewed.version), true)
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
 }
 
 #[tokio::test]
@@ -762,6 +772,246 @@ async fn jj_preserved_stat_edit_is_never_clean_even_with_commits() {
             SlotState::Dirty { .. }
         ));
         assert_eq!(get(p, "base"), "modified\n");
+    }
+}
+
+fn jj_rev(p: &Path, rev: &str) -> String {
+    cmd(
+        p,
+        &format!("jj --ignore-working-copy log -G -r {rev} -T commit_id"),
+    )
+}
+
+#[tokio::test]
+async fn jj_private_rewrites_keep_review_fences_and_land() {
+    if !jj_available() {
+        return;
+    }
+    let (f, r) = init("no-colocate");
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    put(p, "first", "local");
+    cmd(p, "jj commit -m first");
+    put(p, "second", "to-split");
+    cmd(p, "jj squash");
+    cmd(
+        p,
+        "jj --config=user.name=Other metaedit --update-author -r @-",
+    );
+    let first = release(&pool, &g).await.unwrap();
+    let old = ready(&first);
+    let cursor = f.record().observed.unwrap().cursor;
+    cmd(p, "jj describe -m renamed -r @-");
+    cmd(p, "jj split -r @- -m keep first");
+    cmd(p, "jj abandon @-");
+    cmd(p, "jj abandon @");
+    assert_eq!(
+        pool.land(fence(&g, first.version), old.clone()).await,
+        Err(PoolError::Changed)
+    );
+    assert_eq!(jj_rev(&r, "trunk"), g.base_rev.0);
+    let current = pool.snapshot().repos[0].slots[0].clone();
+    let head = ready(&current);
+    assert_ne!(old, head);
+    assert_ne!(current.version, first.version);
+    assert_ne!(cursor, f.record().observed.unwrap().cursor);
+    assert_eq!(
+        pool.discard(fence(&g, first.version), true).await,
+        Err(PoolError::Changed)
+    );
+    assert_eq!(
+        pool.land(fence(&g, current.version), head.clone())
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    assert_eq!(jj_rev(&r, "trunk"), head.0);
+    assert_eq!(get(p, "first"), "local");
+    assert!(!p.join("second").exists());
+}
+
+#[tokio::test]
+async fn jj_rejects_foreign_commits_side_tips_and_shared_rewrites_before_snapshot() {
+    if !jj_available() {
+        return;
+    }
+    for case in [
+        "foreign",
+        "side",
+        "other-workspace",
+        "protected",
+        "foreign-squash",
+    ] {
+        let (f, r) = init("no-colocate");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        put(&r, "outside", "foreign");
+        cmd(&r, "jj commit -m outside");
+        let outside = jj_rev(&r, "@-");
+        cmd(&r, "jj new trunk"); // unbookmarked, no other working copy
+        if case == "foreign" {
+            cmd(p, &format!("jj new {outside}"));
+        } else {
+            put(p, "first", "local");
+            cmd(p, "jj commit -m first");
+            match case {
+                "side" => {
+                    cmd(p, "jj new trunk");
+                }
+                "other-workspace" => {
+                    cmd(
+                        &r,
+                        &format!("jj describe -m outside -r {}", jj_rev(p, "@-")),
+                    );
+                }
+                "protected" => {
+                    cmd(p, "jj bookmark create shared -r @-");
+                    cmd(p, "jj describe -m rewritten -r @-");
+                    cmd(p, "jj bookmark delete shared");
+                }
+                "foreign-squash" => {
+                    cmd(p, &format!("jj squash -m mixed --from {outside} --into @-"));
+                }
+                _ => unreachable!(),
+            }
+        }
+        let before = jj::live(p).await.unwrap();
+        put(p, "unsnapped", "keep");
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed), "{case}");
+        let slot = &pool.snapshot().repos[0].slots[0];
+        assert!(matches!(
+            slot.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Unsafe,
+                ..
+            }
+        ));
+        assert_eq!(
+            pool.discard(fence(&g, slot.version), true).await,
+            Err(PoolError::Changed)
+        );
+        assert_eq!(
+            pool.refresh(g.slot_id.clone()).await,
+            Err(PoolError::Changed)
+        );
+        assert_eq!(jj::live(p).await.unwrap(), before);
+        assert_eq!(jj_rev(&r, "trunk"), g.base_rev.0);
+        assert_eq!(get(p, "unsnapped"), "keep");
+    }
+}
+
+#[tokio::test]
+async fn jj_idle_destination_rewrite_then_advance_recovers_on_refresh_boot_and_reuse() {
+    if !jj_available() {
+        return;
+    }
+    for route in ["refresh", "boot", "acquire"] {
+        let (f, r) = init("no-colocate");
+        let mut pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        sentinel(p);
+        if route == "boot" {
+            put(p, "first", "local");
+            cmd(p, "jj commit -m first");
+            let s = release(&pool, &g).await.unwrap();
+            pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+        } else {
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+        }
+        let before = jj_rev(p, "@-");
+        cmd(
+            &r,
+            "jj --config=user.name=Other metaedit --update-author -r trunk",
+        );
+        let rewritten = jj_rev(&r, "trunk");
+        assert_ne!(before, rewritten);
+        assert_eq!(jj_rev(p, "@-"), rewritten);
+        cmd(&r, "jj new trunk");
+        put(&r, "upstream", "next");
+        cmd(&r, "jj commit -m next");
+        cmd(&r, "jj bookmark move trunk --to @-");
+        let tip = jj_rev(&r, "trunk");
+        assert_ne!(tip, rewritten);
+        if route == "boot" {
+            pool.shutdown().await.unwrap();
+            pool = start(&f).await;
+        } else if route == "refresh" {
+            // Dirty bytes must block before a snapshot, even on the stale path.
+            put(p, "base", "modified\n");
+            let op = jj::live(p).await.unwrap();
+            assert_eq!(
+                pool.refresh(g.slot_id.clone()).await,
+                Err(PoolError::Changed)
+            );
+            assert_eq!(jj::live(p).await.unwrap(), op);
+            assert_eq!(get(p, "base"), "modified\n");
+            let slot = &pool.snapshot().repos[0].slots[0];
+            assert!(matches!(
+                slot.state,
+                SlotState::Dirty {
+                    reason: DirtyReason::Unsafe,
+                    ..
+                }
+            ));
+            assert_eq!(
+                pool.discard(fence(&g, slot.version), true).await,
+                Err(PoolError::Changed)
+            );
+            put(p, "base", "original\n");
+            pool.refresh(g.slot_id.clone()).await.unwrap();
+        }
+        if route != "acquire" {
+            let slot = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(slot.state, SlotState::Idle);
+            assert_eq!(slot.head_rev.as_ref().unwrap().0, rewritten);
+            assert_eq!(f.record().anchor.unwrap().expected_head.0, rewritten);
+            assert_eq!(f.record().observed.unwrap().target.0, tip);
+        }
+        let next = grant(&pool).await.unwrap();
+        assert_eq!(next.path, *p);
+        assert_eq!(next.base_rev.0, tip);
+        assert_eq!(get(p, "upstream"), "next");
+        assert_eq!(get(p, "target/warm"), "kept");
+    }
+}
+
+#[tokio::test]
+async fn jj_idle_recovery_rejects_changed_tree_or_unrelated_parent() {
+    if !jj_available() {
+        return;
+    }
+    for case in ["tree", "scratch-parent", "base-parent"] {
+        let (f, r) = init("no-colocate");
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        release(&pool, &g).await.unwrap();
+        match case {
+            "scratch-parent" => {
+                cmd(&r, "jj new trunk");
+                cmd(&r, "jj bookmark move trunk --to @");
+                cmd(
+                    &r,
+                    &format!("jj rebase -r {} -o trunk", jj_rev(&g.path, "@")),
+                );
+            }
+            "base-parent" => {
+                cmd(&r, "jj new root() -m unrelated");
+                cmd(&r, "jj rebase -s trunk -o @");
+            }
+            _ => {
+                put(&r, "base", "changed\n");
+                cmd(&r, "jj squash");
+            }
+        }
+        assert_ne!(jj_rev(&g.path, "@-"), g.base_rev.0);
+        let op = jj::live(&r).await.unwrap();
+        assert_eq!(pool.refresh(g.slot_id).await, Err(PoolError::Changed));
+        assert_eq!(op, jj::live(&r).await.unwrap());
+        assert_eq!(get(&g.path, "base"), "original\n");
     }
 }
 
