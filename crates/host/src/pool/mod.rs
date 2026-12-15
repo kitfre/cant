@@ -62,6 +62,11 @@ pub struct Observed {
     /// Current, verified destination bookmark or local branch.
     pub target: Revision,
     pub head: Revision,
+    /// Display only: neither field is part of the work or lineage proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_label: Option<String>,
     pub ahead: u32,
     pub dirty: Option<DirtyReason>,
     pub fingerprint: String,

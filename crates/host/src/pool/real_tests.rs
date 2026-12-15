@@ -135,6 +135,8 @@ async fn git_warm_reuse_dirty_discard_and_ff() {
     cmd(p, "git commit -am update");
     let s = release(&pool, &g).await.unwrap();
     let head = ready(&s);
+    assert_eq!(s.head_subject.as_deref(), Some("update"));
+    assert_eq!(s.head_label.as_deref(), Some(&head.0[..8]));
     put(&r, "dirty", "keep");
     assert_eq!(
         pool.land(fence(&g, s.version), head.clone()).await,
@@ -143,10 +145,10 @@ async fn git_warm_reuse_dirty_discard_and_ff() {
     assert_eq!(get(&r, "dirty"), "keep");
     fs::remove_file(r.join("dirty")).unwrap();
     let version = pool.snapshot().repos[0].slots[0].version;
-    assert_eq!(
-        pool.land(fence(&g, version), head).await.unwrap().state,
-        SlotState::Idle
-    );
+    let idle = pool.land(fence(&g, version), head).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(idle.head_subject, None);
+    assert_eq!(idle.head_label, s.head_label);
     assert_eq!(get(&r, "base"), "landed");
     assert_eq!(get(p, "target/warm"), "kept");
 }
@@ -288,7 +290,17 @@ async fn jj_dirty_scratch_discard_reuse() {
         sentinel(p);
         assert_eq!(get(p, "base"), "original\n");
         assert_eq!(get(&r, "base"), "primary dirty\n");
-        assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+        let change = |rev: &str| {
+            let id = cmd(
+                p,
+                &format!("jj --ignore-working-copy log -G -r {rev} -T change_id"),
+            );
+            id[..8].to_owned()
+        };
+        let idle = release(&pool, &g).await.unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert_eq!(idle.head_subject, None);
+        assert_eq!(idle.head_label, Some(change("@-")));
         for edit in ["describe", "edit", "both"] {
             let g = grant(&pool).await.unwrap();
             assert_eq!(&g.path, p);
@@ -297,7 +309,7 @@ async fn jj_dirty_scratch_discard_reuse() {
                 cmd(p, "jj commit -m local");
             }
             if edit == "describe" {
-                cmd(p, "jj describe -m work");
+                cmd(p, "jj describe -m work -m details");
             } else {
                 put(p, "base", "dirty");
             }
@@ -314,6 +326,13 @@ async fn jj_dirty_scratch_discard_reuse() {
                 s.state
             );
             assert_eq!(s.ahead, Some(u32::from(edit == "both")));
+            let (subject, rev) = match edit {
+                "describe" => (Some("work"), "@"),
+                "both" => (Some("local"), "@-"),
+                _ => (None, "@-"),
+            };
+            assert_eq!(s.head_subject.as_deref(), subject);
+            assert_eq!(s.head_label, Some(change(rev)));
             assert_eq!(
                 pool.discard(fence(&g, s.version), true)
                     .await

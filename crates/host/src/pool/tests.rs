@@ -27,6 +27,8 @@ fn observation(head: &str, ahead: u32) -> Observed {
     Observed {
         target: Revision("base".into()),
         head: Revision(head.into()),
+        head_subject: None,
+        head_label: None,
         ahead,
         dirty: None,
         fingerprint: head.into(),
@@ -209,6 +211,55 @@ async fn release(pool: &WorkspacePoolManager, grant: &LeaseGrant) -> Result<Slot
         WriterStatus::Quiescent,
     )
     .await
+}
+
+#[test]
+fn head_subject_is_bounded_single_line_unicode() {
+    assert_eq!(vcs::head_subject(" \n\t\0\u{1b}"), None);
+    assert_eq!(
+        vcs::head_subject("\tfirst\r\n  line\u{2028}with\0controls \u{7f}").as_deref(),
+        Some("first line with controls")
+    );
+    assert_eq!(vcs::head_subject(&"🦀".repeat(125)), Some("🦀".repeat(120)));
+}
+
+#[tokio::test]
+async fn legacy_observation_gains_display_fields_without_invalidating_review() {
+    let f = Fixture::new();
+    let pool = f.start(1).await;
+    let grant = pool.acquire(acquire()).await.unwrap();
+    let mut obs = observation("1234567890", 1);
+    let set_head = |obs| {
+        f.backend
+            .tree
+            .lock()
+            .unwrap()
+            .insert(grant.slot_id.clone(), obs)
+    };
+    set_head(obs.clone());
+    let old = release(&pool, &grant).await.unwrap();
+    pool.shutdown().await.unwrap();
+
+    // Both the persisted observation and wire summary omit unknown fields.
+    let json = serde_json::to_value(&old).unwrap();
+    assert!(json.get("headSubject").is_none() && json.get("headLabel").is_none());
+    assert_eq!(serde_json::from_value::<SlotSummary>(json).unwrap(), old);
+    let stored = f.record().observed.unwrap();
+    assert_eq!(stored.head_subject, None);
+    assert_eq!(stored.head_label, None);
+
+    obs.head_subject = Some("Review changes".into());
+    obs.head_label = Some("12345678".into());
+    set_head(obs);
+    let pool = f.start(1).await;
+    let snapshot = pool.snapshot();
+    let slot = &snapshot.repos[0].slots[0];
+    assert_eq!(slot.version, old.version);
+    assert_eq!(slot.state, old.state);
+    let json = serde_json::to_value(slot).unwrap();
+    assert_eq!(json["headSubject"], "Review changes");
+    assert_eq!(json["headLabel"], "12345678");
+    pool.shutdown().await.unwrap();
 }
 
 #[tokio::test]

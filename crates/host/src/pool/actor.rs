@@ -54,14 +54,19 @@ impl SlotRecord {
             }
             *task = task.replace(char::is_control, " ");
         }
+        let observed = self.observed.as_ref();
         SlotSummary {
             id: self.id.clone(),
             version: self.version,
             path: self.path.clone(),
             state,
             base_rev: self.anchor.as_ref().map(|a| a.base_rev.clone()),
-            head_rev: self.observed.as_ref().map(|o| o.head.clone()),
-            ahead: self.observed.as_ref().map(|o| o.ahead),
+            head_rev: observed.map(|o| o.head.clone()),
+            head_subject: observed
+                .filter(|_| !matches!(self.state, SlotState::Idle))
+                .and_then(|o| o.head_subject.clone()),
+            head_label: observed.and_then(|o| o.head_label.clone()),
+            ahead: observed.map(|o| o.ahead),
             observed_at_ms: self.observed_at_ms,
             busy: self.busy,
             sccache: self.sccache,
@@ -299,8 +304,15 @@ impl Actor {
                 continue;
             } else {
                 match backend.inspect(&repo, slot).await {
-                    Ok(obs) if Some(&obs) == slot.observed.as_ref() => continue,
                     Ok(obs) => {
+                        // Backfill display metadata without reclassifying the slot
+                        // or invalidating a review fence on upgrade.
+                        if slot.observed.as_ref().is_some_and(|old| {
+                            old.same_work(&obs) && old.verified_op == obs.verified_op
+                        }) {
+                            slot.observed = Some(obs);
+                            continue;
+                        }
                         slot.record_inspection(obs);
                     }
                     Err(PoolError::NotFound) => slot.dirty(DirtyReason::Missing),

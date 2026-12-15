@@ -560,11 +560,34 @@ pub(super) async fn inspect(
     let op = live(p).await?;
     // An identical pinned operation proves the graph is unchanged. If jj
     // rewrote the private WC, repeat the whole proof at its new operation.
-    if op == before {
-        return Ok(proof);
+    let mut obs = if op == before {
+        proof
+    } else {
+        ensure(!fresh && !idle_move(s, &proof))?;
+        prove(repo, s, name, false, op.clone()).await?
+    };
+    // Keep free-form descriptions out of the proof. With no committed
+    // work, show the scratch only if described, otherwise its warm parent.
+    let (rev, template) = if obs.ahead > 0 {
+        (
+            "@-",
+            r#"change_id.short(8) ++ "\n" ++ description.first_line()"#,
+        )
+    } else {
+        (
+            "@",
+            concat!(
+                r#"if(description, change_id.short(8), parents.map(|p| p.change_id().short(8)).join(""))"#,
+                r#" ++ "\n" ++ description.first_line()"#,
+            ),
+        )
+    };
+    let text = log(p, &op, rev, template).await.unwrap_or_default();
+    if let Some((label, subject)) = text.split_once('\n') {
+        obs.head_label = Some(label.to_owned());
+        obs.head_subject = head_subject(subject);
     }
-    ensure(!fresh && !idle_move(s, &proof))?;
-    prove(repo, s, name, false, op).await
+    Ok(obs)
 }
 async fn prove(
     repo: &Repository,
@@ -596,6 +619,8 @@ async fn prove(
     let mut obs = Observed {
         target: t,
         head: wc.head,
+        head_subject: None,
+        head_label: None,
         ahead,
         dirty: if conflict {
             Some(DirtyReason::Conflict)

@@ -137,6 +137,12 @@ pub struct SlotSummary {
     pub state: SlotState,
     pub base_rev: Option<Revision>,
     pub head_rev: Option<Revision>,
+    /// Single-line work description, absent for idle slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_subject: Option<String>,
+    /// Short jj change ID or Git commit ID for display, never a review fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_label: Option<String>,
     pub ahead: Option<u32>,
     pub observed_at_ms: Option<u64>,
     pub busy: bool,
@@ -246,6 +252,10 @@ pub enum PoolRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the public Updated { slot: SlotSummary } API without boxing each update"
+)]
 pub enum PoolReply {
     Snapshot { snapshot: PoolSnapshot },
     Granted { grant: LeaseGrant },

@@ -404,8 +404,28 @@ pub(super) async fn inspect(
         (!status.is_empty()).then_some(DirtyReason::Edits)
     };
     pin(s, &h, ahead, fresh).await?;
+    let subject = if ahead > 0 {
+        git(
+            p,
+            &[
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%s",
+                &h.0,
+                "--",
+            ],
+        )
+        .await
+        .ok()
+        .and_then(|s| head_subject(&s))
+    } else {
+        None
+    };
     Ok(Observed {
         target: t,
+        head_label: Some(h.0[..8].to_owned()),
+        head_subject: subject,
         head: h,
         ahead,
         dirty,

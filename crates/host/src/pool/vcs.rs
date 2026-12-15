@@ -100,6 +100,18 @@ pub(super) fn revision(s: &str) -> Result<Revision> {
     ensure(matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
     Ok(Revision(s.into()))
 }
+pub(super) fn head_subject(raw: &str) -> Option<String> {
+    let mut subject: String = raw
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| word.chars().chain([' ']))
+        .take(120)
+        .collect();
+    if subject.ends_with(' ') {
+        subject.pop();
+    }
+    (!subject.is_empty()).then_some(subject)
+}
 pub(super) fn key(store: &Path) -> RepoId {
     RepoId(
         blake3::hash(store.as_os_str().as_encoded_bytes())
