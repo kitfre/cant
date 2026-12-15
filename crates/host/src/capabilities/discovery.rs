@@ -43,7 +43,7 @@ fn summary_json(ctx: &CallContext, metas: &[CapabilityMeta], meta: &CapabilityMe
         "name": api_path,
         "apiPath": api_path,
         "binding": binding,
-        "language": ctx.language.identity().language,
+        "language": "Scheme",
         "argumentMode": match meta.argument_mode {
             ArgumentMode::Single => "single",
             ArgumentMode::Spread => "spread",

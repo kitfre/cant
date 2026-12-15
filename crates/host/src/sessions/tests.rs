@@ -3,8 +3,7 @@ use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
 use crate::comms::OpenChannelOpts;
 use crate::jobs::driver::WorkerDriverRegistry;
 use crate::jobs::JobManager;
-use crate::language::{GuestLanguage, LanguageIdentity};
-use crate::runner_process::RunnerCommand;
+use crate::language::StubLang;
 use cant_protocol::daemon::{DaemonEvent, HarnessKind};
 use serde_json::json;
 use std::fs;
@@ -1008,60 +1007,6 @@ done
     mgr.shutdown_all();
 }
 
-pub(crate) struct DummyLang;
-impl GuestLanguage for DummyLang {
-    fn identity(&self) -> LanguageIdentity {
-        LanguageIdentity {
-            id: "steel",
-            language: "Scheme",
-            engine: "Steel",
-            program_format: "scheme",
-            result_kind: "scheme",
-            console_prefix: "print",
-        }
-    }
-    fn runner_command(&self) -> Result<RunnerCommand, String> {
-        Err("unused".into())
-    }
-    fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-        json!([])
-    }
-    fn binding_name(
-        &self,
-        _: &[crate::capability::CapabilityMeta],
-        m: &crate::capability::CapabilityMeta,
-    ) -> String {
-        m.api_path.join("/")
-    }
-    fn signature(
-        &self,
-        _: &[crate::capability::CapabilityMeta],
-        m: &crate::capability::CapabilityMeta,
-    ) -> String {
-        m.api_path.join("/")
-    }
-    fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-        String::new()
-    }
-    fn source_description(&self) -> &'static str {
-        ""
-    }
-    fn inputs_description(&self) -> &'static str {
-        ""
-    }
-    fn format_metadata(&self, value: &Value) -> String {
-        value.to_string()
-    }
-    fn post_describe(
-        &self,
-        _: &str,
-        value: Value,
-        _: &[crate::capability::CapabilityMeta],
-    ) -> Value {
-        value
-    }
-}
-
 fn session_context(fixture: &MockAcpFixture) -> CallContext {
     session_context_with_hub(fixture, Arc::new(CommsHub::new()))
 }
@@ -1077,7 +1022,6 @@ fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> C
     CallContext {
         cwd: fixture.dir.path().to_path_buf(),
         session_id: "caller-1".into(),
-        language_id: "steel".into(),
         worker_driver: "agy".into(),
         disabled_namespaces: Vec::new(),
         env: Default::default(),
@@ -1086,7 +1030,7 @@ fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> C
         pins: Default::default(),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
-        language: Arc::new(DummyLang),
+        language: Arc::new(StubLang),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         comms,
         sessions,
@@ -3726,7 +3670,6 @@ exec sleep 30
     let ctx = CallContext {
         cwd: fixture.dir.path().to_path_buf(),
         session_id: "caller-1".into(),
-        language_id: "steel".into(),
         worker_driver: "agy".into(),
         disabled_namespaces: Vec::new(),
         env: Default::default(),
@@ -3735,7 +3678,7 @@ exec sleep 30
         pins: Default::default(),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
-        language: Arc::new(DummyLang),
+        language: Arc::new(StubLang),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         comms: Arc::clone(&comms),
         sessions: Arc::clone(&sessions),

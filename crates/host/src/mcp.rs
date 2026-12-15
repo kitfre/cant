@@ -16,7 +16,7 @@ use crate::statusline::{
     STATUSLINE_RESOURCE_URI,
 };
 use cant_protocol::daemon::{
-    forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
+    forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, STEEL,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -33,7 +33,6 @@ const STATUSLINE_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 pub struct McpOptions {
     pub disabled_namespaces: Vec<String>,
     pub worker_driver: String,
-    pub default_language: String,
     pub enable_background_tool: bool,
 }
 
@@ -42,7 +41,6 @@ impl Default for McpOptions {
         Self {
             disabled_namespaces: Vec::new(),
             worker_driver: "agy".into(),
-            default_language: "steel".into(),
             enable_background_tool: false,
         }
     }
@@ -187,7 +185,7 @@ where
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn handle_mcp_request(
     socket_path: &Path,
     options: &McpOptions,
@@ -245,7 +243,7 @@ async fn handle_mcp_request_with_cancel(
             match send_daemon_request(
                 socket_path,
                 &DaemonRequest::ToolInfo {
-                    language: options.default_language.clone(),
+                    language: STEEL.into(),
                     disabled_namespaces: options.disabled_namespaces.clone(),
                     session_id: None,
                 },
@@ -336,8 +334,17 @@ async fn handle_mcp_request_with_cancel(
                         .unwrap_or_else(|| fallback_session.to_string());
                     let cwd = take_string_field(&mut args, "cwd")
                         .unwrap_or_else(|| fallback_cwd.to_string());
-                    let language = take_string_field(&mut args, "language")
-                        .unwrap_or_else(|| options.default_language.clone());
+                    if args
+                        .as_object_mut()
+                        .and_then(|args| args.remove("language"))
+                        .is_some_and(|lang| lang != STEEL)
+                    {
+                        return Some(mcp_tool_result(
+                            id,
+                            "Only Steel is supported (language: steel).".into(),
+                            true,
+                        ));
+                    }
                     strip_host_ui_fields(&mut args);
 
                     match serde_json::from_value::<ReplRequest>(args) {
@@ -347,7 +354,7 @@ async fn handle_mcp_request_with_cancel(
                                 key: WorkspaceKey {
                                     session_id,
                                     cwd,
-                                    language,
+                                    language: STEEL.into(),
                                     disabled_namespaces: options.disabled_namespaces.clone(),
                                     worker_driver: options.worker_driver.clone(),
                                     env: forwarded_env(),
@@ -1029,6 +1036,8 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::run_daemon;
+    use crate::repl::ReplManager;
     use std::path::PathBuf;
 
     #[test]
@@ -1198,84 +1207,11 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_exposes_jobs_tool_and_supports_list_tail_and_cancel() {
-        use crate::adapter::AdapterHub;
-        use crate::capability::CapabilityCatalog;
-        use crate::daemon::run_daemon;
         use crate::jobs::agents::{AgentFlowJob, DelegateJob, FlowNodeState, WorkerStatus};
-        use crate::jobs::driver::WorkerDriverRegistry;
-        use crate::jobs::{JobManager, JobTiming, NotifyMode};
-        use crate::language::{GuestLanguage, LanguageIdentity, LanguageRegistry};
-        use crate::repl::ReplManager;
-        use crate::runner_process::RunnerCommand;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-        use tokio_util::sync::CancellationToken;
+        use crate::jobs::{JobTiming, NotifyMode};
 
-        struct StubLang;
-        impl GuestLanguage for StubLang {
-            fn identity(&self) -> LanguageIdentity {
-                LanguageIdentity {
-                    id: "steel",
-                    language: "Scheme",
-                    engine: "steel",
-                    program_format: "scheme",
-                    result_kind: "value",
-                    console_prefix: "",
-                }
-            }
-            fn runner_command(&self) -> Result<RunnerCommand, String> {
-                Err("stub".into())
-            }
-            fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-                json!([])
-            }
-            fn binding_name(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                m.api_path.join("/")
-            }
-            fn signature(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                format!("({})", m.api_path.join("/"))
-            }
-            fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-                "stub repl".into()
-            }
-            fn source_description(&self) -> &'static str {
-                "code"
-            }
-            fn inputs_description(&self) -> &'static str {
-                "inputs"
-            }
-            fn format_metadata(&self, _: &Value) -> String {
-                String::new()
-            }
-            fn post_describe(
-                &self,
-                _: &str,
-                v: Value,
-                _: &[crate::capability::CapabilityMeta],
-            ) -> Value {
-                v
-            }
-        }
-
-        let mut langs = LanguageRegistry::new();
-        langs.register(Arc::new(StubLang));
-        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
-        let catalog = Arc::new(CapabilityCatalog::new());
-        let adapters = Arc::new(AdapterHub::new());
-        let manager = Arc::new(ReplManager::new(
-            Arc::new(langs),
-            catalog,
-            adapters,
-            Arc::clone(&jobs),
-        ));
+        let manager = Arc::new(ReplManager::for_test());
+        let jobs = Arc::clone(manager.jobs());
 
         // Seed jobs across two sessions.
         let mut nodes = HashMap::new();
@@ -1544,76 +1480,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_repl_strips_agy_ui_fields_before_deserializing_request() {
-        use crate::adapter::AdapterHub;
-        use crate::capability::CapabilityCatalog;
-        use crate::daemon::run_daemon;
-        use crate::jobs::driver::WorkerDriverRegistry;
-        use crate::jobs::JobManager;
-        use crate::language::{GuestLanguage, LanguageIdentity, LanguageRegistry};
-        use crate::repl::ReplManager;
-        use crate::runner_process::RunnerCommand;
-        use std::sync::Arc;
-
-        struct StubLang;
-        impl GuestLanguage for StubLang {
-            fn identity(&self) -> LanguageIdentity {
-                LanguageIdentity {
-                    id: "steel",
-                    language: "Scheme",
-                    engine: "steel",
-                    program_format: "scheme",
-                    result_kind: "value",
-                    console_prefix: "",
-                }
-            }
-            fn runner_command(&self) -> Result<RunnerCommand, String> {
-                Err("stub".into())
-            }
-            fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-                json!([])
-            }
-            fn binding_name(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                m.api_path.join("/")
-            }
-            fn signature(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                format!("({})", m.api_path.join("/"))
-            }
-            fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-                "stub repl".into()
-            }
-            fn source_description(&self) -> &'static str {
-                "code"
-            }
-            fn inputs_description(&self) -> &'static str {
-                "inputs"
-            }
-            fn format_metadata(&self, v: &Value) -> String {
-                v.to_string()
-            }
-            fn post_describe(
-                &self,
-                _: &str,
-                v: Value,
-                _: &[crate::capability::CapabilityMeta],
-            ) -> Value {
-                v
-            }
-        }
-
-        let mut langs = LanguageRegistry::new();
-        langs.register(Arc::new(StubLang));
-        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
-        let catalog = Arc::new(CapabilityCatalog::new());
-        let adapters = Arc::new(AdapterHub::new());
-        let manager = Arc::new(ReplManager::new(Arc::new(langs), catalog, adapters, jobs));
+        let manager = Arc::new(ReplManager::for_test());
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("cant-agy-ui.sock");
@@ -1644,6 +1511,7 @@ mod tests {
                     "arguments": {
                         "op": "history",
                         "sessionId": "sess-ui",
+                        "language": "steel",
                         "cwd": "/tmp",
                         "toolSummary": "Check recent history",
                         "toolAction": "Checking history",
@@ -1747,82 +1615,9 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_background_tool_run_watch_and_cancel() {
-        use crate::adapter::AdapterHub;
-        use crate::capability::CapabilityCatalog;
-        use crate::daemon::run_daemon;
-        use crate::jobs::driver::WorkerDriverRegistry;
-        use crate::jobs::JobManager;
-        use crate::language::{GuestLanguage, LanguageIdentity, LanguageRegistry};
-        use crate::repl::ReplManager;
-        use crate::runner_process::RunnerCommand;
         use cant_protocol::daemon::HarnessKind;
-        use std::sync::Arc;
 
-        struct StubLang;
-        impl GuestLanguage for StubLang {
-            fn identity(&self) -> LanguageIdentity {
-                LanguageIdentity {
-                    id: "steel",
-                    language: "Scheme",
-                    engine: "steel",
-                    program_format: "scheme",
-                    result_kind: "value",
-                    console_prefix: "",
-                }
-            }
-            fn runner_command(&self) -> Result<RunnerCommand, String> {
-                Err("stub".into())
-            }
-            fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-                json!([])
-            }
-            fn binding_name(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                m.api_path.join("/")
-            }
-            fn signature(
-                &self,
-                _: &[crate::capability::CapabilityMeta],
-                m: &crate::capability::CapabilityMeta,
-            ) -> String {
-                format!("({})", m.api_path.join("/"))
-            }
-            fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-                "stub repl".into()
-            }
-            fn source_description(&self) -> &'static str {
-                "code"
-            }
-            fn inputs_description(&self) -> &'static str {
-                "inputs"
-            }
-            fn format_metadata(&self, _: &Value) -> String {
-                String::new()
-            }
-            fn post_describe(
-                &self,
-                _: &str,
-                v: Value,
-                _: &[crate::capability::CapabilityMeta],
-            ) -> Value {
-                v
-            }
-        }
-
-        let mut langs = LanguageRegistry::new();
-        langs.register(Arc::new(StubLang));
-        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
-        let catalog = Arc::new(CapabilityCatalog::new());
-        let adapters = Arc::new(AdapterHub::new());
-        let manager = Arc::new(ReplManager::new(
-            Arc::new(langs),
-            catalog,
-            adapters,
-            Arc::clone(&jobs),
-        ));
+        let manager = Arc::new(ReplManager::for_test());
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("cant-bg-test.sock");
@@ -1861,7 +1656,6 @@ mod tests {
         let agy_opts = McpOptions {
             disabled_namespaces: vec!["background.start".into()],
             worker_driver: "agy".into(),
-            default_language: "steel".into(),
             enable_background_tool: true,
         };
         let agy_list = handle_mcp_request(

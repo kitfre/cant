@@ -676,14 +676,6 @@ impl AgyInteractiveProcess {
     }
 }
 
-pub fn enrich_error(err: String, stderr: &str) -> String {
-    if err == CLOSED_STDOUT && !stderr.is_empty() {
-        format!("{err}: {stderr}")
-    } else {
-        err
-    }
-}
-
 fn has_config_key(config: &Value, key: &str) -> bool {
     config["configOptions"]
         .as_array()

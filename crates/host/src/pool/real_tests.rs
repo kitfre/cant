@@ -751,7 +751,7 @@ async fn jj_preserved_stat_edit_is_never_clean_even_with_commits() {
         let g = grant(&pool).await.unwrap();
         let p = &g.path;
         let file = fs::File::open(p.join("base")).unwrap();
-        let stamp = UNIX_EPOCH + Duration::from_secs(60);
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(60);
         file.set_modified(stamp).unwrap();
         if commit {
             put(p, "committed", "first");

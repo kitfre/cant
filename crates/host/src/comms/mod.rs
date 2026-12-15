@@ -5,6 +5,7 @@ pub mod env;
 pub mod env_capabilities;
 pub(crate) mod import;
 mod privacy;
+use crate::now_ms;
 pub(crate) use privacy::SessionAdmission;
 use privacy::{install_private_room, stage_private_room, PeerView};
 #[cfg(test)]
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 pub const DEFAULT_STALE_PEER_AFTER: Duration = Duration::from_secs(30 * 60);
@@ -1754,30 +1755,6 @@ impl CommsHub {
         Ok(out)
     }
 
-    pub fn rename_channel_opt(
-        &self,
-        caller_id: Option<&str>,
-        channel: &str,
-        new_name: &str,
-    ) -> Result<ChannelSummary, String> {
-        let mut inner = self.inner.lock().unwrap();
-        let ch_id = resolve_channel_locked(&inner, channel)?;
-        let ch = &inner.channels[&ch_id];
-        ch.ensure_access(caller_id)?;
-        if ch.closed {
-            return Err(format!("Channel '{}' is closed.", ch.display_label()));
-        }
-        if ch.kind != ChannelKind::Room {
-            return Err("Direct message channels cannot be renamed.".into());
-        }
-        let room_name = checked_room_name(&inner, &ch_id, new_name)?;
-        rename_room_locked(&mut inner, &ch_id, room_name);
-        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
-        drop(inner);
-        self.emit_channel_update(ch_id, None);
-        Ok(out)
-    }
-
     pub(crate) fn update_channel(
         &self,
         caller_id: Option<&str>,
@@ -2870,13 +2847,6 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (format!("{}…", &text[..end]), true)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 impl CommsHub {

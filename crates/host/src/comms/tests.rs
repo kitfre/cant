@@ -2,67 +2,12 @@ use super::*;
 use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
 use crate::jobs::driver::WorkerDriverRegistry;
 use crate::jobs::JobManager;
-use crate::language::{GuestLanguage, LanguageIdentity};
-use crate::runner_process::RunnerCommand;
+use crate::language::StubLang;
 use cant_protocol::daemon::{ChannelKind, DaemonEvent, HarnessKind, PeerReachability};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-
-struct TestLang;
-impl GuestLanguage for TestLang {
-    fn identity(&self) -> LanguageIdentity {
-        LanguageIdentity {
-            id: "steel",
-            language: "Scheme",
-            engine: "Steel",
-            program_format: "scheme",
-            result_kind: "scheme",
-            console_prefix: "print",
-        }
-    }
-    fn runner_command(&self) -> Result<RunnerCommand, String> {
-        Err("unused".into())
-    }
-    fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-        json!([])
-    }
-    fn binding_name(
-        &self,
-        _: &[crate::capability::CapabilityMeta],
-        m: &crate::capability::CapabilityMeta,
-    ) -> String {
-        m.api_path.join("/")
-    }
-    fn signature(
-        &self,
-        _: &[crate::capability::CapabilityMeta],
-        m: &crate::capability::CapabilityMeta,
-    ) -> String {
-        m.api_path.join("/")
-    }
-    fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-        String::new()
-    }
-    fn source_description(&self) -> &'static str {
-        ""
-    }
-    fn inputs_description(&self) -> &'static str {
-        ""
-    }
-    fn format_metadata(&self, value: &Value) -> String {
-        value.to_string()
-    }
-    fn post_describe(
-        &self,
-        _: &str,
-        value: Value,
-        _: &[crate::capability::CapabilityMeta],
-    ) -> Value {
-        value
-    }
-}
 
 fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
     let catalog = Arc::new(CapabilityCatalog::new());
@@ -70,7 +15,6 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
     CallContext {
         cwd: PathBuf::from(cwd),
         session_id: session_id.into(),
-        language_id: "steel".into(),
         worker_driver: "agy".into(),
         disabled_namespaces: Vec::new(),
         env: std::collections::BTreeMap::new(),
@@ -79,7 +23,7 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         pins: Default::default(),
         catalog,
         extra_capabilities: Vec::new(),
-        language: Arc::new(TestLang),
+        language: Arc::new(StubLang),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
         comms,
@@ -1383,6 +1327,16 @@ async fn channel_update_rejects_invalid_patches_atomically() {
     }
 }
 
+fn rename(
+    hub: &CommsHub,
+    caller: &str,
+    channel: &str,
+    name: &str,
+) -> Result<ChannelSummary, String> {
+    let update = serde_json::from_value(json!({"channel":channel, "name":name})).unwrap();
+    hub.update_channel(Some(caller), None, update, |_| 0)
+}
+
 #[test]
 fn rename_channel_updates_lookup_and_rejects_collisions() {
     let hub = CommsHub::new();
@@ -1408,9 +1362,7 @@ fn rename_channel_updates_lookup_and_rejects_collisions() {
         )
         .unwrap();
 
-    let renamed = hub
-        .rename_channel_opt(Some("alice"), &room_a.channel.id, "#gamma")
-        .unwrap();
+    let renamed = rename(&hub, "alice", &room_a.channel.id, "#gamma").unwrap();
     assert_eq!(renamed.name.as_deref(), Some("gamma"));
 
     // New name resolves; old name no longer resolves.
@@ -1419,9 +1371,7 @@ fn rename_channel_updates_lookup_and_rejects_collisions() {
     assert!(hub.peek_channel(Some("alice"), "#alpha", 10).is_err());
 
     // Collision with an existing open room is rejected.
-    let err = hub
-        .rename_channel_opt(Some("alice"), &room_a.channel.id, "beta")
-        .unwrap_err();
+    let err = rename(&hub, "alice", &room_a.channel.id, "beta").unwrap_err();
     assert!(err.contains("already exists"), "unexpected error: {err}");
 }
 
@@ -1765,7 +1715,7 @@ async fn private_room_checks_membership_before_lookup_mutation_and_worker_admiss
             .is_err());
         assert!(hub.pin_channel(Some(sid), ch, true).is_err());
         assert!(hub.archive_channel(Some(sid), ch, true).is_err());
-        assert!(hub.rename_channel_opt(Some(sid), ch, "renamed").is_err());
+        assert!(rename(&hub, sid, ch, "renamed").is_err());
         assert!(hub.close_channel(sid, ch, None).is_err());
         assert!(hub.room_env_snapshot(Some(sid), ch).is_err());
         assert!(hub.room_env_history(sid, Some(ch), 5).is_err());

@@ -6,32 +6,21 @@ pub mod presentation;
 
 use bindings::SourceView;
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::{GuestLanguage, LanguageIdentity};
+use cant_host::language::GuestLanguage;
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Debug, Default)]
-pub struct SteelLanguage {
-    explicit_runner_path: Option<PathBuf>,
-}
+pub struct SteelLanguage;
 
 impl SteelLanguage {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_runner_path(path: PathBuf) -> Self {
-        Self {
-            explicit_runner_path: Some(path),
-        }
+        Self
     }
 
     pub fn resolve_runner_path(&self) -> Result<PathBuf, String> {
-        if let Some(ref p) = self.explicit_runner_path {
-            return Ok(p.clone());
-        }
         if let Some(path) = std::env::var_os("CANT_STEEL_RUNNER").filter(|s| !s.is_empty()) {
             return Ok(path.into());
         }
@@ -49,17 +38,6 @@ impl SteelLanguage {
 }
 
 impl GuestLanguage for SteelLanguage {
-    fn identity(&self) -> LanguageIdentity {
-        LanguageIdentity {
-            id: "steel",
-            language: "Scheme",
-            engine: "Steel",
-            program_format: "scheme",
-            result_kind: "scheme",
-            console_prefix: "print",
-        }
-    }
-
     fn runner_command(&self) -> Result<RunnerCommand, String> {
         Ok(RunnerCommand {
             executable: self.resolve_runner_path()?,

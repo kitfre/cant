@@ -9,16 +9,16 @@ use cant_host::daemon::{
     default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, shutdown_daemon,
 };
 use cant_host::jobs::driver::{
-    agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, AgyPrintWorkerDriver, WorkerDriverRegistry,
+    agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, WorkerDriverRegistry,
 };
 use cant_host::jobs::JobManager;
-use cant_host::language::LanguageRegistry;
 use cant_host::mcp::{run_mcp_stdio, McpOptions};
 use cant_host::repl::ReplManager;
 use cant_host::store::StateStore;
 use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
+    STEEL,
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Parser, Subcommand};
@@ -31,7 +31,7 @@ use std::sync::Arc;
 #[command(
     name = "cant",
     version,
-    about = "Local polyglot REPL host, jobs daemon & MCP server"
+    about = "Local Steel REPL host, jobs daemon & MCP server"
 )]
 struct Cli {
     /// Override daemon Unix socket path (defaults to $CANT_SOCKET or OS runtime dir)
@@ -54,8 +54,7 @@ enum Commands {
         /// Worker driver for delegate/* and agents/* (default: agy)
         #[arg(long)]
         driver: Option<String>,
-        /// Default guest language (default: steel)
-        #[arg(long, default_value = "steel")]
+        #[arg(long, hide = true, default_value = STEEL, value_parser = [STEEL])]
         language: String,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
@@ -77,8 +76,7 @@ enum Commands {
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Guest language id
-        #[arg(long, default_value = "steel")]
+        #[arg(long, hide = true, default_value = STEEL, value_parser = [STEEL])]
         language: String,
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
@@ -236,15 +234,9 @@ enum ChannelsCommand {
 }
 
 fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
-    let mut languages = LanguageRegistry::new();
-    languages.register(Arc::new(SteelLanguage::new()));
-
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
-    drivers.register(Arc::new(
-        AgyPrintWorkerDriver::default().with_default_model(cfg.worker_model.clone()),
-    ));
     drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(AdapterWorkerDriver::new(
         "pi",
@@ -262,7 +254,7 @@ fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
     }
     let store = Arc::new(st);
     Ok(Arc::new(
-        ReplManager::with_store(Arc::new(languages), catalog, adapters, jobs, store)
+        ReplManager::with_store(Arc::new(SteelLanguage), catalog, adapters, jobs, store)
             .with_pool_config(cfg.clone()),
     ))
 }
@@ -288,7 +280,7 @@ async fn main() {
         Commands::Mcp {
             disable,
             driver,
-            language,
+            language: _,
             background_tool,
         } => {
             let options = McpOptions {
@@ -296,7 +288,6 @@ async fn main() {
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())
                     .unwrap_or_else(|| "agy".into()),
-                default_language: language,
                 enable_background_tool: background_tool,
             };
             run_mcp_stdio(&socket, options).await

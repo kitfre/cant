@@ -671,6 +671,8 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 
 	const connectSubscription = async (ctx: ExtensionContext) => {
 		if (disposed || subscribing) return;
+		const initial = !subscriptionStarted;
+		subscriptionStarted = true;
 		uiCtx = ctx;
 		if (reconnectTimer) {
 			clearTimeout(reconnectTimer);
@@ -702,7 +704,8 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 				await refreshCant();
 			}
 		} catch (err) {
-			console.error("[cant-pi] Failed subscribing to job events:", err);
+			// Report startup failure once; timer and panel retries stay silent.
+			if (initial && !disposed) throw err;
 		} finally {
 			subscribing = false;
 			scheduleReconnect();
@@ -878,7 +881,6 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		},
 		async startSubscription(ctx: ExtensionContext) {
 			if (disposed) return;
-			subscriptionStarted = true;
 			reconnectDelayMs = RECONNECT_INITIAL_MS;
 			await connectSubscription(ctx);
 		},

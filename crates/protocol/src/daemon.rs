@@ -132,8 +132,10 @@ where
         .collect()
 }
 
+pub const STEEL: &str = "steel";
+
 fn default_language() -> String {
-    "steel".to_string()
+    STEEL.to_string()
 }
 
 fn default_worker_driver() -> String {
@@ -917,12 +919,6 @@ pub enum DaemonRequest {
         visibility: Option<ChannelVisibility>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pinned: Option<bool>,
-    },
-    ChannelRename {
-        channel: String,
-        name: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
     },
     ChannelClose {
         channel: String,

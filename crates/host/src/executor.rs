@@ -92,12 +92,6 @@ impl RunnerExecutor {
             .is_some_and(|child| child.identity.additive_bindings)
     }
 
-    /// Pre-spawn the persistent runner process and complete its `Ready` handshake
-    /// without installing any capability bindings yet.
-    pub async fn warm(&mut self) -> Result<(), ExecutorError> {
-        self.ensure_started().await.map(|_| ())
-    }
-
     async fn ensure_started(&mut self) -> Result<&mut RunningChild, ExecutorError> {
         if self.child.is_none() {
             let mut process = self.command.spawn().map_err(|e| ExecutorError::Runtime {

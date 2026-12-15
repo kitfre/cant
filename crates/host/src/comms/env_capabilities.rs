@@ -3,34 +3,14 @@
 use super::env::{RoomSetOpts, RoomWatchFilter};
 use super::CommsHub;
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
+    CapabilityError, CapabilityMeta,
 };
 use crate::sessions::DocumentCaller;
 use async_trait::async_trait;
 use cant_protocol::daemon::{DocumentReply, DocumentRequest, RoomBindingKind, RoomChangeOp};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
-
-fn positional_hints(names: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    if !names.is_empty() {
-        m.insert("steel".into(), json!({ "positional": names }));
-    }
-    m
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn req_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str, CapabilityError> {
-    opt_str(args, key).ok_or_else(|| {
-        CapabilityError::invalid_args(tool, format!("Missing required string argument '{key}'."))
-    })
-}
 
 fn resolve_channel(ctx: &CallContext, args: &Value) -> Option<String> {
     opt_str(args, "channel")
@@ -518,7 +498,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["name", "value"]),
+            language_hints: steel_pos(&["name", "value"]),
         },
     }));
 
@@ -543,7 +523,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["name", "source"]),
+            language_hints: steel_pos(&["name", "source"]),
         },
     }));
 
@@ -564,7 +544,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({}),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["key"]),
+            language_hints: steel_pos(&["key"]),
         },
     }));
 
@@ -583,7 +563,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&[]),
+            language_hints: Map::new(),
         },
     }));
 
@@ -598,7 +578,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         }),
         result_schema: json!({ "type": "array", "items": { "type": "object" } }),
         argument_mode: ArgumentMode::Single,
-        language_hints: positional_hints(&[]),
+        language_hints: Map::new(),
     })));
 
     catalog.register(Arc::new(RoomDocument::Get(CapabilityMeta {
@@ -617,7 +597,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         }),
         result_schema: json!({}),
         argument_mode: ArgumentMode::Single,
-        language_hints: positional_hints(&["id"]),
+        language_hints: steel_pos(&["id"]),
     })));
 
     catalog.register(Arc::new(RoomDel {
@@ -636,7 +616,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["key"]),
+            language_hints: steel_pos(&["key"]),
         },
     }));
 
@@ -656,7 +636,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&[]),
+            language_hints: Map::new(),
         },
     }));
 
@@ -681,7 +661,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["key"]),
+            language_hints: steel_pos(&["key"]),
         },
     }));
 
@@ -701,7 +681,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&["id"]),
+            language_hints: steel_pos(&["id"]),
         },
     }));
 
@@ -719,7 +699,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
-            language_hints: positional_hints(&[]),
+            language_hints: Map::new(),
         },
     }));
 }

@@ -267,8 +267,6 @@ pub async fn run_daemon_with_guard(
         .map_err(|e| e.to_string())?;
     // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
     manager.sessions().start_channel_router();
-    // Pre-warm each session's Steel runner in parallel with driver boot.
-    manager.install_session_warmer();
     // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
     if manager.store().is_persistent() {
         let gc_store = Arc::clone(manager.store());
@@ -421,7 +419,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
-                languages: manager.languages().ids(),
+                languages: vec![cant_protocol::daemon::STEEL.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
             DaemonRequest::Repl { key, request } => {
@@ -777,17 +775,6 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
-            DaemonRequest::ChannelRename {
-                channel,
-                name,
-                session_id,
-            } => match manager
-                .comms()
-                .rename_channel_opt(session_id.as_deref(), &channel, &name)
-            {
-                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
-                Err(message) => DaemonResponse::Error { message },
-            },
             DaemonRequest::ChannelClose {
                 channel,
                 summary,
@@ -1039,7 +1026,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     _ = shutdown.cancelled() => return,
                     Ok([]) | Err(_) = reader.fill_buf() => return,
                     result = manager.sessions().room_compute(
-                        manager.languages(), &session_id, &channel_id, &pin, compute_data, state,
+                        manager.steel(), &session_id, &channel_id, &pin, compute_data, state,
                     ) => result,
                 };
                 let RoomBindingRevision { key, revision } = pin;
@@ -2132,18 +2119,12 @@ mod tests {
     use crate::capability::CapabilityCatalog;
     use crate::jobs::driver::WorkerDriverRegistry;
     use crate::jobs::JobManager;
-    use crate::language::LanguageRegistry;
+    use crate::language::StubLang;
     use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
     use tokio::time::timeout;
 
     fn test_manager() -> Arc<ReplManager> {
-        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
-        Arc::new(ReplManager::new(
-            Arc::new(LanguageRegistry::new()),
-            Arc::new(CapabilityCatalog::new()),
-            Arc::new(AdapterHub::new()),
-            jobs,
-        ))
+        Arc::new(ReplManager::for_test())
     }
 
     fn summary(session_id: &str, id: &str, status: &str) -> JobSummary {
@@ -3407,7 +3388,7 @@ mod tests {
         let (store, _) = StateStore::open(&cfg).unwrap();
         let store = Arc::new(store);
         let manager = Arc::new(ReplManager::with_store(
-            Arc::new(LanguageRegistry::new()),
+            Arc::new(StubLang),
             Arc::new(CapabilityCatalog::new()),
             Arc::new(AdapterHub::new()),
             Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),

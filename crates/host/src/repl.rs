@@ -8,11 +8,11 @@ use crate::capability::{
 use crate::comms::CommsHub;
 use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
 use crate::jobs::JobManager;
-use crate::language::{GuestLanguage, LanguageRegistry};
+use crate::language::GuestLanguage;
 use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::SessionManager;
 use crate::store::StateStore;
-use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary};
+use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary, STEEL};
 use cant_protocol::runner::{
     Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, MAX_INPUTS_BYTES,
     MAX_SOURCE_BYTES,
@@ -44,7 +44,6 @@ struct Submission {
 struct WorkspaceMeta {
     session_id: String,
     cwd: String,
-    language: String,
     workspace_id: String,
     generation: AtomicU64,
     active: AtomicBool,
@@ -52,11 +51,10 @@ struct WorkspaceMeta {
 }
 
 impl WorkspaceMeta {
-    fn new(session_id: String, cwd: &Path, language: &str, workspace_id: String) -> Self {
+    fn new(session_id: String, cwd: &Path, workspace_id: String) -> Self {
         Self {
             session_id,
             cwd: cwd.to_string_lossy().into_owned(),
-            language: language.to_string(),
             workspace_id,
             generation: AtomicU64::new(1),
             active: AtomicBool::new(false),
@@ -73,7 +71,7 @@ impl WorkspaceMeta {
         WorkspaceSummary {
             session_id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            language: self.language.clone(),
+            language: STEEL.into(),
             workspace_id: self.workspace_id.clone(),
             generation: self.generation.load(Ordering::Acquire),
             active: self.active.load(Ordering::Acquire),
@@ -87,7 +85,7 @@ struct WorkspaceCatalog {
     adapters: Vec<CapabilityMeta>,
 }
 
-pub struct ReplWorkspace {
+struct ReplWorkspace {
     workspace_id: String,
     session_id: String,
     cwd: PathBuf,
@@ -113,15 +111,7 @@ pub struct ReplWorkspace {
 }
 
 impl ReplWorkspace {
-    pub fn new(
-        key: WorkspaceKey,
-        language: Arc<dyn GuestLanguage>,
-        catalog: Arc<CapabilityCatalog>,
-        adapters: Arc<AdapterHub>,
-        jobs: Arc<JobManager>,
-        comms: Arc<CommsHub>,
-        sessions: Arc<SessionManager>,
-    ) -> Self {
+    fn new(key: WorkspaceKey, manager: &ReplManager) -> Self {
         let WorkspaceKey {
             session_id,
             cwd,
@@ -135,7 +125,6 @@ impl ReplWorkspace {
         let meta = Arc::new(WorkspaceMeta::new(
             session_id.clone(),
             &cwd,
-            language.identity().id,
             workspace_id.clone(),
         ));
         Self {
@@ -145,12 +134,12 @@ impl ReplWorkspace {
             disabled_namespaces,
             worker_driver,
             env,
-            language,
-            catalog,
-            adapters,
-            jobs,
-            comms,
-            sessions,
+            language: Arc::clone(&manager.steel),
+            catalog: Arc::clone(&manager.catalog),
+            adapters: Arc::clone(&manager.adapters),
+            jobs: Arc::clone(&manager.jobs),
+            comms: Arc::clone(&manager.comms),
+            sessions: Arc::clone(&manager.sessions),
             meta,
             file_coverage: Arc::new(FileCoverageLedger::default()),
             outputs: Default::default(),
@@ -162,10 +151,6 @@ impl ReplWorkspace {
             history: VecDeque::new(),
             retained_bytes: 0,
         }
-    }
-
-    fn meta(&self) -> Arc<WorkspaceMeta> {
-        Arc::clone(&self.meta)
     }
 
     fn sync_meta(&self) {
@@ -298,28 +283,8 @@ impl ReplWorkspace {
         }
     }
 
-    /// Pre-spawn the persistent guest runner process without freezing capability bindings yet.
-    /// Safe to race with external adapter attachment: `installed_catalog` stays `None` until the
-    /// first real `run()` executes.
-    pub async fn warm(&mut self) -> Result<(), String> {
-        if self.installed_catalog.is_some() || self.executor.as_ref().is_some_and(|e| e.is_alive())
-        {
-            return Ok(());
-        }
-        if self.executor.is_none() {
-            let command = self.language.runner_command()?;
-            self.executor = Some(RunnerExecutor::new(command));
-        }
-        if let Err(err) = self.executor.as_mut().unwrap().warm().await {
-            self.executor = None;
-            self.sync_meta();
-            return Err(format!("{err:?}"));
-        }
-        self.sync_meta();
-        Ok(())
-    }
-
-    pub async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
+    #[cfg(test)]
+    async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
         let reply = self.sessions.reply_routes.snapshot(&self.session_id);
         self.run_scoped(request, reply).await
     }
@@ -399,7 +364,7 @@ impl ReplWorkspace {
         let builtin_count = builtins.len();
         let mut metas =
             merge_visible_metas(builtins, &extra_capabilities, &self.disabled_namespaces);
-        // Cancellation drops the in-flight executor. Do not silently warm a new
+        // Cancellation drops the in-flight executor. Do not silently start a new
         // runner or submit more work as though the previous bindings survived.
         let cancelled = self.installed_catalog.is_some() && self.executor.is_none();
         if cancelled
@@ -542,7 +507,7 @@ impl ReplWorkspace {
 
         let execution = RunnerExecution {
             program: Program {
-                format: self.language.identity().program_format.to_string(),
+                format: "scheme".into(),
                 source,
                 repl: Some(runner_op),
             },
@@ -557,7 +522,6 @@ impl ReplWorkspace {
         let ctx = CallContext {
             cwd: self.cwd.clone(),
             session_id: self.session_id.clone(),
-            language_id: self.language.identity().id.to_string(),
             worker_driver: self.worker_driver.clone(),
             disabled_namespaces: self.disabled_namespaces.clone(),
             env: self.env.clone(),
@@ -625,10 +589,7 @@ impl ReplWorkspace {
                     );
                 }
                 leading.push(format!("{name}: {message}"));
-                let text = assemble_reply(
-                    &leading,
-                    &format_console(&console, self.language.identity().console_prefix),
-                );
+                let text = assemble_reply(&leading, &format_console(&console));
                 ReplToolResponse {
                     text,
                     is_error: true,
@@ -657,10 +618,7 @@ impl ReplWorkspace {
                     ),
                     format!("{name}: {message}"),
                 ];
-                let text = assemble_reply(
-                    &leading,
-                    &format_console(&console, self.language.identity().console_prefix),
-                );
+                let text = assemble_reply(&leading, &format_console(&console));
                 ReplToolResponse {
                     text,
                     is_error: true,
@@ -715,12 +673,11 @@ impl ReplWorkspace {
         value: Value,
         console: &[ConsoleEntry],
     ) -> ReplToolResponse {
-        let result_kind = self.language.identity().result_kind;
         let mut leading = vec![self.header(submission_id, "ok")];
         let mut parts: Vec<String> = Vec::new();
 
         if submission_id.is_some()
-            && value.get("kind").and_then(Value::as_str) == Some(result_kind)
+            && value.get("kind").and_then(Value::as_str) == Some("scheme")
             && value.get("preview").and_then(Value::as_str).is_some()
         {
             if let Some(hint) = value.get("resultHint").and_then(Value::as_str) {
@@ -736,10 +693,7 @@ impl ReplWorkspace {
             parts.push(self.language.format_metadata(&value));
         }
 
-        parts.extend(format_console(
-            console,
-            self.language.identity().console_prefix,
-        ));
+        parts.extend(format_console(console));
         let text = assemble_reply(&leading, &parts);
         ReplToolResponse {
             text,
@@ -768,14 +722,14 @@ fn redact_value(value: &mut Value) {
     }
 }
 
-fn format_console(entries: &[ConsoleEntry], prefix: &str) -> Vec<String> {
+fn format_console(entries: &[ConsoleEntry]) -> Vec<String> {
     entries
         .iter()
         .map(|entry| {
             let label = match entry.level {
-                ConsoleLevel::Log => prefix.to_string(),
-                ConsoleLevel::Warn => format!("{prefix}.warn"),
-                ConsoleLevel::Error => format!("{prefix}.error"),
+                ConsoleLevel::Log => "print",
+                ConsoleLevel::Warn => "print.warn",
+                ConsoleLevel::Error => "print.error",
             };
             let body = entry
                 .values
@@ -850,49 +804,56 @@ fn assemble_reply(leading: &[String], parts: &[String]) -> String {
     }
 }
 
+fn require_steel(language: &str) -> Result<(), String> {
+    if language != STEEL {
+        return Err(format!(
+            "Unsupported language: {language}. Only Steel is supported."
+        ));
+    }
+    Ok(())
+}
+
 struct WorkspaceSlot {
     meta: Arc<WorkspaceMeta>,
     workspace: Arc<Mutex<ReplWorkspace>>,
 }
 
-/// Manages isolated `ReplWorkspace` instances keyed by `(session_id, cwd, language)`.
+/// Manages isolated `ReplWorkspace` instances keyed by `(session_id, cwd)`.
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
-    languages: Arc<LanguageRegistry>,
+    steel: Arc<dyn GuestLanguage>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
     store: Arc<StateStore>,
     comms: Arc<CommsHub>,
     sessions: Arc<SessionManager>,
-    workspaces: Mutex<HashMap<(String, String, String), WorkspaceSlot>>,
+    workspaces: Mutex<HashMap<(String, String), WorkspaceSlot>>,
 }
 
 impl ReplManager {
-    pub fn new(
-        languages: Arc<LanguageRegistry>,
-        catalog: Arc<CapabilityCatalog>,
-        adapters: Arc<AdapterHub>,
-        jobs: Arc<JobManager>,
-    ) -> Self {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
         Self::with_store(
-            languages,
-            catalog,
-            adapters,
-            jobs,
+            Arc::new(crate::language::StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(
+                crate::jobs::driver::WorkerDriverRegistry::new(),
+            ))),
             Arc::new(StateStore::in_memory()),
         )
     }
 
     pub fn with_store(
-        languages: Arc<LanguageRegistry>,
+        steel: Arc<dyn GuestLanguage>,
         catalog: Arc<CapabilityCatalog>,
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
         store: Arc<StateStore>,
     ) -> Self {
         Self::with_launch(
-            languages,
+            steel,
             catalog,
             adapters,
             jobs,
@@ -902,7 +863,7 @@ impl ReplManager {
     }
 
     pub(crate) fn with_launch(
-        languages: Arc<LanguageRegistry>,
+        steel: Arc<dyn GuestLanguage>,
         catalog: Arc<CapabilityCatalog>,
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
@@ -917,7 +878,7 @@ impl ReplManager {
         ));
         Self {
             pool_config: Default::default(),
-            languages,
+            steel,
             catalog,
             adapters,
             jobs,
@@ -936,7 +897,7 @@ impl ReplManager {
     pub(crate) async fn drain_session(&self, sid: &str) {
         let workspaces = {
             let mut all = self.workspaces.lock().await;
-            let keys: Vec<_> = all.keys().filter(|(id, _, _)| id == sid).cloned().collect();
+            let keys: Vec<_> = all.keys().filter(|(id, _)| id == sid).cloned().collect();
             keys.into_iter()
                 .filter_map(|k| all.remove(&k))
                 .collect::<Vec<_>>()
@@ -958,8 +919,8 @@ impl ReplManager {
         &self.adapters
     }
 
-    pub fn languages(&self) -> &LanguageRegistry {
-        &self.languages
+    pub(crate) fn steel(&self) -> &dyn GuestLanguage {
+        self.steel.as_ref()
     }
 
     pub fn catalog(&self) -> &CapabilityCatalog {
@@ -974,84 +935,12 @@ impl ReplManager {
         &self.comms
     }
 
-    /// Pre-warm a workspace's persistent guest runner in the background (idempotent and race-safe
-    /// with concurrent `run()` calls because both synchronize on the per-workspace mutex).
-    pub async fn warm_workspace(&self, key: WorkspaceKey) -> Result<(), String> {
-        let lang = self
-            .languages
-            .get(&key.language)
-            .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
-        let _writer = self
-            .sessions
-            .pool()
-            .guard_repl(&key.session_id, Path::new(&key.cwd))?;
-        let map_key = (
-            key.session_id.clone(),
-            key.cwd.clone(),
-            key.language.clone(),
-        );
-        let workspace = {
-            let mut guard = self.workspaces.lock().await;
-            guard
-                .entry(map_key)
-                .or_insert_with(|| {
-                    let ws = ReplWorkspace::new(
-                        key,
-                        lang,
-                        Arc::clone(&self.catalog),
-                        Arc::clone(&self.adapters),
-                        Arc::clone(&self.jobs),
-                        Arc::clone(&self.comms),
-                        Arc::clone(&self.sessions),
-                    );
-                    let meta = ws.meta();
-                    WorkspaceSlot {
-                        meta,
-                        workspace: Arc::new(Mutex::new(ws)),
-                    }
-                })
-                .workspace
-                .clone()
-        };
-        let mut ws = workspace.lock().await;
-        ws.warm().await
-    }
-
-    /// Register a non-owning boot hook on `SessionManager` so every newly spawned or woken
-    /// interactive session pre-warms its Steel runner in parallel with driver initialization.
-    pub fn install_session_warmer(self: &Arc<Self>) {
-        let weak = Arc::downgrade(self);
-        self.sessions.set_on_session_boot(Arc::new(move |session| {
-            let Some(mgr) = weak.upgrade() else {
-                return;
-            };
-            let mut env = BTreeMap::new();
-            if let Some(ref ch) = session.channel_id {
-                env.insert("CANT_ROOM_CHANNEL".to_string(), ch.clone());
-            }
-            let key = WorkspaceKey {
-                session_id: session.id.clone(),
-                cwd: session.cwd.clone(),
-                language: "steel".into(),
-                disabled_namespaces: Vec::new(),
-                worker_driver: session.driver.clone(),
-                env,
-            };
-            tokio::spawn(async move {
-                let _ = mgr.warm_workspace(key).await;
-            });
-        }));
-    }
-
     pub async fn run(
         &self,
         key: WorkspaceKey,
         request: ReplRequest,
     ) -> Result<ReplToolResponse, String> {
-        let lang = self
-            .languages
-            .get(&key.language)
-            .ok_or_else(|| format!("Unsupported language: {}", key.language))?;
+        require_steel(&key.language)?;
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
         let reply = self.sessions.reply_routes.snapshot(&sid);
@@ -1061,11 +950,7 @@ impl ReplManager {
             .sessions
             .pool()
             .guard_repl(&key.session_id, Path::new(&key.cwd))?;
-        let map_key = (
-            key.session_id.clone(),
-            key.cwd.clone(),
-            key.language.clone(),
-        );
+        let map_key = (key.session_id.clone(), key.cwd.clone());
         let incoming_env = key.env.clone();
         let disabled_namespaces = key.disabled_namespaces.clone();
         let driver = key.worker_driver.clone();
@@ -1074,18 +959,9 @@ impl ReplManager {
             guard
                 .entry(map_key)
                 .or_insert_with(|| {
-                    let ws = ReplWorkspace::new(
-                        key,
-                        lang,
-                        Arc::clone(&self.catalog),
-                        Arc::clone(&self.adapters),
-                        Arc::clone(&self.jobs),
-                        Arc::clone(&self.comms),
-                        Arc::clone(&self.sessions),
-                    );
-                    let meta = ws.meta();
+                    let ws = ReplWorkspace::new(key, self);
                     WorkspaceSlot {
-                        meta,
+                        meta: Arc::clone(&ws.meta),
                         workspace: Arc::new(Mutex::new(ws)),
                     }
                 })
@@ -1099,7 +975,7 @@ impl ReplManager {
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         let mut ws = workspace.lock().await;
-        // A warm runner is not a policy grant. Every invocation supplies its
+        // Reusing a runner is not a policy grant. Every invocation supplies its
         // own context; changing the installed namespace set invalidates bindings.
         ws.env = incoming_env;
         ws.disabled_namespaces = disabled_namespaces;
@@ -1126,11 +1002,7 @@ impl ReplManager {
         &self,
         key: &WorkspaceKey,
     ) -> Option<Arc<Mutex<ReplWorkspace>>> {
-        let map_key = (
-            key.session_id.clone(),
-            key.cwd.clone(),
-            key.language.clone(),
-        );
+        let map_key = (key.session_id.clone(), key.cwd.clone());
         self.workspaces
             .lock()
             .await
@@ -1149,10 +1021,8 @@ impl ReplManager {
         disabled_namespaces: &[String],
         session_id: Option<&str>,
     ) -> Result<(String, Value), String> {
-        let lang = self
-            .languages
-            .get(language_id)
-            .ok_or_else(|| format!("Unsupported language: {language_id}"))?;
+        require_steel(language_id)?;
+        let lang = self.steel();
         let mut extras = self.adapters.capabilities_for_optional_session(session_id);
         let mut metas = merge_visible_metas(
             self.catalog.metas_filtered(disabled_namespaces),
@@ -1167,7 +1037,7 @@ impl ReplManager {
                 .lock()
                 .await
                 .values()
-                .filter(|s| s.meta.session_id == id && s.meta.language == language_id)
+                .filter(|s| s.meta.session_id == id)
                 .map(|s| s.meta.replies.lock().unwrap().clone())
                 .collect();
             if contracts.is_empty() {
@@ -1178,7 +1048,7 @@ impl ReplManager {
                 &mut extras,
                 &mut metas,
                 disabled_namespaces,
-                lang.as_ref(),
+                lang,
                 &mut contracts,
             );
         }
@@ -1242,7 +1112,7 @@ impl ReplManager {
                 },
                 "language": {
                     "type": "string",
-                    "description": "Optional guest language id (default: steel)."
+                    "enum": [STEEL]
                 }
             }
         });
@@ -1270,76 +1140,11 @@ impl ReplManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::driver::WorkerDriverRegistry;
-    use crate::language::LanguageIdentity;
     use crate::runner_process::RunnerCommand;
     use std::time::Duration;
 
-    struct StubLang;
-    impl GuestLanguage for StubLang {
-        fn identity(&self) -> LanguageIdentity {
-            LanguageIdentity {
-                id: "steel",
-                language: "Scheme",
-                engine: "steel",
-                program_format: "scheme",
-                result_kind: "value",
-                console_prefix: "",
-            }
-        }
-        fn runner_command(&self) -> Result<RunnerCommand, String> {
-            Err("stub".into())
-        }
-        fn project_bindings(&self, _: &[crate::capability::CapabilityMeta]) -> Value {
-            json!([])
-        }
-        fn binding_name(
-            &self,
-            _: &[crate::capability::CapabilityMeta],
-            m: &crate::capability::CapabilityMeta,
-        ) -> String {
-            m.api_path.join("/")
-        }
-        fn signature(
-            &self,
-            _: &[crate::capability::CapabilityMeta],
-            m: &crate::capability::CapabilityMeta,
-        ) -> String {
-            format!("({})", m.api_path.join("/"))
-        }
-        fn tool_description(&self, _: &[crate::capability::CapabilityMeta]) -> String {
-            "stub".into()
-        }
-        fn source_description(&self) -> &'static str {
-            "code"
-        }
-        fn inputs_description(&self) -> &'static str {
-            "inputs"
-        }
-        fn format_metadata(&self, v: &Value) -> String {
-            v.to_string()
-        }
-        fn post_describe(
-            &self,
-            _: &str,
-            v: Value,
-            _: &[crate::capability::CapabilityMeta],
-        ) -> Value {
-            v
-        }
-    }
-
-    fn make_manager() -> ReplManager {
-        let mut langs = LanguageRegistry::new();
-        langs.register(Arc::new(StubLang));
-        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
-        let catalog = Arc::new(CapabilityCatalog::new());
-        let adapters = Arc::new(AdapterHub::new());
-        ReplManager::new(Arc::new(langs), catalog, adapters, jobs)
-    }
-
     fn fixture() -> ReplWorkspace {
-        let mgr = make_manager();
+        let mgr = ReplManager::for_test();
         ReplWorkspace::new(
             WorkspaceKey {
                 session_id: "demo".into(),
@@ -1349,12 +1154,7 @@ mod tests {
                 worker_driver: "demo".into(),
                 env: BTreeMap::new(),
             },
-            Arc::new(StubLang),
-            mgr.catalog,
-            mgr.adapters,
-            mgr.jobs,
-            mgr.comms,
-            mgr.sessions,
+            &mgr,
         )
     }
 
@@ -1381,7 +1181,7 @@ mod tests {
         ws.executor = Some(runner(
             r#"
             case "$frame" in *'"submissionId":1'*) ;; *) exit 1;; esac
-            echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"value","preview":"abc","truncated":true,"resultHint":"Try (result 1)"}}'
+            echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"abc","truncated":true,"resultHint":"Try (result 1)"}}'
             read -r frame
             exit 1"#,
         ));
@@ -1561,7 +1361,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_unmanaged_repl_still_leaves_public_rooms() {
-        let mgr = make_manager();
+        let mgr = ReplManager::for_test();
         let key = WorkspaceKey {
             session_id: "visitor".into(),
             cwd: "/workspace/demo".into(),
@@ -1593,7 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_workspaces_does_not_block_while_workspace_is_running() {
-        let mgr = make_manager();
+        let mgr = ReplManager::for_test();
         let key = WorkspaceKey {
             session_id: "sess-busy".into(),
             cwd: "/tmp/repo".into(),
@@ -1679,18 +1479,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_workspace_leaves_installed_catalog_unfrozen_for_late_adapter_attach() {
-        let mgr = make_manager();
-        let key = WorkspaceKey {
-            session_id: "sess-warm".into(),
-            cwd: "/tmp/repo".into(),
-            language: "steel".into(),
-            disabled_namespaces: vec![],
-            worker_driver: "pi".into(),
-            env: BTreeMap::new(),
+    async fn only_steel_can_open_a_workspace_and_history_does_not_start_the_runner() {
+        let mgr = ReplManager::for_test();
+        let mut key: WorkspaceKey = serde_json::from_value(json!({
+            "sessionId": "demo", "cwd": "/workspace/demo", "language": "other"
+        }))
+        .unwrap();
+        assert!(mgr.tool_info(&key.language, &[], None).await.is_err());
+        assert!(mgr.run(key.clone(), eval("1")).await.is_err());
+        key.language = STEEL.into();
+        let (_, schema) = mgr.tool_info(&key.language, &[], None).await.unwrap();
+        assert_eq!(schema["properties"]["language"]["enum"], json!(["steel"]));
+        assert!(mgr.list_workspaces().await.is_empty());
+
+        let history = ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
         };
-        // StubLang fails runner_command(), so warm returns Err cleanly without poisoning state.
-        assert!(mgr.warm_workspace(key.clone()).await.is_err());
+        assert!(!mgr.run(key.clone(), history).await.unwrap().is_error);
         let ws = mgr.workspace_mutex_for_test(&key).await.unwrap();
         let guard = ws.lock().await;
         assert!(guard.installed_catalog.is_none());

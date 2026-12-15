@@ -14,8 +14,8 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Scripts](references/scripts.md) — executable files and inline interpreters.
 - [REPL](references/repl.md) — retained state, inspection, native redefinition, explicit loss.
 - [Network](references/http.md) — HTTP requests and optional web search/fetch.
-- [Jobs](references/jobs.md) — background processes and delegated work.
-- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, waiting for replies, and attaching spawned workers.
+- [Jobs](references/jobs.md) — background processes and job controls.
+- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, and waiting for replies.
 
 ## Browse source first
 

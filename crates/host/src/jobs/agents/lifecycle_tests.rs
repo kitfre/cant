@@ -1,15 +1,12 @@
 use super::*;
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerDriverRegistry, WorkerOutcome};
-use crate::language::{GuestLanguage, LanguageIdentity};
+use crate::language::GuestLanguage;
 use crate::runner_process::RunnerCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // These capabilities do not interact with the guest language.
 struct NoGuest;
 impl GuestLanguage for NoGuest {
-    fn identity(&self) -> LanguageIdentity {
-        unreachable!()
-    }
     fn runner_command(&self) -> Result<RunnerCommand, String> {
         unreachable!()
     }
@@ -78,7 +75,6 @@ fn context() -> (CallContext, Arc<Calls>) {
             language: Arc::new(NoGuest),
             session_id: "session".into(),
             worker_driver: "count".into(),
-            language_id: "none".into(),
             cwd: Default::default(),
             disabled_namespaces: vec![],
             env: Default::default(),

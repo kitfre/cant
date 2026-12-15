@@ -6,7 +6,7 @@ use crate::jobs::JobManager;
 use crate::sessions::SessionManager;
 use async_trait::async_trait;
 use cant_protocol::runner::is_valid_api_path;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -172,11 +172,33 @@ impl FileCoverageLedger {
     }
 }
 
+pub(crate) fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn req_str<'a>(
+    args: &'a Value,
+    key: &str,
+    tool: &str,
+) -> Result<&'a str, CapabilityError> {
+    opt_str(args, key).ok_or_else(|| {
+        CapabilityError::invalid_args(tool, format!("Missing required string argument '{key}'."))
+    })
+}
+
+pub(crate) fn steel_pos(fields: &[&str]) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("steel".into(), json!({ "positional": fields }));
+    m
+}
+
 #[derive(Clone)]
 pub struct CallContext {
     pub cwd: PathBuf,
     pub session_id: String,
-    pub language_id: String,
     pub worker_driver: String,
     pub disabled_namespaces: Vec<String>,
     pub env: BTreeMap<String, String>,

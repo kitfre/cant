@@ -15,6 +15,7 @@ pub use vcs::{slot_sccache, VcsBackend};
 #[cfg(test)]
 mod tests;
 
+use crate::now_ms;
 use crate::{
     config::{RepoPoolConfig, SccacheMode},
     store::StateStore,
@@ -26,17 +27,9 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, PoolError>;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
 
 pub struct Repository {
     pub id: RepoId,

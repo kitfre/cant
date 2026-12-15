@@ -24,6 +24,7 @@ use self::driver::{
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
 use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
+use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
@@ -36,9 +37,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -211,8 +211,6 @@ impl SessionsInner {
     }
 }
 
-type SessionBootHook = Arc<dyn Fn(&SessionSummary) + Send + Sync>;
-
 struct RuntimeExit {
     sessions: Arc<SessionManager>,
     id: String,
@@ -256,7 +254,8 @@ pub struct SessionManager {
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
     shutting_down: AtomicBool,
-    on_session_boot: OnceLock<SessionBootHook>,
+    #[cfg(test)]
+    pub(crate) panic_before_supervisor: AtomicBool,
     catalog: ModelCatalogCache,
     inner: Mutex<SessionsInner>,
 }
@@ -349,7 +348,8 @@ impl SessionManager {
             event_tx,
             router_started: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
-            on_session_boot: OnceLock::new(),
+            #[cfg(test)]
+            panic_before_supervisor: AtomicBool::new(false),
             catalog: ModelCatalogCache::new(),
             inner: Mutex::new(sessions_inner),
         }
@@ -375,10 +375,6 @@ impl SessionManager {
         None
     }
 
-    pub fn set_on_session_boot(&self, hook: SessionBootHook) {
-        let _ = self.on_session_boot.set(hook);
-    }
-
     /// Return the merged cross-harness model catalog (`agy`, `pi`, `codex`).
     pub async fn list_models(&self, refresh: bool) -> Vec<CatalogModel> {
         let agy_models: Vec<ModelOption> = {
@@ -401,12 +397,6 @@ impl SessionManager {
             models
         };
         self.catalog.list_models(agy_models, refresh).await
-    }
-
-    fn fire_session_boot(&self, summary: &SessionSummary) {
-        if let Some(hook) = self.on_session_boot.get() {
-            hook(summary);
-        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
@@ -1349,7 +1339,8 @@ impl SessionManager {
                 session: summary.clone(),
             },
         );
-        self.fire_session_boot(&summary);
+        #[cfg(test)]
+        assert!(!self.panic_before_supervisor.load(Ordering::Relaxed));
 
         tokio::spawn(async move {
             let _exit = exit;
@@ -1603,7 +1594,6 @@ impl SessionManager {
                 session: summary.clone(),
             },
         );
-        self.fire_session_boot(&summary);
 
         if let Some(command) = retry_prompt {
             let _ = cmd_tx.try_send(command);
@@ -3645,11 +3635,4 @@ impl TurnTimingTracker {
             turn_total_ms,
         }
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

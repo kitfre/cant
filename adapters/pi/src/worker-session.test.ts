@@ -115,6 +115,39 @@ test("before_agent_start awaits initial repl description refresh before Turn 1",
 	assert.equal((subscribeOpts[0] as SubscribeOptions | undefined)?.includeChannelUpdates, false);
 });
 
+test("failed subscription warns once for the attached socket and retries without restarting Cant", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const socketPath = "/workspace/demo/room 'one'\n.sock";
+	t.mock.method(CantClient.prototype, "attachAdapter", async () => ({
+		adapterId: "demo", updateCapabilities() {}, close() {},
+	}));
+	t.mock.method(CantClient.prototype, "toolInfo", async () => ({ name: "repl", description: "Demo", inputSchema: {} }));
+	const subscribe = t.mock.method(CantClient.prototype, "subscribe", async () => {
+		throw new Error("Subscribe rejected");
+	});
+	const request = t.mock.method(CantClient.prototype, "request", async () => ({ type: "ok" }));
+	const notify = t.mock.fn();
+	let start!: (event: unknown, ctx: ExtensionContext) => void;
+	createCantPiExtension({ socketPath, env: {} })({
+		registerCommand() {}, registerTool() {}, getActiveTools: () => ["repl"], setActiveTools() {},
+		on(name: string, handler: typeof start) {
+			if (name === "session_start") start = handler;
+		},
+	} as unknown as ExtensionAPI);
+	start({}, { cwd: "/workspace/demo", hasUI: true, mode: "rpc", ui: { notify, setStatus() {} } } as unknown as ExtensionContext);
+	await setImmediate();
+	assert.equal(notify.mock.callCount(), 1);
+	const [message] = notify.mock.calls[0]!.arguments;
+	assert.match(message, /notifications.*Subscribe rejected/);
+	assert.ok(message.includes(JSON.stringify(socketPath)));
+	assert.match(message, /cant --socket <path> restart.*\/reload.*discards shared jobs and REPL state/);
+	t.mock.timers.tick(250);
+	await setImmediate();
+	assert.equal(subscribe.mock.callCount(), 2);
+	assert.equal(notify.mock.callCount(), 1);
+	assert.equal(request.mock.callCount(), 0);
+});
+
 const workerEnv = { CANT_WORKER: "1", CANT_WORKER_SESSION_ID: "sess_demo" };
 const managedEnv = { ...workerEnv, CANT_WORKER_TURNS: "managed" };
 

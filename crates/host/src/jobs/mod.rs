@@ -8,11 +8,12 @@ pub mod driver;
 pub mod unified;
 
 use crate::capability::CapabilityCatalog;
+use crate::now_ms;
 use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
 use driver::WorkerDriverRegistry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Semaphore};
 
 pub const WORKER_POOL_SIZE: usize = 4;
@@ -35,7 +36,7 @@ impl JobTiming {
     pub fn start() -> Self {
         Self {
             started: Instant::now(),
-            started_at_ms: unix_ms(),
+            started_at_ms: now_ms(),
             finished: None,
         }
     }
@@ -43,7 +44,7 @@ impl JobTiming {
     // Cancellation can publish a terminal summary before the worker settles.
     fn finish(&mut self) {
         self.finished.get_or_insert_with(|| JobFinish {
-            at_ms: unix_ms(),
+            at_ms: now_ms(),
             elapsed: self.started.elapsed(),
         });
     }
@@ -58,13 +59,6 @@ impl JobTiming {
     fn finished_at_ms(&self) -> Option<u64> {
         self.finished.as_ref().map(|end| end.at_ms)
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,7 +388,7 @@ mod unified_tests {
     use crate::capability::{CallContext, CapabilityCatalog};
     use crate::jobs::agents::{AgentFlowJob, DelegateJob, FlowNodeState, WorkerStatus};
     use crate::jobs::background::{ScriptJob, ScriptStatus};
-    use crate::language::{GuestLanguage, LanguageIdentity};
+    use crate::language::GuestLanguage;
     use crate::runner_process::RunnerCommand;
     use serde_json::{json, Value};
     use std::path::PathBuf;
@@ -402,9 +396,6 @@ mod unified_tests {
 
     struct DummyLanguage;
     impl GuestLanguage for DummyLanguage {
-        fn identity(&self) -> LanguageIdentity {
-            unreachable!()
-        }
         fn runner_command(&self) -> Result<RunnerCommand, String> {
             unreachable!()
         }
@@ -456,7 +447,6 @@ mod unified_tests {
             language: Arc::new(DummyLanguage),
             session_id: session_id.into(),
             worker_driver: "test".into(),
-            language_id: "steel".into(),
             cwd: PathBuf::from("/repo"),
             disabled_namespaces: vec![],
             env: Default::default(),
@@ -607,7 +597,7 @@ mod unified_tests {
             ),
         ] {
             let mut events = jobs.subscribe_events();
-            let before = unix_ms();
+            let before = now_ms();
             let cap = ctx.catalog.get_by_tool_name(tool).unwrap();
             cap.call(&ctx, args).await.unwrap();
             let (_, DaemonEvent::JobUpdated { job: start }) = events.try_recv().unwrap() else {
@@ -627,7 +617,7 @@ mod unified_tests {
             assert_eq!(end.id, start.id);
             assert_eq!(end.status, status);
             assert_eq!(end.started_at_ms, start.started_at_ms);
-            assert!((before..=unix_ms()).contains(&end.finished_at_ms.unwrap()));
+            assert!((before..=now_ms()).contains(&end.finished_at_ms.unwrap()));
             let tail = jobs.tail_job(&end.id, 256, None).unwrap().summary;
             assert_eq!(tail.finished_at_ms, end.finished_at_ms);
             assert_eq!(tail.elapsed_ms, end.elapsed_ms);

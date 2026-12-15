@@ -393,7 +393,6 @@ test("delivers incoming channel_message events via pi.sendMessage with triggerTu
 
 test("a rejected initial subscription retries and syncs jobs without user input", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	t.mock.method(console, "error", () => {});
 	const calls: string[] = [];
 	const client = {
 		subscribe: async () => {
@@ -405,7 +404,7 @@ test("a rejected initial subscription retries and syncs jobs without user input"
 	};
 	const ui = registerJobsUi({ registerCommand() {} } as unknown as ExtensionAPI, client as unknown as CantClient, "s");
 	t.after(() => ui.dispose());
-	await ui.startSubscription({ hasUI: false } as ExtensionContext);
+	await assert.rejects(ui.startSubscription({ hasUI: false } as ExtensionContext), /daemon unavailable/);
 	assert.deepEqual(calls, ["subscribe"]);
 	t.mock.timers.tick(250);
 	await new Promise(setImmediate);

@@ -17,6 +17,7 @@ use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::config::PersistenceConfig;
+use crate::now_ms;
 use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ModelOption,
@@ -34,18 +35,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const MAX_FTS_BODY_BYTES: usize = 64 * 1024;
 const MAX_PERSISTED_CHANGELOG: usize = 128;
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -5,12 +5,13 @@
 mod grep;
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -964,12 +965,6 @@ impl Capability for FilesGrep {
             .await
             .map_err(|e| CapabilityError::exec("TaskError", e.to_string()))?
     }
-}
-
-fn steel_pos(fields: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("steel".into(), json!({ "positional": fields }));
-    m
 }
 
 pub fn register(catalog: &CapabilityCatalog) {

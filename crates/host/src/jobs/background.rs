@@ -2,7 +2,8 @@
 //! `background/start`, `background/output`, `background/status`, `background/list`, `background/cancel`.
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use crate::jobs::{
     non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming, NotifyMode,
@@ -629,12 +630,6 @@ impl Capability for BackgroundCancel {
             "settled": g.settled,
         }))
     }
-}
-
-fn steel_pos(fields: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("steel".into(), json!({ "positional": fields }));
-    m
 }
 
 pub fn register(catalog: &CapabilityCatalog) {

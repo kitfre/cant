@@ -2,7 +2,8 @@
 
 use super::{RemovalCaller, SessionAdmission, StartSessionOpts};
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    opt_str, req_str, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::AgentRole;
@@ -26,19 +27,6 @@ fn steel_hints(positional: &[&str], aliases: &[(&str, &str)]) -> Map<String, Val
         m.insert("steel".into(), Value::Object(steel));
     }
     m
-}
-
-fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn req_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a str, CapabilityError> {
-    opt_str(args, key).ok_or_else(|| {
-        CapabilityError::invalid_args(tool, format!("Missing required string argument '{key}'."))
-    })
 }
 
 fn authorize(ctx: &CallContext, id: &str) -> Result<(), CapabilityError> {

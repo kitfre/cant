@@ -38,7 +38,7 @@ Start Antigravity with `cant` on its `PATH`; both the MCP server and the hooks u
 
 Cant runs `agy` workers in a fresh local `agy acp --stdio` session (tested with Antigravity CLI 1.5.20). It selects Antigravity's `default` permission mode and denies permission requests sent to Cant, without prompting or remembering a decision. It uses `agy` on the daemon's `PATH` or `CANT_AGY_BIN`. For model overrides, use a model ID advertised by Antigravity.
 
-ACP workers reject `#:capabilities` and `#:output-schema` rather than treating them as suggestions. For jobs that need Antigravity's native `--json-schema` support, explicitly select `#:driver "agy-print"`. That legacy driver auto-approves tool permission requests; only use it for trusted jobs. Cant never falls back to it automatically.
+ACP workers reject `#:capabilities` and `#:output-schema` rather than treating them as suggestions.
 
 ### Codex
 

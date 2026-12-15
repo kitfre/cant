@@ -1,6 +1,6 @@
 //! Explicit, local-only invocation. Never open a REPL workspace or capability dispatcher.
 use super::SessionManager;
-use crate::{language::LanguageRegistry, runner_process::RunnerCommand};
+use crate::{language::GuestLanguage, runner_process::RunnerCommand};
 use cant_protocol::daemon::{RoomBinding, RoomBindingKind, RoomBindingRevision};
 use cant_protocol::runner::RoomComputation;
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ const INVALID_STATE: &str = "Room computation state must be an object of at most
 impl SessionManager {
     pub(crate) async fn room_compute(
         &self,
-        languages: &LanguageRegistry,
+        steel: &dyn GuestLanguage,
         viewer: &str,
         channel_id: &str,
         pin: &RoomBindingRevision,
@@ -42,10 +42,7 @@ impl SessionManager {
         let provenance = input
             .map(|binding| inject_data(&mut state, &binding))
             .transpose()?;
-        let command = languages
-            .get("steel")
-            .ok_or("Steel unavailable.")?
-            .runner_command()?;
+        let command = steel.runner_command()?;
         let request = RoomComputation { source, state };
         let value = timeout(Duration::from_secs(5), run(command, request))
             .await

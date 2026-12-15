@@ -1,8 +1,8 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
 use super::driver::{
-    enrich_error, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
-    ThoughtBurstTracker, MAX_FRAME,
+    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
+    MAX_FRAME,
 };
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
@@ -588,11 +588,6 @@ impl CodexAppProcess {
         } else {
             String::new()
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn enrich(err: String, stderr: &str) -> String {
-        enrich_error(err, stderr)
     }
 }
 

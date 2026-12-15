@@ -290,27 +290,24 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			handler: cantCommandHandler,
 		});
 
+		const reportConnectionFailure = (ctx: ExtensionContext, problem: string, err: unknown) => {
+			const reason = err instanceof Error ? err.message : String(err);
+			const message = terminalText(
+				`${problem}: ${reason}\nCant socket: ${JSON.stringify(client.socketPath)}. ` +
+				"If Cant was updated, restart only that socket with cant --socket <path> restart, then /reload in Pi. " +
+				"Restarting discards shared jobs and REPL state.",
+			);
+			if (ctx.hasUI) ctx.ui.notify(message, "error");
+			else console.error("[cant-pi]", message);
+		};
+
 		const connectDaemon = async (ctx: ExtensionContext) => {
-			const tryConnect = async () => {
-				await bridge.attach();
-				const sub = jobsUi.startSubscription(ctx);
-				const desc = refreshDescription();
-				descriptionReady = desc;
-				await Promise.all([desc, sub]);
-			};
-			try {
-				await tryConnect();
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				// Auto-upgrade a stale daemon from an older build instead of hanging or failing.
-				if (/unknown variant|missing field|AttachAdapter|Subscribe/i.test(msg)) {
-					await client.request({ type: "shutdown" }).catch(() => undefined);
-					await new Promise((r) => setTimeout(r, 100));
-					await tryConnect();
-					return;
-				}
-				throw err;
-			}
+			await bridge.attach();
+			const sub = jobsUi.startSubscription(ctx).catch((err) => {
+				reportConnectionFailure(ctx, "Cant job and channel notifications unavailable (retrying)", err);
+			});
+			descriptionReady = refreshDescription();
+			await Promise.all([descriptionReady, sub]);
 		};
 
 		pi.on("before_agent_start", async ({ systemPromptOptions: prompt }) => {
@@ -358,9 +355,9 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			bridge.setContext(ctx);
 			jobsUi.bindContext(ctx);
 			syncActiveTools();
-			// Connect asynchronously so daemon startup/upgrade can never hang Pi's UI.
+			// Connect asynchronously so daemon startup can never hang Pi's UI.
 			connecting = connectDaemon(ctx).catch((err) => {
-				console.error("[cant-pi] Failed connecting to cant daemon:", err);
+				reportConnectionFailure(ctx, "Cant connection failed", err);
 			});
 		});
 

@@ -47,7 +47,6 @@ type CapabilityReply = oneshot::Sender<Result<Value, (String, String)>>;
 pub struct AdapterSession {
     pub adapter_id: String,
     pub session_id: String,
-    pub scope: AdapterScope,
     private_room_aware: bool,
     pub driver_name: Option<String>,
     pub outbound: mpsc::Sender<DaemonResponse>,
@@ -266,7 +265,6 @@ impl AdapterHub {
         let session = Arc::new(AdapterSession {
             adapter_id: adapter_id.clone(),
             session_id: session_id.clone(),
-            scope,
             private_room_aware,
             driver_name: driver_name.clone(),
             outbound,
@@ -412,19 +410,6 @@ impl AdapterHub {
             .get(driver_name)
             .and_then(|id| g.by_adapter_id.get(id))
             .cloned()
-    }
-
-    pub fn driver_names(&self) -> Vec<String> {
-        let mut names: Vec<_> = self
-            .inner
-            .read()
-            .unwrap()
-            .by_driver
-            .keys()
-            .cloned()
-            .collect();
-        names.sort();
-        names
     }
 }
 

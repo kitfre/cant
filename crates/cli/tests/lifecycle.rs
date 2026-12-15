@@ -567,17 +567,10 @@ read -r done
         rpc(json!({"type":"channel_open","name":"garden","cwd":repo,"workspaces":[{"path":repo}]}));
     let channel = &room["channel"]["id"];
     let started = rpc(json!({"type":"session_start","driver":"pi","channel":channel,"cwd":repo}));
+    assert_eq!(started["type"], "session_started", "{started}");
     let sid = &started["session"]["id"];
-    let until = std::time::Instant::now() + Duration::from_secs(15);
-    while !rpc(json!({"type":"list_workspaces"}))["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|w| w["sessionId"] == *sid && w["active"] == true)
-    {
-        assert!(std::time::Instant::now() < until, "not warmed: {started}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let workspaces = || rpc(json!({"type":"list_workspaces"}))["workspaces"].clone();
+    assert_eq!(workspaces(), json!([]));
     let restricted = |code: String, env: Value| {
         rpc(
             json!({"type":"repl","key":{"sessionId":sid,"cwd":repo,"disabledNamespaces":["workspaces.acquire"],"env":env},"request":{"op":"eval","code":code}}),
@@ -589,6 +582,10 @@ read -r done
         1,
         "1",
     );
+    let active = workspaces();
+    assert_eq!(active[0]["sessionId"], *sid);
+    assert_eq!(active[0]["language"], "steel");
+    assert_eq!(active[0]["active"], true);
     assert_eq!(
         restricted(format!("(workspaces/acquire {src})"), json!({}))["status"],
         "error"

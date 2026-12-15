@@ -6,13 +6,9 @@ use crate::{
     comms::SessionAdmission,
     daemon::{run_daemon_with_guard, send_daemon_request_if_running, DaemonSocketGuard},
     jobs::{driver::WorkerDriverRegistry, JobManager},
-    language::LanguageRegistry,
+    language::StubLang,
     repl::ReplManager,
-    sessions::{
-        driver::InteractiveLaunchConfig,
-        tests::{wait_for_status, DummyLang},
-        StartSessionOpts,
-    },
+    sessions::{driver::InteractiveLaunchConfig, tests::wait_for_status, StartSessionOpts},
 };
 use cant_protocol::daemon::{DaemonRequest, DaemonResponse, SessionStatus, WorkspaceKey};
 use serde_json::{json, Value};
@@ -41,14 +37,12 @@ read -r done
         f.dir.path().join("wrapper").into_os_string(),
     ];
     launch.agy.program = f.dir.path().join("missing-driver").into_os_string();
-    let mut languages = LanguageRegistry::new();
-    languages.register(Arc::new(DummyLang));
     let catalog = Arc::new(CapabilityCatalog::new());
     register_builtin_capabilities(&catalog);
     let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
     let mgr = Arc::new(
         ReplManager::with_launch(
-            Arc::new(languages),
+            Arc::new(StubLang),
             catalog.clone(),
             Arc::new(AdapterHub::new()),
             jobs.clone(),
@@ -60,7 +54,6 @@ read -r done
     let ctx = CallContext {
         session_id: "cli-demo".into(),
         cwd: f.dir.path().join("demo"),
-        language_id: "steel".into(),
         worker_driver: "pi".into(),
         disabled_namespaces: vec![],
         env: Default::default(),
@@ -69,7 +62,7 @@ read -r done
         pins: Default::default(),
         catalog,
         extra_capabilities: vec![],
-        language: Arc::new(DummyLang),
+        language: Arc::new(StubLang),
         jobs,
         comms: mgr.comms().clone(),
         sessions: mgr.sessions().clone(),
@@ -227,12 +220,17 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
     let next = start("pi", "next").await.unwrap();
     wait_for_status(&mut events, &next.id, SessionStatus::Idle).await;
     assert_eq!(next.cwd, s.cwd);
+    assert!(mgr.list_workspaces().await.is_empty());
     assert!(sessions
         .wake_session(&s.id, false)
         .unwrap_err()
         .contains("stale"));
     let key: WorkspaceKey = serde_json::from_value(json!({"sessionId":s.id,"cwd":s.cwd})).unwrap();
-    assert!(mgr.warm_workspace(key).await.unwrap_err().contains("stale"));
+    assert!(mgr
+        .run(key, cant_protocol::daemon::ReplRequest::Reset)
+        .await
+        .unwrap_err()
+        .contains("stale"));
     sessions.remove_session(&next.id).unwrap();
     assert_eq!(released(&mgr).await.state, SlotState::Idle);
     let crash = start("pi", "crash").await.unwrap();
@@ -707,7 +705,9 @@ async fn panic_before_supervisor_spawn_revokes_admission_and_releases() {
     mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
     let sessions = mgr.sessions().clone();
     let mut events = sessions.subscribe_events();
-    sessions.set_on_session_boot(Arc::new(|_| panic!("test boot hook")));
+    sessions
+        .panic_before_supervisor
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let task = tokio::spawn(async move {
         sessions
             .start_pooled(

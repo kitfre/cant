@@ -5,7 +5,7 @@ This plugin brings Cant’s Steel Scheme REPL workflow to Codex CLI:
 - **`repl` MCP tool** (`cant mcp --disable delegate --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
 - **Custom Codex TUI statusline** (`ui://cant/statusline`) showing model, context usage, cwd, live Cant workspace generation (`repl gN`), and Pi-style running jobs badge (`▶ N jobs`).
 - **Plugin-bundled lifecycle hooks** (`hooks/hooks.json`):
-  - `PreToolUse`: enforces strict Cant mode (denying `Bash` and `apply_patch` with Steel redirects; toggle off via `CANT_STRICT=0` or `strict = false` in `~/.cant/config.toml`) and injects `cwd`/`sessionId` into `repl` calls (including Git worktrees and subagent threads).
+  - `PreToolUse`: enforces strict Cant mode (denying `Bash` and `apply_patch` with Steel redirects; toggle off via `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`) and injects `cwd`/`sessionId` into `repl` calls (including Git worktrees and subagent threads).
   - `UserPromptSubmit` & `PostToolUse`: drains completed background job notices into `additionalContext`.
   - `Stop`: continues the turn automatically when an `active`-notify background job finishes.
 - **`cant-steel` skill** with full Steel capability references.
@@ -22,9 +22,9 @@ codex plugin add cant@cant-local
 
 Start a new Codex session with `cant` still on `PATH`:
 
-1. **Approve the bundled hooks once:** open `/hooks` in Codex CLI and trust the Cant plugin hooks. (To run in hybrid mode where `Bash` and `apply_patch` remain allowed, set `CANT_STRICT=0` or `strict = false` in `~/.cant/config.toml`.)
+1. **Approve the bundled hooks once:** open `/hooks` in Codex CLI and trust the Cant plugin hooks. (To run in hybrid mode where `Bash` and `apply_patch` remain allowed, set `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`.)
 2. **Enable the Cant statusline:** open `/experimental` and enable **Custom status line** (or set `tui_extensions_statusline = true` under `[features]` in `~/.codex/config.toml`), restart Codex, then open `/statusline` → **Choose a status line provider** → **Cant**.
-3. **Verify:** ask Codex to evaluate `(+ 2 3)` in the Cant REPL; the footer will show `repl g1` once the workspace is active and `▶ N jobs` while background scripts or delegates run.
+3. **Verify:** ask Codex to evaluate `(+ 2 3)` in the Cant REPL; the footer will show `repl g1` once the workspace is active and `▶ N jobs` while background scripts run.
 
 ## Hide built-in tools with a Codex profile (`codex -p cant`)
 

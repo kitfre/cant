@@ -2,7 +2,8 @@
 //! (configurable via `--disable web` for harnesses like Antigravity that provide native web search).
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use regex::Regex;
@@ -569,12 +570,6 @@ impl Capability for WebFetch {
             }
         }))
     }
-}
-
-fn steel_pos(fields: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("steel".into(), json!({ "positional": fields }));
-    m
 }
 
 pub fn register(catalog: &CapabilityCatalog) {

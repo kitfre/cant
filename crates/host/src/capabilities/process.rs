@@ -6,11 +6,11 @@
 
 use super::output::{OutputStore, MAX_STREAM_BYTES};
 use crate::capability::{
-    is_path_disabled, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
-    CapabilityMeta,
+    is_path_disabled, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
+    CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -634,12 +634,6 @@ impl Capability for SystemPipeline {
         }
         Ok(out)
     }
-}
-
-fn steel_pos(fields: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("steel".into(), json!({ "positional": fields }));
-    m
 }
 
 pub fn register(catalog: &CapabilityCatalog) {
