@@ -2721,9 +2721,6 @@ impl SessionManager {
         self.reply_routes.forget(session_id);
         let entry = inner.sessions.get_mut(session_id)?;
         let stop = entry.runtime.live.take().map(|live| live.stop);
-        if entry.summary.status == SessionStatus::Starting {
-            self.comms.coordination_ready.notify_one();
-        }
         self.pool.close_session(session_id);
         entry.runtime.generation = entry.runtime.generation.saturating_add(1);
         entry.imported_through = None;

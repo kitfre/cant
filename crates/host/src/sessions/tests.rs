@@ -4592,6 +4592,24 @@ exec sleep 30
     store2.shutdown();
 }
 
+fn boot_with_local_operator(
+    fixture: &MockAcpFixture,
+    cfg: &crate::config::PersistenceConfig,
+) -> (Arc<SessionManager>, String) {
+    let store = Arc::new(StateStore::open(cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub,
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store,
+    ));
+    let viewer = previews::local_kea_id();
+    (mgr, viewer)
+}
+
 #[tokio::test]
 async fn delete_archived_channel_checks_identity_and_survives_reopen() {
     let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
@@ -4600,17 +4618,9 @@ async fn delete_archived_channel_checks_identity_and_survives_reopen() {
         data_dir: Some(db.path().into()),
         ..Default::default()
     };
-    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
-    let hub = Arc::new(CommsHub::with_store(store.clone()));
-    let mgr = Arc::new(SessionManager::with_store(
-        hub.clone(),
-        InteractiveLaunchConfig {
-            agy: fixture.launch_config(),
-            ..Default::default()
-        },
-        store.clone(),
-    ));
-    let viewer = previews::local_kea_id();
+    let (mgr, viewer) = boot_with_local_operator(&fixture, &cfg);
+    let hub = &mgr.comms;
+    let store = mgr.store.as_ref().unwrap();
     let dir = fixture.dir.path();
     let open = |name: &str| {
         hub.open_private_room(&viewer, "local", dir, Some(name), Default::default())
@@ -7953,7 +7963,7 @@ done
             format!("while [ ! -f release ]; do sleep 0.02; done\n{HANDSHAKE}{REPLY}"),
         )
         .unwrap();
-        let mgr = w.boot();
+        let (mgr, operator) = boot_with_local_operator(&w.fixture, &w.cfg);
         for n in 1..=4 {
             mgr.comms
                 .stage_prompt(&format!("guide{n}"), Some("ch-2"), "blocked".into())
@@ -7990,8 +8000,7 @@ done
         );
         let mut events = mgr.subscribe_events();
         mgr.start_channel_router();
-        mgr.delete_channel(&previews::local_kea_id(), "ch-2", "grove", at)
-            .unwrap();
+        mgr.delete_channel(&operator, "ch-2", "grove", at).unwrap();
         wait_for_status(&mut events, CHIEF, SessionStatus::Starting).await;
         fs::write(cwd.join("release"), "go").unwrap();
         wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
