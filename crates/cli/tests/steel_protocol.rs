@@ -66,7 +66,6 @@ impl Drop for Runner {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
     let compute = |source: &str| {

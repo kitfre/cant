@@ -1,20 +1,10 @@
-#[cfg(not(any(
-    all(
-        target_os = "linux",
-        target_pointer_width = "64",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    all(target_os = "macos", target_arch = "aarch64")
-)))]
-compile_error!("Cant Steel runner requires Linux x86_64/aarch64 or Apple-silicon macOS");
+#[cfg(not(unix))]
+compile_error!("Cant Steel runner requires a Unix platform");
 mod bindings;
 mod bridge;
-#[cfg(target_os = "linux")]
 mod compute;
 mod diagnostics;
 mod json;
-#[cfg(target_os = "linux")]
-mod linux_seccomp;
 mod parallel;
 mod prelude;
 mod process_setup;
@@ -275,7 +265,6 @@ fn main() {
     let flag = std::env::args().nth(1);
     let check = flag.as_deref() == Some(cant_protocol::runner::MountedPrelude::CHECK_FLAG);
     if check || flag.as_deref() == Some(cant_protocol::runner::RoomComputation::FLAG) {
-        #[cfg(target_os = "linux")]
         if compute::run(input, output, check).is_ok() {
             std::process::exit(0);
         }

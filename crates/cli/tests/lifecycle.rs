@@ -1084,7 +1084,6 @@ fn eval_for(socket: &Path, session: &str, code: &str) -> Value {
     })).0
 }
 
-#[cfg(target_os = "linux")]
 fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
     let dir = TestDir::new(name);
     let scratch = dir.0.join("scratch");
@@ -1107,7 +1106,6 @@ fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
     (dir, socket, scratch)
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn failed_live_mount_is_recoverable_in_the_same_generation() {
     let (_dir, socket, _) = compute_daemon("mount-recover");
@@ -1135,7 +1133,6 @@ fn failed_live_mount_is_recoverable_in_the_same_generation() {
     cli(&socket, "shutdown");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn mount_rejects_private_collisions_and_reserved_repl_names() {
     let (_dir, socket, _) = compute_daemon("mount-conflicts");
@@ -1174,7 +1171,6 @@ fn mount_rejects_private_collisions_and_reserved_repl_names() {
     cli(&socket, "shutdown");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn mounted_preludes_are_checked_durable_and_sync_to_idle_workspaces() {
     let (_dir, socket, _) = compute_daemon("mounted-prelude");
@@ -1240,7 +1236,6 @@ fn mounted_preludes_are_checked_durable_and_sync_to_idle_workspaces() {
     cli(&socket, "shutdown");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     let (_dir, socket, scratch) = compute_daemon("room-compute");
@@ -1363,7 +1358,6 @@ fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn room_compute_data_binds_current_json_with_host_provenance_and_a_total_state_budget() {
     let (_dir, socket, _) = compute_daemon("room-input");

@@ -60,7 +60,7 @@ A client can pin a shared function by its exact `room/` key and revision. Use th
 (obj (key (get meta 'key)) (revision (get meta 'rev)))
 ```
 
-- A changed or missing pin fails. Each invocation runs in a fresh sandbox with built-ins and active client-mounted preludes, not your workspace bindings, history or host capabilities. Define private helpers inside the shared function.
+- A changed or missing pin fails. Each invocation runs in a fresh sandboxed Steel VM process with built-ins and active client-mounted preludes, not your workspace bindings, history or host capabilities. Define private helpers inside the shared function.
 - The client supplies a JSON object. When it also requests a shared data key, Cant adds the current `state.data = {key, revision, value}`. The value is JSON, not code. The complete input is limited to 64 KiB; the result must be JSON-safe and at most 512 KiB.
 - Rendering and control constructors depend on the client. Use `op=search` or `op=describe` for the mounted helpers and consult the client's skill for interaction details.
 

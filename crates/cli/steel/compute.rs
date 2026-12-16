@@ -1,5 +1,5 @@
 //! One invocation per process; never install a bridge, history, or host bindings.
-use crate::{json, linux_seccomp, prelude, process_setup, repl::mounts::install_checked};
+use crate::{json, prelude, process_setup, repl::mounts::install_checked};
 use cant_protocol::runner::{
     PreludeCheck, RoomComputation, DEFAULT_MAX_PROTOCOL_BYTES, MAX_SOURCE_BYTES,
 };
@@ -12,7 +12,6 @@ use steel::steel_vm::engine::Engine;
 pub fn run(input: File, mut output: File, check: bool) -> Result<(), Box<dyn std::error::Error>> {
     process_setup::resource_limits()?;
     let mut engine = Engine::new_sandboxed();
-    linux_seccomp::install_filter(false)?;
     engine.register_value("inputs", json::from_json(&serde_json::json!({}))?);
     prelude::install(&mut engine)?;
 

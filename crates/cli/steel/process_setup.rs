@@ -1,7 +1,7 @@
 //! Unix startup for the Steel child process.
 use std::{fs::File, io, os::fd::FromRawFd};
 
-pub(crate) fn checked(value: libc::c_int) -> io::Result<libc::c_int> {
+fn checked(value: libc::c_int) -> io::Result<libc::c_int> {
     if value < 0 {
         Err(io::Error::last_os_error())
     } else {

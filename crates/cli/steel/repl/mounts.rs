@@ -107,7 +107,7 @@ fn unbind(engine: &mut Engine, name: &str) -> SteelResult<()> {
     engine.rollback_to_checkpoint(checkpoint)
 }
 
-/// The same definition delta drives sandbox validation, computation and
+/// The same definition delta drives prelude validation, computation and
 /// live ownership. A reservation set makes collisions errors; only live
 /// workspaces omit it, because they can have additional user shadows.
 fn install_source(
@@ -176,7 +176,6 @@ fn install_source(
     Ok(owned)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn install_checked(
     engine: &mut Engine,
     p: MountedPrelude,

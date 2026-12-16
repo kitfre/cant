@@ -519,8 +519,6 @@ pub fn run(input: File, output: File) -> io::Result<()> {
     let mut bridge = Bridge::new(input, output);
     process_setup::resource_limits()?;
     let mut engine = Some(Engine::new_sandboxed());
-    #[cfg(target_os = "linux")]
-    crate::linux_seccomp::install()?;
     wire::write(
         &mut bridge.output,
         &json!({"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}}),

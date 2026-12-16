@@ -1,4 +1,4 @@
-//! One ordered, durable snapshot per daemon. Readers never wait on the sandbox.
+//! One ordered, durable snapshot per daemon. Readers never wait on validation.
 use super::{compute, SessionManager, StateStore, StoreOp};
 use crate::{capability::CapabilityCatalog, language::GuestLanguage};
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
@@ -146,9 +146,6 @@ impl SessionManager {
             Err(i) => next.insert(i, p.clone()),
         }
         validate_set(&next)?;
-        if !cfg!(target_os = "linux") {
-            return Err("Prelude validation requires the Linux sandbox.".into());
-        }
         let request = PreludeCheck {
             candidate: p.clone(),
             siblings: next
@@ -173,7 +170,7 @@ impl SessionManager {
         )
         .await;
         if !matches!(checked, Ok(Ok(serde_json::Value::Bool(true)))) {
-            return Err("Prelude failed sandbox validation.".into());
+            return Err("Prelude failed validation.".into());
         }
         if let Some(store) = &self.store {
             store.commit(StoreOp::MountPrelude(p.clone()))?;

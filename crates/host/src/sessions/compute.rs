@@ -24,9 +24,6 @@ impl SessionManager {
         data: Option<&str>,
         mut state: Value,
     ) -> Result<(Value, Option<RoomBindingRevision>), String> {
-        if !cfg!(target_os = "linux") {
-            return Err("Room computation requires the Linux sandbox.".into());
-        }
         if !RoomComputation::valid_state(&state) {
             return Err(INVALID_STATE.into());
         }

@@ -8,7 +8,7 @@ Has adapters for [Pi](adapters/pi), [Antigravity](adapters/antigravity), [Codex]
 
 ## Install
 
-Cant runs Steel in a native child process on Linux (x86_64/aarch64) and Apple-silicon macOS. One Cargo install puts both `cant` and `cant-steel-runner` side by side in Cargo's bin directory:
+Cant runs Steel in a native child process on Linux and macOS. One Cargo install puts both `cant` and `cant-steel-runner` side by side in Cargo's bin directory:
 
 ```bash
 cargo install --locked --git https://github.com/kitfre/cant.git cant
@@ -174,7 +174,7 @@ Trusted local clients can install pure Steel helpers across workspaces using the
 {"type":"mount_prelude","name":"demo.card","language":"steel","preview_kinds":["demo.card/v1"],"source":"(define (demo/card label) (obj (kind \"demo.card/v1\") (text label)))","exports":[{"name":"demo/card","signature":"(demo/card label)","doc":"Build a labeled card."}]}
 ```
 
-The host hashes the language, preview kinds, source and exports, checks changed source in a fresh Linux sandbox without host capabilities, then saves it. The `prelude_mounted` reply includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` returns the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes a mount. Every definition, including private helpers and syntax-rules macros, must be distinct from built-ins and other mounts. Live user bindings take precedence. If installation fails in a workspace, the request fails without resetting it; update or remove the failing mount before retrying. Only install trusted source: the check is not a proof of purity. Mounts run in live workspaces on the next request and in fresh room computations. Existing user closures may retain previous bindings.
+The host hashes the language, preview kinds, source and exports, checks changed source in a fresh sandboxed Steel VM process without host capabilities, then saves it. The `prelude_mounted` reply includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` returns the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes a mount. Every definition, including private helpers and syntax-rules macros, must be distinct from built-ins and other mounts. Live user bindings take precedence. If installation fails in a workspace, the request fails without resetting it; update or remove the failing mount before retrying. Only install trusted source: the check is not a proof of purity. Mounts run in live workspaces on the next request and in fresh room computations. Existing user closures may retain previous bindings.
 
 Names match `[a-z][a-z0-9._-]{0,63}`. Each mount supports up to 64 KiB of source, 8 preview kinds and 128 documented exports; the full set is limited to 32 mounts and 512 KiB of encoded JSON. `describe` and `search` expose signatures and docs. Mounted bindings are excluded from the default user inventory.
 
@@ -230,7 +230,7 @@ A room listing resolves the workbench, the room and the innermost mounted worksp
 
 The local Unix socket (mode `0600`) is an administrative interface. Unscoped requests, including search and event subscriptions, are trusted, and clients supply their own session IDs. Private rooms are not encrypted or a sandbox against processes running as the same OS user: such processes can use the socket directly or read local files. A workbench exposing `ui/*` to agents must check the daemon-supplied caller ID against its displayed and cached rooms; legacy UI adapters are denied these capabilities.
 
-**Use Cant only with trusted projects and agents.** Steel runs in a separate process with a cleared environment, private working directory, and resource limits. This is not a filesystem sandbox. Linux additionally filters the runner’s system calls with seccomp; macOS does not. Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
+**Use Cant only with trusted projects and agents.** Steel runs in a separate process using Steel’s sandboxed VM (`Engine::new_sandboxed()`), with a cleared environment, private working directory, `/dev/null` stdio, resource limits, and timeouts. This is not an OS-level or filesystem sandbox; OS sandboxing belongs at a higher layer (e.g. containers or VM isolation). Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
 
 ## Config
 
