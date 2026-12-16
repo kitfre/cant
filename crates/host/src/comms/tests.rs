@@ -417,9 +417,10 @@ async fn channels_open_without_join_leaves_the_handle_free_in_the_new_room() {
     let original = open.call(&north, json!({"name": "ridge"})).await.unwrap();
     assert_eq!(original["channel"]["memberIds"], json!(["north"]));
 
+    let maps = tempfile::tempdir().unwrap();
     let args = json!({
         "name": "valley", "join": false, "topic": "Trail map",
-        "workspaces": [{"path": "/workspace/maps/", "label": "Maps"}]
+        "workspaces": [{"path": maps.path(), "label": "Maps"}]
     });
     let created = open.call(&north, args).await.unwrap();
     let room = &created["channel"];
@@ -429,7 +430,10 @@ async fn channels_open_without_join_leaves_the_handle_free_in_the_new_room() {
     assert_eq!(room["visibility"], "public");
     assert_eq!(room["memberIds"], json!([]));
     assert_eq!(room["topic"], "Trail map");
-    assert_eq!(room["workspaces"][0]["path"], "/workspace/maps");
+    assert_eq!(
+        room["workspaces"][0]["path"],
+        json!(maps.path().canonicalize().unwrap())
+    );
     assert_eq!(room["workspaces"][0]["label"], "Maps");
     let stored = hub.channel_summary(Some("south"), id).unwrap();
     assert!(stored.member_ids.is_empty());
@@ -939,28 +943,37 @@ async fn direct_threads_enforce_membership_across_all_operations() {
 async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
     use cant_protocol::daemon::ChannelWorkspace;
 
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join(name)
+            .display()
+            .to_string()
+    };
+    let demo = path("demo");
+    let api = path("api");
+    std::fs::create_dir(&demo).unwrap();
+    std::fs::create_dir(&api).unwrap();
     let hub = Arc::new(CommsHub::new());
-    hub.touch_peer(
-        "alice",
-        Path::new("/workspace/demo"),
-        HarnessKind::Antigravity,
-    );
+    hub.touch_peer("alice", Path::new(&demo), HarnessKind::Antigravity);
     let mut updates = hub.subscribe_channel_updates();
 
     let opened = hub
         .open_channel(
             "alice",
-            Path::new("/workspace/demo"),
+            Path::new(&demo),
             OpenChannelOpts {
                 name: Some("#multi".into()),
                 workspaces: vec![
                     ChannelWorkspace {
-                        path: "/workspace/demo/".into(),
+                        path: format!("{demo}/"),
                         label: Some("demo".into()),
                         added_by: None,
                     },
                     ChannelWorkspace {
-                        path: "/workspace/sub/../demo".into(),
+                        path: path("api/../demo"),
                         label: None,
                         added_by: None,
                     },
@@ -970,7 +983,7 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
         )
         .unwrap();
     assert_eq!(opened.channel.workspaces.len(), 1);
-    assert_eq!(opened.channel.workspaces[0].path, "/workspace/demo");
+    assert_eq!(opened.channel.workspaces[0].path, demo);
     assert_eq!(opened.channel.workspaces[0].label.as_deref(), Some("demo"));
     assert_eq!(
         opened.channel.workspaces[0].added_by.as_deref(),
@@ -979,7 +992,7 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
     assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
 
     // Add second workspace via capability and deduplicate first with updated label.
-    let ctx = test_ctx(Arc::clone(&hub), "alice", "/workspace/demo");
+    let ctx = test_ctx(Arc::clone(&hub), "alice", &demo);
     let add_cap = ctx
         .catalog
         .get_by_api_path(&["channels".into(), "addWorkspace".into()])
@@ -994,14 +1007,14 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
             &ctx,
             json!({
                 "channel": "#multi",
-                "path": "/workspace/api/",
+                "path": format!("{api}/"),
                 "label": "backend"
             }),
         )
         .await
         .unwrap();
     assert_eq!(after_add["workspaces"].as_array().unwrap().len(), 2);
-    assert_eq!(after_add["workspaces"][1]["path"], "/workspace/api");
+    assert_eq!(after_add["workspaces"][1]["path"], api);
     assert_eq!(after_add["workspaces"][1]["label"], "backend");
     assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
 
@@ -1011,7 +1024,7 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
             &ctx,
             json!({
                 "channel": "#multi",
-                "path": "/workspace/api/./",
+                "path": format!("{api}/./"),
                 "label": "api-v2"
             }),
         )
@@ -1027,13 +1040,13 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
             &ctx,
             json!({
                 "channel": "#multi",
-                "path": "/workspace/api/"
+                "path": format!("{api}/")
             }),
         )
         .await
         .unwrap();
     assert_eq!(after_rm["workspaces"].as_array().unwrap().len(), 1);
-    assert_eq!(after_rm["workspaces"][0]["path"], "/workspace/demo");
+    assert_eq!(after_rm["workspaces"][0]["path"], demo);
     assert_eq!(updates.try_recv().unwrap().0, opened.channel.id);
 
     // channels/open with string and object workspaces.
@@ -1046,16 +1059,176 @@ async fn channel_workspaces_deduplicate_normalize_and_emit_updates() {
             &ctx,
             json!({
                 "name": "#second",
-                "workspaces": ["/workspace/one", { "path": "/workspace/two/", "label": "two" }]
+                "workspaces": [demo, { "path": api, "label": "two" }]
             }),
         )
         .await
         .unwrap();
     let ws2 = opened2["channel"]["workspaces"].as_array().unwrap();
     assert_eq!(ws2.len(), 2);
-    assert_eq!(ws2[0]["path"], "/workspace/one");
-    assert_eq!(ws2[1]["path"], "/workspace/two");
+    assert_eq!(ws2[0]["path"], demo);
+    assert_eq!(ws2[1]["path"], api);
     assert_eq!(ws2[1]["label"], "two");
+}
+
+#[test]
+fn legacy_private_mount_upserts_by_identity_not_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let alias = root.join("link");
+    std::fs::create_dir(&source).unwrap();
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let hub = CommsHub::new();
+    let room = hub
+        .open_private_room("owner", "guide", &alias, None, Default::default())
+        .unwrap();
+    assert_eq!(room.workspaces[0].path, source.to_str().unwrap());
+    hub.bind_new_session(
+        "writer",
+        &root,
+        HarnessKind::Pi,
+        Some("writer"),
+        &room.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    for path in [&source, &alias] {
+        let edited = hub
+            .add_workspace(
+                Some("writer"),
+                &room.id,
+                path.to_str().unwrap(),
+                Some("API".into()),
+            )
+            .unwrap();
+        assert_eq!(edited.workspaces.len(), 1);
+        assert_eq!(edited.workspaces[0].added_by.as_deref(), Some("guide"));
+        assert_eq!(edited.workspaces[0].label.as_deref(), Some("API"));
+    }
+}
+
+#[test]
+fn removing_symlink_parent_uses_the_real_parent_and_vanished_mounts_are_removable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let a = root.join("a");
+    let b = root.join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir_all(b.join("sub")).unwrap();
+    std::os::unix::fs::symlink(b.join("sub"), a.join("link")).unwrap();
+    let hub = CommsHub::new();
+    let room = hub
+        .open_private_room("owner", "guide", &a, None, Default::default())
+        .unwrap();
+    hub.add_workspace(None, &room.id, b.to_str().unwrap(), None)
+        .unwrap();
+    let edited = hub
+        .remove_workspace(None, &room.id, a.join("link/..").to_str().unwrap())
+        .unwrap();
+    assert_eq!(edited.workspaces, room.workspaces);
+    std::fs::remove_dir_all(&a).unwrap();
+    assert!(hub
+        .remove_workspace(None, &room.id, a.to_str().unwrap())
+        .unwrap()
+        .workspaces
+        .is_empty());
+}
+
+#[test]
+fn ordered_mounts_keep_attribution_and_reject_partial_or_unauthorized_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mount = |name: &str| ChannelWorkspaceInput {
+        path: root.join(name).display().to_string(),
+        label: None,
+    };
+    let a = mount("a");
+    let b = mount("b");
+    let c = mount("c");
+    for ws in [&a, &b, &c] {
+        std::fs::create_dir(&ws.path).unwrap();
+    }
+    std::os::unix::fs::symlink(&a.path, root.join("alias")).unwrap();
+    std::fs::write(root.join("file"), "demo").unwrap();
+    let hub = CommsHub::new();
+    hub.announce("owner", &root, Some("guide"), None, None)
+        .unwrap();
+    let room = hub
+        .open_channel(
+            "owner",
+            &root,
+            OpenChannelOpts {
+                name: Some("demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    hub.set_workspaces(Some("owner"), &room, vec![a.clone(), b.clone()], Some(0))
+        .unwrap();
+    let visitor = Some("visitor");
+    let mut updates = hub.subscribe_channel_updates();
+    assert!(hub.add_workspace(visitor, &room, &c.path, None).is_err());
+    assert!(hub.remove_workspace(visitor, &room, &a.path).is_err());
+    assert!(hub.set_workspaces(visitor, &room, vec![], None).is_err());
+    assert!(hub
+        .open_channel(
+            "visitor",
+            &root,
+            OpenChannelOpts {
+                name: Some("demo".into()),
+                group: Some("Other".into()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    for invalid in [mount("missing"), mount("file"), mount("alias")] {
+        assert!(hub
+            .set_workspaces(None, &room, vec![a.clone(), invalid], Some(1))
+            .is_err());
+    }
+    assert!(hub.set_workspaces(None, &room, vec![], Some(0)).is_err());
+    assert!(updates.try_recv().is_err());
+    assert_eq!(
+        hub.channel_summary(None, &room).unwrap().workspaces.len(),
+        2
+    );
+    hub.announce("visitor", &root, Some("guest"), None, None)
+        .unwrap();
+    hub.join_channel("visitor", &root, &room).unwrap();
+    let changed = hub
+        .set_workspaces(
+            visitor,
+            &room,
+            vec![b.clone(), c.clone(), mount("alias")],
+            Some(1),
+        )
+        .unwrap();
+    assert_eq!(changed.workspaces_rev, 2);
+    assert_eq!(
+        changed
+            .workspaces
+            .iter()
+            .map(|m| (&m.path, m.added_by.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (&b.path, Some("guide")),
+            (&c.path, Some("guest")),
+            (&a.path, Some("guide"))
+        ]
+    );
+    hub.archive_channel(None, &room, true).unwrap();
+    assert!(hub.set_workspaces(None, &room, vec![], None).is_err());
+    hub.archive_channel(None, &room, false).unwrap();
+    assert!(hub
+        .set_workspaces(visitor, &room, vec![], Some(2))
+        .unwrap()
+        .workspaces
+        .is_empty());
+    hub.close_channel("owner", &room, None).unwrap();
+    assert!(hub.add_workspace(None, &room, &a.path, None).is_err());
 }
 
 #[tokio::test]
@@ -1281,6 +1454,7 @@ async fn channel_update_failed_watch_revocation_rolls_back_the_entire_patch() {
         .update_channel(
             None,
             ChannelUpdate {
+                group: None,
                 channel: room.id.clone(),
                 name: Some("grove".into()),
                 topic: Some("draft".into()),
@@ -1332,6 +1506,10 @@ async fn channel_update_rejects_invalid_patches_atomically() {
     let mut events = hub.subscribe_channel_updates();
     for args in [
         json!({"channel":room.id}),
+        json!({"channel":room.id,"group":"   ","pinned":true}),
+        json!({"channel":room.id,"group":"  #room"}),
+        json!({"channel":room.id,"group":"bad\n"}),
+        json!({"channel":room.id,"group":"x".repeat(49)}),
         json!({"channel":room.id, "name":"###", "pinned":true}),
         json!({"channel":room.id, "visibility":"hidden", "pinned":true}),
         json!({"channel":room.id, "pinned":"false", "name":"moved"}),

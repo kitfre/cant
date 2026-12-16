@@ -426,6 +426,43 @@ fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
     );
 }
 
+#[test]
+fn topic_rooms_accept_steel_group_and_atomic_mount_edits() {
+    let dir = TestDir::new("topic-room");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code| eval_for(&socket, "cli-demo", code);
+    let code = format!(
+        r##"
+        (define topic (get (channels/open #:name "notes" #:visibility "private" #:group "Drafts" #:workspaces (list)) 'channel))
+        (define grouped (channels/update "#notes" #:group "Garden"))
+        (define changed (channels/set-workspaces "#notes" (list {:?} (obj (path {:?}) (label "Ideas"))) #:expected-rev 0))
+        (and (equal? (get topic 'visibility) "private") (equal? (get topic 'group) "Drafts")
+             (equal? (get grouped 'group) "Garden") (= (get changed 'workspacesRev) 1)
+             (equal? (get (cadr (get changed 'workspaces)) 'label) "Ideas"))
+    "##,
+        dir.0,
+        dir.0.join("ideas")
+    );
+    std::fs::create_dir(dir.0.join("ideas")).unwrap();
+    assert_eval(run(&code), 1, "#t");
+    assert_eq!(
+        run(r##"(channels/set-workspaces "#notes" (list) #:expected-rev 0)"##)["status"],
+        "error"
+    );
+    assert_eval(
+        run(r##"
+        (define ungrouped (channels/update "#notes" #:group json-null))
+        (channels/set-workspaces "#notes" (list) #:expected-rev 1)
+        (channels/archive "#notes")
+        (define restored (channels/restore "#notes"))
+        (and (not (hash-contains? ungrouped "group")) (= (get restored 'workspacesRev) 2))
+    "##),
+        1,
+        "#t",
+    );
+}
+
 fn pool_command(root: &Path) -> Command {
     let mut cmd = cli_command(&root.join("cant.sock"));
     cmd.current_dir(root)

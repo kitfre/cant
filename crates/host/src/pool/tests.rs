@@ -418,6 +418,59 @@ async fn renew_and_expire_while_another_slot_is_in_flight() {
 }
 
 #[tokio::test]
+async fn detaching_a_mount_and_reserving_an_idle_slot_are_serialized() {
+    let f = Fixture::new();
+    let pool = f.start(1).await;
+    let hub = crate::comms::CommsHub::with_store(f.store.clone());
+    let source = pool.snapshot().repos[0].repo.clone();
+    let room = hub
+        .open_private_room("owner", "guide", &source, Some("notes"), Default::default())
+        .unwrap()
+        .id;
+    let request = || Acquire {
+        claimant: Claimant::Session {
+            session_id: "writer".into(),
+            handle: None,
+            channel_id: Some(room.clone()),
+            bind_cwd: false,
+        },
+        ..acquire()
+    };
+    let detach = || hub.set_workspaces(None, &room, vec![], None);
+
+    // Reuse a slot: its durable state is idle until the new checkout succeeds.
+    let grant = pool.acquire(acquire()).await.unwrap();
+    release(&pool, &grant).await.unwrap();
+    f.backend.pause.store(true, Ordering::SeqCst);
+    let p = pool.clone();
+    let req = request();
+    let task = tokio::spawn(async move { p.acquire(req).await });
+    tokio::time::timeout(Duration::from_secs(5), f.backend.entered.notified())
+        .await
+        .unwrap();
+    assert!(matches!(f.record().state, SlotState::Idle));
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    f.backend.resume.notify_one();
+    let grant = task.await.unwrap().unwrap();
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .insert(grant.slot_id.clone(), observation("work", 1));
+    let released = release(&pool, &grant).await.unwrap();
+    assert!(matches!(released.state, SlotState::ReadyToLand { .. }));
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    pool.discard(fence(&grant, released.version), true)
+        .await
+        .unwrap();
+    let stale = request();
+    assert_eq!(detach().unwrap().workspaces_rev, 1);
+    assert_eq!(pool.acquire(stale).await.unwrap_err(), PoolError::Changed);
+    assert!(matches!(f.record().state, SlotState::Idle));
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cas_and_session_binding_survive_restart_without_surviving_writer_proof() {
     let mut f = Fixture::new();
     let pool = f.start(1).await;
@@ -672,6 +725,7 @@ async fn interrupted_land() -> (Fixture, LeaseGrant) {
     pool.shutdown().await.unwrap();
     let mut record = f.record();
     record.pending = Some(Intent {
+        acquiring_channel: None,
         op_id: "interrupted".into(),
         kind: Operation::Land,
         expected_version: record.version,

@@ -1,7 +1,7 @@
 //! Acknowledged pool operations on the store thread. Never batch these with lossy writes.
 use super::{StateStore, StoreCmd};
 use crate::pool::SlotRecord;
-use cant_protocol::pool::{PoolError, SlotId, SlotVersion};
+use cant_protocol::pool::{LeaseOwner, PoolError, SlotId, SlotVersion};
 use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::oneshot;
 
@@ -39,7 +39,47 @@ fn durable<T>(
     result
 }
 
+/// Run inside the mount edit transaction. The actor snapshot can lag a
+/// reservation, and slots survive even when the pool is disabled on restart.
+pub(super) fn check_detach(
+    conn: &Connection,
+    channel: &str,
+    detached: &[String],
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.record_json, m.value FROM pool_slots s
+             LEFT JOIN meta m ON m.key='pool_source:' || s.repo_key",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let source: Option<String> = row.get(1).map_err(|e| e.to_string())?;
+        // Without a source mapping (e.g. a disabled legacy pool), fail closed for this room.
+        if source.is_some_and(|path| !detached.contains(&path)) {
+            continue;
+        }
+        let json: String = row.get(0).map_err(|e| e.to_string())?;
+        let slot: SlotRecord = serde_json::from_str(&json)
+            .map_err(|e| format!("Cannot verify pooled workspace: {e}"))?;
+        if matches!(slot.state.owner(), Some(LeaseOwner::Session { channel_id: Some(id), .. }) if id == channel)
+            || slot
+                .pending
+                .as_ref()
+                .and_then(|i| i.acquiring_channel.as_deref())
+                == Some(channel)
+        {
+            return Err(
+                "Cannot detach a workspace with active or unreconciled pooled slots in this room."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 enum BindingChange {
+    RequireMount(String),
     Bind(String),
     Retract(String),
 }
@@ -59,6 +99,27 @@ impl StateStore {
             }))))
             .map_err(|_| PoolError::PersistenceUnavailable)?;
         rx.await.map_err(|_| PoolError::PersistenceUnavailable)?
+    }
+
+    // Repository keys identify VCS stores, not source paths. Remember the
+    // configured roots even if a later daemon starts with the pool disabled.
+    pub(crate) async fn pool_sources(
+        &self,
+        sources: Vec<(String, String)>,
+    ) -> Result<(), PoolError> {
+        self.pool(move |conn| {
+            durable(conn, |tx| {
+                for (id, path) in sources {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta(key,value) VALUES ('pool_source:' || ?1, ?2)",
+                        params![id, path],
+                    )
+                    .map_err(unavailable)?;
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
     pub(crate) async fn pool_load(
@@ -113,6 +174,15 @@ impl StateStore {
         .await
     }
 
+    pub(crate) async fn pool_reserve(&self, slot: &mut SlotRecord) -> Result<(), PoolError> {
+        let channel = slot
+            .pending
+            .as_ref()
+            .and_then(|i| i.acquiring_channel.clone());
+        self.pool_update(slot, channel.map(BindingChange::RequireMount))
+            .await
+    }
+
     /// Version zero denotes an unallocated slot. A session binding becomes visible
     /// in the very same commit as its grant; a failed binding rolls back both.
     pub(crate) async fn pool_cas(
@@ -159,6 +229,17 @@ impl StateStore {
                 }.map_err(unavailable)?;
                 if changed != 1 { return Err(PoolError::Changed); }
                 match binding {
+                    // Fence a detach that won the race during VCS preflight.
+                    Some(BindingChange::RequireMount(channel)) => {
+                        let mounted: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM channels c, json_each(c.workspaces_json) ws
+                             JOIN meta m ON m.key='pool_source:' || ?2
+                             WHERE c.id=?1 AND c.closed=0 AND c.archived_at IS NULL
+                               AND json_extract(ws.value, '$.path')=m.value)",
+                            params![channel, next.repo.0], |row| row.get(0),
+                        ).map_err(unavailable)?;
+                        if !mounted { return Err(PoolError::Changed); }
+                    }
                     Some(BindingChange::Bind(sid)) => {
                         let bound = tx.execute(
                             "INSERT INTO pool_bindings(session_id,slot_id,generation)

@@ -287,6 +287,21 @@ pub struct ChannelWorkspace {
     pub added_by: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelWorkspaceInput {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// A present null clears the group; serde's default handles an absent field.
+pub fn deserialize_group_patch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomPrompts {
@@ -344,6 +359,10 @@ pub struct ChannelSummary {
     pub unread: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspaces: Vec<ChannelWorkspace>,
+    #[serde(default)]
+    pub workspaces_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<RoomPrompts>,
     #[serde(default)]
@@ -881,8 +900,15 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         prompts: RoomPrompts,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
+        /// Omission preserves the legacy cwd mount; an explicit [] mounts nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspaces: Option<Vec<ChannelWorkspace>>,
     },
     ChannelOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -921,9 +947,23 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    ChannelSetWorkspaces {
+        channel_id: String,
+        workspaces: Vec<ChannelWorkspaceInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_workspaces_rev: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// Patch an open room. Omitted fields are unchanged; an empty topic clears it.
     ChannelUpdate {
         channel: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_group_patch"
+        )]
+        group: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1567,6 +1607,23 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn channel_update_distinguishes_absent_null_and_named_groups() {
+        use super::DaemonRequest;
+        use serde_json::json;
+        for expected in [None, Some(None), Some(Some("Workbench".to_owned()))] {
+            let mut wire = json!({"type":"channel_update", "channel":"ch-1", "topic":"Ideas"});
+            if let Some(value) = &expected {
+                wire["group"] = json!(value);
+            }
+            let parsed: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert!(
+                matches!(&parsed, DaemonRequest::ChannelUpdate {group,..} if group == &expected)
+            );
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn room_env_compare_and_set_has_a_distinct_wire_tag_and_defaults_to_absent() {

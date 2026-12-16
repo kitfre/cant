@@ -111,6 +111,7 @@ impl WorkspacePoolManager {
         }
         let mut buckets = BTreeSet::new();
         let mut actors = BTreeMap::new();
+        let mut sources = Vec::new();
         let mut capacity = 0;
         for (source, config) in settings.config.repos {
             let (id, vcs) = backend.identify(&source).await?;
@@ -127,6 +128,10 @@ impl WorkspacePoolManager {
             if actors.contains_key(&id) || !buckets.insert(bucket.clone()) {
                 return Err(PoolError::Unsafe);
             }
+            sources.push((
+                id.0.clone(),
+                source.to_str().ok_or(PoolError::InvalidConfig)?.to_owned(),
+            ));
             let repo = Repository {
                 id: id.clone(),
                 source,
@@ -154,6 +159,7 @@ impl WorkspacePoolManager {
             rev: 0,
             repos: actors.values().map(actor::Actor::summary).collect(),
         }));
+        store.pool_sources(sources).await?;
         let mut lanes = BTreeMap::new();
         for (id, actor) in actors {
             let (work, requests) = mpsc::channel(64);

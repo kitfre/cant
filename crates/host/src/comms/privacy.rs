@@ -39,18 +39,27 @@ impl CommsInner {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PrivateRoomOpts {
+    pub name: Option<String>,
+    pub group: Option<String>,
+    pub topic: Option<String>,
+    pub prompts: RoomPrompts,
+    pub workspaces: Option<Vec<ChannelWorkspace>>,
+}
+
 fn stage_private_room(
     inner: &CommsInner,
     owner_id: &str,
     handle: &str,
     cwd: &Path,
     name: Option<&str>,
-    prompts: RoomPrompts,
+    topic: Option<String>,
 ) -> Result<ChannelRecord, String> {
     if owner_id.trim().is_empty() || sanitize_slug(handle).is_empty() {
         return Err("A private room requires an owner session and handle.".into());
     }
-    let path = normalize_workspace_path(&cwd.to_string_lossy())?;
+
     let next = inner.next_channel_num + 1;
     let taken = |name: &str| {
         inner
@@ -71,24 +80,18 @@ fn stage_private_room(
             .find(|name| !taken(name))
             .unwrap()
     };
-    let mut room = stage_channel(
+    Ok(stage_channel(
         inner,
         ChannelKind::Room,
         ChannelVisibility::Private,
         Some(name),
-        None,
+        topic,
         BTreeSet::from([owner_id.to_owned()]),
-    );
-    room.workspaces.push(ChannelWorkspace {
-        path,
-        label: None,
-        added_by: Some(handle.to_owned()),
-    });
-    room.prompts = prompts.normalized();
-    Ok(room)
+    ))
 }
 
 impl CommsHub {
+    #[cfg(test)]
     pub(crate) fn open_private_room(
         &self,
         owner_id: &str,
@@ -97,8 +100,49 @@ impl CommsHub {
         name: Option<&str>,
         prompts: RoomPrompts,
     ) -> Result<ChannelSummary, String> {
+        self.create_private_room(
+            owner_id,
+            handle,
+            cwd,
+            PrivateRoomOpts {
+                name: name.map(str::to_owned),
+                prompts,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn create_private_room(
+        &self,
+        owner_id: &str,
+        handle: &str,
+        cwd: &Path,
+        opts: PrivateRoomOpts,
+    ) -> Result<ChannelSummary, String> {
+        let group = opts.group.as_deref().map(normalize_group).transpose()?;
+        let mut mounts = match opts.workspaces {
+            Some(mounts) => workspaces::initial(mounts)?,
+            None => vec![ChannelWorkspace {
+                path: workspaces::legacy_path(&cwd.to_string_lossy())?,
+                label: None,
+                added_by: None,
+            }],
+        };
+        for ws in &mut mounts {
+            ws.added_by = Some(handle.to_owned());
+        }
         let mut inner = self.inner.lock().unwrap();
-        let room = stage_private_room(&inner, owner_id, handle, cwd, name, prompts)?;
+        let mut room = stage_private_room(
+            &inner,
+            owner_id,
+            handle,
+            cwd,
+            opts.name.as_deref(),
+            opts.topic,
+        )?;
+        room.group = group;
+        room.workspaces = mounts;
+        room.prompts = opts.prompts.normalized();
         let now = now_ms();
         ensure_peer_locked(&mut inner, owner_id, cwd, infer_harness(owner_id), now);
         self.set_handle_locked(

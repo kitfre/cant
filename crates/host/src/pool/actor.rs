@@ -582,6 +582,13 @@ impl Actor {
         }
         slot.busy = true;
         slot.pending = Some(Intent {
+            acquiring_channel: match action {
+                Action::Acquire(Acquire {
+                    claimant: Claimant::Session { channel_id, .. },
+                    ..
+                }) => channel_id.clone(),
+                _ => None,
+            },
             op_id: Uuid::new_v4().to_string(),
             kind,
             expected_version: slot.version,
@@ -595,7 +602,7 @@ impl Actor {
                 Phase::Reserved
             },
         });
-        self.store.pool_cas(&mut slot, None).await?;
+        self.store.pool_reserve(&mut slot).await?;
         let i = match self.slots.binary_search_by_key(&slot.index, |s| s.index) {
             Ok(i) => {
                 self.slots[i] = slot;

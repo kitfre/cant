@@ -122,6 +122,9 @@ pub enum Phase {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Intent {
+    // A reused idle slot still has the previous owner until provisioning finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquiring_channel: Option<String>,
     pub op_id: String,
     pub kind: Operation,
     pub expected_version: SlotVersion,

@@ -54,6 +54,10 @@ pub struct ChannelRow {
     pub summary: Option<String>,
     pub pinned: bool,
     pub archived_at: Option<u64>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub workspaces_rev: u64,
     pub workspaces: Vec<ChannelWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<RoomPrompts>,
@@ -213,12 +217,20 @@ pub enum StoreOp {
         session_id: String,
         driver_handle_json: Option<String>,
     },
+    SetChannelWorkspaces {
+        channel_id: String,
+        workspaces: Vec<ChannelWorkspace>,
+        detached: Vec<String>,
+        rev: u64,
+        updated_at: u64,
+    },
     SetChannelPinned {
         channel_id: String,
         pinned: bool,
     },
     SetChannelArchived {
         channel_id: String,
+        updated_at: u64,
         archived_at: Option<u64>,
     },
 }
@@ -969,13 +981,14 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, group_name, workspaces_rev
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                  ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind, name=excluded.name, topic=excluded.topic,
                     closed=excluded.closed, summary=excluded.summary,
                     pinned=excluded.pinned, archived_at=excluded.archived_at,
                     workspaces_json=excluded.workspaces_json,
+                    group_name=excluded.group_name, workspaces_rev=excluded.workspaces_rev,
                     members_json=excluded.members_json,
                     read_cursors_json=excluded.read_cursors_json,
                     notified_cursors_json=excluded.notified_cursors_json,
@@ -1003,6 +1016,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.updated_at as i64,
                     prompts_json,
                     row.visibility == ChannelVisibility::Private,
+                    row.group, row.workspaces_rev,
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
@@ -1381,6 +1395,26 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 params![session_id, driver_handle_json, now_ms() as i64],
             );
         }
+        StoreOp::SetChannelWorkspaces {
+            channel_id,
+            workspaces,
+            detached,
+            rev,
+            updated_at,
+        } => {
+            if !detached.is_empty() {
+                pool::check_detach(conn, channel_id, detached)?;
+            }
+            let json = serde_json::to_string(workspaces).map_err(|e| e.to_string())?;
+            let n = conn
+                .execute(
+                    "UPDATE channels SET workspaces_json=?2, workspaces_rev=?3, updated_at=?4
+                     WHERE id=?1 AND workspaces_rev = ?3 - 1",
+                    params![channel_id, json, rev, updated_at],
+                )
+                .map_err(|e| format!("update workspaces: {e}"))?;
+            require_one(n, "update workspaces")?;
+        }
         StoreOp::SetChannelPinned { channel_id, pinned } => {
             let _ = conn.execute(
                 "UPDATE channels SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1390,11 +1424,15 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
         StoreOp::SetChannelArchived {
             channel_id,
             archived_at,
+            updated_at,
         } => {
-            let _ = conn.execute(
-                "UPDATE channels SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
-                params![channel_id, archived_at.map(|v| v as i64), now_ms() as i64],
-            );
+            let n = conn
+                .execute(
+                    "UPDATE channels SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![channel_id, archived_at, updated_at],
+                )
+                .map_err(|e| format!("archive room: {e}"))?;
+            require_one(n, "archive room")?;
         }
     }
     Ok(())
@@ -1513,7 +1551,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json, group_name, workspaces_rev
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
@@ -1538,6 +1576,8 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                 },
                 name: r.get(2)?,
                 topic: r.get(3)?,
+                group: r.get(20)?,
+                workspaces_rev: r.get(21)?,
                 closed: r.get::<_, i64>(4)? != 0,
                 summary: r.get(5)?,
                 pinned: r.get::<_, i64>(6)? != 0,
@@ -2003,6 +2043,8 @@ mod tests {
                 summary: None,
                 pinned: false,
                 archived_at: None,
+                group: None,
+                workspaces_rev: 0,
                 workspaces: vec![],
                 prompts: None,
                 members: BTreeSet::from(["human".to_string()]),
@@ -2494,6 +2536,8 @@ mod tests {
             summary: None,
             pinned: false,
             archived_at: None,
+            group: None,
+            workspaces_rev: 0,
             workspaces: vec![],
             prompts: None,
             members: BTreeSet::from(["human".to_string()]),

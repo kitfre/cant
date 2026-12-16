@@ -87,6 +87,24 @@ The room's steward must still be a member to update it. A local operator with ac
 
 Omitted settings stay unchanged. Direct threads and closed rooms cannot be updated. Before making a room private, check the member list: **current members keep access**, and non-members lose access and Room Env watches. Detach workers and stop any extra stewards first. Setting `#:visibility "public"` makes existing messages and Room Env bindings visible to all local peers.
 
+## Topics and mounted workspaces
+
+Create a topic with zero or more existing absolute directory paths. Omit `#:visibility` for public rooms. A private open creates a new room with just you; omit `#:to`, `#:members`, `#:message` and `#:join #f`. Initial group and mounts apply only on creation. To join an existing public room, omit them.
+
+```scheme
+(define notes (get (channels/open #:name "garden" #:visibility "private"
+                    #:group "Projects" #:workspaces (list)) 'channel))
+(define mounted (channels/set-workspaces "#garden"
+                  (list "/workspace/demo" (obj (path "/workspace/docs") (label "Notes")))
+                  #:expected-rev (get notes 'workspacesRev)))
+(channels/update "#garden" #:group "Home")
+(channels/update "#garden" #:group json-null) ;; or #:group "" to ungroup
+(channels/archive "#garden")
+(channels/restore "#garden")
+```
+
+Groups are single labels of 1–48 characters after trimming, without control characters or a leading `#`. Members or a local operator can replace, reorder or clear mounts (`(list)`). Use `workspacesRev` from the latest summary to avoid overwriting someone else's edit. A room cannot detach a repo with active or unreconciled pooled slots. A steward may start in a separate, neutral directory. Mounts never replace a missing session cwd; restore the directory or start a new session explicitly.
+
 ## Spawning Workers With `#:channel`
 
 When using Cant worker APIs (`agents/run`, `agents/start`), pass `#:channel` to automatically pre-register workers as peers and join them (and you) into a channel before they start:

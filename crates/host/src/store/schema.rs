@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+pub const CURRENT_SCHEMA_VERSION: u32 = 14;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -415,6 +415,11 @@ CREATE TABLE mounted_preludes (
 );
 "#;
 
+const MIGRATION_V14: &str = r#"
+ALTER TABLE channels ADD COLUMN group_name TEXT;
+ALTER TABLE channels ADD COLUMN workspaces_rev INTEGER NOT NULL DEFAULT 0;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -586,6 +591,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v13 migration", e))?;
     }
+    if version < 14 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v14 migration", e))?;
+        tx.execute_batch(MIGRATION_V14)
+            .map_err(|e| classify_migration_error("apply v14 migration", e))?;
+        tx.pragma_update(None, "user_version", 14u32)
+            .map_err(|e| classify_migration_error("set user_version v14", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v14 migration", e))?;
+    }
     Ok(())
 }
 
@@ -722,6 +738,100 @@ mod tests {
         assert!(conn
             .execute_batch("INSERT INTO pool_slots VALUES ('slot-b','repo',1,1,'{}');")
             .is_err());
+    }
+
+    #[test]
+    fn migrates_v13_rooms_and_preludes_and_reopens_topic_edits() {
+        use crate::comms::{ChannelUpdate, CommsHub};
+        use cant_protocol::daemon::ChannelWorkspaceInput;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO channels(id,kind,name,topic,created_at,updated_at)
+            VALUES ('ch-1','room','garden','Herbs',1,1);
+            INSERT INTO mounted_preludes VALUES ('demo','steel','[]','(define a 1)','[]','abc',1);
+            PRAGMA user_version=13;",
+        )
+        .unwrap();
+        let source = dir.path().canonicalize().unwrap().join("repo");
+        let alias = dir.path().join("alias");
+        fs::create_dir(&source).unwrap();
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let legacy = serde_json::json!([{"path":alias,"addedBy":"guide"}]);
+        conn.execute(
+            "UPDATE channels SET workspaces_json=?1 WHERE id='ch-1'",
+            [legacy.to_string()],
+        )
+        .unwrap();
+        drop(conn);
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let hub = CommsHub::with_store(store.clone());
+        let room = hub.channel_summary(None, "ch-1").unwrap();
+        assert_eq!(room.topic.as_deref(), Some("Herbs"));
+        assert_eq!((room.group, room.workspaces_rev), (None, 0));
+        let update: ChannelUpdate =
+            serde_json::from_str(r#"{"channel":"ch-1","group":"  Home  "}"#).unwrap();
+        hub.update_channel(None, None, update, |_| 0).unwrap();
+        hub.join_channel("guest", dir.path(), "ch-1").unwrap();
+        let mount = ChannelWorkspaceInput {
+            path: source.display().to_string(),
+            label: Some("Demo".into()),
+        };
+        hub.set_workspaces(Some("guest"), "ch-1", vec![mount], Some(0))
+            .unwrap();
+        store.shutdown();
+        drop(hub);
+        drop(store);
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let room = CommsHub::with_store(store.clone())
+            .channel_summary(None, "ch-1")
+            .unwrap();
+        assert_eq!(room.group.as_deref(), Some("Home"));
+        assert_eq!(room.workspaces_rev, 1);
+        assert_eq!(room.workspaces.len(), 1);
+        assert_eq!(room.workspaces[0].path, source.to_str().unwrap());
+        assert_eq!(room.workspaces[0].added_by.as_deref(), Some("guide"));
+        assert_eq!(room.workspaces[0].label.as_deref(), Some("Demo"));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT source FROM mounted_preludes WHERE name='demo'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "(define a 1)"
+        );
+        store.shutdown();
     }
 
     #[test]

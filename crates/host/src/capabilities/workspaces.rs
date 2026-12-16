@@ -28,16 +28,6 @@ pub(crate) enum Caller {
     },
 }
 
-fn owner(slot: &SlotSummary) -> Option<&LeaseOwner> {
-    match &slot.state {
-        SlotState::Leased { owner, .. } => Some(owner),
-        SlotState::ReadyToLand { last_owner, .. } | SlotState::Dirty { last_owner, .. } => {
-            Some(last_owner)
-        }
-        SlotState::Idle => None,
-    }
-}
-
 impl Caller {
     pub(crate) fn resolve(sessions: &SessionManager, comms: &CommsHub, sid: &str) -> Result<Self> {
         let live = sessions.live_summary(sid);
@@ -106,7 +96,7 @@ impl Caller {
     fn visible(&self, slot: &SlotSummary) -> bool {
         match self {
             Self::Admin => true,
-            Self::Member { room, sid, .. } => match owner(slot) {
+            Self::Member { room, sid, .. } => match slot.state.owner() {
                 Some(LeaseOwner::Session {
                     session_id,
                     channel_id,
@@ -119,7 +109,7 @@ impl Caller {
     }
     fn cleanup(&self, slot: &SlotSummary) -> bool {
         matches!(self, Self::Admin)
-            || matches!((self,owner(slot)),(Self::Member{room,steward:true,..},Some(LeaseOwner::Session{channel_id:Some(id),..})) if id==room)
+            || matches!((self,slot.state.owner()),(Self::Member{room,steward:true,..},Some(LeaseOwner::Session{channel_id:Some(id),..})) if id==room)
     }
 }
 
@@ -231,7 +221,10 @@ pub(crate) async fn dispatch(
         }
         PoolRequest::Release { slot_id, lease_id } => match &caller {
             Caller::Admin => {
-                if !matches!(owner(find(&slot_id)?), Some(LeaseOwner::External { .. })) {
+                if !matches!(
+                    find(&slot_id)?.state.owner(),
+                    Some(LeaseOwner::External { .. })
+                ) {
                     return Err(PoolError::StaleLease);
                 }
                 // External release is an explicit attestation: all writers exited.
@@ -249,7 +242,7 @@ pub(crate) async fn dispatch(
         PoolRequest::Refresh { slot_id } => {
             let slot = find(&slot_id)?;
             if !caller.cleanup(slot)
-                && !matches!((&caller,owner(slot)),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
+                && !matches!((&caller,slot.state.owner()),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
             {
                 return Err(PoolError::Unsafe);
             }

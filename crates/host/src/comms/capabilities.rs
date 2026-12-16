@@ -1,12 +1,14 @@
 //! Steel capabilities for `peers/*` and `channels/*`.
 
-use super::{OpenChannelOpts, OpenMode, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS};
+use super::{
+    workspaces::Target, OpenChannelOpts, OpenMode, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS,
+};
 use crate::capability::{
     opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
     CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
-use cant_protocol::daemon::ChannelWorkspace;
+use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace, ChannelWorkspaceInput};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,49 +91,27 @@ impl Capability for PeersAnnounce {
     }
 }
 
-fn opt_workspaces(args: &Value, tool: &str) -> Result<Vec<ChannelWorkspace>, CapabilityError> {
-    let Some(val) = args.get("workspaces") else {
-        return Ok(Vec::new());
-    };
-    if val.is_null() {
-        return Ok(Vec::new());
-    }
+fn workspaces(val: &Value, tool: &str) -> Result<Vec<ChannelWorkspaceInput>, CapabilityError> {
     let arr = val.as_array().ok_or_else(|| {
         CapabilityError::invalid_args(
             tool,
-            "'workspaces' must be an array of path strings or {path, label?} objects.",
+            "Expected a list of workspace paths or {path, label?} objects.",
         )
     })?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        match item {
-            Value::String(s) => out.push(ChannelWorkspace {
-                path: s.clone(),
+    arr.iter()
+        .map(|item| match item {
+            Value::String(path) => Ok(ChannelWorkspaceInput {
+                path: path.clone(),
                 label: None,
-                added_by: None,
             }),
-            Value::Object(_) => {
-                let path = opt_str(item, "path").ok_or_else(|| {
-                    CapabilityError::invalid_args(
-                        tool,
-                        "'workspaces' object entries require a non-empty 'path' string.",
-                    )
-                })?;
-                out.push(ChannelWorkspace {
-                    path: path.to_string(),
-                    label: opt_str(item, "label").map(ToString::to_string),
-                    added_by: opt_str(item, "addedBy").map(ToString::to_string),
-                });
-            }
-            _ => {
-                return Err(CapabilityError::invalid_args(
-                    tool,
-                    "'workspaces' entries must be strings or {path, label?} objects.",
-                ));
-            }
-        }
-    }
-    Ok(out)
+            Value::Object(_) => serde_json::from_value(item.clone())
+                .map_err(|e| CapabilityError::invalid_args(tool, e.to_string())),
+            _ => Err(CapabilityError::invalid_args(
+                tool,
+                "Expected a path or {path, label?} object.",
+            )),
+        })
+        .collect()
 }
 
 struct ChannelsOpen {
@@ -165,18 +145,71 @@ impl Capability for ChannelsOpen {
                 ))
             }
         };
+        let invalid =
+            |e: serde_json::Error| CapabilityError::invalid_args("channels/open", e.to_string());
+        let visibility = args
+            .get("visibility")
+            .map(|v| serde_json::from_value::<ChannelVisibility>(v.clone()))
+            .transpose()
+            .map_err(invalid)?
+            .unwrap_or_default();
         let opts = OpenChannelOpts {
+            group: args
+                .get("group")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(invalid)?,
             to: opt_str(&args, "to").map(ToString::to_string),
             name: opt_str(&args, "name").map(ToString::to_string),
             members: opt_str_list(&args, "members", "channels/open")?.unwrap_or_default(),
             topic: opt_str(&args, "topic").map(ToString::to_string),
-            workspaces: opt_workspaces(&args, "channels/open")?,
+            workspaces: args
+                .get("workspaces")
+                .map(|v| workspaces(v, "channels/open"))
+                .transpose()?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ws| ChannelWorkspace {
+                    path: ws.path,
+                    label: ws.label,
+                    added_by: None,
+                })
+                .collect(),
             prompts: None,
             message: args
                 .get("message")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
         };
+        if visibility == ChannelVisibility::Private {
+            if mode != OpenMode::Join
+                || ["to", "members", "message"]
+                    .iter()
+                    .any(|key| args.get(key).is_some())
+            {
+                return Err(CapabilityError::invalid_args(
+                    "channels/open",
+                    "A private room must join its creator without #:to, #:members or #:message.",
+                ));
+            }
+            let owner = ctx.comms.peer_me(&ctx.session_id, &ctx.cwd);
+            let channel = ctx
+                .comms
+                .create_private_room(
+                    &ctx.session_id,
+                    &owner.handle,
+                    &ctx.cwd,
+                    super::PrivateRoomOpts {
+                        name: opts.name,
+                        group: opts.group,
+                        workspaces: Some(opts.workspaces),
+                        topic: opts.topic,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| CapabilityError::exec("CommsError", e))?;
+            return Ok(json!({"channel": channel}));
+        }
         let posting = opts.message.is_some();
         let open = || {
             ctx.comms
@@ -201,8 +234,11 @@ impl Capability for ChannelsUpdate {
         &self.meta
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let update = serde_json::from_value(args)
+        let mut update: super::ChannelUpdate = serde_json::from_value(args)
             .map_err(|e| CapabilityError::invalid_args("channels/update", e.to_string()))?;
+        if matches!(&update.group, Some(Some(name)) if name.is_empty()) {
+            update.group = Some(None);
+        }
         let updated = ctx
             .sessions
             .update_channel(Some(ctx.session_id.clone()), update)
@@ -251,6 +287,58 @@ impl Capability for ChannelsRemoveWorkspace {
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(updated)
             .map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
+    }
+}
+
+struct ChannelsSetWorkspaces {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for ChannelsSetWorkspaces {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let tool = "channels/set-workspaces";
+        let channel = req_str(&args, "channel", tool)?;
+        let mounts = workspaces(&args["workspaces"], tool)?;
+        let expected = args
+            .get("expectedRev")
+            .map(|v| {
+                v.as_u64().ok_or_else(|| {
+                    CapabilityError::invalid_args(tool, "Expected a nonnegative revision.")
+                })
+            })
+            .transpose()?;
+        let target = if channel.starts_with('#') {
+            Target::Reference(channel)
+        } else {
+            Target::Id(channel)
+        };
+        let updated = ctx
+            .comms
+            .replace_workspaces(Some(&ctx.session_id), target, mounts, expected)
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        Ok(json!(updated))
+    }
+}
+
+struct ChannelsArchive {
+    meta: CapabilityMeta,
+    archived: bool,
+}
+#[async_trait]
+impl Capability for ChannelsArchive {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let channel = req_str(&args, "channel", &self.meta.tool_name)?;
+        let updated = ctx
+            .comms
+            .archive_channel(Some(&ctx.session_id), channel, self.archived)
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
+        Ok(json!(updated))
     }
 }
 
@@ -468,7 +556,9 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "join": { "type": "boolean", "description": "Join as the caller (default true). False creates a new named public room without joining; no to, members or message." },
                     "members": { "type": "array", "items": { "type": "string" }, "description": "Additional peer handles, handle@room refs, or session IDs to invite." },
                     "topic": { "type": "string", "description": "Channel topic/purpose." },
-                    "workspaces": { "type": "array", "description": "Optional list of workspace paths (strings or {path, label?} objects) associated with this channel." },
+                    "group": { "type": "string", "description": "Initial group for a new room (1–48 characters)." },
+                    "visibility": { "type": "string", "enum": ["public", "private"], "description": "Private creates a new room with just you; no join=false, to, members or message." },
+                    "workspaces": { "type": "array", "description": "Initial absolute directory paths (strings or {path, label?} objects) for a new room." },
                     "message": { "type": "string", "description": "Optional initial message to send immediately." }
                 }
             }),
@@ -482,7 +572,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_update".into(),
             api_path: vec!["channels".into(), "update".into()],
-            description: "Update one or more settings of an open room as its steward or a local operator. Making a room public exposes its history and Room Env.".into(),
+            description: "Update one or more settings of an open room as its steward or a local operator. Clear group with #:group json-null or an empty string. Making a room public exposes its history and Room Env.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -491,6 +581,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" },
                     "name": { "type": "string" },
                     "topic": { "type": "string", "description": "Empty string clears the topic." },
+                    "group": { "type": ["string", "null"], "description": "Room group (1–48 characters). Empty string or json-null ungroups." },
                     "visibility": { "type": "string", "enum": ["public", "private"] },
                     "pinned": { "type": "boolean" }
                 }
@@ -617,11 +708,51 @@ pub fn register(catalog: &CapabilityCatalog) {
         },
     }));
 
+    for (name, archived) in [("archive", true), ("restore", false)] {
+        catalog.register(Arc::new(ChannelsArchive {
+            archived,
+            meta: CapabilityMeta {
+                tool_name: format!("__cant_channels_{name}"),
+                api_path: vec!["channels".into(), name.into()],
+                description: format!("{name} an open room as a member or local operator."),
+                params_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["channel"],
+                    "properties": { "channel": { "type": "string" } }
+                }),
+                result_schema: json!({ "type": "object" }),
+                argument_mode: ArgumentMode::Single,
+                language_hints: steel_pos(&["channel"]),
+            },
+        }));
+    }
+    catalog.register(Arc::new(ChannelsSetWorkspaces {
+        meta: CapabilityMeta {
+            tool_name: "__cant_channels_set_workspaces".into(),
+            api_path: vec!["channels".into(), "setWorkspaces".into()],
+            description: "Atomically replace ordered mounts by room ID or #name with a list of absolute directory paths or {path, label?} objects. Pass an empty list to detach all; guard against stale edits with #:expected-rev workspacesRev.".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["channel", "workspaces"],
+                "properties": {
+                    "channel": { "type": "string" },
+                    "workspaces": { "type": "array" },
+                    "expectedRev": { "type": "integer", "minimum": 0 }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_pos(&["channel", "workspaces"]),
+        },
+    }));
+
     catalog.register(Arc::new(ChannelsAddWorkspace {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_add_workspace".into(),
             api_path: vec!["channels".into(), "addWorkspace".into()],
-            description: "Associate a workspace directory path with an open channel (deduplicated by normalized path).".into(),
+            description: "Mount an existing absolute directory in an open room (deduplicated by canonical path).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -642,7 +773,9 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_remove_workspace".into(),
             api_path: vec!["channels".into(), "removeWorkspace".into()],
-            description: "Remove a workspace directory path from an open channel.".into(),
+            description:
+                "Remove a mounted directory from an open room after reconciling its pooled slots."
+                    .into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

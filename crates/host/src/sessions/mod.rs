@@ -1261,7 +1261,12 @@ impl SessionManager {
                 claimant: Claimant::Session {
                     session_id: sid.clone(),
                     handle: opts.handle.clone(),
-                    channel_id: opts.channel.clone(),
+                    // The lease belongs to the room authorizing its mount even
+                    // when the child itself stays headless (opts.channel == None).
+                    channel_id: match &original {
+                        Caller::Member { room, .. } => Some(room.clone()),
+                        Caller::Admin => opts.channel.clone(),
+                    },
                     bind_cwd: true,
                 },
                 task: workspace
@@ -1445,31 +1450,6 @@ impl SessionManager {
         )
     }
 
-    /// Resolve an existing working directory for a waking session. If the persisted
-    /// `cwd` still exists, returns it unchanged; otherwise falls back to the first
-    /// existing mounted workspace on the session's bound channel (if any).
-    fn resolve_wake_cwd(
-        &self,
-        session_id: &str,
-        persisted_cwd: &str,
-        channel_id: Option<&str>,
-    ) -> String {
-        if Path::new(persisted_cwd).is_dir() {
-            return persisted_cwd.to_string();
-        }
-        if let Some(ws) = channel_id
-            .and_then(|ch_id| self.comms.channel_summary(Some(session_id), ch_id))
-            .and_then(|ch| {
-                ch.workspaces
-                    .into_iter()
-                    .find(|w| Path::new(&w.path).is_dir())
-            })
-        {
-            return ws.path;
-        }
-        persisted_cwd.to_string()
-    }
-
     /// Wake a `Hibernated` or `Interrupted` session lazily (native driver resume when available,
     /// falling back to compact room + turn context replay). Optionally re-enqueues an interrupted turn.
     pub fn wake_session(
@@ -1510,7 +1490,7 @@ impl SessionManager {
         intent: WakeIntent<'_>,
         handoff: Option<Handoff>,
     ) -> Result<SessionSummary, String> {
-        let (mut summary, system_prompt, resume_handle, strict_native, retry) = {
+        let (summary, system_prompt, resume_handle, strict_native, retry) = {
             let inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -1555,24 +1535,22 @@ impl SessionManager {
             )
         };
         let driver = InteractiveDriver::from_name(&summary.driver)?;
-        let cwd = summary.cwd;
-        if strict_native && (!Path::new(&cwd).is_dir() || resume_handle.is_none()) {
+        let cwd_path = PathBuf::from(&summary.cwd);
+        if strict_native && (!cwd_path.is_dir() || resume_handle.is_none()) {
             return Err("Native fork or its original working directory is unavailable".into());
         }
-        // A durable binding is immutable. Never substitute a room mount, even
-        // when the old cache directory is missing or a new pool is disabled.
-        let effective_cwd = if self.pool.is_bound(session_id) {
-            cwd
-        } else {
-            self.pool.reject_bare(Path::new(&cwd))?;
-            self.resolve_wake_cwd(session_id, &cwd, summary.channel_id.as_deref())
-        };
+        // A room's mounts do not determine its sessions' working directories.
+        if !self.pool.is_bound(session_id) {
+            self.pool.reject_bare(&cwd_path)?;
+        }
         let mut slot_env = Default::default();
         let writer = self
             .pool
-            .writer(session_id, Path::new(&effective_cwd), true, &mut slot_env)
+            .writer(session_id, &cwd_path, true, &mut slot_env)
             .map_err(|e| e.to_string())?;
-        let cwd_path = PathBuf::from(&effective_cwd);
+        if !cwd_path.is_dir() {
+            return Err(format!("Session working directory '{}' is unavailable. Restore it or start a new session with an explicit cwd.", cwd_path.display()));
+        }
         let mut push_guard: Option<PushGuard> = None;
         if let Some(ref ch_id) = summary.channel_id {
             let require_membership =
@@ -1602,7 +1580,6 @@ impl SessionManager {
             let inner = self.inner.lock().unwrap();
             intent.validate(self, &inner.sessions[session_id])?;
         }
-        summary.cwd = effective_cwd;
         self.launch(
             Launch {
                 driver,

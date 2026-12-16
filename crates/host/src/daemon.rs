@@ -685,12 +685,19 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 cwd,
                 name,
                 prompts,
-            } => match manager.comms().open_private_room(
+                group,
+                workspaces,
+            } => match manager.comms().create_private_room(
                 &session_id,
                 &handle,
                 Path::new(&cwd),
-                name.as_deref(),
-                prompts,
+                crate::comms::PrivateRoomOpts {
+                    name,
+                    prompts,
+                    group,
+                    workspaces,
+                    topic: None,
+                },
             ) {
                 Ok(channel) => DaemonResponse::ChannelOpened {
                     channel,
@@ -699,6 +706,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::ChannelOpen {
+                group,
                 name,
                 topic,
                 workspaces,
@@ -725,6 +733,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         cwd_path,
                         crate::comms::OpenChannelOpts {
                             to: None,
+                            group,
                             name,
                             members: Vec::new(),
                             topic,
@@ -780,8 +789,23 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelSetWorkspaces {
+                channel_id,
+                session_id,
+                workspaces,
+                expected_workspaces_rev,
+            } => match manager.comms().set_workspaces(
+                session_id.as_deref(),
+                &channel_id,
+                workspaces,
+                expected_workspaces_rev,
+            ) {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelUpdate {
                 channel,
+                group,
                 session_id,
                 name,
                 topic,
@@ -793,6 +817,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     session_id,
                     crate::comms::ChannelUpdate {
                         channel,
+                        group,
                         name,
                         topic,
                         visibility,
@@ -2971,6 +2996,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_and_private_rooms_create_with_exact_initial_mounts() {
+        use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace};
+        let manager = test_manager();
+        let neutral = tempfile::tempdir().unwrap();
+        let cwd = neutral.path().display().to_string();
+        let mut workspaces = Vec::new();
+        for n in 0..=2 {
+            for private in [false, true] {
+                let name = Some(format!("notes-{private}-{n}"));
+                let group = Some("  Ideas  ".to_owned());
+                let request = if private {
+                    DaemonRequest::ChannelOpenPrivate {
+                        session_id: "cli-demo".into(),
+                        handle: "guide".into(),
+                        cwd: cwd.clone(),
+                        name,
+                        prompts: Default::default(),
+                        group,
+                        workspaces: Some(workspaces.clone()),
+                    }
+                } else {
+                    DaemonRequest::ChannelOpen {
+                        session_id: Some("cli-demo".into()),
+                        handle: Some("guide".into()),
+                        cwd: Some(cwd.clone()),
+                        name,
+                        prompts: None,
+                        group,
+                        workspaces: workspaces.clone(),
+                        topic: None,
+                        message: None,
+                    }
+                };
+                let DaemonResponse::ChannelOpened { channel, .. } = rpc(&manager, &request).await
+                else {
+                    panic!("open failed")
+                };
+                assert_eq!(channel.visibility == ChannelVisibility::Private, private);
+                assert_eq!(channel.group.as_deref(), Some("Ideas"));
+                assert_eq!(channel.workspaces, workspaces);
+                assert_eq!(channel.workspaces_rev, 0);
+            }
+            let path = neutral.path().join(format!("repo-{n}"));
+            std::fs::create_dir(&path).unwrap();
+            workspaces.push(ChannelWorkspace {
+                path: path.canonicalize().unwrap().display().to_string(),
+                label: Some(format!("Source {n}")),
+                added_by: Some("guide".into()),
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_workspace_id_never_resolves_to_a_replacement_alias() {
+        let manager = test_manager();
+        let hub = manager.comms();
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            hub.open_channel(
+                "cli",
+                dir.path(),
+                crate::comms::OpenChannelOpts {
+                    name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+        };
+        let original = open("garden");
+        let at = hub
+            .archive_channel(None, &original.id, true)
+            .unwrap()
+            .archived_at
+            .unwrap();
+        hub.delete_archived("cli", &original.id, "garden", at)
+            .unwrap();
+        let replacement = open(&original.id);
+        assert_ne!(replacement.id, original.id);
+        assert_eq!(replacement.workspaces_rev, original.workspaces_rev);
+        let updates = hub.subscribe_channel_updates();
+        for channel_id in [original.id.clone(), format!("#{}", original.id)] {
+            let request = DaemonRequest::ChannelSetWorkspaces {
+                channel_id,
+                session_id: None,
+                workspaces: vec![],
+                expected_workspaces_rev: Some(original.workspaces_rev),
+            };
+            assert!(matches!(
+                rpc(&manager, &request).await,
+                DaemonResponse::Error { .. }
+            ));
+        }
+        assert!(updates.is_empty());
+        assert_eq!(
+            hub.channel_summary(None, &replacement.id)
+                .unwrap()
+                .workspaces_rev,
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn daemon_room_update_and_workspace_rpcs_emit_channel_updated_events() {
         use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace};
 
@@ -3001,13 +3129,18 @@ mod tests {
             DaemonResponse::Ok
         ));
 
+        let root = tempfile::tempdir().unwrap();
+        let demo = root.path().canonicalize().unwrap().display().to_string();
+        let service = format!("{demo}/service");
+        std::fs::create_dir(&service).unwrap();
         let open_resp = rpc(
             &manager,
             &DaemonRequest::ChannelOpen {
+                group: Some("Workbench".into()),
                 name: Some("#ws-room".into()),
                 topic: Some("multi workspace".into()),
                 workspaces: vec![ChannelWorkspace {
-                    path: "/workspace/demo/".into(),
+                    path: demo.clone(),
                     label: Some("demo".into()),
                     added_by: None,
                 }],
@@ -3022,7 +3155,8 @@ mod tests {
         match open_resp {
             DaemonResponse::ChannelOpened { channel, .. } => {
                 assert_eq!(channel.workspaces.len(), 1);
-                assert_eq!(channel.workspaces[0].path, "/workspace/demo");
+                assert_eq!(channel.workspaces[0].path, demo);
+                assert_eq!(channel.group.as_deref(), Some("Workbench"));
             }
             other => panic!("expected ChannelOpened, got {other:?}"),
         }
@@ -3041,6 +3175,7 @@ mod tests {
         }
 
         let patch = |session_id| DaemonRequest::ChannelUpdate {
+            group: Some(None),
             channel: "#ws-room".into(),
             session_id,
             name: None,
@@ -3058,7 +3193,7 @@ mod tests {
             panic!("local admin update failed");
         };
         assert_eq!(updated.visibility, ChannelVisibility::Private);
-        assert!(updated.pinned && updated.topic.is_none());
+        assert!(updated.pinned && updated.topic.is_none() && updated.group.is_none());
         line.clear();
         timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
             .await
@@ -3073,14 +3208,14 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(channel).unwrap(),
-            serde_json::to_value(updated).unwrap()
+            serde_json::to_value(&updated).unwrap()
         );
 
         let add_resp = rpc(
             &manager,
             &DaemonRequest::ChannelAddWorkspace {
                 channel: "#ws-room".into(),
-                path: "/workspace/service".into(),
+                path: service.clone(),
                 label: Some("svc".into()),
                 session_id: Some("cli-1".into()),
             },
@@ -3108,7 +3243,7 @@ mod tests {
             &manager,
             &DaemonRequest::ChannelRemoveWorkspace {
                 channel: "#ws-room".into(),
-                path: "/workspace/service/".into(),
+                path: format!("{service}/"),
                 session_id: Some("cli-1".into()),
             },
         )
@@ -3119,6 +3254,36 @@ mod tests {
             }
             other => panic!("expected ChannelUpdatedResp, got {other:?}"),
         }
+
+        let set = DaemonRequest::ChannelSetWorkspaces {
+            channel_id: updated.id,
+            session_id: Some("cli-1".into()),
+            workspaces: Vec::new(),
+            expected_workspaces_rev: Some(2),
+        };
+        let DaemonResponse::ChannelUpdatedResp { channel } = rpc(&manager, &set).await else {
+            panic!("set failed")
+        };
+        assert!(channel.workspaces.is_empty());
+        assert_eq!(channel.workspaces_rev, 3);
+        assert!(matches!(
+            rpc(&manager, &set).await,
+            DaemonResponse::Error { .. }
+        ));
+        // The queued remove may already show the latest summary, but set emits its own event.
+        for _ in 0..2 {
+            line.clear();
+            timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel: live, .. }) =
+            serde_json::from_str(&line).unwrap()
+        else {
+            panic!("expected set event")
+        };
+        assert_eq!(live.workspaces_rev, 3);
 
         let close_resp = rpc(
             &manager,
@@ -3390,6 +3555,8 @@ mod tests {
             shutdown.clone(),
         ));
         let req = DaemonRequest::ChannelOpenPrivate {
+            group: None,
+            workspaces: None,
             session_id: "alice".into(),
             handle: "alice".into(),
             cwd: "/workspace/demo".into(),
@@ -3501,6 +3668,7 @@ mod tests {
         let open_resp = rpc(
             &manager,
             &DaemonRequest::ChannelOpen {
+                group: None,
                 name: Some("#prompted".into()),
                 topic: None,
                 workspaces: Vec::new(),

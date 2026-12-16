@@ -110,6 +110,16 @@ impl std::ops::Deref for Admission {
 
 impl PoolRuntime {
     pub(crate) async fn boot(&self, repl: &Arc<ReplManager>, cfg: &CantConfig) -> Result<()> {
+        self.boot_with_backend(repl, cfg, Arc::new(VcsBackend))
+            .await
+    }
+
+    pub(super) async fn boot_with_backend(
+        &self,
+        repl: &Arc<ReplManager>,
+        cfg: &CantConfig,
+        backend: Arc<dyn PoolBackend>,
+    ) -> Result<()> {
         let store = repl.store();
         self.repl
             .set(Arc::downgrade(repl))
@@ -130,7 +140,7 @@ impl PoolRuntime {
                 state.root = Some(settings.root.clone());
                 state.mode = settings.config.sccache;
             }
-            WorkspacePoolManager::start(store.clone(), settings, Arc::new(VcsBackend))
+            WorkspacePoolManager::start(store.clone(), settings, backend)
                 .await
                 .map(Some)
         }

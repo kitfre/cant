@@ -68,6 +68,19 @@ pub enum SlotState {
     },
 }
 
+impl SlotState {
+    /// A released slot still belongs to its last owner until reconciliation.
+    pub fn owner(&self) -> Option<&LeaseOwner> {
+        match self {
+            Self::Leased { owner, .. } => Some(owner),
+            Self::ReadyToLand { last_owner, .. } | Self::Dirty { last_owner, .. } => {
+                Some(last_owner)
+            }
+            Self::Idle => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirtyReason {

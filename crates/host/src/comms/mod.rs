@@ -6,9 +6,10 @@ use coordination::{Coordination, NoticeKey, Pending};
 pub mod env;
 pub mod env_capabilities;
 mod privacy;
+mod workspaces;
 use crate::now_ms;
 use privacy::PeerView;
-pub(crate) use privacy::SessionAdmission;
+pub(crate) use privacy::{PrivateRoomOpts, SessionAdmission};
 #[cfg(test)]
 mod tests;
 
@@ -16,8 +17,9 @@ use crate::sessions::{skills::WorkbenchSkills, CleanupAuthority};
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
-    ChannelWorkspace, DaemonEvent, HarnessKind, PeerReachability, PeerSummary, ReplyPosition,
-    RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts, SessionStatus, SessionSummary,
+    ChannelWorkspace, ChannelWorkspaceInput, DaemonEvent, HarnessKind, PeerReachability,
+    PeerSummary, ReplyPosition, RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
+    SessionStatus, SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -57,6 +59,11 @@ enum OpenMode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChannelUpdate {
+    #[serde(
+        default,
+        deserialize_with = "cant_protocol::daemon::deserialize_group_patch"
+    )]
+    pub group: Option<Option<String>>,
     pub channel: String,
     pub name: Option<String>,
     pub topic: Option<String>,
@@ -66,6 +73,7 @@ pub(crate) struct ChannelUpdate {
 
 #[derive(Debug, Clone, Default)]
 pub struct OpenChannelOpts {
+    pub group: Option<String>,
     pub to: Option<String>,
     pub name: Option<String>,
     pub members: Vec<String>,
@@ -285,6 +293,8 @@ struct ChannelRecord {
     created_at: u64,
     updated_at: u64,
     members: BTreeSet<String>,
+    group: Option<String>,
+    workspaces_rev: u64,
     workspaces: Vec<ChannelWorkspace>,
     prompts: Option<RoomPrompts>,
     workbench_skills: WorkbenchSkills,
@@ -310,6 +320,8 @@ impl ChannelRecord {
             summary: self.summary.clone(),
             pinned: self.pinned,
             archived_at: self.archived_at,
+            group: self.group.clone(),
+            workspaces_rev: self.workspaces_rev,
             workspaces: self.workspaces.clone(),
             prompts: self.prompts.clone(),
             members: self.members.clone(),
@@ -328,12 +340,6 @@ impl ChannelRecord {
 enum ReadMode {
     Consume { unread_only: bool },
     Peek,
-}
-
-enum ChannelEdit {
-    AddWorkspace { path: String, label: Option<String> },
-    RemoveWorkspace(String),
-    Prompts(Option<RoomPrompts>),
 }
 
 impl ChannelRecord {
@@ -391,6 +397,10 @@ impl ChannelRecord {
             }
             None => self.topic.clone(),
         };
+        let group = match update.group {
+            Some(group) => group.as_deref().map(normalize_group).transpose()?,
+            None => self.group.clone(),
+        };
         let visibility = update.visibility.unwrap_or(self.visibility);
         let pinned = update.pinned.unwrap_or(self.pinned);
         let updated_at = now_ms();
@@ -400,6 +410,7 @@ impl ChannelRecord {
                 row.name = Some(name.clone());
             }
             row.topic = topic.clone();
+            row.group = group.clone();
             row.visibility = visibility;
             row.pinned = pinned;
             row.updated_at = updated_at;
@@ -423,45 +434,10 @@ impl ChannelRecord {
                 .retain(|k, _| self.members.contains(&k.recipient));
         }
         self.topic = topic;
+        self.group = group;
         self.visibility = visibility;
         self.pinned = pinned;
         self.updated_at = updated_at;
-        Ok(())
-    }
-
-    fn edit(
-        &mut self,
-        caller_id: Option<&str>,
-        peers: &HashMap<String, PeerRecord>,
-        edit: ChannelEdit,
-    ) -> Result<(), String> {
-        match edit {
-            ChannelEdit::AddWorkspace { path, label } => {
-                self.ensure_open(caller_id)?;
-                let added_by = caller_id.map(|id| {
-                    peers
-                        .get(id)
-                        .map(|p| p.handle.clone())
-                        .unwrap_or_else(|| id.to_string())
-                });
-                upsert_workspace(
-                    &mut self.workspaces,
-                    ChannelWorkspace {
-                        path,
-                        label,
-                        added_by,
-                    },
-                );
-            }
-            ChannelEdit::RemoveWorkspace(path) => {
-                self.ensure_open(caller_id)?;
-                self.workspaces.retain(|w| w.path != path);
-            }
-            ChannelEdit::Prompts(prompts) => {
-                self.ensure_open(caller_id)?;
-                self.prompts = prompts.and_then(RoomPrompts::normalized);
-            }
-        }
         Ok(())
     }
 
@@ -666,6 +642,8 @@ impl ChannelRecord {
                 .find(|m| m.history.is_none())
                 .map_or(self.created_at, |m| m.timestamp_ms),
             unread,
+            group: self.group.clone(),
+            workspaces_rev: self.workspaces_rev,
             workspaces: self.workspaces.clone(),
             prompts: self.prompts.clone(),
             pinned: self.pinned,
@@ -808,6 +786,8 @@ impl CommsHub {
                                 created_at: pc.row.created_at,
                                 updated_at: pc.row.updated_at,
                                 members: pc.row.members,
+                                group: pc.row.group,
+                                workspaces_rev: pc.row.workspaces_rev,
                                 workspaces: pc.row.workspaces,
                                 prompts: pc.row.prompts,
                                 workbench_skills: WorkbenchSkills::try_from(pc.workbench_skills)
@@ -1144,20 +1124,21 @@ impl CommsHub {
     ) -> Result<ChannelSummary, String> {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, channel)?;
+        inner.channels[&ch_id].ensure_room_editor(caller_id, &inner.peers)?;
         let ch = inner.channels.get_mut(&ch_id).unwrap();
-        ch.ensure_access(caller_id)?;
         // The archive timestamp is also the delete confirmation token. A quick
         // restore and re-archive must invalidate it even within one clock tick.
         let ts = now_ms().max(ch.updated_at.saturating_add(1));
+        if let Some(store) = &self.store {
+            store.commit(StoreOp::SetChannelArchived {
+                channel_id: ch_id.clone(),
+                archived_at: archived.then_some(ts),
+                updated_at: ts,
+            })?;
+        }
         ch.archived_at = archived.then_some(ts);
         ch.updated_at = ts;
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
-        if let Some(ref store) = self.store {
-            store.send(StoreOp::SetChannelArchived {
-                channel_id: ch_id.clone(),
-                archived_at: archived.then_some(ts),
-            });
-        }
         let _ = self.channel_updates_tx.send((ch_id, None));
         Ok(out)
     }
@@ -1430,6 +1411,15 @@ impl CommsHub {
         opts: OpenChannelOpts,
         mode: OpenMode,
     ) -> Result<OpenChannelResult, String> {
+        let group = opts.group.as_deref().map(normalize_group).transpose()?;
+        let mut mounts = workspaces::initial(opts.workspaces)?;
+        if opts
+            .message
+            .as_deref()
+            .is_some_and(|body| body.trim().is_empty())
+        {
+            return Err("Message body cannot be empty.".into());
+        }
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
         ensure_peer_locked(
@@ -1454,24 +1444,8 @@ impl CommsHub {
             target_peer_ids.insert(resolved);
         }
 
-        let caller_handle = inner.peers.get(caller_id).map(|p| p.handle.clone());
-        let mut normalized_workspaces = Vec::with_capacity(opts.workspaces.len());
-        for ws in opts.workspaces {
-            let norm_path = normalize_workspace_path(&ws.path)?;
-            let label = ws
-                .label
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let added_by = ws
-                .added_by
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| caller_handle.clone());
-            normalized_workspaces.push(ChannelWorkspace {
-                path: norm_path,
-                label,
-                added_by,
-            });
+        for ws in &mut mounts {
+            ws.added_by = Some(inner.peers[caller_id].handle.clone());
         }
 
         let channel_id = if let Some(ref raw_name) = opts.name {
@@ -1486,6 +1460,9 @@ impl CommsHub {
                     || inner.channels[&existing_id].visibility == ChannelVisibility::Private
                 {
                     return Err("Room name is unavailable.".into());
+                }
+                if group.is_some() || !mounts.is_empty() {
+                    return Err("Room already exists. Use channels/update or channels/set-workspaces to edit it.".into());
                 }
                 admit_members_locked(
                     &mut inner,
@@ -1521,7 +1498,7 @@ impl CommsHub {
             }
         } else if opts.to.is_none() && opts.members.is_empty() {
             let has_topic = opts.topic.as_deref().is_some_and(|t| !t.trim().is_empty());
-            if normalized_workspaces.is_empty() && !has_topic {
+            if mounts.is_empty() && !has_topic && group.is_none() {
                 return Err("channels/open requires #:name (for a room) or #:to / #:members (for a direct channel).".into());
             }
             create_channel_locked(
@@ -1532,6 +1509,9 @@ impl CommsHub {
                 target_peer_ids,
             )
         } else {
+            if group.is_some() || !mounts.is_empty() {
+                return Err("Only rooms can have groups or mounted workspaces.".into());
+            }
             create_channel_locked(
                 &mut inner,
                 ChannelKind::Direct,
@@ -1542,8 +1522,9 @@ impl CommsHub {
         };
 
         let ch = inner.channels.get_mut(&channel_id).unwrap();
-        for ws in normalized_workspaces {
-            upsert_workspace(&mut ch.workspaces, ws);
+        if group.is_some() || !mounts.is_empty() {
+            ch.group = group;
+            ch.workspaces = mounts;
         }
         if ch.prompts.is_none() {
             ch.prompts = opts.prompts.and_then(RoomPrompts::normalized);
@@ -1681,24 +1662,6 @@ impl CommsHub {
         ch.updated_at = now;
         let summary = inner.channels[&id].summary(Some(caller_id), &inner.peers);
         let _ = self.channel_updates_tx.send((id, None));
-        Ok(summary)
-    }
-
-    fn edit_channel(
-        &self,
-        caller_id: Option<&str>,
-        channel: &str,
-        edit: ChannelEdit,
-    ) -> Result<ChannelSummary, String> {
-        let mut inner = self.inner.lock().unwrap();
-        let id = resolve_channel_locked(&inner, channel)?;
-        let CommsInner {
-            channels, peers, ..
-        } = &mut *inner;
-        let ch = channels.get_mut(&id).unwrap();
-        ch.edit(caller_id, peers, edit)?;
-        let summary = ch.summary(caller_id, peers);
-        self.publish_locked(&mut inner, id, None);
         Ok(summary)
     }
 
@@ -1950,45 +1913,20 @@ impl CommsHub {
         }
     }
 
-    pub fn add_workspace(
-        &self,
-        caller_id: Option<&str>,
-        channel: &str,
-        path: &str,
-        label: Option<String>,
-    ) -> Result<ChannelSummary, String> {
-        self.edit_channel(
-            caller_id,
-            channel,
-            ChannelEdit::AddWorkspace {
-                path: normalize_workspace_path(path)?,
-                label: label
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty()),
-            },
-        )
-    }
-
-    pub fn remove_workspace(
-        &self,
-        caller_id: Option<&str>,
-        channel: &str,
-        path: &str,
-    ) -> Result<ChannelSummary, String> {
-        self.edit_channel(
-            caller_id,
-            channel,
-            ChannelEdit::RemoveWorkspace(normalize_workspace_path(path)?),
-        )
-    }
-
     pub fn set_channel_prompts(
         &self,
         caller_id: Option<&str>,
         channel: &str,
         prompts: Option<RoomPrompts>,
     ) -> Result<ChannelSummary, String> {
-        self.edit_channel(caller_id, channel, ChannelEdit::Prompts(prompts))
+        let mut inner = self.inner.lock().unwrap();
+        let id = resolve_channel_locked(&inner, channel)?;
+        let ch = inner.channels.get_mut(&id).unwrap();
+        ch.ensure_open(caller_id)?;
+        ch.prompts = prompts.and_then(RoomPrompts::normalized);
+        let summary = inner.channels[&id].summary(caller_id, &inner.peers);
+        self.publish_locked(&mut inner, id, None);
+        Ok(summary)
     }
 
     pub(crate) fn update_channel(
@@ -2001,10 +1939,11 @@ impl CommsHub {
         let mut update = update;
         if update.name.is_none()
             && update.topic.is_none()
+            && update.group.is_none()
             && update.visibility.is_none()
             && update.pinned.is_none()
         {
-            return Err("Specify at least one of name, topic, visibility or pinned.".into());
+            return Err("Specify at least one of name, topic, group, visibility or pinned.".into());
         }
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, &update.channel)?;
@@ -2356,6 +2295,8 @@ fn stage_channel(
         created_at: ts,
         updated_at: ts,
         members,
+        group: None,
+        workspaces_rev: 0,
         workspaces: Vec::new(),
         workbench_skills: WorkbenchSkills::default(),
         prompts: None,
@@ -2727,49 +2668,18 @@ fn resolve_channel_locked(inner: &CommsInner, channel: &str) -> Result<String, S
     lookup_channel_locked(inner, trimmed).ok_or_else(|| format!("Unknown channel '{trimmed}'."))
 }
 
-fn normalize_workspace_path(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Workspace path cannot be empty.".into());
+fn normalize_group(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.starts_with('#')
+        || raw.chars().any(char::is_control)
+        || name.chars().count() > 48
+    {
+        return Err(
+            "Group must be 1–48 characters, without control characters or a leading #.".into(),
+        );
     }
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
-                if can_pop {
-                    out.pop();
-                } else if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    let s = out.to_string_lossy().into_owned();
-    if s.is_empty() {
-        Ok(".".into())
-    } else {
-        Ok(s)
-    }
-}
-
-fn upsert_workspace(workspaces: &mut Vec<ChannelWorkspace>, ws: ChannelWorkspace) {
-    if let Some(existing) = workspaces.iter_mut().find(|w| w.path == ws.path) {
-        if ws.label.is_some() {
-            existing.label = ws.label;
-        }
-        if existing.added_by.is_none() && ws.added_by.is_some() {
-            existing.added_by = ws.added_by;
-        }
-    } else {
-        workspaces.push(ws);
-    }
+    Ok(name.to_owned())
 }
 
 fn checked_room_name(inner: &CommsInner, ch_id: &str, raw: &str) -> Result<String, String> {

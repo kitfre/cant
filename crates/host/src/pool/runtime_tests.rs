@@ -330,6 +330,94 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
 }
 
 #[tokio::test]
+async fn managed_headless_peer_keeps_room_provenance_until_cleanup() {
+    use cant_protocol::daemon::AgentRole;
+    let f = Fixture::new();
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions
+        .pool()
+        .boot_with_backend(&mgr, &f.config, f.backend.clone())
+        .await
+        .unwrap();
+    let mut events = sessions.subscribe_events();
+    let source = ctx.cwd.canonicalize().unwrap().display().to_string();
+    let parent = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: source.clone(),
+            role: AgentRole::Steward,
+            channel: Some("#garden".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &parent.id, SessionStatus::Idle).await;
+    ctx.session_id = parent.id;
+    let room = parent.channel_id.unwrap();
+    let mounted = ctx.comms.add_workspace(None, &room, &source, None).unwrap();
+    let detach = || {
+        ctx.comms
+            .set_workspaces(None, &room, vec![], Some(mounted.workspaces_rev))
+    };
+
+    // Pause after the reservation has committed but before a lease exists.
+    f.backend.pause.store(true, Ordering::SeqCst);
+    let caller = ctx.clone();
+    let start = tokio::spawn(async move {
+        call(
+            &caller,
+            "sessions_start",
+            json!({"driver":"pi", "cwd":source, "workspace":{}}),
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), f.backend.entered.notified())
+        .await
+        .unwrap();
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    f.backend.resume.notify_one();
+    let child = start.await.unwrap();
+    let id = child["id"].as_str().unwrap();
+    let ready = wait_for_status(&mut events, id, SessionStatus::Idle).await;
+    assert!(ready.channel_id.is_none());
+    assert!(!ctx
+        .comms
+        .channel_summary(None, &room)
+        .unwrap()
+        .member_ids
+        .contains(&ready.id));
+    assert!(detach().unwrap_err().contains("pooled slots"));
+
+    let slot = f.record();
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .get_mut(&slot.id)
+        .unwrap()
+        .dirty = Some(DirtyReason::Edits);
+    sessions.stop_session(id).unwrap();
+    let dirty = released(&mgr).await;
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    let args =
+        json!({"slotId":dirty.id,"expectedVersion":dirty.version,"sessionId":id,"confirm":true});
+    assert_eq!(
+        call(&ctx, "workspaces_discard", args).await["state"]["kind"],
+        "idle"
+    );
+    assert!(detach().unwrap().workspaces.is_empty());
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
     use crate::comms::OpenChannelOpts;
     use cant_protocol::daemon::{AgentRole, ChannelWorkspace, DaemonEvent};
@@ -374,6 +462,19 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
     let mut outsider = ctx.clone();
     outsider.session_id = callers[1].id.clone();
     let grant = call(&ctx, "workspaces_acquire", json!({"repo":r})).await;
+    let room = callers[0].channel_id.as_deref().unwrap();
+    let detach = || {
+        ctx.comms
+            .set_workspaces(Some(&ctx.session_id), room, vec![], Some(0))
+    };
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    let other = callers[1].channel_id.as_deref().unwrap();
+    ctx.comms
+        .set_workspaces(None, other, vec![], Some(0))
+        .unwrap();
+    ctx.comms
+        .add_workspace(None, other, r.to_str().unwrap(), None)
+        .unwrap();
     assert!(grant["leaseId"]
         .as_str()
         .unwrap()
@@ -413,6 +514,12 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
     let path = Path::new(grant["path"].as_str().unwrap());
     put(path, "base", "local");
     let dirty = call(&ctx, "workspaces_release", release.clone()).await;
+    assert!(detach().unwrap_err().contains("pooled slots"));
+    assert!(ctx
+        .comms
+        .remove_workspace(None, room, r.to_str().unwrap())
+        .unwrap_err()
+        .contains("pooled slots"));
     let mut discard = json!({"slotId":dirty["id"],"expectedVersion":dirty["version"],"confirm":true,"sessionId":ctx.session_id});
     let cap = ctx
         .catalog
@@ -454,6 +561,7 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
     wait_for_status(&mut events, &ctx.session_id, SessionStatus::Idle).await;
     let new = Caller::resolve(sessions, &ctx.comms, &ctx.session_id).unwrap();
     assert!(!old.same_runtime(&new));
+    assert!(detach().unwrap().workspaces.is_empty());
     mgr.shutdown().await;
 }
 

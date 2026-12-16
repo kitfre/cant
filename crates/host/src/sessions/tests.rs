@@ -2281,6 +2281,7 @@ done
     mgr.update_channel(
         None,
         ChannelUpdate {
+            group: None,
             channel: room.into(),
             name: None,
             topic: None,
@@ -4123,6 +4124,51 @@ exec sleep 30
 }
 
 #[tokio::test]
+async fn steward_cwd_is_independent_of_room_mounts() {
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}exec sleep 30"));
+    let ctx = session_context(&fixture);
+    let mut events = ctx.sessions.subscribe_events();
+    let roots = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for n in [0, 2] {
+        let mounts = roots[..n]
+            .iter()
+            .map(|dir| cant_protocol::daemon::ChannelWorkspace {
+                path: dir.path().display().to_string(),
+                label: None,
+                added_by: None,
+            })
+            .collect();
+        let room = ctx
+            .comms
+            .open_channel(
+                "cli",
+                &ctx.cwd,
+                OpenChannelOpts {
+                    name: Some(format!("notes-{n}")),
+                    workspaces: mounts,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        let session = ctx
+            .sessions
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                role: AgentRole::Steward,
+                channel: Some(room.id),
+                cwd: ctx.cwd.display().to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ready = wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+        assert_eq!(Path::new(&ready.cwd), ctx.cwd);
+        ctx.sessions.stop_session(&session.id).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn missing_cwd_reports_clear_directory_error() {
     let fixture = MockAcpFixture::new("exec sleep 30\n");
     let missing = fixture.dir.path().join("renamed-away-emu");
@@ -4147,24 +4193,14 @@ async fn missing_cwd_reports_clear_directory_error() {
 }
 
 #[tokio::test]
-async fn wake_session_self_heals_missing_cwd_from_channel_workspace() {
+async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
     use crate::config::PersistenceConfig;
     use crate::store::{SessionRow, StateStore, StoreOp};
     use cant_protocol::daemon::ChannelWorkspace;
 
-    let fixture = MockAcpFixture::new(
-        r#"
-read -r init_line
-echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
-read -r new_line
-echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-healed"}}'
-exec sleep 30
-"#,
-    );
     let fallback_ws = tempfile::tempdir().unwrap();
     let fallback_str = fallback_ws.path().to_string_lossy().into_owned();
-    let deleted_cwd = fixture
-        .dir
+    let deleted_cwd = fallback_ws
         .path()
         .join("deleted-emu")
         .to_string_lossy()
@@ -4232,25 +4268,16 @@ exec sleep 30
     let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
     let mgr = Arc::new(SessionManager::with_store(
         Arc::clone(&comms),
-        InteractiveLaunchConfig {
-            agy: fixture.launch_config(),
-            ..Default::default()
-        },
+        InteractiveLaunchConfig::default(),
         Arc::clone(&store),
     ));
-    let mut events = mgr.subscribe_events();
 
     assert!(mgr
         .wake_session("sess_moved", true)
         .unwrap_err()
         .contains("Interrupted prompt unavailable"));
-    let woken = mgr
-        .wake_session("sess_moved", false)
-        .expect("wake should fall back to channel mounted workspace");
-    assert_eq!(woken.cwd, fallback_str);
-    assert_eq!(woken.channel_id.as_deref(), Some(channel_id.as_str()));
-    wait_for_status(&mut events, "sess_moved", SessionStatus::Idle).await;
-
+    let error = mgr.wake_session("sess_moved", false).unwrap_err();
+    assert!(error.contains(&deleted_cwd), "{error}");
     mgr.shutdown_all();
     store.flush();
     store.shutdown();
@@ -4269,7 +4296,8 @@ exec sleep 30
         .into_iter()
         .find(|s| s.id == "sess_moved")
         .expect("session persisted");
-    assert_eq!(persisted.cwd, fallback_str);
+    assert_eq!(persisted.cwd, deleted_cwd);
+    assert_eq!(persisted.channel_id, Some(channel_id));
     store2.shutdown();
 }
 
@@ -4509,12 +4537,17 @@ async fn delete_archived_channel_checks_identity_and_survives_reopen() {
         .bindings
         .is_empty());
     assert!(store.load_sessions_snapshot().unwrap().sessions.is_empty());
-    store.shutdown();
     let at = hub
         .archive_channel(None, &fresh, true)
         .unwrap()
         .archived_at
         .unwrap();
+    store.shutdown();
+    assert!(hub.archive_channel(None, &fresh, false).is_err());
+    assert_eq!(
+        hub.channel_summary(None, &fresh).unwrap().archived_at,
+        Some(at)
+    );
     assert!(hub.delete_archived(&viewer, &fresh, "orchard", at).is_err());
     assert!(hub.channel_summary(None, &fresh).is_some());
 }
