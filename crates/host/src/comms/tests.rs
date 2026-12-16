@@ -88,13 +88,13 @@ fn reachability_raii_guards_enforce_precedence_and_cleanup() {
             PeerReachability::Active
         );
         {
-            let _listen = hub.acquire_listen("sess-1");
+            let _listen = hub.acquire_listen("sess-1", None);
             assert_eq!(
                 hub.peer_me("sess-1", Path::new("/repo/cant")).reachability,
                 PeerReachability::Listening
             );
             {
-                let _push = hub.acquire_push("sess-1");
+                let _push = hub.acquire_push("sess-1", None);
                 assert_eq!(
                     hub.peer_me("sess-1", Path::new("/repo/cant")).reachability,
                     PeerReachability::Push
@@ -122,8 +122,8 @@ fn old_guards_cannot_change_a_replacement_peers_reachability() {
     let cwd = Path::new("/workspace/demo");
     let acquire = || {
         (
-            hub.acquire_push("agent"),
-            hub.acquire_listen("agent"),
+            hub.acquire_push("agent", None),
+            hub.acquire_listen("agent", None),
             hub.acquire_active("agent"),
         )
     };
@@ -158,7 +158,7 @@ fn stale_peers_are_hidden_by_default_unless_push_or_include_stale() {
     let hub = Arc::new(CommsHub::with_stale_after(Duration::from_millis(10)));
     hub.touch_peer("idle-agy", Path::new("/repo/a"), HarnessKind::Antigravity);
     hub.touch_peer("live-pi", Path::new("/repo/b"), HarnessKind::Pi);
-    let _push = hub.acquire_push("live-pi");
+    let _push = hub.acquire_push("live-pi", None);
 
     std::thread::sleep(Duration::from_millis(25));
 
@@ -367,8 +367,8 @@ async fn failed_post_rpcs_restore_new_and_existing_senders_and_displaced_handles
 fn unmanaged_receipts_keep_transport_and_cursor_semantics() {
     let hub = Arc::new(CommsHub::new());
     let cwd = Path::new("/workspace/demo");
-    let _push = hub.acquire_push("push");
-    let _listen = hub.acquire_listen("listen");
+    let _push = hub.acquire_push("push", None);
+    let _listen = hub.acquire_listen("listen", None);
     let _active = hub.acquire_active("active");
     hub.peer_me("idle", cwd);
     for (id, transport, delivery) in [
@@ -397,7 +397,7 @@ async fn push_subscriber_receives_channel_event_and_waiter_wakes_immediately() {
     hub.touch_peer("pi-peer", Path::new("/code/pi"), HarnessKind::Pi);
     hub.touch_peer("agy-peer", Path::new("/code/agy"), HarnessKind::Antigravity);
 
-    let _push_guard = hub.acquire_push("pi-peer");
+    let _push_guard = hub.acquire_push("pi-peer", None);
     let mut events = hub.subscribe_events();
 
     let opened = hub
@@ -2283,4 +2283,105 @@ async fn legacy_history_is_paged_but_never_delivered() {
         .messages
         .is_empty());
     store.shutdown();
+}
+
+#[tokio::test]
+async fn wait_and_push_reachability_respect_room_scope_and_wildcards() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let room = |name: &str| {
+        let id = hub
+            .open_channel(
+                "sender",
+                cwd,
+                OpenChannelOpts {
+                    name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        hub.join_channel("reader", cwd, &id).unwrap();
+        id
+    };
+    let a = room("orchard");
+    let b = room("grove");
+    let check = |room: &str, transport, delivery| {
+        let sent = hub
+            .send_message("sender", cwd, room, "update".into())
+            .unwrap();
+        let report = &sent.deliveries[0];
+        assert_eq!(report.transport, transport);
+        assert_eq!(report.delivery, DeliveryOutcome::Unmanaged(delivery));
+    };
+    for scoped in [true, false] {
+        let wait = hub.wait_for_messages(
+            "reader",
+            cwd,
+            scoped.then_some("#orchard"),
+            Duration::from_secs(2),
+        );
+        tokio::pin!(wait);
+        tokio::select! { biased; _ = &mut wait => panic!("no message yet"), _ = tokio::task::yield_now() => {} }
+        if scoped {
+            check(&b, TransportHint::Idle, UnmanagedDelivery::Queued);
+        } else {
+            check(&b, TransportHint::Listening, UnmanagedDelivery::Woken);
+        }
+        check(&a, TransportHint::Listening, UnmanagedDelivery::Woken);
+        assert!(!wait.await.unwrap().timed_out);
+        let _guard = hub.acquire_push("reader", scoped.then_some(&a));
+        if scoped {
+            check(&b, TransportHint::Idle, UnmanagedDelivery::Queued);
+        } else {
+            check(&b, TransportHint::Push, UnmanagedDelivery::Pushed);
+        }
+        check(&a, TransportHint::Push, UnmanagedDelivery::Pushed);
+        for room in [&a, &b] {
+            hub.read_channel(Some("reader"), room, false, 20).unwrap();
+        }
+    }
+}
+
+#[test]
+fn watches_reject_direct_archived_and_closed_sources() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    hub.peer_me("reader", cwd);
+    let direct = hub
+        .send_to_target("sender", cwd, None, "reader", "hello".into())
+        .unwrap()
+        .channel_id;
+    let room = hub
+        .open_channel(
+            "sender",
+            cwd,
+            OpenChannelOpts {
+                name: Some("orchard".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    let reject = |id: &str| {
+        let err = hub
+            .room_env_watch(
+                "sender",
+                Some(id),
+                "*",
+                env::RoomWatchFilter::AnyChange,
+                true,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("open, unarchived room"), "{err}");
+    };
+    reject(&direct);
+    hub.archive_channel(None, &room, true).unwrap();
+    reject(&room);
+    hub.archive_channel(None, &room, false).unwrap();
+    hub.close_channel("sender", &room, None).unwrap();
+    reject(&room);
 }

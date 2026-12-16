@@ -327,6 +327,33 @@ fn computation_key(key: &str) -> bool {
 }
 
 impl super::CommsHub {
+    /// Read the final status and its notification proof at one revision, even
+    /// if the parent has already claimed the watch and it has disarmed.
+    pub(crate) fn status_revisions(
+        &self,
+        room: &str,
+        handle: &str,
+        parent: &str,
+    ) -> (Option<u64>, Option<u64>) {
+        let inner = self.inner.lock().unwrap();
+        let Some(ch) = inner
+            .channels
+            .get(room)
+            .filter(|ch| ch.can_access(Some(parent)))
+        else {
+            return (None, None);
+        };
+        let Ok(key) = RoomBindingKey::for_write("status", handle, false) else {
+            return (None, None);
+        };
+        (
+            ch.env.bindings.get(key.as_str()).map(|b| b.rev),
+            ch.watch_proof
+                .get(&(key.as_str().into(), parent.into()))
+                .copied(),
+        )
+    }
+
     /// One snapshot under the room access lock. No aliases, namespace fallback,
     /// read cursors, or copies of unrelated room state.
     pub(crate) fn room_computation(

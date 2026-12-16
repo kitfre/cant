@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct NoticeKey {
-    pub(crate) room: String,
+    pub(crate) room: Option<String>,
     pub(crate) recipient: String,
     pub(crate) cause: String,
 }
@@ -18,6 +18,18 @@ pub struct InterruptedChild {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Coordination {
+    RoomPost {
+        room: String,
+        seq: u64,
+        sender: String,
+        audience: TurnAudience,
+    },
+    Prompt {
+        prompt_id: String,
+        order: u64,
+        prompt: String,
+        audience: TurnAudience,
+    },
     Direct {
         source: String,
         seq: u64,
@@ -51,15 +63,20 @@ pub(crate) fn direct_header(msg: &ChannelMessage) -> String {
 impl Coordination {
     pub(crate) fn revision(&self) -> u64 {
         match self {
-            Self::Direct { seq, .. } => *seq,
+            Self::Direct { seq, .. } | Self::RoomPost { seq, .. } => *seq,
+            Self::Prompt { order, .. } => *order,
             Self::Watch { change, .. } => change.rev,
             Self::ChildEnded { turn_seq, .. } => *turn_seq,
             Self::Recovered { .. } => 1, // each fenced aggregate has a unique key
         }
     }
 
-    pub(super) fn key(&self, room: &str, recipient: &str) -> NoticeKey {
+    pub(super) fn key(&self, room: Option<&str>, recipient: &str) -> NoticeKey {
         let cause = match self {
+            Self::RoomPost { seq, .. } => format!("room:{seq}"),
+            Self::Prompt {
+                order, prompt_id, ..
+            } => format!("prompt:{order:020}:{prompt_id}"),
             Self::Direct { seq, .. } => format!("dm:{seq}"),
             Self::Watch { watch_id, .. } => watch_id.clone(),
             Self::ChildEnded {
@@ -68,21 +85,46 @@ impl Coordination {
             Self::Recovered { .. } => format!("recovery:{}", uuid::Uuid::new_v4()),
         };
         NoticeKey {
-            room: match self {
-                Self::Direct { source, .. } => source.clone(),
-                _ => room.into(),
-            },
+            room: room.map(str::to_owned),
             recipient: recipient.into(),
             cause,
         }
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Pending {
-    pub(super) notice: Coordination,
-    // Not durable. Hydration by itself is never a reason to start a writer.
-    pub(super) wake: bool,
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub(crate) notice: Coordination,
+    pub(crate) wake: bool,
+    // Stable across restart, independent of room sequence and binding revision.
+    pub(crate) order: u64,
+}
+
+// Scheduling metadata only; a scan never copies a pending prompt body.
+pub(crate) struct Offer {
+    pub key: NoticeKey,
+    pub wake: bool,
+    pub lane: Lane,
+}
+
+#[derive(PartialEq)]
+pub(crate) enum Lane {
+    Direct,
+    Input,
+    Notice,
+}
+
+impl Pending {
+    pub(super) fn new(notice: Coordination, order: u64) -> Self {
+        Self {
+            wake: !matches!(notice, Coordination::Recovered { .. }),
+            notice,
+            order,
+        }
+    }
+    pub(super) fn put(&self, key: &NoticeKey) -> StoreOp {
+        StoreOp::PutNotice(key.clone(), Box::new(self.clone()))
+    }
 }
 
 impl ChannelRecord {
@@ -102,6 +144,7 @@ impl ChannelRecord {
     }
 
     pub(super) fn forget_notices(&mut self, sid: &str) {
+        self.watch_proof.retain(|(_, watcher), _| watcher != sid);
         self.pending.retain(|k, p| {
             if k.recipient == sid {
                 return false;
@@ -112,7 +155,10 @@ impl ChannelRecord {
                     children.retain(|c| c.id != sid && c.parent != sid);
                     !children.is_empty()
                 }
-                Coordination::Watch { .. } | Coordination::Direct { .. } => true,
+                Coordination::Watch { .. }
+                | Coordination::Direct { .. }
+                | Coordination::Prompt { .. }
+                | Coordination::RoomPost { .. } => true,
             }
         });
     }
@@ -141,11 +187,30 @@ impl CommsInner {
         })
     }
 
-    fn authorized(&self, key: &NoticeKey, home: Option<&str>) -> bool {
-        if !self.active_home(&key.recipient, home) {
+    fn authorized(&self, key: &NoticeKey, session: &SessionSummary) -> bool {
+        let home = session.channel_id.as_deref();
+        if session.id != key.recipient
+            || matches!(
+                session.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            )
+            || !self.active_home(&key.recipient, home)
+        {
             return false;
         }
-        let Some(ch) = self.channels.get(&key.room) else {
+        let Some(room) = key.room.as_deref() else {
+            return home.is_none()
+                && self.headless.get(key).is_some_and(|p| {
+                    matches!(
+                        p.notice,
+                        Coordination::Prompt {
+                            audience: TurnAudience::Coordination,
+                            ..
+                        }
+                    )
+                });
+        };
+        let Some(ch) = self.channels.get(room) else {
             return false;
         };
         let Some(p) = ch.pending.get(key) else {
@@ -153,16 +218,27 @@ impl CommsInner {
         };
         match &p.notice {
             Coordination::Direct { source, .. } => {
-                source == &key.room && ch.direct_member(&key.recipient)
+                source == room && ch.direct_member(&key.recipient)
             }
+            Coordination::Prompt { audience, .. } => {
+                home == Some(room) && *audience == TurnAudience::Coordination
+            }
+            Coordination::RoomPost {
+                room: source,
+                audience,
+                ..
+            } => home == Some(room) && source == room && *audience != TurnAudience::Direct,
             Coordination::Watch { .. } => {
                 ch.is_open_room() && ch.archived_at.is_none() && ch.can_access(Some(&key.recipient))
             }
             Coordination::ChildEnded { child_id, .. } => {
-                home == Some(&key.room) && ch.active_member(child_id)
+                session.role == cant_protocol::daemon::AgentRole::Steward
+                    && home.is_some()
+                    && ch.active_member(child_id)
+                    && ch.can_access(Some(&key.recipient))
             }
             Coordination::Recovered { children } => {
-                home == Some(&key.room)
+                home == Some(room)
                     && children
                         .iter()
                         .any(|c| ch.active_member(&c.id) && ch.active_member(&c.parent))
@@ -198,43 +274,85 @@ impl CommsHub {
             .is_some_and(|ch| ids.iter().all(|id| ch.active_member(id)))
     }
 
-    pub(crate) fn authorized_notice(&self, key: &NoticeKey, home: Option<&str>) -> bool {
-        self.inner.lock().unwrap().authorized(key, home)
+    pub(crate) fn authorized_notice(&self, key: &NoticeKey, session: &SessionSummary) -> bool {
+        self.inner.lock().unwrap().authorized(key, session)
     }
 
-    pub(crate) fn pending_notices(&self) -> Vec<(NoticeKey, bool)> {
+    pub(crate) fn pending_notices(&self) -> Vec<Offer> {
         let inner = self.inner.lock().unwrap();
         let mut pending: Vec<_> = inner
             .channels
             .values()
             .flat_map(|ch| ch.pending.iter())
+            .chain(inner.headless.iter())
             .collect();
-        pending.sort_unstable_by_key(|(key, p)| (&key.room, p.notice.revision(), &key.recipient));
+        pending.sort_unstable_by_key(|(key, p)| (p.order, &key.recipient, &key.cause));
         pending
             .into_iter()
-            .map(|(key, p)| (key.clone(), p.wake))
+            .map(|(key, p)| Offer {
+                key: key.clone(),
+                wake: p.wake,
+                lane: match &p.notice {
+                    Coordination::Direct { .. } => Lane::Direct,
+                    Coordination::Prompt { .. } | Coordination::RoomPost { .. } => Lane::Input,
+                    _ => Lane::Notice,
+                },
+            })
             .collect()
     }
 
-    /// Only the oldest unclaimed DM in each thread may enter a writer. A
-    /// fresh wake can therefore drain older messages hydrated without intent,
-    /// but neither backpressure nor a writer replacement can reorder them.
-    pub(crate) fn ready_notices(&self) -> Vec<(NoticeKey, bool)> {
-        let mut heads = HashMap::new();
-        let mut ready: Vec<(NoticeKey, bool)> = Vec::new();
-        for (key, wake) in self.pending_notices() {
-            if key.cause.starts_with("dm:") {
-                let index = heads
-                    .entry((key.room.clone(), key.recipient.clone()))
-                    .or_insert(ready.len());
-                if *index != ready.len() {
-                    ready[*index].1 |= wake;
-                    continue;
-                }
-            }
-            ready.push((key, wake));
+    pub(crate) fn stage_prompt(
+        &self,
+        recipient: &str,
+        home: Option<&str>,
+        prompt: String,
+    ) -> Result<NoticeKey, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.active_home(recipient, home) {
+            return Err("Session home room is no longer available".into());
         }
-        ready
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| prompt.len() > store.max_blob_bytes)
+        {
+            return Err("Prompt exceeds lossless storage limit".into());
+        }
+        let order = inner.last_order + 1;
+        let notice = Coordination::Prompt {
+            prompt_id: uuid::Uuid::new_v4().to_string(),
+            order,
+            prompt,
+            audience: TurnAudience::Coordination,
+        };
+        let key = notice.key(home, recipient);
+        let pending = Pending::new(notice, order);
+        if let Some(store) = &self.store {
+            store.commit(pending.put(&key))?;
+        }
+        inner.last_order = order;
+        match home {
+            Some(room) => &mut inner.channels.get_mut(room).unwrap().pending,
+            None => &mut inner.headless,
+        }
+        .insert(key.clone(), pending);
+        self.coordination_ready.notify_one();
+        Ok(key)
+    }
+
+    pub(crate) fn authorized_child(
+        &self,
+        room: &str,
+        child: &str,
+        parent: &str,
+        home: &str,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.active_home(parent, Some(home))
+            && inner
+                .channels
+                .get(room)
+                .is_some_and(|ch| ch.active_member(child) && ch.can_access(Some(parent)))
     }
 
     // The child completion and its fallback have a single commit point. Even
@@ -247,17 +365,24 @@ impl CommsHub {
         commit: impl FnOnce(Option<StoreOp>) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
+        let Some(Some(home)) = inner.managed.get(recipient) else {
+            return commit(None);
+        };
+        if !inner.active_home(recipient, Some(home)) {
+            return commit(None);
+        }
+        let order = inner.last_order + 1;
         let Some(ch) = inner
             .channels
             .get_mut(room)
-            .filter(|ch| ch.active_member(recipient))
+            .filter(|ch| ch.can_access(Some(recipient)))
         else {
             return commit(None);
         };
         if !matches!(&notice,Coordination::ChildEnded{child_id,..} if ch.active_member(child_id)) {
             return commit(None);
         }
-        let key = notice.key(room, recipient);
+        let key = notice.key(Some(room), recipient);
         if ch
             .pending
             .get(&key)
@@ -265,11 +390,10 @@ impl CommsHub {
         {
             return commit(None);
         }
-        commit(Some(StoreOp::PutNotice(
-            key.clone(),
-            Box::new(notice.clone()),
-        )))?;
-        ch.pending.insert(key, Pending { notice, wake: true });
+        let pending = Pending::new(notice, ch.pending.get(&key).map_or(order, |p| p.order));
+        commit(Some(pending.put(&key)))?;
+        ch.pending.insert(key, pending);
+        inner.last_order = order;
         self.coordination_ready.notify_one();
         Ok(())
     }
@@ -282,6 +406,7 @@ impl CommsHub {
         still_interrupted: impl Fn(&InterruptedChild) -> bool,
     ) -> Result<Option<NoticeKey>, String> {
         let mut inner = self.inner.lock().unwrap();
+        let order = inner.last_order + 1;
         let Some(ch) = inner
             .channels
             .get_mut(room)
@@ -310,20 +435,16 @@ impl CommsHub {
         children.sort_by(|a, b| a.id.cmp(&b.id));
         children.dedup_by(|a, b| a.id == b.id);
         let notice = Coordination::Recovered { children };
-        let key = notice.key(room, recipient);
+        let key = notice.key(Some(room), recipient);
+        let pending = Pending::new(notice, order);
         if let Some(store) = &self.store {
-            ops.push(StoreOp::PutNotice(key.clone(), Box::new(notice.clone())));
+            ops.push(pending.put(&key));
             store.commit(StoreOp::Atomic(ops))?;
         }
         ch.pending
             .retain(|_, p| !matches!(p.notice, Coordination::Recovered { .. }));
-        ch.pending.insert(
-            key.clone(),
-            Pending {
-                notice,
-                wake: false,
-            },
-        );
+        ch.pending.insert(key.clone(), pending);
+        inner.last_order = order;
         Ok(Some(key))
     }
 
@@ -332,19 +453,34 @@ impl CommsHub {
     pub(crate) fn claim_notice<T>(
         &self,
         key: &NoticeKey,
-        home: Option<&str>,
+        session: &SessionSummary,
         claim: impl FnOnce(ClaimContext<'_>) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.authorized(key, home) {
+        if !inner.authorized(key, session) {
             return Ok(None);
         }
-        let ch = inner.channels.get_mut(&key.room).unwrap();
+        let Some(room) = &key.room else {
+            let notice = &inner.headless[key].notice;
+            let value = claim(ClaimContext {
+                notice,
+                label: "",
+                delta: None,
+                members: &BTreeSet::new(),
+                message: None,
+                consume: StoreOp::DeleteNotice(key.clone(), notice.revision()),
+            })?;
+            inner.headless.remove(key);
+            return Ok(Some(value));
+        };
+        let ch = inner.channels.get_mut(room).unwrap();
         let notice = &ch.pending[key].notice;
         let mut consume = StoreOp::DeleteNotice(key.clone(), notice.revision());
         let mut message = None;
         let mut cursor = None;
-        if let Coordination::Direct { seq, sender, .. } = notice {
+        if let Coordination::Direct { seq, sender, .. }
+        | Coordination::RoomPost { seq, sender, .. } = notice
+        {
             message = ch
                 .messages
                 .binary_search_by_key(seq, |m| m.seq)
@@ -354,6 +490,7 @@ impl CommsHub {
                     &m.from == sender && m.history.is_none() && !ch.unavailable_bodies.contains(seq)
                 });
             if message.is_none() {
+                tracing::warn!(recipient = %key.recipient, cause = %key.cause, reason = "source unavailable", "pruning notice");
                 if let Some(store) = &self.store {
                     store.commit(consume)?;
                 }
@@ -371,7 +508,11 @@ impl CommsHub {
             consume = StoreOp::Atomic(vec![consume, StoreOp::UpsertChannel(row)]);
         }
         let label = ch.room_label();
-        let mut env = matches!(notice, Coordination::ChildEnded { .. }).then(|| ch.env.clone());
+        let mut env = matches!(
+            notice,
+            Coordination::ChildEnded { .. } | Coordination::RoomPost { .. }
+        )
+        .then(|| ch.env.clone());
         let delta = env
             .as_mut()
             .and_then(|e| e.take_delta(&key.recipient, &label));
@@ -401,6 +542,7 @@ impl CommsHub {
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         reset()?;
+        inner.headless.retain(|k, _| k.recipient != sid);
         for ch in inner.channels.values_mut() {
             ch.forget_notices(sid);
             ch.env.remove_watch(sid, "*")?;

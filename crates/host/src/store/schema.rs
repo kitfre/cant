@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 15;
+pub const CURRENT_SCHEMA_VERSION: u32 = 16;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -425,6 +425,31 @@ ALTER TABLE session_turns ADD COLUMN direct INTEGER NOT NULL DEFAULT 0
     CHECK(direct IN (0, 1) AND (direct=0 OR room_reply=0));
 "#;
 
+const MIGRATION_V16: &str = r#"
+DROP TRIGGER stop_coordination;
+ALTER TABLE coordination RENAME TO coordination_v15;
+CREATE TABLE coordination (
+    channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
+    recipient TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    cause TEXT NOT NULL,
+    child_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    wake_eligible INTEGER NOT NULL DEFAULT 1,
+    queue_order INTEGER NOT NULL,
+    PRIMARY KEY(channel_id, recipient, cause)
+);
+CREATE UNIQUE INDEX headless_notice ON coordination(recipient, cause) WHERE channel_id IS NULL;
+INSERT INTO coordination(channel_id, recipient, cause, child_id, revision, payload, wake_eligible, queue_order)
+    SELECT channel_id, recipient, cause, child_id, revision, payload, cause NOT LIKE 'recovery:%', rowid
+    FROM coordination_v15;
+DROP TABLE coordination_v15;
+CREATE TRIGGER stop_coordination AFTER UPDATE OF status ON sessions WHEN new.status='stopped' BEGIN
+    DELETE FROM room_env_watches WHERE managed_session_id = new.id;
+    DELETE FROM coordination WHERE recipient = new.id OR child_id = new.id;
+END;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -617,6 +642,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v15", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v15 migration", e))?;
+    }
+    if version < 16 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v16 migration", e))?;
+        tx.execute_batch(MIGRATION_V16)
+            .map_err(|e| classify_migration_error("apply v16 migration", e))?;
+        tx.pragma_update(None, "user_version", 16u32)
+            .map_err(|e| classify_migration_error("set user_version v16", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v16 migration", e))?;
     }
     Ok(())
 }
@@ -922,6 +958,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(migrated, (3, None, false, 0));
+    }
+
+    #[test]
+    fn coordination_v16_migrates_wake_intent_and_accepts_headless_inputs() {
+        let mut old = Connection::open_in_memory().unwrap();
+        configure_connection(&old, false).unwrap();
+        for migration in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+            MIGRATION_V6,
+            MIGRATION_V7,
+            MIGRATION_V8,
+            MIGRATION_V9,
+            MIGRATION_V10,
+            MIGRATION_V11,
+            MIGRATION_V12,
+            MIGRATION_V13,
+            MIGRATION_V14,
+            MIGRATION_V15,
+        ] {
+            old.execute_batch(migration).unwrap();
+        }
+        old.execute_batch("INSERT INTO channels(id,kind,created_at,updated_at) VALUES ('ch-1','room',1,1);
+            INSERT INTO sessions(id,channel_id,driver,cwd,created_at,updated_at) VALUES ('guide','ch-1','pi','/workspace/demo',1,1);
+            INSERT INTO coordination(channel_id,recipient,cause,revision,payload) VALUES
+                ('ch-1','guide','dm:1',1,'first'), ('ch-1','guide','recovery:demo',1,'second');
+            PRAGMA user_version=15;").unwrap();
+        run_migrations(&mut old, 15).unwrap();
+        let rows = old
+            .prepare("SELECT payload,wake_eligible FROM coordination ORDER BY queue_order")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, [("first".into(), true), ("second".into(), false)]);
+        old.execute_batch("UPDATE sessions SET status='stopped' WHERE id='guide';")
+            .unwrap();
+        for db in [old, open_in_memory().unwrap()] {
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                16
+            );
+            db.execute_batch("INSERT INTO sessions(id,driver,cwd,created_at,updated_at) VALUES ('worker','pi','/workspace/demo',1,1);
+                INSERT INTO coordination(recipient,cause,revision,payload,queue_order) VALUES ('worker','prompt:1',1,'task',1);").unwrap();
+            assert_eq!(
+                db.query_row("SELECT sum(wake_eligible) FROM coordination", [], |r| r
+                    .get::<_, u64>(0))
+                    .unwrap(),
+                1
+            );
+            db.execute_batch("DELETE FROM sessions WHERE id='worker'")
+                .unwrap();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM coordination", [], |r| r
+                    .get::<_, u64>(0))
+                    .unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

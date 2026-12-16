@@ -1,6 +1,7 @@
 //! Delivery is level-triggered. Only the durable begin-turn transaction transfers
 //! ownership from a pending notice to an interrupted/retryable user turn.
 use super::*;
+use crate::comms::coordination::{Lane, Offer};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -17,15 +18,23 @@ pub(super) enum RecoveryPhase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeKind {
     Direct,
+    RoomPost(TurnAudience, u64),
     Ordinary,
     Recovery,
     RecoveryOnly,
 }
 
 impl NoticeKind {
+    pub(super) fn source_seq(self) -> Option<u64> {
+        match self {
+            Self::RoomPost(_, seq) => Some(seq),
+            _ => None,
+        }
+    }
     pub(super) fn audience(self) -> TurnAudience {
         match self {
             Self::Direct => TurnAudience::Direct,
+            Self::RoomPost(audience, _) => audience,
             Self::Ordinary | Self::Recovery | Self::RecoveryOnly => TurnAudience::Coordination,
         }
     }
@@ -70,7 +79,6 @@ impl SessionEntry {
 pub(super) enum WakeIntent<'a> {
     Resume,
     Retry,
-    Addressed,
     Coordination(&'a NoticeKey),
     Recovery(&'a NoticeKey),
 }
@@ -86,16 +94,12 @@ impl<'a> WakeIntent<'a> {
     }
     pub(super) fn validate(self, mgr: &SessionManager, entry: &SessionEntry) -> Result<(), String> {
         let s = &entry.summary;
-        let home = s.channel_id.as_deref();
         let allowed = match self {
             Self::Resume | Self::Retry => true,
-            Self::Addressed => {
-                home.is_some_and(|room| mgr.comms.authorized_members(room, &[&s.id]))
-            }
             Self::Coordination(key) => {
                 s.status == SessionStatus::Hibernated
                     && matches!(entry.runtime.turn, TurnState::Idle)
-                    && mgr.comms.authorized_notice(key, home)
+                    && mgr.comms.authorized_notice(key, s)
             }
             Self::Recovery(key) => {
                 s.role == AgentRole::Steward
@@ -103,7 +107,7 @@ impl<'a> WakeIntent<'a> {
                     && (s.status == SessionStatus::Hibernated
                         || (s.status == SessionStatus::Interrupted
                             && matches!(entry.runtime.turn, TurnState::Interrupted { .. })))
-                    && mgr.comms.authorized_notice(key, home)
+                    && mgr.comms.authorized_notice(key, s)
             }
         };
         if allowed {
@@ -152,7 +156,7 @@ impl SessionsInner {
         for child in children {
             if !members.contains(&child.id)
                 || !members.contains(&child.parent)
-                || !self.still_interrupted(child, &key.room)
+                || !self.still_interrupted(child, key.room.as_deref()?)
             {
                 continue;
             }
@@ -201,84 +205,122 @@ impl SessionManager {
             .is_some_and(|e| e.runtime.recovering())
     }
 
-    // Both the scanner and fresh addressed wakes promote under the admission gate.
-    // Holds have no ticket or notification cursor until the bounded inbox accepts them.
-    pub(super) fn promote_held(&self, sid: &str, room: &str, runtime: &mut SessionRuntime) {
-        let live = runtime.live.as_ref().unwrap();
-        while !runtime.held.is_empty() {
-            let Ok(permit) = live.cmd_tx.try_reserve() else {
-                break;
+    // Reserve in commit order under the admission gate. A live writer may
+    // carry drain tickets beyond cmd_tx capacity, never a second prompt body.
+    // No later input may bypass a blocked head, even on a subsequent scan.
+    pub(super) fn reserve_admitted(&self, inner: &mut SessionsInner) {
+        self.reserve_live(inner, &self.comms.pending_notices(), true);
+    }
+
+    fn reserve_live(&self, inner: &mut SessionsInner, pending: &[Offer], admitting: bool) {
+        let mut blocked = HashSet::new();
+        for Offer { key, lane, .. } in pending {
+            let sid = &key.recipient;
+            let Some(entry) = inner.sessions.get_mut(sid) else {
+                continue;
             };
-            let command = runtime.held.pop_front().unwrap();
-            let source = match &command {
-                SessionCommand::Prompt { source_seq, .. } => *source_seq,
-                _ => None,
-            };
-            permit.send(self.admitted(sid, command));
-            if let Some(seq) = source {
-                self.comms.mark_room_admitted(room, sid, seq);
+            if blocked.contains(sid)
+                || !entry.runtime.active()
+                || entry.runtime.recovering()
+                || entry.runtime.auto_paused
+                || matches!(
+                    entry.summary.status,
+                    SessionStatus::Interrupted | SessionStatus::Stopped | SessionStatus::Error
+                )
+                || !self.comms.authorized_notice(key, &entry.summary)
+            {
+                continue;
             }
+            let live = entry.runtime.live.as_mut().unwrap();
+            // A failed direct claim must be reservable again before its successor.
+            if *lane == Lane::Direct {
+                blocked.insert(sid.clone());
+            }
+            if live.queued.contains(key) {
+                continue;
+            }
+            let permit = live
+                .overflow
+                .is_empty()
+                .then(|| live.cmd_tx.try_reserve().ok())
+                .flatten();
+            if permit.is_none() && !(admitting && *lane == Lane::Input) {
+                blocked.insert(sid.clone());
+                continue;
+            }
+            live.queued.insert(key.clone());
+            let command = self.admitted(sid, SessionCommand::Coordinate(key.clone()));
+            if let Some(permit) = permit {
+                permit.send(command);
+            } else {
+                live.overflow.push_back(command);
+                live.overflow_ready.notify_one();
+            }
+            tracing::debug!(recipient = %sid, cause = %key.cause, disposition = "Enqueued", "live reservation");
         }
     }
 
-    // Called from a blocking task, never the channel broadcast reader. Reservations
-    // belong to LiveSession, so a dead writer cannot strand a pending key.
+    // Each pass and the number of outstanding launches are bounded. Init and
+    // detach notify the scanner when a slot opens; a failed launch is paused.
     pub(super) fn scan_pending(self: &Arc<Self>) {
-        {
-            let Ok(_gate) = self.admit() else {
-                return;
-            };
-            let mut inner = self.inner.lock().unwrap();
-            for entry in inner.sessions.values_mut().filter(|e| {
-                !e.runtime.held.is_empty() && e.runtime.active() && !e.runtime.recovering()
-            }) {
-                let sid = &entry.summary.id;
-                let Some(room) = entry
-                    .summary
-                    .channel_id
-                    .as_deref()
-                    .filter(|ch| self.comms.authorized_members(ch, &[sid]))
-                else {
-                    entry.runtime.held.clear();
-                    continue;
-                };
-                self.promote_held(sid, room, &mut entry.runtime);
-            }
+        const LIMIT: usize = 4;
+        let guard = match self.admit() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let pending = self.comms.pending_notices();
+        self.reserve_live(&mut inner, &pending, false);
+        // Starting recovery in one room can signal readiness while another
+        // still needs its generation-zero Steward. Do not preempt that fence.
+        if self.scheduling_recovery.load(Ordering::Acquire) {
+            return;
         }
-        for (key, wake) in self.comms.ready_notices() {
-            let Ok(guard) = self.admit() else {
-                return;
-            };
-            let mut inner = self.inner.lock().unwrap();
-            let Some(entry) = inner.sessions.get_mut(&key.recipient) else {
+        let capacity = LIMIT.saturating_sub(
+            inner
+                .sessions
+                .values()
+                .filter(|e| e.summary.status == SessionStatus::Starting)
+                .count(),
+        );
+        let mut selected = HashSet::new();
+        let mut wakes = Vec::new();
+        for Offer { key, wake, .. } in pending {
+            let sid = &key.recipient;
+            let Some(entry) = inner.sessions.get(sid) else {
                 continue;
             };
-            if entry.runtime.recovering()
-                || entry.runtime.auto_paused
-                || !self
-                    .comms
-                    .authorized_notice(&key, entry.summary.channel_id.as_deref())
-            {
+            if entry.runtime.live.is_some() || selected.contains(sid) {
                 continue;
             }
-            if entry.runtime.active() {
-                let live = entry.runtime.live.as_mut().unwrap();
-                if !live.queued.contains(&key) {
-                    if let Ok(permit) = live.cmd_tx.try_reserve() {
-                        live.queued.insert(key.clone());
-                        permit.send(
-                            self.admitted(&entry.summary.id, SessionCommand::Coordinate(key)),
-                        );
-                    }
-                }
-            } else if wake
-                && entry.runtime.live.is_none()
-                && entry.summary.status == SessionStatus::Hibernated
-                && !entry.runtime.auto_paused
+            let reason = if !wake {
+                "recovery only"
+            } else if entry.runtime.auto_paused {
+                "auto paused"
+            } else if entry.summary.status != SessionStatus::Hibernated
+                || !matches!(entry.runtime.turn, TurnState::Idle)
             {
-                drop(inner);
-                self.auto_wake(&guard, &key, WakeIntent::Coordination(&key));
-            }
+                "session fenced"
+            } else if !self.comms.authorized_notice(&key, &entry.summary) {
+                "unauthorized"
+            } else if wakes.len() == capacity {
+                "launch limit"
+            } else {
+                selected.insert(sid.clone());
+                wakes.push(key);
+                continue;
+            };
+            tracing::debug!(recipient = %sid, cause = %key.cause, reason, status = ?entry.summary.status, "rescan deferred");
+        }
+        drop(inner);
+        let full = capacity > 0 && wakes.len() == capacity;
+        for key in wakes {
+            tracing::info!(recipient = %key.recipient, cause = %key.cause, "rescan wake");
+            self.auto_wake(&guard, &key, WakeIntent::Coordination(&key));
+        }
+        // Even if all launches failed synchronously, reach the next batch.
+        if full {
+            self.comms.coordination_ready.notify_one();
         }
     }
 
@@ -289,6 +331,7 @@ impl SessionManager {
         intent: WakeIntent<'_>,
     ) {
         if let Err(err) = self.wake_session_locked(guard, &key.recipient, intent) {
+            tracing::warn!(recipient = %key.recipient, cause = %key.cause, "automatic wake failed; paused");
             self.report_coordination_error(&key.recipient, err);
         }
     }
@@ -402,7 +445,7 @@ impl SessionManager {
         id: &str,
         stamp: TurnStamp,
         end: TurnEnd,
-        post: impl FnOnce(&str) -> bool,
+        post: impl FnOnce(&str, Recipients<'_>) -> Vec<DeliveryReport>,
     ) -> Result<(), String> {
         let mut guard = self.gate();
         if !self.continuing(&mut guard) {
@@ -422,8 +465,12 @@ impl SessionManager {
             } => (Some(metrics), text, error),
             TurnEnd::Failed(error) => (None, String::new(), Some(error)),
         };
-        let posted = !text.is_empty() && post(&text);
-        let handoff = self.parent_handoff(&inner, id, stamp, posted, &text, error.as_deref());
+        let posted = if text.is_empty() || stamp.audience != TurnAudience::Room {
+            Vec::new()
+        } else {
+            post(&text, Recipients(Some(&inner)))
+        };
+        let handoff = self.parent_handoff(&inner, id, stamp, &posted, &text, error.as_deref());
         let assistant = (!text.is_empty()).then(|| SessionTurn {
             seq: entry.next_turn_seq + 1,
             role: "assistant".into(),
@@ -532,79 +579,89 @@ impl SessionManager {
         let parked = e.runtime.recovering();
         let parked_seq = e.summary.interrupted_turn_seq;
         let seq = e.next_turn_seq + 1;
-        let home = e.summary.channel_id.clone();
-        let claimed = self.comms.claim_notice(key, home.as_deref(), |ctx| {
-            let crate::comms::coordination::ClaimContext {
-                notice,
-                label,
-                delta,
-                members,
-                message,
-                consume,
-            } = ctx;
-            let kind = match notice {
-                Coordination::Direct { .. } => NoticeKind::Direct,
-                Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
-                Coordination::Recovered { .. } => NoticeKind::Recovery,
-                _ => NoticeKind::Ordinary,
-            };
-            let prompt = match notice {
-                Coordination::Direct { .. } => {
-                    let msg = message.expect("verified direct message");
-                    Some(crate::comms::coordination::direct_header(msg) + &msg.body)
-                }
-                Coordination::Watch {
-                    watch_id,
-                    change,
-                    note,
-                    count,
-                } => {
-                    let detail = change.diff.as_deref().unwrap_or(&change.shape);
-                    let note = note
-                        .as_ref()
-                        .map(|n| format!("\n  note: {n}"))
-                        .unwrap_or_default();
-                    let hits = if *count > 1 {
-                        format!(" ({count} matches)")
-                    } else {
-                        String::new()
-                    };
-                    Some(format!(
-                        "[room-watch {label} r{} · {watch_id}]{hits}\n  {} {}  (by {}){note}",
-                        change.rev, change.key, detail, change.by_handle
-                    ))
-                }
-                Coordination::ChildEnded {
-                    handle,
-                    failed,
-                    excerpt,
-                    ..
-                } => {
-                    let kind = if *failed { "error" } else { "idle" };
-                    let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
-                    Some(format!(
-                        "{delta}[peer-turn-ended @{handle} ({kind})]: {excerpt}"
-                    ))
-                }
-                Coordination::Recovered { children } => {
-                    inner.recovery_prompt(key, label, children, members, parked)
-                }
-            };
-            let Some(prompt) = prompt else {
-                if let Some(store) = &self.store {
-                    store.commit(consume)?;
-                }
-                return Ok(None);
-            };
-            let turn = SessionTurn {
-                seq,
-                role: "user".into(),
-                text: redact(prompt),
-                timestamp_ms: now_ms(),
-            };
-            self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
-            Ok(Some((turn, kind)))
-        })?;
+        let claimed = self
+            .comms
+            .claim_notice(key, &inner.sessions[id].summary, |ctx| {
+                let crate::comms::coordination::ClaimContext {
+                    notice,
+                    label,
+                    delta,
+                    members,
+                    message,
+                    consume,
+                } = ctx;
+                let kind = match notice {
+                    Coordination::RoomPost { audience, seq, .. } => {
+                        NoticeKind::RoomPost(*audience, *seq)
+                    }
+                    Coordination::Direct { .. } => NoticeKind::Direct,
+                    Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
+                    Coordination::Recovered { .. } => NoticeKind::Recovery,
+                    _ => NoticeKind::Ordinary,
+                };
+                let prompt = match notice {
+                    Coordination::Prompt { prompt, .. } => Some(prompt.clone()),
+                    Coordination::RoomPost { .. } => {
+                        let msg = message.expect("verified room post");
+                        let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
+                        Some(format!("{delta}[{}]: {}", msg.from_handle, msg.body))
+                    }
+                    Coordination::Direct { .. } => {
+                        let msg = message.expect("verified direct message");
+                        Some(crate::comms::coordination::direct_header(msg) + &msg.body)
+                    }
+                    Coordination::Watch {
+                        watch_id,
+                        change,
+                        note,
+                        count,
+                    } => {
+                        let detail = change.diff.as_deref().unwrap_or(&change.shape);
+                        let note = note
+                            .as_ref()
+                            .map(|n| format!("\n  note: {n}"))
+                            .unwrap_or_default();
+                        let hits = if *count > 1 {
+                            format!(" ({count} matches)")
+                        } else {
+                            String::new()
+                        };
+                        Some(format!(
+                            "[room-watch {label} r{} · {watch_id}]{hits}\n  {} {}  (by {}){note}",
+                            change.rev, change.key, detail, change.by_handle
+                        ))
+                    }
+                    Coordination::ChildEnded {
+                        handle,
+                        failed,
+                        excerpt,
+                        ..
+                    } => {
+                        let kind = if *failed { "error" } else { "idle" };
+                        let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
+                        Some(format!(
+                            "{delta}[peer-turn-ended @{handle} ({kind})]: {excerpt}"
+                        ))
+                    }
+                    Coordination::Recovered { children } => {
+                        inner.recovery_prompt(key, label, children, members, parked)
+                    }
+                };
+                let Some(prompt) = prompt else {
+                    if let Some(store) = &self.store {
+                        store.commit(consume)?;
+                    }
+                    return Ok(None);
+                };
+                let turn = SessionTurn {
+                    seq,
+                    role: "user".into(),
+                    text: redact(prompt),
+                    timestamp_ms: now_ms(),
+                };
+                self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
+                Ok(Some((turn, kind)))
+            })?;
         let Some((turn, kind)) = claimed.flatten() else {
             return Ok(None);
         };
@@ -615,10 +672,9 @@ impl SessionManager {
     }
 
     pub(crate) fn start_boot_recovery(self: &Arc<Self>, stop: CancellationToken) {
+        self.scheduling_recovery.store(true, Ordering::Release);
         let candidates = std::mem::take(&mut *self.boot_candidates.lock().unwrap());
-        if candidates.is_empty() {
-            return;
-        }
+        self.start_channel_router();
         let mgr = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut rooms = BTreeMap::<String, Vec<InterruptedChild>>::new();
@@ -640,6 +696,11 @@ impl SessionManager {
                 }
                 mgr.recover_room(&room, children, &stop);
             }
+            mgr.scheduling_recovery.store(false, Ordering::Release);
+            if !stop.is_cancelled() {
+                tracing::debug!("boot inbox rescan");
+                mgr.comms.coordination_ready.notify_one();
+            }
         });
     }
 
@@ -658,6 +719,7 @@ impl SessionManager {
             inner.still_interrupted(c, room) && inner.sessions[&c.id].runtime.generation == 0 && {
                 let p = &inner.sessions[&c.parent];
                 p.runtime.generation == 0
+                    && !p.runtime.auto_paused
                     && matches!(
                         (p.summary.status, p.runtime.turn),
                         (SessionStatus::Hibernated, TurnState::Idle)

@@ -33,7 +33,7 @@ pub const MAX_NOTICE_BODY_BYTES: usize = 4096;
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_WAIT_TIMEOUT_SECS: u64 = 100;
 
-use crate::sessions::Recipients;
+use crate::sessions::{Recipients, TurnAudience};
 pub use cant_protocol::daemon::{
     DeferReason, DeliveryOutcome, DeliveryReport, DeliveryStatus, FailReason, NotAddressedReason,
     TransportHint, TurnDisposition, UnmanagedDelivery,
@@ -223,6 +223,13 @@ enum PeerExit {
     RemoveSession,
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct TransportCounts {
+    push: usize,
+    listen: usize,
+    active: usize,
+}
+
 #[derive(Clone)]
 struct PeerRecord {
     id: String,
@@ -236,22 +243,34 @@ struct PeerRecord {
     tags: Vec<String>,
     parent: Option<String>,
     last_seen_ms: u64,
-    push_count: usize,
-    listen_count: usize,
-    active_count: usize,
+    transport: HashMap<Option<String>, TransportCounts>,
 }
 
 impl PeerRecord {
     fn reachability(&self) -> PeerReachability {
-        if self.push_count > 0 {
-            PeerReachability::Push
-        } else if self.listen_count > 0 {
-            PeerReachability::Listening
-        } else if self.active_count > 0 {
-            PeerReachability::Active
-        } else {
-            PeerReachability::Idle
+        self.reachability_in(None)
+    }
+
+    fn reachability_for_channel(&self, channel_id: &str) -> PeerReachability {
+        self.reachability_in(Some(channel_id))
+    }
+
+    fn reachability_in(&self, channel: Option<&str>) -> PeerReachability {
+        let mut hint = PeerReachability::Idle;
+        for (scope, counts) in &self.transport {
+            if scope.is_some() && channel.is_some() && scope.as_deref() != channel {
+                continue;
+            }
+            if counts.push > 0 {
+                return PeerReachability::Push;
+            }
+            if counts.listen > 0 {
+                hint = PeerReachability::Listening;
+            } else if counts.active > 0 && hint == PeerReachability::Idle {
+                hint = PeerReachability::Active;
+            }
         }
+        hint
     }
 
     fn is_stale(&self, now_ms: u64, stale_after_ms: u64) -> bool {
@@ -304,6 +323,7 @@ struct ChannelRecord {
     last_reply_ordinal: u64,
     env: env::RoomEnv,
     pending: HashMap<NoticeKey, Pending>,
+    watch_proof: HashMap<(String, String), u64>,
 }
 
 impl ChannelRecord {
@@ -586,6 +606,8 @@ impl ChannelRecord {
 #[derive(Default)]
 struct CommsInner {
     managed: HashMap<String, Option<String>>,
+    headless: HashMap<NoticeKey, Pending>,
+    last_order: u64,
     peers: HashMap<String, PeerRecord>,
     channels: HashMap<String, ChannelRecord>,
     room_by_name: HashMap<String, String>,
@@ -596,7 +618,8 @@ struct PeerGuard {
     hub: Arc<CommsHub>,
     session_id: String,
     incarnation: Arc<()>,
-    counter: fn(&mut PeerRecord) -> &mut usize,
+    channel: Option<String>,
+    counter: fn(&mut TransportCounts) -> &mut usize,
 }
 
 impl Drop for PeerGuard {
@@ -607,8 +630,11 @@ impl Drop for PeerGuard {
             .get_mut(&self.session_id)
             .filter(|peer| Arc::ptr_eq(&peer.incarnation, &self.incarnation))
         {
-            let count = (self.counter)(peer);
-            *count -= 1;
+            let counts = peer.transport.get_mut(&self.channel).unwrap();
+            *(self.counter)(counts) -= 1;
+            if *counts == TransportCounts::default() {
+                peer.transport.remove(&self.channel);
+            }
             peer.last_seen_ms = now_ms();
         }
     }
@@ -626,7 +652,7 @@ pub struct ActiveGuard {
 
 impl CommsInner {
     /// The managed registry outlives transport records. Only the session
-    /// manager's locked view can authorize staging work for a direct inbox.
+    /// manager's locked view can authorize staging work for a managed inbox.
     fn plan_delivery(
         &self,
         ch: &ChannelRecord,
@@ -636,7 +662,7 @@ impl CommsInner {
         durable: bool,
     ) -> (DeliveryReport, Option<Coordination>) {
         let peer = self.peers.get(id);
-        let transport = peer.map_or(TransportHint::Idle, PeerRecord::reachability);
+        let transport = peer.map_or(TransportHint::Idle, |p| p.reachability_for_channel(&ch.id));
         let session = recipients.get(id);
         let handle = peer
             .map(|p| p.handle.as_str())
@@ -664,30 +690,38 @@ impl CommsInner {
             Some(SessionStatus::Error) => return failed(FailReason::Errored),
             _ => {}
         }
-        if ch.kind == ChannelKind::Room {
-            let home = session
-                .map(|(s, _)| s.channel_id.as_ref())
-                .unwrap_or_else(|| self.managed[id].as_ref());
-            // Synchronous publish replaces this provisional outcome. Internal
-            // room replies are admitted later by the ordered broadcast.
-            let disposition = if home == Some(&ch.id) {
-                TurnDisposition::Deferred {
-                    reason: DeferReason::AwaitingAdmission,
-                    persisted: false,
-                }
-            } else {
-                TurnDisposition::NotAddressed {
-                    reason: NotAddressedReason::OtherHomeRoom,
-                }
-            };
-            return (managed(disposition), None);
-        }
         let Some((session, hold)) = session else {
             return failed(FailReason::Unauthorized);
         };
-        if !ch.direct_member(id) || !self.active_home(id, session.channel_id.as_deref()) {
-            return failed(FailReason::Unauthorized);
-        }
+        let notice = match ch.kind {
+            ChannelKind::Room => {
+                let audience = match recipients.addressed(id, message) {
+                    Ok(audience) => audience,
+                    Err(reason) => {
+                        return (managed(TurnDisposition::NotAddressed { reason }), None)
+                    }
+                };
+                if !ch.active_member(id) {
+                    return failed(FailReason::Unauthorized);
+                }
+                Coordination::RoomPost {
+                    room: ch.id.clone(),
+                    seq: message.seq,
+                    sender: message.from.clone(),
+                    audience,
+                }
+            }
+            ChannelKind::Direct => {
+                if !ch.direct_member(id) || !self.active_home(id, session.channel_id.as_deref()) {
+                    return failed(FailReason::Unauthorized);
+                }
+                Coordination::Direct {
+                    source: ch.id.clone(),
+                    seq: message.seq,
+                    sender: message.from.clone(),
+                }
+            }
+        };
         let disposition = match (hold, durable) {
             (None, true) => TurnDisposition::Persisted,
             (reason, persisted) => TurnDisposition::Deferred {
@@ -695,12 +729,7 @@ impl CommsInner {
                 persisted,
             },
         };
-        let dm = Coordination::Direct {
-            source: ch.id.clone(),
-            seq: message.seq,
-            sender: message.from.clone(),
-        };
-        (managed(disposition), Some(dm))
+        (managed(disposition), Some(notice))
     }
 }
 
@@ -759,6 +788,15 @@ impl CommsHub {
             match st.load_comms_snapshot() {
                 Ok(snap) => {
                     comms_inner.next_channel_num = snap.next_channel_num;
+                    comms_inner.last_order = snap
+                        .channels
+                        .iter()
+                        .flat_map(|ch| &ch.pending)
+                        .chain(&snap.headless)
+                        .map(|(_, p)| p.order)
+                        .max()
+                        .unwrap_or_default();
+                    comms_inner.headless = snap.headless.into_iter().collect();
                     for pc in snap.channels {
                         if let Some(num) = pc
                             .row
@@ -828,19 +866,8 @@ impl CommsHub {
                                 next_seq: pc.row.next_seq,
                                 last_reply_ordinal: 0,
                                 env: room_env,
-                                pending: pc
-                                    .pending
-                                    .into_iter()
-                                    .map(|(k, notice)| {
-                                        (
-                                            k,
-                                            Pending {
-                                                notice,
-                                                wake: false,
-                                            },
-                                        )
-                                    })
-                                    .collect(),
+                                pending: pc.pending.into_iter().collect(),
+                                watch_proof: HashMap::new(),
                             },
                         );
                     }
@@ -869,6 +896,7 @@ impl CommsHub {
         self.event_tx.subscribe()
     }
 
+    #[cfg(test)]
     pub(crate) fn last_message_seq(&self, room: &str) -> u64 {
         self.inner
             .lock()
@@ -876,15 +904,6 @@ impl CommsHub {
             .channels
             .get(room)
             .map_or(0, |ch| ch.next_seq)
-    }
-
-    // Push notices may be truncated. Both router streams must make their
-    // addressing decision from the same full message, never a truncated @mention.
-    pub(crate) fn routed_message(&self, room: &str, seq: u64) -> Option<ChannelMessage> {
-        let inner = self.inner.lock().unwrap();
-        let messages = &inner.channels.get(room)?.messages;
-        let i = messages.binary_search_by_key(&seq, |m| m.seq).ok()?;
-        Some(messages[i].clone())
     }
 
     pub fn subscribe_channel_updates(
@@ -1098,6 +1117,7 @@ impl CommsHub {
         room.last_reply_ordinal = 0;
         room.env.clear_all();
         room.pending.clear();
+        room.watch_proof.clear();
         room.members = next_members;
         room.read_cursors = next_read;
         room.notified_cursors = next_notified;
@@ -1141,14 +1161,13 @@ impl CommsHub {
             let CommsInner {
                 channels, managed, ..
             } = &mut *inner;
-            for thread in channels
-                .values_mut()
-                .filter(|ch| ch.kind == ChannelKind::Direct)
-            {
-                thread.pending.retain(|k, p| {
-                    !matches!(p.notice, Coordination::Direct { .. })
-                        || (k.room != ch_id
-                            && managed.get(&k.recipient).and_then(Option::as_ref) != Some(&ch_id))
+            for thread in channels.values_mut() {
+                thread.pending.retain(|k, _| {
+                    k.room.as_ref() != Some(&ch_id)
+                        && managed.get(&k.recipient).and_then(Option::as_ref) != Some(&ch_id)
+                });
+                thread.watch_proof.retain(|(_, sid), _| {
+                    thread.id != ch_id && managed.get(sid).and_then(Option::as_ref) != Some(&ch_id)
                 });
             }
         }
@@ -1275,6 +1294,7 @@ impl CommsHub {
     fn forget_peer(&self, session_id: &str, exit: PeerExit) {
         let mut inner = self.inner.lock().unwrap();
         inner.peers.remove(session_id);
+        inner.headless.retain(|k, _| k.recipient != session_id);
         let mut affected_channels = Vec::new();
         if matches!(exit, PeerExit::RemoveSession) {
             inner.managed.remove(session_id);
@@ -1390,7 +1410,8 @@ impl CommsHub {
     fn acquire(
         self: &Arc<Self>,
         session_id: &str,
-        counter: fn(&mut PeerRecord) -> &mut usize,
+        channel: Option<&str>,
+        counter: fn(&mut TransportCounts) -> &mut usize,
     ) -> PeerGuard {
         let mut inner = self.inner.lock().unwrap();
         let peer = ensure_peer_locked(
@@ -1400,30 +1421,36 @@ impl CommsHub {
             infer_harness(session_id),
             now_ms(),
         );
-        *counter(peer) += 1;
+        let channel = channel.map(str::to_owned);
+        *counter(peer.transport.entry(channel.clone()).or_default()) += 1;
         PeerGuard {
             hub: self.clone(),
             session_id: session_id.to_owned(),
             incarnation: peer.incarnation.clone(),
             counter,
+            channel,
         }
     }
 
-    pub fn acquire_push(self: &Arc<Self>, session_id: &str) -> PushGuard {
+    pub fn acquire_push(self: &Arc<Self>, session_id: &str, channel: Option<&str>) -> PushGuard {
         PushGuard {
-            _guard: self.acquire(session_id, |peer| &mut peer.push_count),
+            _guard: self.acquire(session_id, channel, |counts| &mut counts.push),
         }
     }
 
-    pub fn acquire_listen(self: &Arc<Self>, session_id: &str) -> ListenGuard {
+    pub fn acquire_listen(
+        self: &Arc<Self>,
+        session_id: &str,
+        channel: Option<&str>,
+    ) -> ListenGuard {
         ListenGuard {
-            _guard: self.acquire(session_id, |peer| &mut peer.listen_count),
+            _guard: self.acquire(session_id, channel, |counts| &mut counts.listen),
         }
     }
 
     pub fn acquire_active(self: &Arc<Self>, session_id: &str) -> ActiveGuard {
         ActiveGuard {
-            _guard: self.acquire(session_id, |peer| &mut peer.active_count),
+            _guard: self.acquire(session_id, None, |counts| &mut counts.active),
         }
     }
 
@@ -1979,7 +2006,6 @@ impl CommsHub {
         timeout: Duration,
     ) -> Result<WaitResult, String> {
         let timeout = timeout.min(Duration::from_secs(MAX_WAIT_TIMEOUT_SECS));
-        let _listen_guard = self.acquire_listen(caller_id);
 
         // Subscribe BEFORE checking unread messages to prevent missed-wakeup races.
         let mut rx = self.wait_tx.subscribe();
@@ -2004,6 +2030,7 @@ impl CommsHub {
             }
         };
 
+        let _listen_guard = self.acquire_listen(caller_id, target_ch_id.as_deref());
         if let Some(msgs) = self.collect_unread_for_wait(caller_id, target_ch_id.as_deref()) {
             return Ok(WaitResult {
                 timed_out: false,
@@ -2144,6 +2171,7 @@ impl CommsHub {
         ch.summary = row.summary;
         ch.updated_at = row.updated_at;
         ch.pending.clear();
+        ch.watch_proof.clear();
         inner.retire_home(&id);
         let summary = inner.channels[&id].summary(caller_id, &inner.peers);
         let _ = self.channel_updates_tx.send((id, None));
@@ -2207,9 +2235,7 @@ impl CommsHub {
                 parent: Some(parent_id.to_string()),
                 last_seen_ms: now,
                 incarnation: Arc::new(()),
-                push_count: 0,
-                listen_count: 0,
-                active_count: 0,
+                transport: HashMap::new(),
             },
         );
         for ch_id in &channel_ids {
@@ -2286,24 +2312,6 @@ impl CommsHub {
                 prompt_block: lines.join("\n"),
             },
         ))
-    }
-
-    pub(crate) fn mark_room_admitted(&self, room: &str, sid: &str, seq: u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(ch) = inner
-            .channels
-            .get_mut(room)
-            .filter(|ch| ch.active_member(sid))
-        else {
-            return;
-        };
-        let cursor = ch.notified_cursors.entry(sid.to_owned()).or_default();
-        if *cursor < seq {
-            *cursor = seq;
-            if let Some(store) = &self.store {
-                store.send(StoreOp::UpsertChannel(ch.to_row()));
-            }
-        }
     }
 
     pub fn drain_notices(&self, session_id: &str) -> Vec<ChannelNotice> {
@@ -2413,7 +2421,7 @@ impl CommsHub {
         };
         ch.ensure_open(Some(caller_id))?;
         // Stage metadata, never clone the transcript or mutate live inboxes
-        // until the channel, message and every direct notice have committed.
+        // until the channel, message and every addressed notice have committed.
         let mut row = ch.to_row();
         row.members.insert(caller_id.into());
         row.next_seq += 1;
@@ -2439,9 +2447,12 @@ impl CommsHub {
         let mut pending = Vec::new();
         let durable = self.store.as_ref().is_some_and(|s| s.is_persistent());
         for id in row.members.iter().filter(|id| *id != caller_id) {
-            let (report, dm) = inner.plan_delivery(ch, id, &message, recipients, durable);
-            if let Some(dm) = dm {
-                pending.push((dm.key(&ch.id, id), dm));
+            let (report, turn) = inner.plan_delivery(ch, id, &message, recipients, durable);
+            if let Some(turn) = turn {
+                pending.push((
+                    turn.key(Some(&ch.id), id),
+                    Pending::new(turn, inner.last_order + 1),
+                ));
             }
             if report.delivery == DeliveryOutcome::Unmanaged(UnmanagedDelivery::Pushed) {
                 row.notified_cursors.insert(id.clone(), seq);
@@ -2452,13 +2463,15 @@ impl CommsHub {
             // Both the source body and its eventual retry prompt must fit
             // without the display-oriented truncation applied to ordinary logs.
             if !pending.is_empty()
-                && message
-                    .body
-                    .len()
-                    .saturating_add(coordination::direct_header(&message).len())
-                    > store.max_blob_bytes
+                && message.body.len().saturating_add(match ch.kind {
+                    ChannelKind::Direct => coordination::direct_header(&message).len(),
+                    ChannelKind::Room => message.from_handle.len() + 4,
+                }) > store.max_blob_bytes
             {
-                return Err("Direct message exceeds lossless storage limit".into());
+                return Err(format!(
+                    "{:?} message exceeds lossless storage limit",
+                    ch.kind
+                ));
             }
             let mut ops = vec![
                 StoreOp::SetNextChannelNum(next_num),
@@ -2468,11 +2481,7 @@ impl CommsHub {
                     message: message.clone(),
                 },
             ];
-            ops.extend(
-                pending
-                    .iter()
-                    .map(|(key, dm)| StoreOp::PutNotice(key.clone(), Box::new(dm.clone()))),
-            );
+            ops.extend(pending.iter().map(|(key, p)| p.put(key)));
             store.commit(StoreOp::Atomic(ops))?;
         }
         let channel_id = target.install(inner);
@@ -2483,14 +2492,12 @@ impl CommsHub {
         ch.next_seq = seq;
         ch.messages.push(message.clone());
         if !pending.is_empty() {
-            ch.pending.extend(
-                pending
-                    .into_iter()
-                    .map(|(key, notice)| (key, Pending { notice, wake: true })),
-            );
+            ch.pending.extend(pending);
+            inner.last_order += 1;
             self.coordination_ready.notify_one();
         }
         for report in &deliveries {
+            tracing::debug!(channel = %channel_id, seq, recipient = %report.peer, disposition = ?report.delivery, "post routed");
             if report.status == DeliveryStatus::Pushed {
                 let _ = self.event_tx.send((
                     report.peer.clone(),
@@ -2570,6 +2577,7 @@ fn stage_channel(
         last_reply_ordinal: 0,
         env: env::RoomEnv::default(),
         pending: HashMap::new(),
+        watch_proof: HashMap::new(),
     }
 }
 
@@ -2597,9 +2605,7 @@ fn ensure_peer_locked<'a>(
                 parent: None,
                 last_seen_ms: now,
                 incarnation: Arc::new(()),
-                push_count: 0,
-                listen_count: 0,
-                active_count: 0,
+                transport: HashMap::new(),
             },
         );
     }
@@ -3181,6 +3187,7 @@ impl CommsHub {
             peers,
             channels,
             managed,
+            last_order,
             ..
         } = inner;
         let handle = peers.get(caller_id).map_or(caller_id, |p| &p.handle);
@@ -3204,6 +3211,7 @@ impl CommsHub {
             std::slice::from_ref(&change),
             Some(&binding),
             managed,
+            last_order,
         )?;
         Ok((ch, binding, change))
     }
@@ -3217,6 +3225,7 @@ impl CommsHub {
         changes: &[RoomEnvChange],
         binding: Option<&RoomBinding>,
         managed: &HashMap<String, Option<String>>,
+        last_order: &mut u64,
     ) -> Result<(), String> {
         let mut ops = Vec::new();
         let mut pending = HashMap::<NoticeKey, Pending>::new();
@@ -3248,12 +3257,13 @@ impl CommsHub {
                 if let Some(home) = managed.get(&hit.watcher_session_id) {
                     if hit.once {
                         ops.push(StoreOp::DisarmWatch(NoticeKey {
-                            room: ch.id.clone(),
+                            room: Some(ch.id.clone()),
                             recipient: hit.watcher_session_id.clone(),
                             cause: hit.watch_id.clone(),
                         }));
                     }
                     if !ch.is_open_room()
+                        || ch.archived_at.is_some()
                         || !ch.can_access(Some(&hit.watcher_session_id))
                         || (home.as_ref() == Some(&ch.id)
                             && !ch.members.contains(&hit.watcher_session_id))
@@ -3266,7 +3276,7 @@ impl CommsHub {
                         note: hit.note.clone(),
                         count: 1,
                     };
-                    let key = notice.key(&ch.id, &hit.watcher_session_id);
+                    let key = notice.key(Some(&ch.id), &hit.watcher_session_id);
                     if let Some(Pending {
                         notice: Coordination::Watch { count, .. },
                         ..
@@ -3276,7 +3286,8 @@ impl CommsHub {
                             *n = count.saturating_add(1);
                         }
                     }
-                    pending.insert(key, Pending { notice, wake: true });
+                    let order = ch.pending.get(&key).map_or(*last_order + 1, |p| p.order);
+                    pending.insert(key, Pending::new(notice, order));
                 }
                 events.push((
                     hit.watcher_session_id,
@@ -3291,15 +3302,23 @@ impl CommsHub {
             }
         }
         if let Some(store) = &self.store {
-            ops.extend(
-                pending
-                    .iter()
-                    .map(|(k, p)| StoreOp::PutNotice(k.clone(), Box::new(p.notice.clone()))),
-            );
+            ops.extend(pending.iter().map(|(k, p)| p.put(k)));
             store.commit(StoreOp::Atomic(ops))?;
         }
         ch.env = env;
+        // A one-shot may already be disarmed and claimed before the child ends.
+        // Publish proof only after the binding and notice have committed.
+        if let Some(binding) = binding {
+            for key in pending.keys() {
+                ch.watch_proof
+                    .insert((binding.key.clone(), key.recipient.clone()), binding.rev);
+            }
+        } else {
+            ch.watch_proof
+                .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
+        }
         if !pending.is_empty() {
+            *last_order += 1;
             ch.pending.extend(pending);
             self.coordination_ready.notify_one();
         }
@@ -3405,6 +3424,7 @@ impl CommsHub {
             peers,
             channels,
             managed,
+            last_order,
             ..
         } = &mut *inner;
         let ch = channels
@@ -3422,7 +3442,14 @@ impl CommsHub {
         let mut env = ch.env.clone();
         let change = env.delete(caller_id, handle, key, scope, owner_active, now)?;
 
-        self.publish_env_changes(ch, env, std::slice::from_ref(&change), None, managed)?;
+        self.publish_env_changes(
+            ch,
+            env,
+            std::slice::from_ref(&change),
+            None,
+            managed,
+            last_order,
+        )?;
         Ok((ch_id, change))
     }
 
@@ -3430,14 +3457,17 @@ impl CommsHub {
         let mut inner = self.inner.lock().unwrap();
         // Retirement also runs after a channel has been reset or deleted.
         let CommsInner {
-            channels, managed, ..
+            channels,
+            managed,
+            last_order,
+            ..
         } = &mut *inner;
         if let Some(ch) = channels.get_mut(channel_id) {
             let mut env = ch.env.clone();
             let changes = env.retire(session_id, now_ms());
             if !changes.is_empty()
                 && self
-                    .publish_env_changes(ch, env, &changes, None, managed)
+                    .publish_env_changes(ch, env, &changes, None, managed, last_order)
                     .is_err()
             {
                 eprintln!("cant: failed to retire room bindings");
@@ -3511,11 +3541,17 @@ impl CommsHub {
     ) -> Result<(String, env::RoomWatch), String> {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+        let source = &inner.channels[&ch_id];
+        source.ensure_access(Some(caller_id))?;
+        if !source.is_open_room() || source.archived_at.is_some() {
+            tracing::debug!(channel = %ch_id, watcher = caller_id, reason = "not an active room", "watch rejected");
+            return Err("Watches require an open, unarchived room".into());
+        }
         if let Some(Some(home)) = inner.managed.get(caller_id) {
             if !inner
                 .channels
                 .get(home)
-                .is_some_and(|ch| !ch.closed && ch.members.contains(caller_id))
+                .is_some_and(|ch| ch.active_member(caller_id))
             {
                 return Err("Session home room is no longer available".into());
             }
@@ -3529,10 +3565,6 @@ impl CommsHub {
             .channels
             .get_mut(&ch_id)
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
-        ch.ensure_access(Some(caller_id))?;
-        if ch.closed {
-            return Err(format!("Channel '{}' is closed.", ch.display_label()));
-        }
         let mut env = ch.env.clone();
         let watch = env.add_watch(caller_id, &handle, pattern, filter, once, note)?;
         let next_watch_seq = env.next_watch_seq();

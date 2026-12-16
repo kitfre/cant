@@ -31,7 +31,7 @@ use self::driver::{
 };
 use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
 use crate::comms::{
-    DeferReason, DeliveryOutcome, DeliveryReport, FailReason, NotAddressedReason, TurnDisposition,
+    DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime};
@@ -70,7 +70,7 @@ pub struct StartSessionOpts {
 
 /// Only room turns may stream or automatically post into the bound room.
 /// Coordination still runs tools, asks for permission and records history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TurnAudience {
     Room,
     Coordination,
@@ -145,7 +145,7 @@ struct Admitted {
 struct Handoff {
     init: Ticket,
     pending: Vec<Admitted>,
-    overflow: AddressedOverflow,
+    overflow: Reservations,
 }
 
 enum SessionCommand {
@@ -179,12 +179,6 @@ struct SessionRuntime {
     live: Option<LiveSession>,
     turn: TurnState,
     auto_paused: bool,
-    held: std::collections::VecDeque<SessionCommand>,
-    // The session's stable home room is immutable. Keep this watermark across
-    // generations, including the detach of a disposable recovery writer.
-    routed_through: u64,
-    pushed_ahead: HashSet<u64>,
-    hold_through: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -204,14 +198,13 @@ enum TurnState {
     },
 }
 
-// Only addressed messages already appended to this session's immutable home
-// room may overflow. Their (recipient, seq) admission is deduplicated by the
-// router. Unlike recovery holds, they own tickets and can run during drain.
-type AddressedOverflow = std::collections::BTreeMap<u64, Admitted>;
+// Live drain tickets hold only keys. The inbox, not a writer generation,
+// still owns each input until its claim commits.
+type Reservations = std::collections::VecDeque<Admitted>;
 
 struct LiveSession {
     queued: HashSet<NoticeKey>,
-    overflow: AddressedOverflow,
+    overflow: Reservations,
     overflow_ready: Arc<tokio::sync::Notify>,
     cmd_tx: mpsc::Sender<Admitted>,
     perm_reply_tx: mpsc::UnboundedSender<(Value, Option<String>)>,
@@ -257,7 +250,7 @@ impl SessionRuntime {
         let overflow_ready = Arc::new(tokio::sync::Notify::new());
         self.live = Some(LiveSession {
             queued,
-            overflow: AddressedOverflow::new(),
+            overflow: Reservations::new(),
             overflow_ready: overflow_ready.clone(),
             cmd_tx,
             perm_reply_tx,
@@ -503,7 +496,9 @@ impl RuntimeExit {
                 Some(stamp)
                     if self
                         .sessions
-                        .finalize_turn(&self.id, stamp, TurnEnd::Failed(error.clone()), |_| false)
+                        .finalize_turn(&self.id, stamp, TurnEnd::Failed(error.clone()), |_, _| {
+                            Vec::new()
+                        })
                         .is_err() =>
                 {
                     RuntimeEnd::Uncommitted(stamp)
@@ -555,6 +550,7 @@ pub struct SessionManager {
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
     boot_candidates: Mutex<Vec<InterruptedChild>>,
+    scheduling_recovery: AtomicBool,
     shutting_down: AtomicBool,
     #[cfg(test)]
     pub(crate) panic_before_supervisor: AtomicBool,
@@ -568,6 +564,43 @@ pub struct SessionManager {
 pub(crate) struct Recipients<'a>(Option<&'a SessionsInner>);
 
 impl Recipients<'_> {
+    pub(crate) fn addressed(
+        &self,
+        id: &str,
+        msg: &ChannelMessage,
+    ) -> Result<TurnAudience, NotAddressedReason> {
+        let inner = self.0.expect("managed recipient snapshot");
+        let entry = &inner.sessions[id];
+        if entry.summary.channel_id.as_ref() != Some(&msg.channel_id) {
+            return Err(NotAddressedReason::OtherHomeRoom);
+        }
+        if entry.imported_through.is_some_and(|last| msg.seq <= last) {
+            return Err(NotAddressedReason::ImportedHistory);
+        }
+        let audience = TurnAudience::from_sender(inner, &msg.from);
+        let mut members = inner.sessions.values().filter(|e| {
+            e.summary.channel_id.as_ref() == Some(&msg.channel_id)
+                && !matches!(
+                    e.summary.status,
+                    SessionStatus::Stopped | SessionStatus::Error
+                )
+        });
+        let mentioned = |e: &SessionEntry| {
+            e.summary
+                .handle
+                .as_deref()
+                .is_some_and(|h| mentions_handle(&msg.body, h))
+        };
+        let addressed = members.clone().take(2).count() <= 1
+            || mentioned(entry)
+            || (audience == TurnAudience::Room
+                && entry.summary.role == AgentRole::Steward
+                && !members.any(mentioned));
+        addressed
+            .then_some(audience)
+            .ok_or(NotAddressedReason::NotMentioned)
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<(&SessionSummary, Option<DeferReason>)> {
         let e = self.0?.sessions.get(id)?;
         let hold = if e.runtime.recovering() {
@@ -699,6 +732,7 @@ impl SessionManager {
             launch,
             event_tx,
             router_started: AtomicBool::new(false),
+            scheduling_recovery: AtomicBool::new(false),
             boot_candidates: Mutex::new(if reconciled { candidates } else { Vec::new() }),
             shutting_down: AtomicBool::new(false),
             #[cfg(test)]
@@ -773,270 +807,6 @@ impl SessionManager {
                 }
             }
         });
-        let mut rx = self.comms.subscribe_events();
-        let mut ch_rx = self.comms.subscribe_channel_updates();
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    ev = rx.recv() => match ev {
-                        Ok((recipient_sid, DaemonEvent::ChannelMessage { notice })) => {
-                            let Some(mgr) = weak.upgrade() else {
-                                break;
-                            };
-                            if let Some(msg) = mgr.comms.routed_message(&notice.channel_id, notice.seq) {
-                                mgr.route_addressed(&msg, Some(&recipient_sid));
-                            }
-                        }
-                        Ok((_, DaemonEvent::RoomWatchTriggered { .. })) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let Some(mgr) = weak.upgrade() else { break; };
-                            mgr.comms.coordination_ready.notify_one();
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                    upd = ch_rx.recv() => match upd {
-                        Ok((_, Some(message))) => {
-                            let Some(mgr) = weak.upgrade() else {
-                                break;
-                            };
-                            mgr.route_addressed(&message, None);
-                        }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let Some(mgr) = weak.upgrade() else { break; };
-                            mgr.comms.coordination_ready.notify_one();
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        });
-    }
-
-    // Channel updates are ordered per room. Push may arrive first (or after
-    // detach). Make exactly one decision per (room, recipient, seq), after any
-    // concurrent wake has attached, not from a pre-spawn liveness snapshot.
-    fn route_addressed(self: &Arc<Self>, msg: &ChannelMessage, pushed: Option<&str>) {
-        if msg.history.is_some() {
-            return;
-        }
-        let Ok(guard) = self.admit() else {
-            return;
-        };
-        self.route_locked(&guard, msg, pushed, pushed.is_none(), &mut []);
-    }
-
-    fn route_locked(
-        self: &Arc<Self>,
-        guard: &std::sync::MutexGuard<'_, Phase>,
-        msg: &ChannelMessage,
-        pushed: Option<&str>,
-        ordered: bool,
-        reports: &mut [DeliveryReport],
-    ) {
-        let room = &msg.channel_id;
-        let mut report = |sid: &str, disposition: TurnDisposition| {
-            if disposition == TurnDisposition::Enqueued {
-                self.comms.mark_room_admitted(room, sid, msg.seq);
-            }
-            if let Some(r) = reports.iter_mut().find(|r| r.peer == sid) {
-                r.delivery = DeliveryOutcome::Managed(disposition);
-                r.status = r.delivery.status();
-            }
-        };
-        let mut inner = self.inner.lock().unwrap();
-        let audience = TurnAudience::from_sender(&inner, &msg.from);
-        let bound = |e: &SessionEntry| {
-            e.summary.channel_id.as_ref() == Some(room)
-                && !matches!(
-                    e.summary.status,
-                    SessionStatus::Stopped | SessionStatus::Error
-                )
-        };
-        let mentioned = |e: &SessionEntry| {
-            e.summary
-                .handle
-                .as_deref()
-                .is_some_and(|h| mentions_handle(&msg.body, h))
-        };
-        let mut members = inner.sessions.values().filter(|e| bound(e));
-        let single = members.clone().take(2).count() <= 1;
-        let any = members.any(mentioned);
-        let held_prompt = || SessionCommand::Prompt {
-            source_seq: Some(msg.seq),
-            prompt: format!("[{}]: {}", msg.from_handle, msg.body),
-            audience,
-        };
-        let mut targets = Vec::new();
-        for entry in inner.sessions.values_mut().filter(|e| bound(e)) {
-            let sid = &entry.summary.id;
-            if pushed.is_some_and(|id| id != sid) || msg.seq <= entry.runtime.routed_through {
-                continue;
-            }
-            if !ordered {
-                if !entry.runtime.pushed_ahead.insert(msg.seq) {
-                    continue;
-                }
-            } else {
-                entry.runtime.routed_through = msg.seq;
-                let seen = entry.runtime.pushed_ahead.contains(&msg.seq);
-                entry.runtime.pushed_ahead.retain(|seq| *seq > msg.seq);
-                if seen {
-                    continue;
-                }
-            }
-            if sid == &msg.from {
-                continue;
-            }
-            if entry.imported_through.is_some_and(|last| msg.seq <= last) {
-                report(
-                    sid,
-                    TurnDisposition::NotAddressed {
-                        reason: NotAddressedReason::ImportedHistory,
-                    },
-                );
-                continue;
-            }
-            let hold = entry.runtime.recovering()
-                || (entry.summary.status == SessionStatus::Interrupted
-                    && msg.seq <= entry.runtime.hold_through);
-            let addressed = if !hold && entry.summary.status == SessionStatus::Interrupted {
-                mentioned(entry) || (single && audience == TurnAudience::Room)
-            } else if single {
-                true
-            } else if any {
-                mentioned(entry)
-            } else {
-                audience == TurnAudience::Room && entry.summary.role == AgentRole::Steward
-            };
-            if !addressed {
-                report(
-                    sid,
-                    TurnDisposition::NotAddressed {
-                        reason: NotAddressedReason::NotMentioned,
-                    },
-                );
-                continue;
-            }
-            if !self.comms.authorized_members(room, &[sid]) {
-                report(
-                    sid,
-                    TurnDisposition::Failed {
-                        reason: FailReason::Unauthorized,
-                    },
-                );
-                continue;
-            }
-            if hold {
-                entry.runtime.held.push_back(held_prompt());
-                report(
-                    sid,
-                    TurnDisposition::Deferred {
-                        reason: if entry.runtime.recovering() {
-                            DeferReason::Recovering
-                        } else {
-                            DeferReason::InterruptedHold
-                        },
-                        persisted: false,
-                    },
-                );
-            } else {
-                targets.push((sid.clone(), entry.runtime.live.is_none()));
-            }
-        }
-        drop(inner);
-        for (sid, detached) in targets {
-            if detached {
-                if let Err(err) = self.wake_session_locked(guard, &sid, WakeIntent::Addressed) {
-                    report(
-                        &sid,
-                        TurnDisposition::Failed {
-                            reason: FailReason::WakeFailed,
-                        },
-                    );
-                    let mut inner = self.inner.lock().unwrap();
-                    if let Some(entry) = inner.sessions.get_mut(&sid) {
-                        entry.summary.last_error = Some(redact(err));
-                        entry.persist(self.store.as_deref());
-                        self.emit(
-                            &sid,
-                            DaemonEvent::SessionUpdated {
-                                session: entry.summary.clone(),
-                            },
-                        );
-                    }
-                    continue;
-                }
-            }
-            let mut inner = self.inner.lock().unwrap();
-            let Some(entry) = inner
-                .sessions
-                .get_mut(&sid)
-                .filter(|e| e.runtime.active() && !e.runtime.recovering())
-            else {
-                report(
-                    &sid,
-                    TurnDisposition::Failed {
-                        reason: FailReason::WakeFailed,
-                    },
-                );
-                continue;
-            };
-            if !self.comms.authorized_members(room, &[&sid]) {
-                report(
-                    &sid,
-                    TurnDisposition::Failed {
-                        reason: FailReason::Unauthorized,
-                    },
-                );
-                continue;
-            }
-            if entry.runtime.live.as_ref().unwrap().cmd_tx.is_closed() {
-                report(
-                    &sid,
-                    TurnDisposition::Failed {
-                        reason: FailReason::WakeFailed,
-                    },
-                );
-                continue;
-            }
-            self.promote_held(&sid, room, &mut entry.runtime);
-            if !entry.runtime.held.is_empty() {
-                // Overflow owns admission tickets, so it must not bypass older holds.
-                entry.runtime.held.push_back(held_prompt());
-                report(
-                    &sid,
-                    TurnDisposition::Deferred {
-                        reason: DeferReason::Backpressure,
-                        persisted: false,
-                    },
-                );
-                continue;
-            }
-            let live = entry.runtime.live.as_mut().unwrap();
-            let prompt = match self.comms.take_env_delta_for_channel(&sid, room) {
-                Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
-                None => format!("[{}]: {}", msg.from_handle, msg.body),
-            };
-            let command = self.admitted(
-                &sid,
-                SessionCommand::Prompt {
-                    prompt,
-                    audience,
-                    source_seq: Some(msg.seq),
-                },
-            );
-            if live.overflow.is_empty() {
-                if let Ok(permit) = live.cmd_tx.try_reserve() {
-                    permit.send(command);
-                    report(&sid, TurnDisposition::Enqueued);
-                    continue;
-                }
-            }
-            live.overflow.insert(msg.seq, command);
-            report(&sid, TurnDisposition::Enqueued);
-            live.overflow_ready.notify_one();
-        }
     }
 
     fn take_overflow(&self, sid: &str, generation: u64) -> Option<Admitted> {
@@ -1045,13 +815,8 @@ impl SessionManager {
         if entry.runtime.generation != generation || !entry.runtime.active() {
             return None;
         }
-        let room = entry.summary.channel_id.as_deref()?;
         let live = entry.runtime.live.as_mut()?;
-        if !self.comms.authorized_members(room, &[sid]) {
-            live.overflow.clear();
-            return None;
-        }
-        let (_, command) = live.overflow.pop_first()?;
+        let command = live.overflow.pop_front()?;
         if !live.overflow.is_empty() {
             live.overflow_ready.notify_one();
         }
@@ -1208,8 +973,7 @@ impl SessionManager {
         channel_id: &str,
     ) -> Option<(String, ParentStewardTarget)> {
         let child = inner.sessions.get(session_id)?;
-        if child.summary.role != AgentRole::Peer
-            || child.summary.status == SessionStatus::Stopped
+        if child.summary.status == SessionStatus::Stopped
             || child.summary.channel_id.as_deref() != Some(channel_id)
         {
             return None;
@@ -1220,10 +984,12 @@ impl SessionManager {
         }
         let parent = inner.sessions.get(parent_id)?;
         if parent.summary.role != AgentRole::Steward
-            || parent.summary.channel_id.as_deref() != Some(channel_id)
-            || !self
-                .comms
-                .authorized_members(channel_id, &[session_id, parent_id])
+            || !self.comms.authorized_child(
+                channel_id,
+                session_id,
+                parent_id,
+                parent.summary.channel_id.as_deref()?,
+            )
             || parent.summary.status == SessionStatus::Stopped
         {
             return None;
@@ -1242,23 +1008,14 @@ impl SessionManager {
         ))
     }
 
-    fn peer_status_rev(&self, viewer_id: &str, channel_id: &str, peer_handle: &str) -> Option<u64> {
-        let key =
-            crate::comms::env::RoomBindingKey::for_write("status", peer_handle, false).ok()?;
-        let snap = self
-            .comms
-            .room_env_snapshot(Some(viewer_id), channel_id)
-            .ok()?;
-        snap.bindings
-            .into_iter()
-            .find(|b| b.key == key.as_str())
-            .map(|b| b.rev)
-    }
-
     fn snapshot_child_status_rev(&self, session_id: &str, channel_id: &str) -> Option<Option<u64>> {
         let inner = self.inner.lock().unwrap();
         let (peer_handle, parent) = self.parent_steward(&inner, session_id, channel_id)?;
-        Some(self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle))
+        Some(
+            self.comms
+                .status_revisions(channel_id, &peer_handle, &parent.parent_session_id)
+                .0,
+        )
     }
 
     fn parent_handoff(
@@ -1266,10 +1023,13 @@ impl SessionManager {
         inner: &SessionsInner,
         session_id: &str,
         stamp: TurnStamp,
-        posted: bool,
+        posted: &[DeliveryReport],
         assistant_text: &str,
         turn_error: Option<&str>,
     ) -> Option<(String, String, Coordination)> {
+        if stamp.audience == TurnAudience::Direct {
+            return None;
+        }
         let status_rev_before = stamp.before?;
         let channel_id = inner
             .sessions
@@ -1279,19 +1039,39 @@ impl SessionManager {
             .as_deref()?;
         let (peer_handle, parent) = self.parent_steward(inner, session_id, channel_id)?;
         let errored = turn_error.is_some();
-        if !errored {
-            let after_rev =
-                self.peer_status_rev(&parent.parent_session_id, channel_id, &peer_handle);
-            let status_updated = after_rev > status_rev_before;
-            let mentioned_parent = posted
-                && !assistant_text.is_empty()
-                && parent
-                    .parent_handle
-                    .as_deref()
-                    .is_some_and(|h| mentions_handle(assistant_text, h));
-            if status_updated || mentioned_parent {
-                return None;
-            }
+        let (after_rev, proof) =
+            self.comms
+                .status_revisions(channel_id, &peer_handle, &parent.parent_session_id);
+        let watched = after_rev > status_rev_before && proof >= after_rev;
+        let mentioned = stamp.audience == TurnAudience::Room
+            && parent
+                .parent_handle
+                .as_deref()
+                .is_some_and(|h| mentions_handle(assistant_text, h))
+            && posted.iter().any(|r| {
+                r.peer == parent.parent_session_id
+                    && matches!(
+                        r.delivery,
+                        DeliveryOutcome::Managed(
+                            TurnDisposition::Persisted
+                                | TurnDisposition::Enqueued
+                                | TurnDisposition::Deferred { .. }
+                        )
+                    )
+            });
+        let reason = if errored {
+            "error"
+        } else if watched {
+            "watch proof"
+        } else if mentioned {
+            "mention admitted"
+        } else {
+            "no matching notification"
+        };
+        let suppress = !errored && (watched || mentioned);
+        tracing::debug!(child = session_id, parent = %parent.parent_session_id, ?status_rev_before, ?after_rev, ?proof, suppress, reason, "parent handoff");
+        if suppress {
+            return None;
         }
         let raw_excerpt = redact(turn_error.unwrap_or(assistant_text).to_owned());
         let excerpt = compact_single_line_excerpt(
@@ -1572,7 +1352,7 @@ impl SessionManager {
                 Ok((id, handle)) => {
                     resolved_handle = Some(handle);
                     channel_id = Some(id);
-                    push_guard = Some(self.comms.acquire_push(&session_id));
+                    push_guard = Some(self.comms.acquire_push(&session_id, channel_id.as_deref()));
                 }
                 Err(e) => {
                     self.comms.remove_peer(&session_id);
@@ -1734,7 +1514,7 @@ impl SessionManager {
                     joined?;
                 }
             }
-            push_guard = Some(self.comms.acquire_push(session_id));
+            push_guard = Some(self.comms.acquire_push(session_id, Some(ch_id)));
         }
 
         if intent.automatic() {
@@ -1884,6 +1664,11 @@ impl SessionManager {
                     live.cmd_tx.try_send(cmd).expect("handoff fits empty inbox");
                 }
                 if !overflow.is_empty() {
+                    for cmd in &overflow {
+                        if let SessionCommand::Coordinate(key) = &cmd.command {
+                            live.queued.insert(key.clone());
+                        }
+                    }
                     live.overflow = overflow;
                     live.overflow_ready.notify_one();
                 }
@@ -2102,7 +1887,7 @@ impl SessionManager {
                         Ok(Some(NoticeClaim { prompt, seq, kind })) => (
                             SessionCommand::Prompt {
                                 prompt,
-                                source_seq: None,
+                                source_seq: kind.source_seq(),
                                 audience: kind.audience(),
                             },
                             Some((seq, kind)),
@@ -2239,10 +2024,7 @@ impl SessionManager {
                                     timing.on_delta(Instant::now());
                                     // A room client treats every delta as a chat bubble, even
                                     // without a reply position. Keep unbound driver streams intact.
-                                    if direct
-                                        || claim.is_some()
-                                        || (channel_id.is_some() && reply_channel.is_none())
-                                    {
+                                    if direct || (channel_id.is_some() && reply_channel.is_none()) {
                                         return;
                                     }
                                     if let Some(ch_id) =
@@ -2356,20 +2138,22 @@ impl SessionManager {
                                 text,
                                 error,
                             };
-                            let committed = mgr.finalize_turn(&session_id, stamp, end, |text| {
-                                reply_channel.is_some_and(|room| {
-                                    mgr.comms
-                                        .send_message_with_position(
-                                            &session_id,
-                                            &cwd_path,
-                                            room,
-                                            text.to_owned(),
-                                            reply_position,
-                                            Recipients::default(),
-                                        )
-                                        .is_ok()
-                                })
-                            });
+                            let committed =
+                                mgr.finalize_turn(&session_id, stamp, end, |text, recipients| {
+                                    reply_channel.map_or_else(Vec::new, |room| {
+                                        mgr.comms
+                                            .send_message_with_position(
+                                                &session_id,
+                                                &cwd_path,
+                                                room,
+                                                text.to_owned(),
+                                                reply_position,
+                                                recipients,
+                                            )
+                                            .map(|sent| sent.deliveries)
+                                            .unwrap_or_default()
+                                    })
+                                });
                             if committed.is_err() {
                                 let _ = proc.shutdown().await;
                                 drop(push_guard);
@@ -2502,50 +2286,32 @@ impl SessionManager {
     }
 
     pub async fn prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<(), String> {
-        drop(self.admit()?);
         if prompt.trim().is_empty() {
             return Err("Prompt cannot be empty.".into());
         }
-        let needs_wake = {
-            let inner = self.inner.lock().unwrap();
-            let entry = inner
-                .sessions
-                .get(session_id)
-                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-            if matches!(entry.summary.status, SessionStatus::Stopped) {
-                return Err(format!(
-                    "Session '{session_id}' is not active (status: {:?}).",
-                    entry.summary.status
-                ));
-            }
-            entry.runtime.ensure_available()?;
-            entry.runtime.live.is_none()
-        };
-        if needs_wake {
-            self.wake_session(session_id, false)?;
+        let _gate = self.admit()?;
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        if matches!(
+            entry.summary.status,
+            SessionStatus::Stopped | SessionStatus::Error
+        ) {
+            return Err(format!(
+                "Session '{session_id}' is not active (status: {:?}).",
+                entry.summary.status
+            ));
         }
-        let cmd_tx = {
-            let inner = self.inner.lock().unwrap();
-            let entry = inner
-                .sessions
-                .get(session_id)
-                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
-            entry.runtime.ensure_available()?;
-            entry
-                .runtime
-                .commands()
-                .ok_or_else(|| format!("Session '{session_id}' failed to wake."))?
-        };
-        self.enqueue(
-            session_id,
-            cmd_tx,
-            SessionCommand::Prompt {
-                source_seq: None,
-                prompt,
-                audience: TurnAudience::Coordination,
-            },
-        )
-        .await
+        entry.runtime.ensure_available()?;
+        let key =
+            self.comms
+                .stage_prompt(session_id, entry.summary.channel_id.as_deref(), prompt)?;
+        tracing::debug!(recipient = session_id, cause = %key.cause, status = ?entry.summary.status, "prompt staged");
+        self.reserve_admitted(&mut inner);
+        self.ensure_channel_router();
+        Ok(())
     }
 
     pub fn respond_permission(
@@ -2902,7 +2668,6 @@ impl SessionManager {
                 None
             };
             entry.runtime.turn = TurnState::Idle;
-            entry.runtime.held.clear();
             entry.persist(self.store.as_deref());
             self.pool.close_session(session_id);
             let stop = entry.runtime.live.take().map(|live| live.stop);
@@ -2964,13 +2729,6 @@ impl SessionManager {
         entry.driver_handle_json = None;
         entry.turns.clear();
         entry.runtime.auto_paused = false;
-        entry.runtime.held.clear();
-        entry.runtime.pushed_ahead.clear();
-        entry.runtime.routed_through = entry
-            .summary
-            .channel_id
-            .as_deref()
-            .map_or(0, |room| self.comms.last_message_seq(room));
         entry.runtime.turn = TurnState::Idle;
         entry.resume_mode = None;
         entry.summary.status = SessionStatus::Hibernated;
@@ -3421,11 +3179,6 @@ impl SessionManager {
             {
                 None
             } else if entry.restore_parked() {
-                entry.runtime.hold_through = entry
-                    .summary
-                    .channel_id
-                    .as_deref()
-                    .map_or(0, |room| self.comms.last_message_seq(room));
                 match end {
                     RuntimeEnd::Error(error) => entry.summary.last_error = Some(redact(error)),
                     RuntimeEnd::Uncommitted(_) => {

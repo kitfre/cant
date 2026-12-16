@@ -311,8 +311,6 @@ async fn serve_epoch(
         .boot(manager, &manager.pool_config)
         .await
         .map_err(|e| e.to_string())?;
-    // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
-    manager.sessions().start_channel_router();
     manager.sessions().start_boot_recovery(shutdown.clone());
     // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
     if manager.store().is_persistent() {
@@ -693,33 +691,30 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                let sent = manager.sessions().publish(
-                    |recipients| {
-                        let send = || {
-                            manager.comms().send_to_target_with(
-                                &sid,
-                                cwd_path,
-                                handle.as_deref(),
-                                &target,
-                                body,
-                                recipients,
-                            )
-                        };
-                        if !reply_capabilities.is_empty() {
-                            manager
-                                .sessions()
-                                .reply_routes
-                                .send(reply_capabilities, send)
-                                .map(|(result, socket)| {
-                                    reply_socket = Some(socket);
-                                    result
-                                })
-                        } else {
-                            send()
-                        }
-                    },
-                    |r| (Some(&r.message), &mut r.deliveries),
-                );
+                let sent = manager.sessions().publish(|recipients| {
+                    let send = || {
+                        manager.comms().send_to_target_with(
+                            &sid,
+                            cwd_path,
+                            handle.as_deref(),
+                            &target,
+                            body,
+                            recipients,
+                        )
+                    };
+                    if !reply_capabilities.is_empty() {
+                        manager
+                            .sessions()
+                            .reply_routes
+                            .send(reply_capabilities, send)
+                            .map(|(result, socket)| {
+                                reply_socket = Some(socket);
+                                result
+                            })
+                    } else {
+                        send()
+                    }
+                });
                 match sent {
                     Ok(res) => DaemonResponse::ChannelSent {
                         channel_id: res.channel_id,
@@ -790,9 +785,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     )
                 };
                 match if posting {
-                    manager
-                        .sessions()
-                        .publish(open, |r| (r.message.as_ref(), &mut r.deliveries))
+                    manager.sessions().publish(open)
                 } else {
                     open(Default::default())
                 } {
@@ -1588,7 +1581,7 @@ async fn run_subscription(
     let _push_guard = if include_channels {
         session_filter
             .as_deref()
-            .map(|sid| manager.comms().acquire_push(sid))
+            .map(|sid| manager.comms().acquire_push(sid, None))
     } else {
         None
     };

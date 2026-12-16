@@ -222,8 +222,7 @@ impl Capability for ChannelsOpen {
             )
         };
         let res = if posting {
-            ctx.sessions
-                .publish(open, |r| (r.message.as_ref(), &mut r.deliveries))
+            ctx.sessions.publish(open)
         } else {
             open(Default::default())
         }
@@ -416,19 +415,16 @@ impl Capability for ChannelsSend {
         let body = req_str(&args, "body", "channels/send")?;
         let res = ctx
             .sessions
-            .publish(
-                |recipients| {
-                    ctx.comms.send_message_with_position(
-                        &ctx.session_id,
-                        &ctx.cwd,
-                        ch,
-                        body.to_string(),
-                        None,
-                        recipients,
-                    )
-                },
-                |r| (Some(&r.message), &mut r.deliveries),
-            )
+            .publish(|recipients| {
+                ctx.comms.send_message_with_position(
+                    &ctx.session_id,
+                    &ctx.cwd,
+                    ch,
+                    body.to_string(),
+                    None,
+                    recipients,
+                )
+            })
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
     }

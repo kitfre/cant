@@ -173,19 +173,16 @@ impl SessionManager {
         Ok(())
     }
 
-    // An external post and its addressed turns are one admission. The later
-    // ordered broadcast retires the same per-recipient push watermarks.
+    // Stage with the locked session snapshot. A live writer also gets drain
+    // tickets before admission reopens; a detached writer needs only the inbox.
     pub(crate) fn publish<T>(
         self: &Arc<Self>,
         send: impl FnOnce(Recipients<'_>) -> Result<T, String>,
-        post: impl FnOnce(&mut T) -> (Option<&ChannelMessage>, &mut [DeliveryReport]),
     ) -> Result<T, String> {
-        let gate = self.admit()?;
-        let mut result = send(Recipients(Some(&self.inner.lock().unwrap())))?;
-        let (message, reports) = post(&mut result);
-        if let Some(msg) = message {
-            self.route_locked(&gate, msg, None, false, reports);
-        }
+        let _gate = self.admit()?;
+        let mut inner = self.inner.lock().unwrap();
+        let result = send(Recipients(Some(&inner)))?;
+        self.reserve_admitted(&mut inner);
         Ok(result)
     }
 
@@ -247,17 +244,6 @@ impl SessionManager {
             restart: matches!(phase, Phase::Draining { restart: true, .. }),
         };
         self.shutting_down.store(true, Ordering::SeqCst);
-        // Messages parked behind an interrupted recovery writer were never
-        // authorized turns. Do not turn them into claims to drain them.
-        for entry in self.inner.lock().unwrap().sessions.values() {
-            let held = entry.runtime.held.len();
-            if held != 0 {
-                eprintln!(
-                    "[cantd] {}: abandoning {held} parked message(s); room history retained",
-                    entry.summary.id
-                );
-            }
-        }
         if let DaemonResponse::Draining {
             total,
             sessions,

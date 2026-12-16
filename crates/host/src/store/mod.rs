@@ -15,7 +15,7 @@ use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
-use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey};
+use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey, Pending};
 use crate::config::PersistenceConfig;
 use crate::now_ms;
 use crate::sessions::TurnAudience;
@@ -92,11 +92,12 @@ pub struct PersistedChannel {
     pub bindings: Vec<RoomBinding>,
     pub changelog: Vec<RoomEnvChange>,
     pub watches: Vec<PersistedWatch>,
-    pub(crate) pending: Vec<(NoticeKey, Coordination)>,
+    pub(crate) pending: Vec<(NoticeKey, Pending)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CommsSnapshot {
+    pub(crate) headless: Vec<(NoticeKey, Pending)>,
     pub next_channel_num: u64,
     pub channels: Vec<PersistedChannel>,
 }
@@ -145,7 +146,7 @@ pub enum StoreOp {
     LeaveRoom(ChannelRow, String),
     ForgetNotices(String),
     FenceRecovery(String, Vec<InterruptedChild>),
-    PutNotice(NoticeKey, Box<Coordination>),
+    PutNotice(NoticeKey, Box<Pending>),
     DisarmWatch(NoticeKey),
     DeleteNotice(NoticeKey, u64),
     SetNextChannelNum(u64),
@@ -937,24 +938,25 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 }
             }
         }
-        StoreOp::PutNotice(key, notice) => {
-            let child = match notice.as_ref() {
+        StoreOp::PutNotice(key, pending) => {
+            let notice = &pending.notice;
+            let child = match notice {
                 Coordination::ChildEnded { child_id, .. } => Some(child_id),
                 _ => None,
             };
             let json = serde_json::to_string(notice).map_err(|e| e.to_string())?;
             let n = conn.execute(
-                "INSERT INTO coordination(channel_id, recipient, cause, revision, payload, child_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(channel_id, recipient, cause) DO UPDATE
-                SET revision=excluded.revision, payload=excluded.payload",
-                params![key.room, key.recipient, key.cause, notice.revision(), json, child],
+                "INSERT INTO coordination(channel_id, recipient, cause, revision, payload, child_id, wake_eligible, queue_order)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(channel_id, recipient, cause) DO UPDATE
+                SET revision=excluded.revision, payload=excluded.payload, wake_eligible=excluded.wake_eligible",
+                params![key.room, key.recipient, key.cause, notice.revision(), json, child, pending.wake, pending.order],
             )
             .map_err(|e| e.to_string())?;
             require_one(n, "put notice")?;
         }
         StoreOp::DeleteNotice(key, revision) => {
             let n = conn.execute(
-                "DELETE FROM coordination WHERE channel_id=?1 AND recipient=?2 AND cause=?3 AND revision=?4",
+                "DELETE FROM coordination WHERE channel_id IS ?1 AND recipient=?2 AND cause=?3 AND revision=?4",
                 params![key.room,key.recipient,key.cause,revision],
             ).map_err(|e|e.to_string())?;
             if n != 1 {
@@ -1294,9 +1296,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             turn,
             audience,
         } => {
-            // Direct prompts were size-checked at admission. A later cap change
-            // must neither truncate a retry nor block the head of the thread.
-            let payload = if *audience == TurnAudience::Direct && turn.role == "user" {
+            // Never truncate an admitted input or its retry after a cap change.
+            let payload = if turn.role == "user" {
                 blobs.put_lossless_text(&turn.text)?
             } else {
                 blobs.put_text(&turn.text)?
@@ -1451,7 +1452,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             require_one(n, "archive room")?;
             if archived_at.is_some() {
                 conn.execute(
-                    "DELETE FROM coordination WHERE cause LIKE 'dm:%' AND
+                    "DELETE FROM coordination WHERE
                      (channel_id=?1 OR recipient IN (SELECT id FROM sessions WHERE channel_id=?1))",
                     [channel_id],
                 )
@@ -1557,6 +1558,34 @@ fn load_preludes(conn: &Connection) -> Result<Vec<MountedPrelude>, String> {
         });
     }
     Ok(loaded)
+}
+
+fn load_notices(conn: &Connection, cid: Option<&str>) -> Result<Vec<(NoticeKey, Pending)>, String> {
+    let mut stmt = conn
+            .prepare(
+                "SELECT recipient, cause, payload, wake_eligible, queue_order FROM coordination WHERE channel_id IS ?1
+                AND recipient IN (SELECT id FROM coordination_owners)",
+            )
+            .map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    let mut rows = stmt.query([&cid]).map_err(|e| e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let key = NoticeKey {
+            room: cid.map(str::to_owned),
+            recipient: row.get(0).map_err(|e| e.to_string())?,
+            cause: row.get(1).map_err(|e| e.to_string())?,
+        };
+        let payload: String = row.get(2).map_err(|e| e.to_string())?;
+        pending.push((
+            key,
+            Pending {
+                notice: serde_json::from_str(&payload).map_err(|e| e.to_string())?,
+                wake: row.get(3).map_err(|e| e.to_string())?,
+                order: row.get(4).map_err(|e| e.to_string())?,
+            },
+        ));
+    }
+    Ok(pending)
 }
 
 fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, String> {
@@ -1753,26 +1782,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             out
         };
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT recipient, cause, payload FROM coordination WHERE channel_id=?1
-                AND recipient IN (SELECT id FROM coordination_owners)",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut pending = Vec::new();
-        let mut rows = stmt.query([&cid]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let key = NoticeKey {
-                room: cid.clone(),
-                recipient: row.get(0).map_err(|e| e.to_string())?,
-                cause: row.get(1).map_err(|e| e.to_string())?,
-            };
-            let payload: String = row.get(2).map_err(|e| e.to_string())?;
-            pending.push((
-                key,
-                serde_json::from_str(&payload).map_err(|e| e.to_string())?,
-            ));
-        }
+        let pending = load_notices(conn, Some(&cid))?;
         channels.push(PersistedChannel {
             pending,
             unavailable_bodies,
@@ -1788,6 +1798,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
     }
 
     Ok(CommsSnapshot {
+        headless: load_notices(conn, None)?,
         next_channel_num,
         channels,
     })
