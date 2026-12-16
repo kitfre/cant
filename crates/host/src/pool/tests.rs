@@ -318,11 +318,13 @@ async fn assert_default_exclusivity(f: &Fixture, pool: &WorkspacePoolManager) {
     let hub = crate::comms::CommsHub::with_store(f.store.clone());
     let repo = &pool.snapshot().repos[0];
     assert_eq!(repo.limit, 5);
-    let request = |n| {
+    let mut rooms = BTreeMap::new();
+    let mut request = |n| {
         let session_id = format!("writer-{n}");
         let channel = hub
             .open_private_room(&session_id, "guide", &repo.repo, None, Default::default())
             .unwrap();
+        rooms.insert(session_id.clone(), channel.id.clone());
         pool.acquire(Acquire {
             repo: repo.id.clone(),
             claimant: Claimant::Session {
@@ -355,6 +357,7 @@ async fn assert_default_exclusivity(f: &Fixture, pool: &WorkspacePoolManager) {
             panic!("missing owner")
         };
         assert_eq!(session_id, &format!("writer-{}", i + 1));
+        assert_eq!(room, &rooms[session_id]);
         assert!(channels.insert(room));
         for other in &grants[..i] {
             assert_ne!(g.slot_id, other.slot_id);

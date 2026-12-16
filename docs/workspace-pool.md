@@ -10,7 +10,7 @@ Use operator-owned JSON (`CANT_CONFIG` or the usual Cant `config.json`) and pers
 {
   "poolDir": "/workspace/cache/pool",
   "pool": {
-    "slots": 3,
+    "slots": 5,
     "sccache": "auto",
     "repos": {
       "/workspace/demo": {
@@ -23,7 +23,11 @@ Use operator-owned JSON (`CANT_CONFIG` or the usual Cant `config.json`) and pers
 }
 ```
 
-Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise the default is `$XDG_CACHE_HOME/cant/workspaces` or `~/.cache/cant/workspaces`. Choose a private, non-evicting location outside source, configuration and data directories: purging a cache can destroy unlanded work. A single daemon locks the root. Slots are created lazily, up to the repo or global limit. To keep socket snapshots bounded, Cant accepts up to 256 slots total (including draining slots), 128 KiB of encoded pool configuration and a 1 KiB encoded root. Public task summaries are limited to 256 bytes. Malformed configuration, missing storage or unsafe recovery fails pool operations rather than falling back to the source checkout.
+Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise the default is `$XDG_CACHE_HOME/cant/workspaces` or `~/.cache/cant/workspaces`. Choose a private, non-evicting location outside source, configuration and data directories: purging a cache can destroy unlanded work. A single daemon locks the root.
+
+Cant creates slots on demand, up to **5 per repository** by default. Set `pool.slots` to change that default or `slots` on a repository to override it. Each slot has one lease at a time; increasing the limit creates separate checkouts, not shared leases.
+
+To keep socket snapshots bounded, Cant accepts up to 256 slots total (including draining slots), 128 KiB of encoded pool configuration and a 1 KiB encoded root. Public task summaries are limited to 256 bytes. Malformed configuration, missing storage or unsafe recovery fails pool operations rather than falling back to the source checkout.
 
 Use literal local branches/bookmarks. Without a configured base, Cant tries `trunk`, `main`, then `master`. Optional overlays are ignored files at the same relative location. `symlink` overlays and explicitly approved adjacent siblings **write through**. Keep `target/` disposable. Auto sccache injects only `RUSTC_WRAPPER` when an executable is available and no wrapper was specified, even an empty one. Set `sccache` to `off` to opt out.
 
@@ -34,7 +38,7 @@ For scratch changes and replays, the daemon reads only `user.name` and `user.ema
 Configure the pool offline, then restart once to apply changes:
 
 ```sh
-cant pool set --pool-dir /workspace/cache/pool --slots 3 --sccache auto
+cant pool set --pool-dir /workspace/cache/pool --slots 5 --sccache auto
 cant pool add /workspace/demo --base-ref trunk --slots 2 \
   --overlay .cargo/config.toml:copy --sibling library=/workspace/library \
   --run-cmd cargo run --release
@@ -64,11 +68,13 @@ Closing blocks new writers, stops process groups, drains the runner, then inspec
 
 In jj, you can rewrite your own private linear stack (including `squash`, `split`, `describe`, `metaedit` and `abandon`). Leave a clean, empty `@` above the commits to land. Don't switch to another stack, leave a side tip, or rewrite shared changes. An untouched idle scratch can follow a metadata-only rewrite of its parent; if the bookmark then advances, reuse moves the slot to the new tip.
 
-### Recovering an unsafe slot
+### Recovering an unsafe or missing slot
 
-After preserving any work and correcting the cause, run `cant pool refresh "$slot"` or `(workspaces/refresh slot)` and inspect the new state and version. A successful proof can return a previously `unsafe` slot to `idle`, `ready_to_land`, or ordinary edits/conflict. Only ready work or edits/conflict can be discarded. Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Steel: `#:expected-version`, `#:confirm #t`, and exactly one of `#:session-id` or `#:lease-id`).
+Preserve any work you need, then run `cant pool refresh "$slot"` or `(workspaces/refresh slot)`. Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
 
-Neither refresh nor discard bypasses a broken proof. For example, a missing or merged jj operation interval, or more than 1,024 operations since the last verified checkpoint, can prevent recovery even with a clean checkout.
+Confirmed discard accepts ready work, edits and conflicts. It can also reset a registered `unsafe` or `missing` slot to `idle` on the repository's current base when Cant can independently verify the checkout and its contents. This does not authorize landing unverified history. A missing ref is **not** a missing or replaced checkout directory; Cant refuses to reset an unverified directory.
+
+Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Steel: `#:expected-version`, `#:confirm #t`, and exactly one of `#:session-id` or `#:lease-id`). If the checkout or reset base changed since review, inspect again before confirming.
 
 ### Operator reset
 
@@ -78,7 +84,7 @@ If you intend to **discard the slot's work**, stop all writers (including extern
 cant pool reset "$slot" --version "$version" --confirm
 ```
 
-Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Steel and MCP expose no reset operation; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots (except `missing`). Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
+Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Steel and MCP expose no reset operation; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots, including those with a missing lease ref. Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
 
 Reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
 

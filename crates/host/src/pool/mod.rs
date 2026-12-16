@@ -225,7 +225,14 @@ pub trait PoolBackend: Send + Sync + 'static {
     /// On a pending land, return a clean candidate only after verifying both
     /// publication and completed cleanup. Never replay an interrupted operation.
     async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed>;
-    async fn review_discard(&self, repo: &Repository, slot: &SlotRecord) -> Result<DiscardReview>;
+    /// Opt in to read-only discard review when ordinary lineage verification fails.
+    async fn review_discard(
+        &self,
+        _repo: &Repository,
+        _slot: &SlotRecord,
+    ) -> Result<DiscardReview> {
+        Err(PoolError::Unsupported)
+    }
     /// Resolve and pin a literal local ref. No slot creation or other side effects.
     async fn preflight(&self, repo: &Repository, base_ref: Option<&str>) -> Result<Base>;
     /// The actor has already journaled Prepared for the pinned base.
