@@ -78,10 +78,12 @@ impl Coordination {
                 order, prompt_id, ..
             } => format!("prompt:{order:020}:{prompt_id}"),
             Self::Direct { seq, .. } => format!("dm:{seq}"),
-            Self::Watch { watch_id, .. } => watch_id.clone(),
+            Self::Watch {
+                watch_id, change, ..
+            } => format!("{watch_id}:{}", change.rev),
             Self::ChildEnded {
-                child_id, failed, ..
-            } => format!("child:{child_id}:{failed}"),
+                child_id, turn_seq, ..
+            } => format!("child:{child_id}:{turn_seq}"),
             Self::Recovered { .. } => format!("recovery:{}", uuid::Uuid::new_v4()),
         };
         NoticeKey {
@@ -144,7 +146,8 @@ impl ChannelRecord {
     }
 
     pub(super) fn forget_notices(&mut self, sid: &str) {
-        self.watch_proof.retain(|(_, watcher), _| watcher != sid);
+        self.claimed_watches
+            .retain(|(_, watcher), _| watcher != sid);
         self.pending.retain(|k, p| {
             if k.recipient == sid {
                 return false;
@@ -165,6 +168,31 @@ impl ChannelRecord {
 }
 
 impl CommsInner {
+    // All reservations stay in pending until claimed. A watch can replace
+    // only its own tail, never step across a later item in another channel.
+    pub(super) fn watch_tail(
+        &self,
+        room: &str,
+        recipient: &str,
+        watch: &str,
+    ) -> Option<(NoticeKey, u64, u64)> {
+        let (key, pending) = self
+            .channels
+            .values()
+            .flat_map(|ch| &ch.pending)
+            .chain(&self.headless)
+            .filter(|(k, _)| k.recipient == recipient)
+            .max_by_key(|(k, p)| (p.order, &k.cause))?;
+        match &pending.notice {
+            Coordination::Watch {
+                watch_id, count, ..
+            } if key.room.as_deref() == Some(room) && watch_id == watch => {
+                Some((key.clone(), pending.order, *count))
+            }
+            _ => None,
+        }
+    }
+
     /// Closure is the synchronization point with GC: only closed rooms can be
     /// collected. Retire their dependents before releasing the mutation lock.
     pub(super) fn retire_home(&mut self, room: &str) {
@@ -318,6 +346,7 @@ impl CommsHub {
         {
             return Err("Prompt exceeds lossless storage limit".into());
         }
+        let prompt = crate::pool::runtime::redact(prompt);
         let order = inner.last_order + 1;
         let notice = Coordination::Prompt {
             prompt_id: uuid::Uuid::new_v4().to_string(),
@@ -383,14 +412,10 @@ impl CommsHub {
             return commit(None);
         }
         let key = notice.key(Some(room), recipient);
-        if ch
-            .pending
-            .get(&key)
-            .is_some_and(|p| p.notice.revision() >= notice.revision())
-        {
+        if ch.pending.contains_key(&key) {
             return commit(None);
         }
-        let pending = Pending::new(notice, ch.pending.get(&key).map_or(order, |p| p.order));
+        let pending = Pending::new(notice, order);
         commit(Some(pending.put(&key)))?;
         ch.pending.insert(key, pending);
         inner.last_order = order;
@@ -524,6 +549,10 @@ impl CommsHub {
             message,
             consume,
         })?;
+        if let Coordination::Watch { change, .. } = notice {
+            ch.claimed_watches
+                .insert((change.key.clone(), key.recipient.clone()), change.rev);
+        }
         if let Some(seq) = cursor {
             ch.notified_cursors.insert(key.recipient.clone(), seq);
             self.coordination_ready.notify_one();

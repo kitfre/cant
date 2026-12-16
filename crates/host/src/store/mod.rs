@@ -184,6 +184,7 @@ pub enum StoreOp {
         watch_id: String,
     },
     UpsertSession(SessionRow),
+    StopSession(String),
     DeleteSession(String),
     InsertTurn {
         session_id: String,
@@ -854,6 +855,28 @@ fn require_one(rows: usize, operation: &str) -> Result<(), String> {
     }
 }
 
+// A trigger can silently ignore a delete; never acknowledge revocation with
+// an executable notice still present on disk.
+fn revoke_notices(conn: &Connection, sid: &str, room: Option<&str>) -> Result<(), String> {
+    let scope = "(recipient=?1 OR child_id=?1) AND (?2 IS NULL OR channel_id=?2)";
+    conn.execute(
+        &format!("DELETE FROM coordination WHERE {scope}"),
+        params![sid, room],
+    )
+    .map_err(|e| e.to_string())?;
+    let remaining: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM coordination WHERE {scope})"),
+            params![sid, room],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if remaining {
+        return Err("Notice revocation rejected".into());
+    }
+    Ok(())
+}
+
 fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), String> {
     match op {
         StoreOp::MountPrelude(p) => {
@@ -891,20 +914,18 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 params![row.id, sid],
             )
             .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM coordination WHERE (recipient=?2 OR child_id=?2) AND
-                (channel_id=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND channel_id=?1))",
-                params![row.id, sid],
-            )
-            .map_err(|e| e.to_string())?;
+            let home: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND channel_id=?2)",
+                    params![sid, row.id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            revoke_notices(conn, sid, (!home).then_some(row.id.as_str()))?;
         }
         StoreOp::ForgetNotices(sid) => {
             gc::prune_recovery_child(conn, sid, None)?;
-            conn.execute(
-                "DELETE FROM coordination WHERE recipient=?1 OR child_id=?1",
-                params![sid],
-            )
-            .map_err(|e| e.to_string())?;
+            revoke_notices(conn, sid, None)?;
         }
         StoreOp::Atomic(ops) => {
             for op in ops {
@@ -948,7 +969,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             let n = conn.execute(
                 "INSERT INTO coordination(channel_id, recipient, cause, revision, payload, child_id, wake_eligible, queue_order)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(channel_id, recipient, cause) DO UPDATE
-                SET revision=excluded.revision, payload=excluded.payload, wake_eligible=excluded.wake_eligible",
+                SET revision=excluded.revision, payload=excluded.payload, wake_eligible=excluded.wake_eligible
+                WHERE coordination.queue_order=excluded.queue_order",
                 params![key.room, key.recipient, key.cause, notice.revision(), json, child, pending.wake, pending.order],
             )
             .map_err(|e| e.to_string())?;
@@ -1285,10 +1307,21 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
         }
+        StoreOp::StopSession(session_id) => {
+            let n = conn
+                .execute(
+                    "UPDATE sessions SET status='stopped', in_flight_turn_seq=NULL,
+                interrupted_turn_seq=NULL, updated_at=?2 WHERE id=?1",
+                    params![session_id, now_ms()],
+                )
+                .map_err(|e| format!("stop session {session_id}: {e}"))?;
+            require_one(n, "stop session")?;
+        }
         StoreOp::DeleteSession(session_id) => {
-            gc::prune_recovery_child(conn, session_id, None)?;
-            conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+            let n = conn
+                .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                 .map_err(|e| format!("delete session {session_id}: {e}"))?;
+            require_one(n, "delete session")?;
         }
         StoreOp::InsertTurn {
             session_id,
@@ -1907,8 +1940,8 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         } else {
                             TurnAudience::Coordination
                         };
-                        // Never retry a display preview as a direct prompt.
-                        if unavailable && interrupted_audience == TurnAudience::Direct {
+                        // Never treat a display preview as an executable retry.
+                        if unavailable {
                             return Ok(None);
                         }
                     }

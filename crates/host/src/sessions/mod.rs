@@ -29,7 +29,9 @@ use self::driver::{
     enrich_error, is_thought_activity, DriverSessionHandle, InteractiveBackend, InteractiveDriver,
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
-use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
+use crate::comms::{
+    ChannelUpdate, CommsHub, HandleScope, ManagedExit, PushGuard, SessionAdmission,
+};
 use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
@@ -282,8 +284,8 @@ struct TurnStamp {
     generation: u64,
     seq: u64,
     audience: TurnAudience,
-    // None: no parent. Some(None): parent exists, no prior status binding.
-    before: Option<Option<u64>>,
+    // Room revision at turn start; None excludes parent handoff.
+    before: Option<u64>,
 }
 
 impl SessionRuntime {
@@ -414,6 +416,7 @@ impl SessionEntry {
 
 #[derive(Default)]
 struct SessionsInner {
+    recovery: coordination::BootRecovery,
     sessions: HashMap<String, SessionEntry>,
     previews: previews::Previews,
     order: Vec<String>,
@@ -550,7 +553,6 @@ pub struct SessionManager {
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
     boot_candidates: Mutex<Vec<InterruptedChild>>,
-    scheduling_recovery: AtomicBool,
     shutting_down: AtomicBool,
     #[cfg(test)]
     pub(crate) panic_before_supervisor: AtomicBool,
@@ -669,6 +671,7 @@ impl SessionManager {
                             }
                         }
                         if summary.role == AgentRole::Peer
+                            && ps.interrupted_audience != TurnAudience::Direct
                             && summary.status == SessionStatus::Interrupted
                         {
                             if let (Some(seq), Some(parent)) = (
@@ -732,7 +735,6 @@ impl SessionManager {
             launch,
             event_tx,
             router_started: AtomicBool::new(false),
-            scheduling_recovery: AtomicBool::new(false),
             boot_candidates: Mutex::new(if reconciled { candidates } else { Vec::new() }),
             shutting_down: AtomicBool::new(false),
             #[cfg(test)]
@@ -809,14 +811,24 @@ impl SessionManager {
         });
     }
 
-    fn take_overflow(&self, sid: &str, generation: u64) -> Option<Admitted> {
+    fn take_overflow(
+        &self,
+        sid: &str,
+        generation: u64,
+        cmd_rx: &mut mpsc::Receiver<Admitted>,
+    ) -> Option<Admitted> {
         let mut inner = self.inner.lock().unwrap();
         let entry = inner.sessions.get_mut(sid)?;
         if entry.runtime.generation != generation || !entry.runtime.active() {
             return None;
         }
         let live = entry.runtime.live.as_mut()?;
-        let command = live.overflow.pop_front()?;
+        // select! may have polled an empty receiver before a whole batch
+        // was reserved. Recheck while holding the producers' session lock.
+        let command = cmd_rx
+            .try_recv()
+            .ok()
+            .or_else(|| live.overflow.pop_front())?;
         if !live.overflow.is_empty() {
             live.overflow_ready.notify_one();
         }
@@ -1008,14 +1020,10 @@ impl SessionManager {
         ))
     }
 
-    fn snapshot_child_status_rev(&self, session_id: &str, channel_id: &str) -> Option<Option<u64>> {
+    fn snapshot_child_room_rev(&self, session_id: &str, channel_id: &str) -> Option<u64> {
         let inner = self.inner.lock().unwrap();
-        let (peer_handle, parent) = self.parent_steward(&inner, session_id, channel_id)?;
-        Some(
-            self.comms
-                .status_revisions(channel_id, &peer_handle, &parent.parent_session_id)
-                .0,
-        )
+        self.parent_steward(&inner, session_id, channel_id)?;
+        self.comms.room_revision(channel_id)
     }
 
     fn parent_handoff(
@@ -1030,7 +1038,7 @@ impl SessionManager {
         if stamp.audience == TurnAudience::Direct {
             return None;
         }
-        let status_rev_before = stamp.before?;
+        let room_rev_before = stamp.before?;
         let channel_id = inner
             .sessions
             .get(session_id)?
@@ -1039,10 +1047,13 @@ impl SessionManager {
             .as_deref()?;
         let (peer_handle, parent) = self.parent_steward(inner, session_id, channel_id)?;
         let errored = turn_error.is_some();
-        let (after_rev, proof) =
-            self.comms
-                .status_revisions(channel_id, &peer_handle, &parent.parent_session_id);
-        let watched = after_rev > status_rev_before && proof >= after_rev;
+        let (after_rev, proof) = self.comms.status_revisions(
+            channel_id,
+            session_id,
+            &peer_handle,
+            &parent.parent_session_id,
+        );
+        let watched = after_rev.is_some_and(|rev| rev > room_rev_before && proof == Some(rev));
         let mentioned = stamp.audience == TurnAudience::Room
             && parent
                 .parent_handle
@@ -1069,7 +1080,7 @@ impl SessionManager {
             "no matching notification"
         };
         let suppress = !errored && (watched || mentioned);
-        tracing::debug!(child = session_id, parent = %parent.parent_session_id, ?status_rev_before, ?after_rev, ?proof, suppress, reason, "parent handoff");
+        tracing::debug!(child = session_id, parent = %parent.parent_session_id, ?room_rev_before, ?after_rev, ?proof, suppress, reason, "parent handoff");
         if suppress {
             return None;
         }
@@ -1868,7 +1879,7 @@ impl SessionManager {
                     Some(c) => c,
                     None => break,
                 },
-                _ = overflow_ready.notified() => match mgr.take_overflow(&session_id, runtime_gen) {
+                _ = overflow_ready.notified() => match mgr.take_overflow(&session_id, runtime_gen, &mut cmd_rx) {
                     Some(c) => c,
                     None => continue,
                 },
@@ -1992,7 +2003,7 @@ impl SessionManager {
                     let before = channel_id
                         .as_deref()
                         .filter(|_| !recovery && !direct)
-                        .and_then(|ch_id| mgr.snapshot_child_status_rev(&session_id, ch_id));
+                        .and_then(|ch_id| mgr.snapshot_child_room_rev(&session_id, ch_id));
                     let stamp = TurnStamp {
                         generation: runtime_gen,
                         seq: turn_seq,
@@ -2654,11 +2665,12 @@ impl SessionManager {
         let _wake = self.gate();
         let (stop, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
+            if !inner.sessions.contains_key(session_id) {
+                return Err(format!("Unknown session '{session_id}'."));
+            }
+            self.comms.revoke_managed(session_id, ManagedExit::Stop)?;
             inner.previews.remove_session(session_id);
-            let entry = inner
-                .sessions
-                .get_mut(session_id)
-                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            let entry = inner.sessions.get_mut(session_id).unwrap();
             let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
             entry.summary.interrupted_turn_seq = None;
             let updated = if entry.summary.status != SessionStatus::Stopped {
@@ -2668,7 +2680,6 @@ impl SessionManager {
                 None
             };
             entry.runtime.turn = TurnState::Idle;
-            entry.persist(self.store.as_deref());
             self.pool.close_session(session_id);
             let stop = entry.runtime.live.take().map(|live| live.stop);
             (stop, resolved, updated)
@@ -2677,7 +2688,7 @@ impl SessionManager {
         if let Some(stop) = stop {
             stop.cancel();
         }
-        self.comms.remove_peer(session_id);
+        self.comms.coordination_ready.notify_one();
         self.emit_resolved(session_id, resolved_perms);
         if let Some(summary) = updated_summary {
             self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
@@ -2709,6 +2720,7 @@ impl SessionManager {
                 .collect::<Vec<_>>()
         };
         for entry in removed {
+            self.comms.retire_managed(&entry.summary.id);
             self.finish_removal(entry);
         }
         Ok(())
@@ -2916,6 +2928,7 @@ impl SessionManager {
             );
         }
         for entry in pruned_entries {
+            self.comms.retire_managed(&entry.summary.id);
             self.finish_removal(entry);
         }
         self.comms.emit_channel_reset(
@@ -2938,21 +2951,19 @@ impl SessionManager {
         let entry = {
             let mut inner = self.inner.lock().unwrap();
             let unknown = || format!("Unknown session '{session_id}'.");
+            let target = &inner.sessions.get(session_id).ok_or_else(unknown)?.summary;
             if let RemovalCaller::Capability(id) = caller {
-                let target = &inner.sessions.get(session_id).ok_or_else(unknown)?.summary;
                 let caller = inner.sessions.get(id).map(|entry| &entry.summary);
                 if !self.comms.can_remove_session(id, caller, target) {
                     return Err(unknown());
                 }
             }
-            self.take_session(&mut inner, session_id)
-                .ok_or_else(unknown)?
+            self.comms.revoke_managed(session_id, ManagedExit::Remove)?;
+            self.take_session(&mut inner, session_id).unwrap()
         };
 
         self.finish_removal(entry);
-        if let Some(store) = &self.store {
-            store.send(StoreOp::DeleteSession(session_id.to_owned()));
-        }
+        self.comms.coordination_ready.notify_one();
         Ok(())
     }
 
@@ -2971,7 +2982,6 @@ impl SessionManager {
             live.stop.cancel();
         }
         let resolved_perms = entry.pending_permissions.into_keys();
-        self.comms.remove_managed(session_id);
         if let Some(channel_id) = entry.summary.channel_id.as_deref() {
             self.comms.retire_room_bindings(channel_id, session_id);
         }

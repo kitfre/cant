@@ -393,6 +393,10 @@ impl Capability for ChannelsLeave {
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let ch = req_str(&args, "channel", "channels/leave")?;
+        let _gate = ctx
+            .sessions
+            .admit()
+            .map_err(|e| CapabilityError::exec("CommsError", e))?;
         let summary = ctx
             .comms
             .leave_channel(&ctx.session_id, ch)

@@ -2441,7 +2441,7 @@ done
     // A turn started while public may finish after the parent leaves and the
     // room becomes private. Neither the reply nor the error path may wake it.
     let room = worker.channel_id.as_deref().unwrap();
-    let before = mgr.snapshot_child_status_rev(&worker.id, room).unwrap();
+    let before = mgr.snapshot_child_room_rev(&worker.id, room).unwrap();
     comms.leave_channel(&steward.id, room).unwrap();
     mgr.update_channel(
         None,
@@ -2475,7 +2475,7 @@ done
     }
     assert!(mgr.prompt(&steward.id, "next task".into()).await.is_err());
     assert_eq!(mgr.session_history(&steward.id).unwrap().1.len(), 4);
-    assert!(mgr.snapshot_child_status_rev(&worker.id, room).is_none());
+    assert!(mgr.snapshot_child_room_rev(&worker.id, room).is_none());
 
     mgr.shutdown_all();
 }
@@ -5256,7 +5256,7 @@ done
         let w = World::new(false, false);
         let mgr = w.boot();
         let mut rx = mgr.subscribe_events();
-        let before = mgr.snapshot_child_status_rev(CHILD, &w.room).unwrap();
+        let before = mgr.snapshot_child_room_rev(CHILD, &w.room).unwrap();
         w.watch(&mgr, true);
         w.hit(&mgr);
         assert!(mgr
@@ -5318,7 +5318,7 @@ done
                 .unwrap()
                 .unwrap();
             let mut turn = stamp(1, seq);
-            turn.before = mgr.snapshot_child_status_rev(CHILD, &w.room);
+            turn.before = mgr.snapshot_child_room_rev(CHILD, &w.room);
             for status in writes {
                 mgr.comms
                     .room_env_set(
@@ -5395,7 +5395,7 @@ done
                 .begin_prompt(CHILD, 1, "task", audience)
                 .unwrap()
                 .unwrap();
-            let before = mgr.snapshot_child_status_rev(CHILD, &other);
+            let before = mgr.snapshot_child_room_rev(CHILD, &other);
             assert!(before.is_some());
             mgr.finalize_turn(
                 CHILD,
@@ -5505,8 +5505,9 @@ done
             ))
             .unwrap();
         }
-        w.watch(&mgr, false);
+        // Only the tail watch may coalesce across the two writes.
         w.watch(&mgr, true);
+        w.watch(&mgr, false);
         w.hit(&mgr);
         mgr.scan_pending();
         assert_eq!(w.pending(&mgr).len(), 2);
@@ -6028,6 +6029,13 @@ done
             }
         ));
         let mut events = mgr.subscribe_events();
+        assert!(mgr.boot_candidates.lock().unwrap().is_empty());
+        mgr.start_boot_recovery(CancellationToken::new());
+        mgr.scan_pending();
+        assert_eq!(
+            mgr.inner.lock().unwrap().sessions[CHIEF].runtime.generation,
+            0
+        );
         mgr.wake_session(CHILD, true).unwrap();
         wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
         wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
@@ -7115,7 +7123,7 @@ done
                 .unwrap()
                 .unwrap();
             let mut turn = stamp(1, seq);
-            turn.before = mgr.snapshot_child_status_rev(CHILD, &w.room);
+            turn.before = mgr.snapshot_child_room_rev(CHILD, &w.room);
             let mut rx = mgr.subscribe_events();
             let conn = w.db();
             conn.execute_batch(FAIL_HANDOFF).unwrap();
@@ -7150,7 +7158,7 @@ done
         mgr.reset_session(CHILD).unwrap();
         conn.execute_batch("DROP TRIGGER fail_handoff;").unwrap();
         let mut old = stamp(1, 1);
-        old.before = Some(None);
+        old.before = Some(0);
         assert!(mgr
             .finalize_turn(CHILD, old, completed("old result"), |_, _| Vec::new())
             .is_err());
@@ -7224,6 +7232,525 @@ done
         let summary = mgr.session_history(CHIEF).unwrap().0;
         assert_eq!(summary.interrupted_turn_seq, Some(1));
         assert!(summary.last_error.is_none());
+        w.close(mgr);
+    }
+
+    fn revoke(mgr: &SessionManager, action: &str, room: &str) -> Result<(), String> {
+        match action {
+            "stop" => mgr.stop_session(CHIEF),
+            "remove" => mgr.remove_session(CHIEF),
+            "leave" => mgr.comms.leave_channel(CHIEF, room).map(|_| ()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn revocation_failure_preserves_membership_watch_inbox_and_session() {
+        for (action, trigger) in [
+            ("stop", "UPDATE OF status ON sessions"),
+            ("remove", "DELETE ON sessions"),
+            ("leave", "DELETE ON coordination"),
+        ] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            w.watch(&mgr, false);
+            post(&mgr, &w.room, "@chief pending").unwrap();
+            let db = w.db();
+            let rejection = if action == "leave" {
+                "IGNORE"
+            } else {
+                "ABORT,'rejected'"
+            };
+            db.execute_batch(&format!("CREATE TRIGGER reject_revoke BEFORE {trigger} BEGIN SELECT RAISE({rejection}); END;")).unwrap();
+            assert!(revoke(&mgr, action, &w.room)
+                .unwrap_err()
+                .contains("rejected"));
+            assert_eq!(
+                mgr.session_history(CHIEF).unwrap().0.status,
+                SessionStatus::Hibernated
+            );
+            assert!(mgr.comms.authorized_members(&w.room, &[CHIEF]));
+            assert_eq!(mgr.comms.pending_notices().len(), 1);
+            assert_eq!(
+                mgr.comms
+                    .room_env_watches(CHIEF, Some(&w.room))
+                    .unwrap()
+                    .1
+                    .len(),
+                1
+            );
+            let stored = stored(&mgr, &w.room);
+            assert!(stored.row.members.contains(CHIEF));
+            assert_eq!(stored.pending.len(), 1);
+            assert_eq!(stored.watches.len(), 1);
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn acknowledged_revocation_survives_abrupt_process_exit() {
+        const ACTION: &str = "TEST_ABRUPT_REVOCATION";
+        if let Ok(action) = std::env::var(ACTION) {
+            let cfg = PersistenceConfig {
+                data_dir: Some(std::env::current_dir().unwrap()),
+                ..Default::default()
+            };
+            let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+            let hub = Arc::new(CommsHub::with_store(store.clone()));
+            let mgr = SessionManager::with_store(hub, Default::default(), store);
+            let room = mgr.session_history(CHIEF).unwrap().0.channel_id.unwrap();
+            revoke(&mgr, &action, &room).unwrap();
+            // No actor shutdown, checkpoint or destructor after acknowledgment.
+            std::process::exit(42);
+        }
+        for action in ["stop", "remove", "leave"] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            w.watch(&mgr, false);
+            post(&mgr, &w.room, "@chief room task").unwrap();
+            mgr.comms
+                .stage_prompt(CHIEF, Some(&w.room), "task".into())
+                .unwrap();
+            w.close(mgr);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sessions::tests::coordination::acknowledged_revocation_survives_abrupt_process_exit"])
+                .current_dir(w.fixture.dir.path()).env(ACTION,action).status().unwrap();
+            assert_eq!(status.code(), Some(42));
+            let mgr = w.boot();
+            mgr.scan_pending();
+            assert!(mgr.comms.pending_notices().is_empty());
+            assert!(!mgr.comms.authorized_members(&w.room, &[CHIEF]));
+            assert!(stored(&mgr, &w.room).watches.is_empty());
+            match action {
+                "stop" => assert_eq!(
+                    mgr.session_history(CHIEF).unwrap().0.status,
+                    SessionStatus::Stopped
+                ),
+                "remove" => assert!(!mgr.has_session(CHIEF)),
+                _ => assert_eq!(
+                    mgr.session_history(CHIEF).unwrap().0.status,
+                    SessionStatus::Hibernated
+                ),
+            }
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn fallback_requires_current_child_owned_notification_after_turn_start() {
+        for case in ["other writer", "rename", "overwrite", "unwatch"] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let hub = &mgr.comms;
+            let watch = hub
+                .room_env_watch(
+                    CHIEF,
+                    Some(&w.room),
+                    "*",
+                    RoomWatchFilter::AnyChange,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .1;
+            if case == "rename" {
+                w.hit(&mgr);
+                mgr.rename_session(CHILD, "walker").unwrap();
+            }
+            let before = mgr.snapshot_child_room_rev(CHILD, &w.room);
+            match case {
+                "other writer" => {
+                    let room = hub
+                        .open_channel(
+                            "guest",
+                            w.fixture.dir.path(),
+                            OpenChannelOpts {
+                                name: Some("grove".into()),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap()
+                        .channel
+                        .id;
+                    hub.claim_handle(
+                        "guest",
+                        w.fixture.dir.path(),
+                        "scout",
+                        HandleScope::Room(&room),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        publish_binding(hub, &w.room, "guest", "status"),
+                        "scout/status"
+                    );
+                }
+                "rename" => {
+                    mgr.rename_session(CHILD, "scout").unwrap();
+                }
+                "overwrite" => {
+                    w.hit(&mgr);
+                    publish_binding(hub, &w.room, CHILD, "notes");
+                    let pending = w.pending(&mgr);
+                    assert_eq!(pending.len(), 1);
+                    assert!(
+                        matches!(&pending[0].1, Coordination::Watch{change,..} if change.key == "scout/notes")
+                    );
+                }
+                _ => {
+                    w.hit(&mgr);
+                    hub.room_env_unwatch(CHIEF, Some(&w.room), &watch.id)
+                        .unwrap();
+                    assert!(w.pending(&mgr).is_empty());
+                }
+            }
+            let handoff = mgr.parent_handoff(
+                &mgr.inner.lock().unwrap(),
+                CHILD,
+                TurnStamp {
+                    before,
+                    ..stamp(1, 1)
+                },
+                &[],
+                "finished",
+                None,
+            );
+            assert!(handoff.is_some(), "{case}");
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn overflow_rechecks_a_batch_reserved_between_select_polls() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for n in 0..=SESSION_INBOX_CAPACITY {
+                    post(&mgr, &w.room, &format!("@chief task {n}")).unwrap();
+                }
+                barrier.wait();
+            });
+            assert!(inbox.cmd_rx.try_recv().is_err()); // first branch polled empty
+            barrier.wait();
+            barrier.wait();
+            for seq in 1..=SESSION_INBOX_CAPACITY + 1 {
+                let command = mgr
+                    .take_overflow(CHIEF, 1, &mut inbox.cmd_rx)
+                    .unwrap()
+                    .command;
+                assert!(
+                    matches!(command,SessionCommand::Coordinate(k) if k.cause==format!("room:{seq}"))
+                );
+            }
+        });
+        w.close(mgr);
+    }
+
+    #[test]
+    fn watch_and_child_turns_keep_fifo_barriers_live_and_after_restart() {
+        for reboot in [false, true] {
+            let w = World::new(false, false);
+            let mut mgr = w.boot();
+            let mut inbox = attach(&mgr, CHIEF);
+            let end = |seq, message: &str| {
+                let child = Coordination::ChildEnded {
+                    child_id: CHILD.into(),
+                    turn_seq: seq,
+                    handle: "scout".into(),
+                    failed: true,
+                    excerpt: message.into(),
+                };
+                mgr.comms
+                    .commit_handoff(&w.room, CHIEF, child, |op| {
+                        mgr.store.as_ref().unwrap().commit(op.unwrap())
+                    })
+                    .unwrap();
+            };
+            end(1, "first error");
+            mgr.comms
+                .stage_prompt(CHIEF, Some(&w.room), "intervening task".into())
+                .unwrap();
+            end(2, "second error");
+            w.watch(&mgr, false);
+            w.hit(&mgr);
+            mgr.scan_pending();
+            post(&mgr, CHIEF, "direct barrier").unwrap();
+            w.hit(&mgr);
+            if reboot {
+                w.close(mgr);
+                mgr = w.boot();
+                inbox = attach(&mgr, CHIEF);
+            }
+            for expected in [
+                "first error",
+                "intervening task",
+                "second error",
+                "#orchard r1",
+                "direct barrier",
+                "#orchard r2",
+            ] {
+                let key = queued_key(&mgr, &mut inbox);
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(
+                    claim.prompt.contains(expected),
+                    "expected {expected}: {}",
+                    claim.prompt
+                );
+                mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| Vec::new())
+                    .unwrap();
+            }
+            assert!(mgr.comms.pending_notices().is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_interrupted_inputs_never_retry_a_preview() {
+        for kind in ["room", "prompt", "direct"] {
+            let mut w = World::new(false, false);
+            w.cfg.inline_threshold_bytes = 1024;
+            let mgr = w.boot();
+            let body = "orchard ".repeat(700);
+            match kind {
+                "room" => {
+                    post(&mgr, &w.room, &format!("@chief {body}")).unwrap();
+                }
+                "prompt" => {
+                    mgr.comms.stage_prompt(CHIEF, Some(&w.room), body).unwrap();
+                }
+                _ => {
+                    post(&mgr, CHIEF, &body).unwrap();
+                }
+            }
+            let key = queued_key(&mgr, &mut attach(&mgr, CHIEF));
+            mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            w.close(mgr);
+            let hash: String = w
+                .db()
+                .query_row(
+                    "SELECT text_blob_hash FROM session_turns WHERE session_id=?1",
+                    [CHIEF],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let blob = w
+                .fixture
+                .dir
+                .path()
+                .join("blobs")
+                .join(&hash[..2])
+                .join(format!("{hash}.zst"));
+            if kind == "direct" {
+                fs::write(blob, b"corrupt").unwrap();
+            } else {
+                fs::remove_file(blob).unwrap();
+            }
+            let mgr = w.boot();
+            assert!(mgr
+                .wake_session(CHIEF, true)
+                .unwrap_err()
+                .contains("unavailable"));
+            assert_eq!(
+                mgr.session_history(CHIEF).unwrap().0.interrupted_turn_seq,
+                Some(1)
+            );
+            let mut events = mgr.subscribe_events();
+            mgr.wake_session(CHIEF, false).unwrap();
+            wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
+            assert!(!w.fixture.dir.path().join("received").exists());
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_prompt_is_redacted_before_persistence_and_claim() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        mgr.prompt(
+            CHIEF,
+            "demo cant_lease_invented and cant_handle_placeholder".into(),
+        )
+        .await
+        .unwrap();
+        let db = w.db();
+        let payload: String = db
+            .query_row("SELECT payload FROM coordination", [], |r| r.get(0))
+            .unwrap();
+        let expected = "demo [redacted] and [redacted]";
+        assert!(payload.contains(expected) && !payload.contains("cant_"));
+        let mut events = mgr.subscribe_events();
+        mgr.wake_session(CHIEF, false).unwrap();
+        wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        assert_eq!(mgr.session_history(CHIEF).unwrap().1[1].text, expected);
+        assert_eq!(
+            db.query_row(
+                "SELECT text FROM session_turns WHERE session_id=?1 AND seq=2",
+                [CHIEF],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            expected
+        );
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn boot_recovery_shares_starting_budget_and_resumes_after_initialization() {
+        let w = World::new(false, false);
+        let db = w.db();
+        let cwd = w.fixture.dir.path();
+        for n in 2..=7 {
+            let room = format!("ch-{n}");
+            db.execute(
+                "INSERT INTO channels(id,kind,created_at,updated_at) VALUES (?1,'room',1,1)",
+                [&room],
+            )
+            .unwrap();
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at) VALUES (?1,?2,'agy',?3,'steward','guide','hibernated',1,1)", (format!("guide{n}"),&room,cwd.to_str().unwrap())).unwrap();
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,status,created_at,updated_at,in_flight_turn_seq,next_turn_seq) VALUES (?1,?2,'agy',?3,'peer','reviewer',?4,'running',1,1,1,1)", (format!("peer{n}"),&room,cwd.to_str().unwrap(),format!("guide{n}"))).unwrap();
+        }
+        fs::write(
+            &w.fixture.script,
+            format!("while [ ! -f release ]; do sleep 0.02; done\n{HANDSHAKE}{REPLY}"),
+        )
+        .unwrap();
+        let mgr = w.boot();
+        mgr.comms
+            .stage_prompt(CHIEF, Some(&w.room), "ordinary".into())
+            .unwrap();
+        mgr.start_boot_recovery(CancellationToken::new());
+        mgr.scan_pending();
+        mgr.scan_pending();
+        {
+            let inner = mgr.inner.lock().unwrap();
+            assert_eq!(
+                inner
+                    .sessions
+                    .values()
+                    .filter(|e| e.summary.status == SessionStatus::Starting)
+                    .count(),
+                4
+            );
+            assert_eq!(inner.sessions[CHIEF].runtime.generation, 0);
+            assert_eq!(inner.sessions["guide7"].runtime.generation, 0);
+        }
+        fs::write(cwd.join("release"), "go").unwrap();
+        timeout(Duration::from_secs(6), async {
+            loop {
+                if (2..=7).all(|n| mgr.session_history(&format!("guide{n}")).unwrap().1.len() == 2)
+                    && mgr.session_history(CHIEF).unwrap().1.len() == 2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(mgr.comms.pending_notices().is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn archived_source_or_home_preserves_watch_until_an_eligible_write() {
+        for home in [false, true] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let hub = &mgr.comms;
+            let other = hub
+                .open_channel(
+                    "cli",
+                    w.fixture.dir.path(),
+                    OpenChannelOpts {
+                        name: Some("grove".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .channel
+                .id;
+            hub.room_env_watch(
+                CHIEF,
+                Some(&other),
+                "*",
+                RoomWatchFilter::AnyChange,
+                true,
+                None,
+            )
+            .unwrap();
+            let archived = if home { &w.room } else { &other };
+            hub.archive_channel(None, archived, true).unwrap();
+            publish_binding(hub, &other, "cli", "first");
+            let source = stored(&mgr, &other);
+            assert!(source.pending.is_empty());
+            assert_eq!(source.watches.len(), 1);
+            hub.archive_channel(None, archived, false).unwrap();
+            timeout(Duration::from_secs(1), hub.coordination_ready.notified())
+                .await
+                .unwrap();
+            let mut events = mgr.subscribe_events();
+            mgr.start_channel_router();
+            publish_binding(hub, &other, "cli", "second");
+            wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+            wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            assert!(mgr.session_history(CHIEF).unwrap().1[0]
+                .text
+                .contains("/second"));
+            assert!(stored(&mgr, &other).watches.is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_wake_does_not_pause_unrelated_work() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        w.watch(&mgr, false);
+        w.hit(&mgr);
+        let key = mgr.comms.pending_notices().remove(0).key;
+        mgr.comms
+            .stage_prompt(CHIEF, Some(&w.room), "other task".into())
+            .unwrap();
+        mgr.comms
+            .room_env_unwatch(CHIEF, Some(&w.room), "*")
+            .unwrap();
+        mgr.auto_wake(&mgr.gate(), &key, WakeIntent::Coordination(&key));
+        assert!(
+            !mgr.inner.lock().unwrap().sessions[CHIEF]
+                .runtime
+                .auto_paused
+        );
+        let mut events = mgr.subscribe_events();
+        mgr.start_channel_router();
+        wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        assert_eq!(mgr.session_history(CHIEF).unwrap().1[0].text, "other task");
+        w.close(mgr);
+    }
+
+    #[test]
+    fn hydrated_recovery_aggregate_omits_private_interruption() {
+        let w = World::new(false, true);
+        let mgr = w.boot();
+        w.stage_recovery(&mgr);
+        w.close(mgr);
+        // A previously recorded aggregate included a private peer turn.
+        w.db()
+            .execute(
+                "UPDATE session_turns SET direct=1,room_reply=0 WHERE session_id=?1",
+                [CHILD],
+            )
+            .unwrap();
+        let mgr = w.boot();
+        let key = queued_key(&mgr, &mut attach(&mgr, CHIEF));
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.contains("@fern"));
+        assert!(!claim.prompt.contains("@scout"));
         w.close(mgr);
     }
 }

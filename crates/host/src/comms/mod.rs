@@ -217,10 +217,16 @@ impl ConflictPool {
     }
 }
 
+pub(crate) enum ManagedExit {
+    Stop,
+    Remove,
+}
+
 enum PeerExit {
     Transient,
     Revoke,
-    RemoveSession,
+    Retired,
+    Managed(ManagedExit),
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -323,7 +329,7 @@ struct ChannelRecord {
     last_reply_ordinal: u64,
     env: env::RoomEnv,
     pending: HashMap<NoticeKey, Pending>,
-    watch_proof: HashMap<(String, String), u64>,
+    claimed_watches: HashMap<(String, String), u64>,
 }
 
 impl ChannelRecord {
@@ -867,7 +873,7 @@ impl CommsHub {
                                 last_reply_ordinal: 0,
                                 env: room_env,
                                 pending: pc.pending.into_iter().collect(),
-                                watch_proof: HashMap::new(),
+                                claimed_watches: HashMap::new(),
                             },
                         );
                     }
@@ -1117,7 +1123,7 @@ impl CommsHub {
         room.last_reply_ordinal = 0;
         room.env.clear_all();
         room.pending.clear();
-        room.watch_proof.clear();
+        room.claimed_watches.clear();
         room.members = next_members;
         room.read_cursors = next_read;
         room.notified_cursors = next_notified;
@@ -1166,10 +1172,12 @@ impl CommsHub {
                     k.room.as_ref() != Some(&ch_id)
                         && managed.get(&k.recipient).and_then(Option::as_ref) != Some(&ch_id)
                 });
-                thread.watch_proof.retain(|(_, sid), _| {
+                thread.claimed_watches.retain(|(_, sid), _| {
                     thread.id != ch_id && managed.get(sid).and_then(Option::as_ref) != Some(&ch_id)
                 });
             }
+        } else {
+            self.coordination_ready.notify_one();
         }
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
         let _ = self.channel_updates_tx.send((ch_id, None));
@@ -1278,65 +1286,91 @@ impl CommsHub {
 
     /// Closing an unmanaged REPL still cleans up public channels, not private invitations.
     pub(crate) fn close_transient_peer(&self, session_id: &str) {
-        self.forget_peer(session_id, PeerExit::Transient);
+        self.cleanup_peer(session_id, PeerExit::Transient);
     }
 
     pub fn remove_peer(&self, session_id: &str) {
-        self.forget_peer(session_id, PeerExit::Revoke);
+        self.cleanup_peer(session_id, PeerExit::Revoke);
     }
 
-    // A stopped session loses membership but remains a managed identity.
-    // Only explicit removal releases its transport and cursor fence.
-    pub(crate) fn remove_managed(&self, session_id: &str) {
-        self.forget_peer(session_id, PeerExit::RemoveSession);
+    // Reset and channel deletion already removed the session row.
+    pub(crate) fn retire_managed(&self, session_id: &str) {
+        self.cleanup_peer(session_id, PeerExit::Retired);
     }
 
-    fn forget_peer(&self, session_id: &str, exit: PeerExit) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.peers.remove(session_id);
-        inner.headless.retain(|k, _| k.recipient != session_id);
-        let mut affected_channels = Vec::new();
-        if matches!(exit, PeerExit::RemoveSession) {
-            inner.managed.remove(session_id);
+    fn cleanup_peer(&self, session_id: &str, exit: PeerExit) {
+        if let Err(error) = self.forget_peer(session_id, exit) {
+            tracing::warn!(session_id, %error, "peer cleanup failed");
         }
-        let mut removed_watches = Vec::new();
-        for (ch_id, ch) in inner.channels.iter_mut() {
-            if matches!(exit, PeerExit::Transient) && ch.visibility == ChannelVisibility::Private {
-                continue;
-            }
-            ch.forget_notices(session_id);
-            let removed_member = ch.members.remove(session_id);
-            let removed_read = ch.read_cursors.remove(session_id).is_some();
-            let removed_notif = ch.notified_cursors.remove(session_id).is_some();
-            if removed_member || removed_read || removed_notif {
-                affected_channels.push(ch_id.clone());
-            }
-            let watch_ids: Vec<String> = ch
-                .env
-                .list_watches()
-                .into_iter()
-                .filter(|w| w.watcher_session_id == session_id)
-                .map(|w| w.id)
-                .collect();
-            if !watch_ids.is_empty() {
-                let _ = ch.env.remove_watch(session_id, "*");
-                for watch_id in watch_ids {
-                    removed_watches.push((ch_id.clone(), watch_id));
+    }
+
+    pub(crate) fn revoke_managed(&self, session_id: &str, exit: ManagedExit) -> Result<(), String> {
+        self.forget_peer(session_id, PeerExit::Managed(exit))
+    }
+
+    // The session transition, channel memberships and every revocation share
+    // a commit point. No driver or transport is detached on a failed commit.
+    fn forget_peer(&self, session_id: &str, exit: PeerExit) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let affected = |ch: &ChannelRecord| {
+            !(matches!(exit, PeerExit::Transient) && ch.visibility == ChannelVisibility::Private)
+        };
+        let now = now_ms();
+        if let Some(store) = &self.store {
+            let mut ops = vec![StoreOp::ForgetNotices(session_id.into())];
+            for ch in inner.channels.values().filter(|ch| affected(ch)) {
+                if ch.members.contains(session_id)
+                    || ch.read_cursors.contains_key(session_id)
+                    || ch.notified_cursors.contains_key(session_id)
+                {
+                    let mut row = ch.to_row();
+                    row.members.remove(session_id);
+                    row.read_cursors.remove(session_id);
+                    row.notified_cursors.remove(session_id);
+                    row.updated_at = now;
+                    ops.push(StoreOp::UpsertChannel(row));
+                }
+                for w in ch
+                    .env
+                    .list_watches()
+                    .into_iter()
+                    .filter(|w| w.watcher_session_id == session_id)
+                {
+                    ops.push(StoreOp::DeleteRoomWatch {
+                        channel_id: ch.id.clone(),
+                        watch_id: w.id,
+                    });
                 }
             }
-        }
-        if let Some(ref store) = self.store {
-            store.send(StoreOp::ForgetNotices(session_id.into()));
-            for (channel_id, watch_id) in removed_watches {
-                store.send(StoreOp::DeleteRoomWatch {
-                    channel_id,
-                    watch_id,
+            if let PeerExit::Managed(ref action) = exit {
+                ops.push(match action {
+                    ManagedExit::Stop => StoreOp::StopSession(session_id.into()),
+                    ManagedExit::Remove => StoreOp::DeleteSession(session_id.into()),
                 });
             }
+            store.commit(StoreOp::Atomic(ops))?;
         }
-        for ch_id in affected_channels {
-            self.publish_locked(&mut inner, ch_id);
+        inner.peers.remove(session_id);
+        inner.headless.retain(|k, _| k.recipient != session_id);
+        // A stopped session remains a managed identity until explicit removal.
+        if matches!(
+            exit,
+            PeerExit::Retired | PeerExit::Managed(ManagedExit::Remove)
+        ) {
+            inner.managed.remove(session_id);
         }
+        for ch in inner.channels.values_mut().filter(|ch| affected(ch)) {
+            ch.forget_notices(session_id);
+            let _ = ch.env.remove_watch(session_id, "*");
+            let member = ch.members.remove(session_id);
+            let read = ch.read_cursors.remove(session_id);
+            let notified = ch.notified_cursors.remove(session_id);
+            if member || read.is_some() || notified.is_some() {
+                ch.updated_at = now;
+                let _ = self.channel_updates_tx.send((ch.id.clone(), None));
+            }
+        }
+        Ok(())
     }
 
     pub fn peer_me(&self, session_id: &str, cwd: &Path) -> PeerSummary {
@@ -2171,7 +2205,7 @@ impl CommsHub {
         ch.summary = row.summary;
         ch.updated_at = row.updated_at;
         ch.pending.clear();
-        ch.watch_proof.clear();
+        ch.claimed_watches.clear();
         inner.retire_home(&id);
         let summary = inner.channels[&id].summary(caller_id, &inner.peers);
         let _ = self.channel_updates_tx.send((id, None));
@@ -2577,7 +2611,7 @@ fn stage_channel(
         last_reply_ordinal: 0,
         env: env::RoomEnv::default(),
         pending: HashMap::new(),
-        watch_proof: HashMap::new(),
+        claimed_watches: HashMap::new(),
     }
 }
 
@@ -3183,16 +3217,10 @@ impl CommsHub {
     ) -> Result<(&'a ChannelRecord, RoomBinding, RoomEnvChange), String> {
         let caller_id = session_id.unwrap_or("human");
         let ch_id = Self::resolve_env_channel_locked(inner, caller_id, channel)?;
-        let CommsInner {
-            peers,
-            channels,
-            managed,
-            last_order,
-            ..
-        } = inner;
-        let handle = peers.get(caller_id).map_or(caller_id, |p| &p.handle);
-        let ch = channels
-            .get_mut(&ch_id)
+        let handle = inner.peers.get(caller_id).map_or(caller_id, |p| &p.handle);
+        let ch = inner
+            .channels
+            .get(&ch_id)
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
         ch.ensure_access(Some(caller_id))?;
         // An unscoped daemon write is attributed to 'human', but its snapshot
@@ -3206,27 +3234,35 @@ impl CommsHub {
         let mut env = ch.env.clone();
         let (binding, change) = env.set(caller_id, handle, opts, now_ms())?;
         self.publish_env_changes(
-            ch,
+            inner,
+            &ch_id,
             env,
             std::slice::from_ref(&change),
             Some(&binding),
-            managed,
-            last_order,
         )?;
-        Ok((ch, binding, change))
+        Ok((&inner.channels[&ch_id], binding, change))
     }
 
     // Stage the entire mutation (including retirement of multiple bindings) until
     // SQLite accepts both the disarm and the durable replacement for each edge.
     fn publish_env_changes(
         &self,
-        ch: &mut ChannelRecord,
+        inner: &mut CommsInner,
+        room: &str,
         mut env: env::RoomEnv,
         changes: &[RoomEnvChange],
         binding: Option<&RoomBinding>,
-        managed: &HashMap<String, Option<String>>,
-        last_order: &mut u64,
     ) -> Result<(), String> {
+        let ch = &inner.channels[room];
+        let eligible = |sid: &str| {
+            ch.is_open_room()
+                && ch.archived_at.is_none()
+                && ch.can_access(Some(sid))
+                && inner
+                    .managed
+                    .get(sid)
+                    .is_none_or(|home| inner.active_home(sid, home.as_deref()))
+        };
         let mut ops = Vec::new();
         let mut pending = HashMap::<NoticeKey, Pending>::new();
         let mut events = Vec::new();
@@ -3247,14 +3283,14 @@ impl CommsHub {
                     change: change.clone(),
                 },
             });
-            for hit in env.evaluate_watches(change, binding) {
-                if hit.once && !managed.contains_key(&hit.watcher_session_id) {
+            for hit in env.evaluate_watches(change, binding, eligible) {
+                if hit.once && !inner.managed.contains_key(&hit.watcher_session_id) {
                     ops.push(StoreOp::DeleteRoomWatch {
                         channel_id: ch.id.clone(),
                         watch_id: hit.watch_id.clone(),
                     });
                 }
-                if let Some(home) = managed.get(&hit.watcher_session_id) {
+                if inner.managed.contains_key(&hit.watcher_session_id) {
                     if hit.once {
                         ops.push(StoreOp::DisarmWatch(NoticeKey {
                             room: Some(ch.id.clone()),
@@ -3262,31 +3298,25 @@ impl CommsHub {
                             cause: hit.watch_id.clone(),
                         }));
                     }
-                    if !ch.is_open_room()
-                        || ch.archived_at.is_some()
-                        || !ch.can_access(Some(&hit.watcher_session_id))
-                        || (home.as_ref() == Some(&ch.id)
-                            && !ch.members.contains(&hit.watcher_session_id))
-                    {
-                        continue;
-                    }
                     let mut notice = Coordination::Watch {
                         watch_id: hit.watch_id.clone(),
                         change: Box::new(change.clone()),
                         note: hit.note.clone(),
                         count: 1,
                     };
-                    let key = notice.key(Some(&ch.id), &hit.watcher_session_id);
-                    if let Some(Pending {
-                        notice: Coordination::Watch { count, .. },
-                        ..
-                    }) = pending.get(&key).or_else(|| ch.pending.get(&key))
+                    let (key, order) = if let Some((key, order, previous)) =
+                        inner.watch_tail(room, &hit.watcher_session_id, &hit.watch_id)
                     {
-                        if let Coordination::Watch { count: n, .. } = &mut notice {
-                            *n = count.saturating_add(1);
+                        if let Coordination::Watch { count, .. } = &mut notice {
+                            *count = previous.saturating_add(1);
                         }
-                    }
-                    let order = ch.pending.get(&key).map_or(*last_order + 1, |p| p.order);
+                        (key, order)
+                    } else {
+                        (
+                            notice.key(Some(room), &hit.watcher_session_id),
+                            inner.last_order + 1,
+                        )
+                    };
                     pending.insert(key, Pending::new(notice, order));
                 }
                 events.push((
@@ -3305,20 +3335,12 @@ impl CommsHub {
             ops.extend(pending.iter().map(|(k, p)| p.put(k)));
             store.commit(StoreOp::Atomic(ops))?;
         }
+        let ch = inner.channels.get_mut(room).unwrap();
         ch.env = env;
-        // A one-shot may already be disarmed and claimed before the child ends.
-        // Publish proof only after the binding and notice have committed.
-        if let Some(binding) = binding {
-            for key in pending.keys() {
-                ch.watch_proof
-                    .insert((binding.key.clone(), key.recipient.clone()), binding.rev);
-            }
-        } else {
-            ch.watch_proof
-                .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
-        }
+        ch.claimed_watches
+            .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
         if !pending.is_empty() {
-            *last_order += 1;
+            inner.last_order += 1;
             ch.pending.extend(pending);
             self.coordination_ready.notify_one();
         }
@@ -3420,15 +3442,10 @@ impl CommsHub {
     ) -> Result<(String, RoomEnvChange), String> {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
-        let CommsInner {
-            peers,
-            channels,
-            managed,
-            last_order,
-            ..
-        } = &mut *inner;
-        let ch = channels
-            .get_mut(&ch_id)
+        let peers = &inner.peers;
+        let ch = inner
+            .channels
+            .get(&ch_id)
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
         ch.ensure_access(Some(caller_id))?;
         if ch.closed {
@@ -3442,32 +3459,19 @@ impl CommsHub {
         let mut env = ch.env.clone();
         let change = env.delete(caller_id, handle, key, scope, owner_active, now)?;
 
-        self.publish_env_changes(
-            ch,
-            env,
-            std::slice::from_ref(&change),
-            None,
-            managed,
-            last_order,
-        )?;
+        self.publish_env_changes(&mut inner, &ch_id, env, std::slice::from_ref(&change), None)?;
         Ok((ch_id, change))
     }
 
     pub(crate) fn retire_room_bindings(&self, channel_id: &str, session_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         // Retirement also runs after a channel has been reset or deleted.
-        let CommsInner {
-            channels,
-            managed,
-            last_order,
-            ..
-        } = &mut *inner;
-        if let Some(ch) = channels.get_mut(channel_id) {
+        if let Some(ch) = inner.channels.get(channel_id) {
             let mut env = ch.env.clone();
             let changes = env.retire(session_id, now_ms());
             if !changes.is_empty()
                 && self
-                    .publish_env_changes(ch, env, &changes, None, managed, last_order)
+                    .publish_env_changes(&mut inner, channel_id, env, &changes, None)
                     .is_err()
             {
                 eprintln!("cant: failed to retire room bindings");
@@ -3618,13 +3622,15 @@ impl CommsHub {
                 watch_id: w.id,
             });
         }
+        let mut revoked = Vec::new();
         for (key, p) in &ch.pending {
-            if key.recipient == caller_id
-                && matches(&key.cause)
-                && matches!(p.notice, Coordination::Watch { .. })
-            {
-                ids.insert(key.cause.clone());
+            let Coordination::Watch { watch_id, .. } = &p.notice else {
+                continue;
+            };
+            if key.recipient == caller_id && matches(watch_id) {
+                ids.insert(watch_id.clone());
                 ops.push(StoreOp::DeleteNotice(key.clone(), p.notice.revision()));
+                revoked.push(key.clone());
             }
         }
         if ids.is_empty() {
@@ -3636,8 +3642,10 @@ impl CommsHub {
         for w in &ids {
             let _ = ch.env.remove_watch(caller_id, w);
         }
-        ch.pending
-            .retain(|k, _| k.recipient != caller_id || !ids.contains(&k.cause));
+        for key in revoked {
+            ch.pending.remove(&key);
+        }
+        self.coordination_ready.notify_one();
         Ok((ch_id, ids.len()))
     }
 

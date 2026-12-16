@@ -4,6 +4,12 @@ use super::*;
 use crate::comms::coordination::{Lane, Offer};
 use std::collections::BTreeMap;
 
+#[derive(Default)]
+pub(super) struct BootRecovery {
+    rooms: BTreeMap<String, Vec<InterruptedChild>>,
+    stop: CancellationToken,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct InterruptedTurn {
     pub seq: u64,
@@ -125,7 +131,7 @@ impl SessionsInner {
                 && e.summary.status == SessionStatus::Interrupted
                 && e.summary.channel_id.as_deref() == Some(room)
                 && e.summary.parent_session_id.as_ref() == Some(&child.parent)
-                && matches!(e.runtime.turn,TurnState::Interrupted{seq,..} if seq==child.seq)
+                && matches!(e.runtime.turn,TurnState::Interrupted{seq,audience} if seq==child.seq && audience != TurnAudience::Direct)
         }) && self.sessions.get(&child.parent).is_some_and(|p| {
             p.summary.role == AgentRole::Steward
                 && p.summary.channel_id.as_deref() == Some(room)
@@ -271,9 +277,7 @@ impl SessionManager {
         let mut inner = self.inner.lock().unwrap();
         let pending = self.comms.pending_notices();
         self.reserve_live(&mut inner, &pending, false);
-        // Starting recovery in one room can signal readiness while another
-        // still needs its generation-zero Steward. Do not preempt that fence.
-        if self.scheduling_recovery.load(Ordering::Acquire) {
+        if inner.recovery.stop.is_cancelled() {
             return;
         }
         let capacity = LIMIT.saturating_sub(
@@ -283,6 +287,24 @@ impl SessionManager {
                 .filter(|e| e.summary.status == SessionStatus::Starting)
                 .count(),
         );
+        // Recovery owns the generation-zero fence. Schedule it first, but
+        // only out of the same launch budget as ordinary inbox wakes.
+        if !inner.recovery.rooms.is_empty() {
+            if capacity == 0 {
+                return;
+            }
+            let stop = inner.recovery.stop.clone();
+            let batch: Vec<_> = (0..capacity)
+                .filter_map(|_| inner.recovery.rooms.pop_first())
+                .collect();
+            drop(inner);
+            for (room, children) in batch {
+                self.recover_room(&guard, &room, children, &stop);
+            }
+            // Also advance if every room was stale or failed synchronously.
+            self.comms.coordination_ready.notify_one();
+            return;
+        }
         let mut selected = HashSet::new();
         let mut wakes = Vec::new();
         for Offer { key, wake, .. } in pending {
@@ -324,13 +346,27 @@ impl SessionManager {
         }
     }
 
-    fn auto_wake(
+    pub(super) fn auto_wake(
         self: &Arc<Self>,
         guard: &std::sync::MutexGuard<'_, Phase>,
         key: &NoticeKey,
         intent: WakeIntent<'_>,
     ) {
         if let Err(err) = self.wake_session_locked(guard, &key.recipient, intent) {
+            // A comms-only revocation can race either launch validation. A
+            // superseded hint says nothing about the health of the driver.
+            let obsolete = self
+                .inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&key.recipient)
+                .is_none_or(|e| intent.validate(self, e).is_err());
+            if obsolete {
+                tracing::debug!(recipient = %key.recipient, cause = %key.cause, "obsolete wake; rescanning");
+                self.comms.coordination_ready.notify_one();
+                return;
+            }
             tracing::warn!(recipient = %key.recipient, cause = %key.cause, "automatic wake failed; paused");
             self.report_coordination_error(&key.recipient, err);
         }
@@ -672,45 +708,34 @@ impl SessionManager {
     }
 
     pub(crate) fn start_boot_recovery(self: &Arc<Self>, stop: CancellationToken) {
-        self.scheduling_recovery.store(true, Ordering::Release);
+        let Ok(_guard) = self.admit() else {
+            return;
+        };
         let candidates = std::mem::take(&mut *self.boot_candidates.lock().unwrap());
-        self.start_channel_router();
-        let mgr = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut rooms = BTreeMap::<String, Vec<InterruptedChild>>::new();
+        let mut inner = self.inner.lock().unwrap();
+        inner.recovery.stop = stop;
+        for child in candidates {
+            if let Some(room) = inner
+                .sessions
+                .get(&child.id)
+                .and_then(|e| e.summary.channel_id.clone())
             {
-                let inner = mgr.inner.lock().unwrap();
-                for child in candidates {
-                    if let Some(room) = inner
-                        .sessions
-                        .get(&child.id)
-                        .and_then(|e| e.summary.channel_id.clone())
-                    {
-                        rooms.entry(room).or_default().push(child);
-                    }
-                }
+                inner.recovery.rooms.entry(room).or_default().push(child);
             }
-            for (room, children) in rooms {
-                if stop.is_cancelled() {
-                    break;
-                }
-                mgr.recover_room(&room, children, &stop);
-            }
-            mgr.scheduling_recovery.store(false, Ordering::Release);
-            if !stop.is_cancelled() {
-                tracing::debug!("boot inbox rescan");
-                mgr.comms.coordination_ready.notify_one();
-            }
-        });
+        }
+        drop(inner);
+        self.start_channel_router();
+        tracing::debug!("boot inbox rescan");
+        self.comms.coordination_ready.notify_one();
     }
 
     fn recover_room(
         self: &Arc<Self>,
+        guard: &std::sync::MutexGuard<'_, Phase>,
         room: &str,
         mut children: Vec<InterruptedChild>,
         stop: &CancellationToken,
     ) {
-        let guard = self.gate();
         if stop.is_cancelled() || !guard.running() {
             return;
         }
@@ -743,7 +768,7 @@ impl SessionManager {
         drop(inner);
         match staged {
             Ok(Some(key)) if !stop.is_cancelled() => {
-                self.auto_wake(&guard, &key, WakeIntent::Recovery(&key))
+                self.auto_wake(guard, &key, WakeIntent::Recovery(&key))
             }
             Err(err) => self.report_coordination_error(&parent, err),
             _ => {}

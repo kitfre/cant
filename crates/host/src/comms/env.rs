@@ -327,11 +327,16 @@ fn computation_key(key: &str) -> bool {
 }
 
 impl super::CommsHub {
+    pub(crate) fn room_revision(&self, room: &str) -> Option<u64> {
+        Some(self.inner.lock().unwrap().channels.get(room)?.env.rev())
+    }
+
     /// Read the final status and its notification proof at one revision, even
     /// if the parent has already claimed the watch and it has disarmed.
     pub(crate) fn status_revisions(
         &self,
         room: &str,
+        child: &str,
         handle: &str,
         parent: &str,
     ) -> (Option<u64>, Option<u64>) {
@@ -346,12 +351,30 @@ impl super::CommsHub {
         let Ok(key) = RoomBindingKey::for_write("status", handle, false) else {
             return (None, None);
         };
-        (
-            ch.env.bindings.get(key.as_str()).map(|b| b.rev),
-            ch.watch_proof
-                .get(&(key.as_str().into(), parent.into()))
-                .copied(),
-        )
+        let revision = ch
+            .env
+            .bindings
+            .get(key.as_str())
+            .filter(|b| b.owner_session_id == child)
+            .map(|b| b.rev);
+        // Unclaimed proof belongs to the current payload, not the watch id.
+        // Coalescing, unwatch and revocation invalidate it automatically.
+        let pending = ch
+            .pending
+            .iter()
+            .filter(|(k, _)| k.recipient == parent)
+            .filter_map(|(_, p)| match &p.notice {
+                super::Coordination::Watch { change, .. } if change.key == key.as_str() => {
+                    Some(change.rev)
+                }
+                _ => None,
+            })
+            .max();
+        let claimed = ch
+            .claimed_watches
+            .get(&(key.as_str().into(), parent.into()))
+            .copied();
+        (revision, pending.max(claimed))
     }
 
     /// One snapshot under the room access lock. No aliases, namespace fallback,
@@ -524,11 +547,12 @@ impl RoomEnv {
         &mut self,
         change: &RoomEnvChange,
         new_binding: Option<&RoomBinding>,
+        eligible: impl Fn(&str) -> bool,
     ) -> Vec<RoomWatchHit> {
         let mut hits = Vec::new();
         let mut remove_ids = Vec::new();
         for w in &self.watches {
-            if w.watcher_session_id == change.by_session_id {
+            if w.watcher_session_id == change.by_session_id || !eligible(&w.watcher_session_id) {
                 continue;
             }
             if !w.pattern.matches(&change.key) {
@@ -1556,7 +1580,7 @@ mod tests {
                 100,
             )
             .unwrap();
-        assert!(env.evaluate_watches(&c1, Some(&b1)).is_empty());
+        assert!(env.evaluate_watches(&c1, Some(&b1), |_| true).is_empty());
 
         // Remaining = 0 -> fires and auto-removes because once = true
         let (b2, c2) = env
@@ -1575,7 +1599,7 @@ mod tests {
                 200,
             )
             .unwrap();
-        let hits = env.evaluate_watches(&c2, Some(&b2));
+        let hits = env.evaluate_watches(&c2, Some(&b2), |_| true);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].watcher_session_id, "s-reviewer");
         assert!(env.list_watches().is_empty());
@@ -1623,7 +1647,7 @@ mod tests {
                 100,
             )
             .unwrap();
-        assert!(env.evaluate_watches(&c1, Some(&b1)).is_empty());
+        assert!(env.evaluate_watches(&c1, Some(&b1), |_| true).is_empty());
 
         let (b2, c2) = env
             .set(
@@ -1641,7 +1665,7 @@ mod tests {
                 200,
             )
             .unwrap();
-        let hits = env.evaluate_watches(&c2, Some(&b2));
+        let hits = env.evaluate_watches(&c2, Some(&b2), |_| true);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].watcher_session_id, "s-steward");
         assert!(env.list_watches().is_empty());
@@ -1674,7 +1698,7 @@ mod tests {
                 300,
             )
             .unwrap();
-        assert!(env.evaluate_watches(&c3, Some(&b3)).is_empty());
+        assert!(env.evaluate_watches(&c3, Some(&b3), |_| true).is_empty());
 
         let (b4, c4) = env
             .set(
@@ -1690,6 +1714,6 @@ mod tests {
                 400,
             )
             .unwrap();
-        assert_eq!(env.evaluate_watches(&c4, Some(&b4)).len(), 1);
+        assert_eq!(env.evaluate_watches(&c4, Some(&b4), |_| true).len(), 1);
     }
 }
