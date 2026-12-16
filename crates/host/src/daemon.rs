@@ -1052,6 +1052,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             } => match manager
                 .sessions()
                 .wake_session(&session_id, retry_interrupted)
+                .await
             {
                 Ok(session) => DaemonResponse::SessionStarted { session },
                 Err(message) => DaemonResponse::Error { message },

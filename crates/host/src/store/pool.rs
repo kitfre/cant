@@ -81,6 +81,7 @@ pub(super) fn check_detach(
 enum BindingChange {
     RequireMount(String),
     Bind(String),
+    Rebind(String),
     Retract(String),
 }
 
@@ -193,6 +194,17 @@ impl StateStore {
         self.pool_update(slot, bind.map(BindingChange::Bind)).await
     }
 
+    /// Re-lease a session's own bound slot, proving existing provenance for the
+    /// exact slot and advancing the bound generation atomically.
+    pub(crate) async fn pool_rebind(
+        &self,
+        slot: &mut SlotRecord,
+        session: String,
+    ) -> Result<(), PoolError> {
+        self.pool_update(slot, Some(BindingChange::Rebind(session)))
+            .await
+    }
+
     /// A delivery failed after commit. Retract only this grant's binding, never
     /// the provenance of a session that actually received its credential.
     pub(crate) async fn pool_retract(
@@ -246,6 +258,13 @@ impl StateStore {
                              VALUES (?1,?2,?3) ON CONFLICT DO NOTHING",
                             params![sid, next.id.0, next.version.0]).map_err(unavailable)?;
                         if bound != 1 { return Err(PoolError::StaleLease); }
+                    }
+                    Some(BindingChange::Rebind(sid)) => {
+                        let updated = tx.execute(
+                            "UPDATE pool_bindings SET generation=?3
+                             WHERE session_id=?1 AND slot_id=?2",
+                            params![sid, next.id.0, next.version.0]).map_err(unavailable)?;
+                        if updated != 1 { return Err(PoolError::StaleLease); }
                     }
                     Some(BindingChange::Retract(sid)) => {
                         let removed = tx.execute(

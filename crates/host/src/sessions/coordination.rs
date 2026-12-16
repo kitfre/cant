@@ -4,6 +4,17 @@ use super::*;
 use crate::comms::coordination::{Lane, Offer};
 use std::collections::BTreeMap;
 
+enum ScanBatch {
+    Recovery {
+        batch: Vec<(String, Vec<InterruptedChild>)>,
+        stop: CancellationToken,
+    },
+    Wakes {
+        wakes: Vec<NoticeKey>,
+        full: bool,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct BootRecovery {
     rooms: BTreeMap<String, Vec<InterruptedChild>>,
@@ -266,19 +277,13 @@ impl SessionManager {
         }
     }
 
-    // Each pass and the number of outstanding launches are bounded. Init and
-    // detach notify the scanner when a slot opens; a failed launch is paused.
-    pub(super) fn scan_pending(self: &Arc<Self>) {
+    fn collect_scan_batch(&self) -> Option<ScanBatch> {
         const LIMIT: usize = 4;
-        let guard = match self.admit() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
         let mut inner = self.inner.lock().unwrap();
         let pending = self.comms.pending_notices();
         self.reserve_live(&mut inner, &pending, false);
         if inner.recovery.stop.is_cancelled() {
-            return;
+            return None;
         }
         let capacity = LIMIT.saturating_sub(
             inner
@@ -291,19 +296,13 @@ impl SessionManager {
         // only out of the same launch budget as ordinary inbox wakes.
         if !inner.recovery.rooms.is_empty() {
             if capacity == 0 {
-                return;
+                return None;
             }
             let stop = inner.recovery.stop.clone();
             let batch: Vec<_> = (0..capacity)
                 .filter_map(|_| inner.recovery.rooms.pop_first())
                 .collect();
-            drop(inner);
-            for (room, children) in batch {
-                self.recover_room(&guard, &room, children, &stop);
-            }
-            // Also advance if every room was stale or failed synchronously.
-            self.comms.coordination_ready.notify_one();
-            return;
+            return Some(ScanBatch::Recovery { batch, stop });
         }
         let mut selected = HashSet::new();
         let mut wakes = Vec::new();
@@ -334,18 +333,94 @@ impl SessionManager {
             };
             tracing::debug!(recipient = %sid, cause = %key.cause, reason, status = ?entry.summary.status, "rescan deferred");
         }
-        drop(inner);
         let full = capacity > 0 && wakes.len() == capacity;
-        for key in wakes {
-            tracing::info!(recipient = %key.recipient, cause = %key.cause, "rescan wake");
-            self.auto_wake(&guard, &key, WakeIntent::Coordination(&key));
-        }
-        // Even if all launches failed synchronously, reach the next batch.
-        if full {
-            self.comms.coordination_ready.notify_one();
+        Some(ScanBatch::Wakes { wakes, full })
+    }
+
+    // Each pass and the number of outstanding launches are bounded. Init and
+    // detach notify the scanner when a slot opens; a failed launch is paused.
+    pub(super) async fn scan_pending_async(self: &Arc<Self>) {
+        let batch = {
+            let Ok(_guard) = self.admit() else {
+                return;
+            };
+            let Some(batch) = self.collect_scan_batch() else {
+                return;
+            };
+            batch
+        };
+        match batch {
+            ScanBatch::Recovery { batch, stop } => {
+                for (room, children) in batch {
+                    self.recover_room_async(&room, children, &stop).await;
+                }
+                // Also advance if every room was stale or failed synchronously.
+                self.comms.coordination_ready.notify_one();
+            }
+            ScanBatch::Wakes { wakes, full } => {
+                for key in wakes {
+                    tracing::info!(recipient = %key.recipient, cause = %key.cause, "rescan wake");
+                    self.auto_wake_async(&key, WakeIntent::Coordination(&key))
+                        .await;
+                }
+                // Even if all launches failed synchronously, reach the next batch.
+                if full {
+                    self.comms.coordination_ready.notify_one();
+                }
+            }
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn scan_pending(self: &Arc<Self>) {
+        let guard = match self.admit() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(batch) = self.collect_scan_batch() else {
+            return;
+        };
+        match batch {
+            ScanBatch::Recovery { batch, stop } => {
+                for (room, children) in batch {
+                    if let Some(key) = self.stage_room_recovery(&guard, &room, children, &stop) {
+                        self.auto_wake(&guard, &key, WakeIntent::Recovery(&key));
+                    }
+                }
+                self.comms.coordination_ready.notify_one();
+            }
+            ScanBatch::Wakes { wakes, full } => {
+                for key in wakes {
+                    tracing::info!(recipient = %key.recipient, cause = %key.cause, "rescan wake");
+                    self.auto_wake(&guard, &key, WakeIntent::Coordination(&key));
+                }
+                if full {
+                    self.comms.coordination_ready.notify_one();
+                }
+            }
+        }
+    }
+
+    fn handle_auto_wake_error(&self, key: &NoticeKey, intent: WakeIntent<'_>, err: String) {
+        // A comms-only revocation can race either launch validation. A
+        // superseded hint says nothing about the health of the driver.
+        let obsolete = self
+            .inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&key.recipient)
+            .is_none_or(|e| intent.validate(self, e).is_err());
+        if obsolete {
+            tracing::debug!(recipient = %key.recipient, cause = %key.cause, "obsolete wake; rescanning");
+            self.comms.coordination_ready.notify_one();
+            return;
+        }
+        tracing::warn!(recipient = %key.recipient, cause = %key.cause, "automatic wake failed; paused");
+        self.report_coordination_error(&key.recipient, err);
+    }
+
+    #[cfg(test)]
     pub(super) fn auto_wake(
         self: &Arc<Self>,
         guard: &std::sync::MutexGuard<'_, Phase>,
@@ -353,22 +428,29 @@ impl SessionManager {
         intent: WakeIntent<'_>,
     ) {
         if let Err(err) = self.wake_session_locked(guard, &key.recipient, intent) {
-            // A comms-only revocation can race either launch validation. A
-            // superseded hint says nothing about the health of the driver.
-            let obsolete = self
-                .inner
-                .lock()
-                .unwrap()
-                .sessions
-                .get(&key.recipient)
-                .is_none_or(|e| intent.validate(self, e).is_err());
-            if obsolete {
-                tracing::debug!(recipient = %key.recipient, cause = %key.cause, "obsolete wake; rescanning");
-                self.comms.coordination_ready.notify_one();
+            self.handle_auto_wake_error(key, intent, err);
+        }
+    }
+
+    async fn auto_wake_async(self: &Arc<Self>, key: &NoticeKey, intent: WakeIntent<'_>) {
+        let reacquired = match self.reacquire_for_resume(&key.recipient, intent).await {
+            Ok(v) => v,
+            Err(err) => {
+                self.handle_auto_wake_error(key, intent, err);
                 return;
             }
-            tracing::warn!(recipient = %key.recipient, cause = %key.cause, "automatic wake failed; paused");
-            self.report_coordination_error(&key.recipient, err);
+        };
+        let Ok(guard) = self.admit() else {
+            if reacquired && self.live_summary(&key.recipient).is_none() {
+                self.pool.close_session(&key.recipient);
+            }
+            return;
+        };
+        if let Err(err) = self.wake_session_locked(&guard, &key.recipient, intent) {
+            if reacquired && self.live_summary(&key.recipient).is_none() {
+                self.pool.close_session(&key.recipient);
+            }
+            self.handle_auto_wake_error(key, intent, err);
         }
     }
 
@@ -729,15 +811,15 @@ impl SessionManager {
         self.comms.coordination_ready.notify_one();
     }
 
-    fn recover_room(
-        self: &Arc<Self>,
+    fn stage_room_recovery(
+        &self,
         guard: &std::sync::MutexGuard<'_, Phase>,
         room: &str,
         mut children: Vec<InterruptedChild>,
         stop: &CancellationToken,
-    ) {
+    ) -> Option<NoticeKey> {
         if stop.is_cancelled() || !guard.running() {
-            return;
+            return None;
         }
         let inner = self.inner.lock().unwrap();
         children.retain(|c| {
@@ -754,24 +836,39 @@ impl SessionManager {
             }
         });
         children.sort_by(|a, b| a.id.cmp(&b.id));
-        let Some(parent) = children
+        let parent = children
             .iter()
             .map(|c| &c.parent)
             .min_by_key(|id| (inner.sessions[*id].created_at, *id))
-            .cloned()
-        else {
-            return;
-        };
+            .cloned()?;
         let staged = self.comms.stage_recovery(room, &parent, children, |c| {
             inner.still_interrupted(c, room)
         });
         drop(inner);
         match staged {
-            Ok(Some(key)) if !stop.is_cancelled() => {
-                self.auto_wake(guard, &key, WakeIntent::Recovery(&key))
+            Ok(Some(key)) if !stop.is_cancelled() => Some(key),
+            Err(err) => {
+                self.report_coordination_error(&parent, err);
+                None
             }
-            Err(err) => self.report_coordination_error(&parent, err),
-            _ => {}
+            _ => None,
+        }
+    }
+
+    async fn recover_room_async(
+        self: &Arc<Self>,
+        room: &str,
+        children: Vec<InterruptedChild>,
+        stop: &CancellationToken,
+    ) {
+        let key = {
+            let Ok(guard) = self.admit() else {
+                return;
+            };
+            self.stage_room_recovery(&guard, room, children, stop)
+        };
+        if let Some(key) = key {
+            self.auto_wake_async(&key, WakeIntent::Recovery(&key)).await;
         }
     }
 }

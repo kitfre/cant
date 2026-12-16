@@ -577,7 +577,7 @@ exec sleep 30
         fs::remove_file(dir.path().join(&owner.id)).unwrap();
         let (store, mgr) = boot();
         let mut events = mgr.subscribe_events();
-        mgr.wake_session(&owner.id, false).unwrap();
+        mgr.wake_session(&owner.id, false).await.unwrap();
         wait_for_status(&mut events, &owner.id, SessionStatus::Idle).await;
         assert_eq!(staged(&owner.id), combined);
         mgr.shutdown_all();

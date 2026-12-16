@@ -3299,7 +3299,7 @@ async fn public_room_membership_survives_driver_shutdown_and_restart() {
     );
     assert_eq!(hub.channel_summary(None, &room).unwrap().members, ["lead"]);
     let mut events = mgr.subscribe_events();
-    mgr.wake_session(&sid, false).unwrap();
+    mgr.wake_session(&sid, false).await.unwrap();
     wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
     mgr.reset_session(&sid).unwrap();
     assert!(hub
@@ -4024,7 +4024,7 @@ exec sleep 30
     assert!(err_s.last_error.is_none());
 
     // Waking the hibernated session resumes via session/load and applies the new model.
-    mgr.wake_session("sess_hib", false).unwrap();
+    mgr.wake_session("sess_hib", false).await.unwrap();
     let woken = wait_for_status(&mut events, "sess_hib", SessionStatus::Idle).await;
     assert_eq!(woken.model.as_deref(), Some("fixture-next"));
     assert_eq!(woken.available_models.len(), 2);
@@ -4468,9 +4468,10 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
 
     assert!(mgr
         .wake_session("sess_moved", true)
+        .await
         .unwrap_err()
         .contains("Interrupted prompt unavailable"));
-    let error = mgr.wake_session("sess_moved", false).unwrap_err();
+    let error = mgr.wake_session("sess_moved", false).await.unwrap_err();
     assert!(error.contains(&deleted_cwd), "{error}");
     mgr.shutdown_all();
     store.flush();
@@ -5770,7 +5771,7 @@ done
             mgr.session_history(CHIEF).unwrap().0.status,
             SessionStatus::Error
         );
-        mgr.wake_session(CHIEF, false).unwrap();
+        mgr.wake_session(CHIEF, false).await.unwrap();
         wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
         assert!(w.pending(&mgr).is_empty());
         w.close(mgr);
@@ -5931,7 +5932,7 @@ done
             assert!(w.pending(&mgr).is_empty());
             if parked {
                 let mut rx = mgr.subscribe_events();
-                mgr.wake_session(CHIEF, true).unwrap();
+                mgr.wake_session(CHIEF, true).await.unwrap();
                 wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
                 wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
                 assert_eq!(
@@ -5981,6 +5982,7 @@ done
             if !fail {
                 assert!(mgr
                     .wake_session(CHIEF, true)
+                    .await
                     .unwrap_err()
                     .contains("recovery busy"));
                 assert!(mgr.prompt(CHIEF, "new task".into()).await.is_err());
@@ -6078,7 +6080,7 @@ done
             SessionStatus::Interrupted
         );
         let mut rx = mgr.subscribe_events();
-        mgr.wake_session(CHIEF, true).unwrap();
+        mgr.wake_session(CHIEF, true).await.unwrap();
         for _ in 0..2 {
             wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
             wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
@@ -6141,7 +6143,7 @@ done
         let summary = wait_for_status(&mut rx, CHIEF, SessionStatus::Interrupted).await;
         assert_eq!(summary.interrupted_turn_seq, Some(1));
         fs::write(&w.fixture.script, normal).unwrap();
-        mgr.wake_session(CHIEF, false).unwrap();
+        mgr.wake_session(CHIEF, false).await.unwrap();
         wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
         assert!(mgr
             .session_history(CHIEF)
@@ -6265,7 +6267,7 @@ done
         // No yield on this single-threaded runtime: launch persisted Starting,
         // but the supervisor hasn't initialized or claimed the replacement yet.
         let mgr = w.boot();
-        mgr.wake_session(CHILD, true).unwrap();
+        mgr.wake_session(CHILD, true).await.unwrap();
         w.close(mgr);
         let row: (String, Option<u64>, Option<u64>) = w
             .db()
@@ -6287,7 +6289,7 @@ done
                 w.db().execute_batch("CREATE TRIGGER reject_claim BEFORE UPDATE OF in_flight_turn_seq ON sessions
                     WHEN NEW.in_flight_turn_seq IS NOT NULL BEGIN SELECT RAISE(IGNORE); END;").unwrap();
             }
-            mgr.wake_session(CHILD, true).unwrap();
+            mgr.wake_session(CHILD, true).await.unwrap();
             let summary = wait_for_status(&mut events, CHILD, SessionStatus::Interrupted).await;
             assert_eq!(summary.interrupted_turn_seq, Some(1));
             assert_eq!(
@@ -6339,7 +6341,7 @@ done
             mgr.inner.lock().unwrap().sessions[CHIEF].runtime.generation,
             0
         );
-        mgr.wake_session(CHILD, true).unwrap();
+        mgr.wake_session(CHILD, true).await.unwrap();
         wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
         wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
         let received = fs::read_to_string(w.fixture.dir.path().join("received")).unwrap();
@@ -6977,7 +6979,7 @@ done
                 );
                 if action == "resume" {
                     let mut rx = mgr.subscribe_events();
-                    mgr.wake_session(CHIEF, false).unwrap();
+                    mgr.wake_session(CHIEF, false).await.unwrap();
                     for _ in 0..2 {
                         wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
                         wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
@@ -7047,7 +7049,7 @@ done
 
         let mgr = w.boot();
         let mut events = mgr.subscribe_events();
-        mgr.wake_session(CHIEF, true).unwrap();
+        mgr.wake_session(CHIEF, true).await.unwrap();
         for _ in 0..2 {
             let running = wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
             assert_eq!(running.interrupted_turn_seq, None);
@@ -7329,7 +7331,7 @@ done
                 })
             );
             assert_eq!(w.pending(&mgr).len(), (count + 1) as usize);
-            mgr.wake_session(CHIEF, false).unwrap();
+            mgr.wake_session(CHIEF, false).await.unwrap();
             for _ in 0..=count {
                 wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
                 mgr.scan_pending();
@@ -8031,6 +8033,7 @@ done
             let mgr = w.boot();
             assert!(mgr
                 .wake_session(CHIEF, true)
+                .await
                 .unwrap_err()
                 .contains("unavailable"));
             assert_eq!(
@@ -8038,7 +8041,7 @@ done
                 Some(1)
             );
             let mut events = mgr.subscribe_events();
-            mgr.wake_session(CHIEF, false).unwrap();
+            mgr.wake_session(CHIEF, false).await.unwrap();
             wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
             assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
             assert!(!w.fixture.dir.path().join("received").exists());
@@ -8063,7 +8066,7 @@ done
         let expected = "demo [redacted] and [redacted]";
         assert!(payload.contains(expected) && !payload.contains("cant_"));
         let mut events = mgr.subscribe_events();
-        mgr.wake_session(CHIEF, false).unwrap();
+        mgr.wake_session(CHIEF, false).await.unwrap();
         wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
         wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
         assert_eq!(mgr.session_history(CHIEF).unwrap().1[1].text, expected);
@@ -8506,5 +8509,175 @@ done
             SessionStatus::Error
         );
         w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn owning_parent_sessions_resume_and_prompt_clear_interrupted_hold_while_non_owner_and_mentions_defer(
+    ) {
+        use crate::capabilities::register_builtin_capabilities;
+        use crate::capability::{CallContext, CapabilityCatalog};
+        use crate::jobs::{driver::WorkerDriverRegistry, JobManager};
+        use crate::language::StubLang;
+
+        let make_ctx = |mgr: &Arc<SessionManager>, caller: &str, cwd: &Path| {
+            let catalog = Arc::new(CapabilityCatalog::new());
+            register_builtin_capabilities(&catalog);
+            CallContext {
+                session_id: caller.into(),
+                cwd: cwd.to_path_buf(),
+                worker_driver: "agy".into(),
+                disabled_namespaces: vec![],
+                env: Default::default(),
+                file_coverage: Default::default(),
+                outputs: Default::default(),
+                pins: Default::default(),
+                catalog,
+                extra_capabilities: vec![],
+                language: Arc::new(StubLang),
+                jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+                comms: mgr.comms.clone(),
+                sessions: mgr.clone(),
+            }
+        };
+
+        // 1. Non-owner rejection, unsolicited @mention deferral, and sessions/resume (retry: false).
+        {
+            let w = World::new(false, true);
+            let mgr = w.boot();
+            let mut events = mgr.subscribe_events();
+            let owner_ctx = make_ctx(&mgr, CHIEF, w.fixture.dir.path());
+            let sibling_ctx = make_ctx(&mgr, "sess_fern", w.fixture.dir.path());
+            let resume_cap = owner_ctx
+                .catalog
+                .get_by_api_path(&["sessions".into(), "resume".into()])
+                .expect("sessions/resume registered");
+            let prompt_cap = owner_ctx
+                .catalog
+                .get_by_api_path(&["sessions".into(), "prompt".into()])
+                .expect("sessions/prompt registered");
+
+            // Non-owner cannot resume CHILD.
+            let err = resume_cap
+                .call(&sibling_ctx, json!({ "sessionId": CHILD }))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("owning parent"), "{err}");
+
+            // Invalid retry type is rejected.
+            assert!(resume_cap
+                .call(&owner_ctx, json!({ "sessionId": CHILD, "retry": "yes" }))
+                .await
+                .is_err());
+
+            // Unsolicited room @mention still defers under InterruptedHold.
+            let sent = post(&mgr, &w.room, "@scout ping").unwrap();
+            let receipt = sent.deliveries.iter().find(|r| r.peer == CHILD).unwrap();
+            assert_eq!(
+                receipt.delivery,
+                DeliveryOutcome::Managed(TurnDisposition::Deferred {
+                    reason: DeferReason::InterruptedHold,
+                    persisted: true,
+                })
+            );
+            mgr.scan_pending();
+            assert_eq!(
+                mgr.session_history(CHILD).unwrap().0.status,
+                SessionStatus::Interrupted
+            );
+
+            // Non-owner sessions/prompt does NOT wake an interrupted peer.
+            prompt_cap
+                .call(
+                    &sibling_ctx,
+                    json!({ "sessionId": CHILD, "prompt": "non-owner note" }),
+                )
+                .await
+                .unwrap();
+            mgr.scan_pending();
+            assert_eq!(
+                mgr.session_history(CHILD).unwrap().0.status,
+                SessionStatus::Interrupted
+            );
+
+            // Owning Steward calling sessions/resume (default retry: false) wakes CHILD and clears InterruptedHold.
+            let resumed = resume_cap
+                .call(&owner_ctx, json!({ "sessionId": CHILD }))
+                .await
+                .unwrap();
+            assert_eq!(resumed["id"], CHILD);
+            wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+            let (summary, turns) = mgr.session_history(CHILD).unwrap();
+            assert_eq!(summary.interrupted_turn_seq, None);
+            // Interrupted original turn was NOT replayed.
+            assert_eq!(
+                turns
+                    .iter()
+                    .filter(|t| t.role == "user" && t.text == "original task")
+                    .count(),
+                1
+            );
+            w.close(mgr);
+        }
+
+        // 2. Owning Steward calling sessions/resume (retry: true) replays the interrupted turn.
+        {
+            let w = World::new(false, true);
+            let mgr = w.boot();
+            let mut events = mgr.subscribe_events();
+            let owner_ctx = make_ctx(&mgr, CHIEF, w.fixture.dir.path());
+            let resume_cap = owner_ctx
+                .catalog
+                .get_by_api_path(&["sessions".into(), "resume".into()])
+                .expect("sessions/resume registered");
+
+            resume_cap
+                .call(&owner_ctx, json!({ "sessionId": CHILD, "retry": true }))
+                .await
+                .unwrap();
+            wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+            wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+            let (summary, turns) = mgr.session_history(CHILD).unwrap();
+            assert_eq!(summary.interrupted_turn_seq, None);
+            assert_eq!(
+                turns
+                    .iter()
+                    .filter(|t| t.role == "user" && t.text == "original task")
+                    .count(),
+                2
+            );
+            w.close(mgr);
+        }
+
+        // 3. Owning Steward calling sessions/prompt on Interrupted child stages fresh prompt and wakes without replaying old turn.
+        {
+            let w = World::new(false, true);
+            let mgr = w.boot();
+            let mut events = mgr.subscribe_events();
+            let owner_ctx = make_ctx(&mgr, CHIEF, w.fixture.dir.path());
+            let prompt_cap = owner_ctx
+                .catalog
+                .get_by_api_path(&["sessions".into(), "prompt".into()])
+                .expect("sessions/prompt registered");
+
+            prompt_cap
+                .call(
+                    &owner_ctx,
+                    json!({ "sessionId": CHILD, "prompt": "fresh scoped check" }),
+                )
+                .await
+                .unwrap();
+            wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+            wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+            let (summary, turns) = mgr.session_history(CHILD).unwrap();
+            assert_eq!(summary.status, SessionStatus::Idle);
+            assert_eq!(summary.interrupted_turn_seq, None);
+            let user_turns: Vec<&str> = turns
+                .iter()
+                .filter(|t| t.role == "user")
+                .map(|t| t.text.as_str())
+                .collect();
+            assert_eq!(user_turns, vec!["original task", "fresh scoped check"]);
+            w.close(mgr);
+        }
     }
 }

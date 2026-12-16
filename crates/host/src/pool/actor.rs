@@ -11,9 +11,18 @@ use uuid::Uuid;
 
 type Latest = watch::Sender<Arc<PoolSnapshot>>;
 
+#[derive(Clone)]
+enum BindingGrant {
+    New(String),
+    Rebind {
+        session_id: String,
+        restore_state: SlotState,
+    },
+}
+
 struct Grant {
     credential: LeaseGrant,
-    binding: Option<String>,
+    binding: Option<BindingGrant>,
 }
 
 pub(super) struct Actor {
@@ -282,7 +291,23 @@ impl SlotRecord {
         store: &StateStore,
         binding: Option<String>,
     ) -> Result<()> {
-        store.pool_cas(self, binding).await?;
+        let binding = binding.map(BindingGrant::New);
+        self.commit_grant(repo, store, binding.as_ref()).await
+    }
+
+    async fn commit_grant(
+        &mut self,
+        repo: &Repository,
+        store: &StateStore,
+        binding: Option<&BindingGrant>,
+    ) -> Result<()> {
+        match binding {
+            None => store.pool_cas(self, None).await?,
+            Some(BindingGrant::New(sid)) => store.pool_cas(self, Some(sid.clone())).await?,
+            Some(BindingGrant::Rebind { session_id, .. }) => {
+                store.pool_rebind(self, session_id.clone()).await?
+            }
+        }
         // Another lane may journal this path as soon as the mutex is released.
         // On any failed write the previous durable owner must retain its claim.
         if let Some(path) = self.returned_path.take() {
@@ -361,6 +386,47 @@ impl SlotRecord {
         self.state = SlotState::Idle;
         self.lease_hash = None;
         self.deadline = None;
+    }
+
+    fn restore_reacquire(&mut self, state: SlotState) {
+        self.state = state;
+        self.lease_hash = None;
+        self.deadline = None;
+    }
+
+    fn check_reacquire(&self, session_id: &str) -> Result<&Anchor> {
+        if self.busy {
+            return Err(PoolError::Busy);
+        }
+        if self.quarantined() || self.pending.is_some() || self.returning() {
+            return Err(PoolError::RecoveryRequired);
+        }
+        let anchor = self
+            .anchor
+            .as_ref()
+            .filter(|a| a.bound_session)
+            .ok_or(PoolError::StaleLease)?;
+        let owns = |owner: &LeaseOwner| matches!(owner, LeaseOwner::Session { session_id: sid, .. } if sid == session_id);
+        match &self.state {
+            SlotState::Dirty {
+                last_owner,
+                reason: DirtyReason::Edits | DirtyReason::Conflict,
+                ..
+            }
+            | SlotState::ReadyToLand { last_owner, .. } => {
+                if !owns(last_owner) {
+                    return Err(PoolError::StaleLease);
+                }
+            }
+            SlotState::Idle => {
+                if !owns(&anchor.last_owner) {
+                    return Err(PoolError::StaleLease);
+                }
+            }
+            SlotState::Dirty { .. } => return Err(PoolError::RecoveryRequired),
+            SlotState::Leased { .. } => return Err(PoolError::StaleLease),
+        }
+        Ok(anchor)
     }
 
     fn check(&self, lease: &LeaseId) -> Result<()> {
@@ -645,6 +711,20 @@ impl Actor {
                     sccache: SccacheStatus::Off,
                 };
                 return Ok((slot, Operation::Acquire));
+            }
+            Action::Reacquire(id, session_id) => {
+                if self
+                    .slots
+                    .iter()
+                    .filter(|s| matches!(s.state, SlotState::Leased { .. }))
+                    .count()
+                    >= self.repo.limit as usize
+                {
+                    return Err(PoolError::Exhausted);
+                }
+                let slot = &self.slots[self.locate(id)?];
+                slot.check_reacquire(session_id)?;
+                (id, Operation::Reacquire)
             }
             Action::Release(id, lease, _) => {
                 let slot = &self.slots[self.locate(id)?];
@@ -980,10 +1060,12 @@ impl Actor {
                     ..
                 }
             );
-            let unchanged = matches!(
+            let unchanged = (matches!(
                 err,
                 PoolError::Changed | PoolError::Conflict | PoolError::Unsupported
-            ) && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
+            ) || (*err == PoolError::StaleLease
+                && intent.kind == Operation::Reacquire))
+                && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
                 && slot.anchor.is_some();
             let resetting = intent.kind == Operation::Reset
                 || (intent.kind == Operation::Discard
@@ -998,10 +1080,16 @@ impl Actor {
                 slot.dirty(DirtyReason::Incomplete);
                 slot.pending = Some(intent.clone());
             }
-        } else if matches!(outcome, Ok(Some(_))) && reply.is_closed() {
-            // Provisioning finished but the requester has already gone away.
-            self.retract(&mut slot, renewals, tx).await?;
-            outcome = Err(PoolError::StaleLease);
+        } else if let Ok(Some(grant)) = &outcome {
+            if reply.is_closed() {
+                // Provisioning finished but the requester has already gone away.
+                if let Some(BindingGrant::Rebind { restore_state, .. }) = &grant.binding {
+                    slot.restore_reacquire(restore_state.clone());
+                } else {
+                    self.retract(&mut slot, renewals, tx).await?;
+                }
+                outcome = Err(PoolError::StaleLease);
+            }
         }
         let binding = match &outcome {
             Ok(Some(grant)) => grant.binding.clone(),
@@ -1010,9 +1098,18 @@ impl Actor {
         // Concurrent repo lanes may race for a SID despite admission checks;
         // the loser never bound it. Quarantine rejected backend metadata, not
         // the whole lane: other writers still need renewals and expiry.
-        if let Err(err) = slot.commit(&self.repo, &self.store, binding).await {
+        if let Err(err) = slot
+            .commit_grant(&self.repo, &self.store, binding.as_ref())
+            .await
+        {
             match err {
-                PoolError::StaleLease => self.retract(&mut slot, renewals, tx).await?,
+                PoolError::StaleLease => {
+                    if let Some(BindingGrant::Rebind { restore_state, .. }) = &binding {
+                        slot.restore_reacquire(restore_state.clone());
+                    } else {
+                        self.retract(&mut slot, renewals, tx).await?;
+                    }
+                }
                 PoolError::Unsafe
                     if self.repo.config.external_git.is_some()
                         && matches!(outcome, Ok(Some(_))) =>
@@ -1092,25 +1189,39 @@ impl Actor {
                 && slot
                     .verify(&self.root, &self.repo, self.backend.as_ref())
                     .is_ok();
-            let returning = valid && self.repo.config.external_git.is_some();
-            if returning {
-                slot.mark_returning(ExternalReturn::Release)?;
-            } else {
-                slot.undelivered();
-                if !valid {
+            if let Some(BindingGrant::Rebind { restore_state, .. }) = grant.binding {
+                if valid {
+                    slot.restore_reacquire(restore_state);
+                } else {
+                    slot.lease_hash = None;
                     slot.dirty(DirtyReason::WriterUnverified);
                 }
-            }
-            // Atomically revoke this exact generation and its binding before
-            // the hook can hand the tree to another writer.
-            self.store.pool_retract(&mut slot, grant.binding).await?;
-            if returning {
-                self.slots[i] = slot.clone();
-                self.slots[i].busy = true;
-                self.publish(tx);
-                self.return_undelivered(&mut slot, renewals, tx).await?;
-                if slot.state == SlotState::Idle {
-                    slot.commit(&self.repo, &self.store, None).await?;
+                slot.commit(&self.repo, &self.store, None).await?;
+            } else {
+                let returning = valid && self.repo.config.external_git.is_some();
+                if returning {
+                    slot.mark_returning(ExternalReturn::Release)?;
+                } else {
+                    slot.undelivered();
+                    if !valid {
+                        slot.dirty(DirtyReason::WriterUnverified);
+                    }
+                }
+                let new_binding = match grant.binding {
+                    Some(BindingGrant::New(sid)) => Some(sid),
+                    _ => None,
+                };
+                // Atomically revoke this exact generation and its binding before
+                // the hook can hand the tree to another writer.
+                self.store.pool_retract(&mut slot, new_binding).await?;
+                if returning {
+                    self.slots[i] = slot.clone();
+                    self.slots[i].busy = true;
+                    self.publish(tx);
+                    self.return_undelivered(&mut slot, renewals, tx).await?;
+                    if slot.state == SlotState::Idle {
+                        slot.commit(&self.repo, &self.store, None).await?;
+                    }
                 }
             }
             self.slots[i] = slot;
@@ -1277,9 +1388,82 @@ impl Journal {
             if matches!(action, Action::Release(..) | Action::Refresh(..)) {
                 return Ok(None);
             }
-            if changed {
+            if changed && !matches!(action, Action::Reacquire(..)) {
                 return Err(PoolError::Changed);
             }
+        }
+        if let Action::Reacquire(_, session_id) = action {
+            if matches!(
+                self.slot.state,
+                SlotState::Dirty {
+                    reason: DirtyReason::Drift,
+                    ..
+                }
+            ) {
+                return Err(PoolError::Changed);
+            }
+            let restore_state = self.slot.state.clone();
+            let (base_ref, base_rev) = {
+                let anchor = self
+                    .slot
+                    .anchor
+                    .as_ref()
+                    .filter(|a| a.bound_session)
+                    .ok_or(PoolError::StaleLease)?;
+                let owns = |owner: &LeaseOwner| matches!(owner, LeaseOwner::Session { session_id: sid, .. } if sid == &session_id);
+                match &self.slot.state {
+                    SlotState::Dirty {
+                        last_owner,
+                        reason: DirtyReason::Edits | DirtyReason::Conflict,
+                        ..
+                    }
+                    | SlotState::ReadyToLand { last_owner, .. } => {
+                        if !owns(last_owner) {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                    SlotState::Idle => {
+                        if !owns(&anchor.last_owner) {
+                            return Err(PoolError::StaleLease);
+                        }
+                    }
+                    SlotState::Dirty { .. } => return Err(PoolError::RecoveryRequired),
+                    SlotState::Leased { .. } => return Err(PoolError::StaleLease),
+                }
+                (anchor.base_ref.clone(), anchor.base_rev.clone())
+            };
+            let (owner, task) = self.slot.owner_task();
+            let lease_id = LeaseId(format!("cant_lease_{}", Uuid::new_v4().simple()));
+            let (sccache, env) = vcs::slot_sccache(repo.sccache, &[]);
+            self.slot.lease_hash = Some(*hash(&lease_id).as_bytes());
+            self.slot.sccache = sccache;
+            self.slot.state = SlotState::Leased {
+                owner,
+                task,
+                base_ref,
+                base_rev: base_rev.clone(),
+                leased_at_ms: now_ms(),
+            };
+            self.slot.discard_review = None;
+            if self.slot.verify(root, repo, backend).is_err() {
+                self.slot.dirty(DirtyReason::WriterUnverified);
+                self.slot.lease_hash = None;
+                return Err(PoolError::RecoveryRequired);
+            }
+            return Ok(Some(Grant {
+                credential: LeaseGrant {
+                    slot_id: self.slot.id.clone(),
+                    path: self.slot.path.clone(),
+                    lease_id,
+                    base_rev,
+                    env,
+                    expires_at_ms: None,
+                },
+                binding: Some(BindingGrant::Rebind {
+                    session_id,
+                    restore_state,
+                }),
+            }));
         }
         if let Some(ext) = &repo.config.external_git {
             if matches!(action, Action::Acquire(_)) {
@@ -1369,7 +1553,7 @@ impl Journal {
                         env: provisioned.env,
                         expires_at_ms: self.slot.expiry(),
                     },
-                    binding,
+                    binding: binding.map(BindingGrant::New),
                 })
             } else {
                 None

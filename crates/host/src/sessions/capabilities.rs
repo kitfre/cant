@@ -163,10 +163,40 @@ impl Capability for SessionsPrompt {
         authorize(ctx, session_id)?;
         let prompt = req_str(&args, "prompt", "sessions/prompt")?.to_string();
         ctx.sessions
-            .prompt(session_id, prompt)
+            .prompt_from_session(&ctx.session_id, session_id, prompt)
             .await
             .map_err(|e| CapabilityError::exec("SessionError", e))?;
         Ok(json!({ "queued": true, "sessionId": session_id }))
+    }
+}
+
+struct SessionsResume {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SessionsResume {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let session_id = req_str(&args, "sessionId", "sessions/resume")?;
+        let retry = match args.get("retry") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => {
+                return Err(CapabilityError::invalid_args(
+                    "sessions/resume",
+                    "'retry' must be a boolean",
+                ))
+            }
+        };
+        let summary = ctx
+            .sessions
+            .resume_child_session(&ctx.session_id, session_id, retry)
+            .await
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        serde_json::to_value(summary)
+            .map_err(|e| CapabilityError::exec("SessionError", e.to_string()))
     }
 }
 
@@ -389,6 +419,26 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({ "type": "object" }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId", "prompt"], &[("sessionId", "session-id")]),
+        },
+    }));
+
+    catalog.register(Arc::new(SessionsResume {
+        meta: CapabilityMeta {
+            tool_name: "__cant_sessions_resume".into(),
+            api_path: vec!["sessions".into(), "resume".into()],
+            description: "Resume a detached or interrupted child session owned by the caller (optionally retrying its interrupted turn).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sessionId"],
+                "properties": {
+                    "sessionId": { "type": "string", "description": "Child session ID to resume." },
+                    "retry": { "type": "boolean", "description": "Retry the interrupted turn instead of resuming idle (default false)." }
+                }
+            }),
+            result_schema: json!({ "type": "object" }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
         },
     }));
 

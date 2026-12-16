@@ -145,6 +145,7 @@ pub struct Provisioned {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Acquire,
+    Reacquire,
     Release,
     Land,
     Discard,

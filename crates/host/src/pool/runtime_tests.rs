@@ -295,6 +295,7 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
     assert!(mgr.list_workspaces().await.is_empty());
     assert!(sessions
         .wake_session(&s.id, false)
+        .await
         .unwrap_err()
         .contains("stale"));
     let key: WorkspaceKey = serde_json::from_value(json!({"sessionId":s.id,"cwd":s.cwd})).unwrap();
@@ -557,7 +558,7 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
     use crate::capabilities::workspaces::Caller;
     let old = Caller::resolve(sessions, &ctx.comms, &ctx.session_id).unwrap();
     sessions.reset_session(&ctx.session_id).unwrap();
-    sessions.wake_session(&ctx.session_id, false).unwrap();
+    sessions.wake_session(&ctx.session_id, false).await.unwrap();
     wait_for_status(&mut events, &ctx.session_id, SessionStatus::Idle).await;
     let new = Caller::resolve(sessions, &ctx.comms, &ctx.session_id).unwrap();
     assert!(!old.same_runtime(&new));
@@ -591,11 +592,14 @@ async fn clean_restart_retains_bound_provenance_and_only_exact_cleanup_authority
     f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
     let (mgr, ctx) = manager(&f);
     mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
-    assert!(mgr
-        .sessions()
-        .wake_session(&s.id, false)
-        .unwrap_err()
-        .contains("stale"));
+    // Resuming after a clean restart re-leases the session's own ReadyToLand slot.
+    let mut events = mgr.sessions().subscribe_events();
+    mgr.sessions().wake_session(&s.id, false).await.unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    assert_eq!(get(Path::new(&s.cwd), "base"), "reviewed");
+    // Stopping releases the slot back to ReadyToLand with exact cleanup authority.
+    mgr.sessions().stop_session(&s.id).unwrap();
+    assert!(mgr.sessions().wake_session(&s.id, false).await.is_err());
     let slot = released(&mgr).await;
     ready(&slot);
     let cap = ctx
@@ -941,7 +945,7 @@ async fn panic_before_supervisor_spawn_revokes_admission_and_releases() {
     let (id, _) = events.recv().await.unwrap();
     assert!(task.await.unwrap_err().is_panic());
     assert!(mgr.sessions().live_summary(&id).is_none());
-    assert!(mgr.sessions().wake_session(&id, false).is_err());
+    assert!(mgr.sessions().wake_session(&id, false).await.is_err());
     assert_eq!(released(&mgr).await.state, SlotState::Idle);
     mgr.shutdown().await;
 }
@@ -1131,4 +1135,376 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
     );
     crate::daemon::shutdown_daemon(&socket).await.unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pooled_peer_resumes_dirty_edits_across_restart_and_rejects_foreign_or_quarantined_slots() {
+    let (mut f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let s = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("wip feature".into()),
+                ..Default::default()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    // Leave uncommitted tracked and untracked edits in the slot.
+    put(Path::new(&s.cwd), "base", "wip-edits");
+    put(Path::new(&s.cwd), "draft.txt", "keep-me");
+    // Advance the source repo target ref while the slot is dirty.
+    put(&r, "upstream.txt", "advanced");
+    cmd(&r, "git add upstream.txt");
+    cmd(&r, "git commit -m upstream");
+    mgr.shutdown().await;
+
+    // Mark an in-flight turn in SQLite so epoch reconciliation transitions the peer to Interrupted,
+    // and insert a foreign non-pooled session pointing at the same slot cwd.
+    {
+        let db_path = f
+            .config
+            .persistence
+            .data_dir
+            .as_ref()
+            .unwrap()
+            .join("cant.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET status='running', next_turn_seq=1, in_flight_turn_seq=1 WHERE id=?1",
+            [&s.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
+             VALUES (?1,1,'user','interrupted task',1,0)",
+            [&s.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,driver,cwd,role,status,created_at,updated_at,next_turn_seq)
+             VALUES ('sess_foreign','pi',?1,'peer','hibernated',1,1,0)",
+            [&s.cwd],
+        )
+        .unwrap();
+    }
+
+    f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+    let (mgr, _) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    assert_eq!(
+        mgr.sessions().session_history(&s.id).unwrap().0.status,
+        SessionStatus::Interrupted
+    );
+    let slot = released(&mgr).await;
+    assert!(matches!(
+        slot.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+
+    // A different (foreign) session pointing at the slot must be rejected.
+    let foreign_err = mgr
+        .sessions()
+        .wake_session("sess_foreign", false)
+        .await
+        .unwrap_err();
+    assert!(
+        foreign_err.contains("Pooled working directory"),
+        "unexpected foreign error: {foreign_err}"
+    );
+
+    // Resuming the owning session re-leases its own Dirty(Edits) slot and preserves edits.
+    let mut events = mgr.sessions().subscribe_events();
+    mgr.sessions().wake_session(&s.id, false).await.unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+    assert!(mgr.sessions().pool().is_bound(&s.id));
+    assert!(mgr
+        .sessions()
+        .pool()
+        .writer(&s.id, Path::new(&s.cwd), true, &mut Default::default())
+        .is_ok());
+    let leased_slot = mgr.sessions().pool().subscribe().unwrap().borrow().repos[0].slots[0].clone();
+    assert!(matches!(
+        &leased_slot.state,
+        SlotState::Leased {
+            owner: LeaseOwner::Session { session_id, .. },
+            ..
+        } if session_id == &s.id
+    ));
+    assert_eq!(get(Path::new(&s.cwd), "base"), "wip-edits");
+    assert_eq!(get(Path::new(&s.cwd), "draft.txt"), "keep-me");
+    mgr.shutdown().await;
+
+    // Quarantined slots (Incomplete, WriterUnverified) must never re-lease.
+    for reason in [DirtyReason::Incomplete, DirtyReason::WriterUnverified] {
+        let db_path = f
+            .config
+            .persistence
+            .data_dir
+            .as_ref()
+            .unwrap()
+            .join("cant.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (slot_id, record_json): (String, String) = conn
+            .query_row("SELECT slot_id, record_json FROM pool_slots", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let mut record: SlotRecord = serde_json::from_str(&record_json).unwrap();
+        record.state = SlotState::Dirty {
+            last_owner: LeaseOwner::Session {
+                session_id: s.id.clone(),
+                handle: None,
+                channel_id: None,
+            },
+            task: "wip feature".into(),
+            reason,
+        };
+        let updated_json = serde_json::to_string(&record).unwrap();
+        conn.execute(
+            "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+            rusqlite::params![updated_json, slot_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+        let (mgr, _) = manager(&f);
+        mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+        let slot = released(&mgr).await;
+        assert!(matches!(slot.state, SlotState::Dirty { reason: r, .. } if r == reason));
+        let err = mgr.sessions().wake_session(&s.id, false).await.unwrap_err();
+        assert!(
+            mgr.sessions()
+                .pool()
+                .writer(&s.id, Path::new(&s.cwd), true, &mut Default::default())
+                .is_err(),
+            "quarantined slot ({reason:?}) must not acquire writer (err={err})"
+        );
+        mgr.shutdown().await;
+    }
+
+    // Real Dirty(Unsafe) on disk (checkout switched onto a named branch) must not re-lease.
+    {
+        let db_path = f
+            .config
+            .persistence
+            .data_dir
+            .as_ref()
+            .unwrap()
+            .join("cant.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (slot_id, record_json): (String, String) = conn
+            .query_row("SELECT slot_id, record_json FROM pool_slots", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let mut record: SlotRecord = serde_json::from_str(&record_json).unwrap();
+        record.state = SlotState::Dirty {
+            last_owner: LeaseOwner::Session {
+                session_id: s.id.clone(),
+                handle: None,
+                channel_id: None,
+            },
+            task: "wip feature".into(),
+            reason: DirtyReason::Edits,
+        };
+        conn.execute(
+            "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+            rusqlite::params![serde_json::to_string(&record).unwrap(), slot_id],
+        )
+        .unwrap();
+        drop(conn);
+        cmd(Path::new(&s.cwd), "git checkout -b stray-branch");
+        f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+        let (mgr, _) = manager(&f);
+        mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+        let slot = released(&mgr).await;
+        assert!(matches!(
+            slot.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Unsafe,
+                ..
+            }
+        ));
+        assert!(mgr.sessions().wake_session(&s.id, false).await.is_err());
+        mgr.shutdown().await;
+    }
+
+    // Real Dirty(Missing) on disk (target branch removed from source repo) must not re-lease.
+    {
+        cmd(Path::new(&s.cwd), "git checkout --detach HEAD");
+        cmd(&r, "git branch -m moved-branch");
+        f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+        let (mgr, _) = manager(&f);
+        mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+        let slot = released(&mgr).await;
+        assert!(matches!(
+            slot.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Missing,
+                ..
+            }
+        ));
+        assert!(mgr.sessions().wake_session(&s.id, false).await.is_err());
+        mgr.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn owning_steward_prompt_resumes_pooled_interrupted_child_preserving_edits() {
+    let (mut f, r) = init("git");
+    const PI_REPLY: &str = r#"read -r request
+printf '%s' "${RUSTC_WRAPPER-}" > "$1"
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+while read -r line; do
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"finished"}]}}'
+    echo '{"type":"agent_end"}'
+    echo '{"type":"agent_settled"}'
+done
+"#;
+    let (mgr, mut ctx) = manager(&f);
+    put(f.dir.path(), "driver.sh", PI_REPLY);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("workbench".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+    let child_val = call(
+        &ctx,
+        "sessions_start",
+        json!({
+            "driver": "pi",
+            "cwd": r,
+            "channel": room,
+            "handle": "worker",
+            "workspace": { "task": "build feature" }
+        }),
+    )
+    .await;
+    let child_id = child_val["id"].as_str().unwrap().to_string();
+    let child_cwd = PathBuf::from(child_val["cwd"].as_str().unwrap());
+    wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
+    put(&child_cwd, "base", "child-wip");
+    mgr.shutdown().await;
+
+    // Simulate the child being interrupted mid-turn across daemon restart.
+    {
+        let db_path = f
+            .config
+            .persistence
+            .data_dir
+            .as_ref()
+            .unwrap()
+            .join("cant.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET status='running', next_turn_seq=1, in_flight_turn_seq=1 WHERE id=?1",
+            [&child_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
+             VALUES (?1,1,'user','old interrupted turn',1,0)",
+            [&child_id],
+        )
+        .unwrap();
+    }
+
+    f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+    let (mgr, mut ctx) = manager(&f);
+    put(f.dir.path(), "driver.sh", PI_REPLY);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    assert_eq!(
+        mgr.sessions().session_history(&child_id).unwrap().0.status,
+        SessionStatus::Interrupted
+    );
+    let dirty = released(&mgr).await;
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+
+    // Owning Steward calls sessions/prompt on its interrupted pooled child.
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+    let mut events = mgr.sessions().subscribe_events();
+    call(
+        &ctx,
+        "sessions_prompt",
+        json!({ "sessionId": child_id, "prompt": "inspect your edits and finish" }),
+    )
+    .await;
+    wait_for_status(&mut events, &child_id, SessionStatus::Running).await;
+    wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
+
+    // Slot was re-leased preserving edits, InterruptedHold cleared, and old turn was NOT replayed.
+    assert_eq!(get(&child_cwd, "base"), "child-wip");
+    let (summary, turns) = mgr.sessions().session_history(&child_id).unwrap();
+    assert_eq!(summary.status, SessionStatus::Idle);
+    assert_eq!(summary.interrupted_turn_seq, None);
+    let user_turns: Vec<&str> = turns
+        .iter()
+        .filter(|t| t.role == "user")
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(
+        user_turns,
+        vec!["old interrupted turn", "inspect your edits and finish"]
+    );
+    let slot = mgr.sessions().pool().subscribe().unwrap().borrow().repos[0].slots[0].clone();
+    assert!(matches!(
+        &slot.state,
+        SlotState::Leased {
+            owner: LeaseOwner::Session { session_id, .. },
+            ..
+        } if session_id == &child_id
+    ));
+    mgr.shutdown().await;
 }

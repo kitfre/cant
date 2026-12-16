@@ -816,12 +816,7 @@ impl SessionManager {
                 if mgr.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                if tokio::task::spawn_blocking(move || mgr.scan_pending())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                mgr.scan_pending_async().await;
             }
         });
     }
@@ -1401,26 +1396,114 @@ impl SessionManager {
         )
     }
 
+    /// If `session_id` is a detached `Hibernated` or `Interrupted` pooled session
+    /// without an active in-memory lease, re-lease and rebind its own slot via
+    /// the pool actor without holding `wake_lock` or `inner`.
+    async fn reacquire_for_resume(
+        self: &Arc<Self>,
+        session_id: &str,
+        intent: WakeIntent<'_>,
+    ) -> Result<bool, String> {
+        drop(self.admit()?);
+        let cwd_path = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            entry.runtime.ensure_available()?;
+            intent.validate(self, entry)?;
+            if entry.runtime.live.is_some() {
+                return Ok(false);
+            }
+            if matches!(entry.summary.status, SessionStatus::Stopped) {
+                return Err(format!("Session '{session_id}' is permanently stopped."));
+            }
+            if !matches!(
+                entry.summary.status,
+                SessionStatus::Hibernated | SessionStatus::Interrupted
+            ) {
+                return Ok(false);
+            }
+            PathBuf::from(&entry.summary.cwd)
+        };
+        if !self.pool.needs_rebind(session_id, &cwd_path) {
+            return Ok(false);
+        }
+        match self.pool.rebind_session_slot(session_id, &cwd_path).await {
+            Ok(reacquired) => Ok(reacquired),
+            Err(err) => {
+                let live_non_recovering = self
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|e| e.runtime.active() && !e.runtime.recovering());
+                if live_non_recovering {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Wake a `Hibernated` or `Interrupted` session lazily (native driver resume when available,
     /// falling back to compact room + turn context replay). Optionally re-enqueues an interrupted turn.
-    pub fn wake_session(
+    pub async fn wake_session(
         self: &Arc<Self>,
         session_id: &str,
         retry_interrupted: bool,
     ) -> Result<SessionSummary, String> {
         self.ensure_channel_router();
+        let intent = if retry_interrupted {
+            WakeIntent::Retry
+        } else {
+            WakeIntent::Resume
+        };
+        let reacquired = self.reacquire_for_resume(session_id, intent).await?;
         // Claim the detached -> live transition across spawn. Simultaneous user
         // resume and room wake must not open two writers on the native fork.
-        let guard = self.admit()?;
-        self.wake_session_locked(
-            &guard,
-            session_id,
-            if retry_interrupted {
-                WakeIntent::Retry
-            } else {
-                WakeIntent::Resume
-            },
-        )
+        let guard = match self.admit() {
+            Ok(g) => g,
+            Err(err) => {
+                if reacquired && self.live_summary(session_id).is_none() {
+                    self.pool.close_session(session_id);
+                }
+                return Err(err);
+            }
+        };
+        let result = self.wake_session_locked(&guard, session_id, intent);
+        if result.is_err() && reacquired && self.live_summary(session_id).is_none() {
+            self.pool.close_session(session_id);
+        }
+        result
+    }
+
+    fn check_child_owner(&self, caller_id: &str, session_id: &str) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner
+            .sessions
+            .get(session_id)
+            .filter(|e| self.session_visible(caller_id, e))
+            .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+        if entry.summary.parent_session_id.as_deref() != Some(caller_id) {
+            return Err(format!(
+                "Only the owning parent session may resume '{session_id}'."
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn resume_child_session(
+        self: &Arc<Self>,
+        caller_id: &str,
+        session_id: &str,
+        retry_interrupted: bool,
+    ) -> Result<SessionSummary, String> {
+        self.check_child_owner(caller_id, session_id)?;
+        self.wake_session(session_id, retry_interrupted).await
     }
 
     fn wake_session_locked(
@@ -2293,6 +2376,122 @@ impl SessionManager {
         let _ = proc.shutdown().await;
         drop(push_guard);
         mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Stopped);
+    }
+
+    pub(crate) async fn prompt_from_session(
+        self: &Arc<Self>,
+        caller_id: &str,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<(), String> {
+        if prompt.trim().is_empty() {
+            return Err("Prompt cannot be empty.".into());
+        }
+        let wake_interrupted_child = {
+            drop(self.admit()?);
+            let inner = self.inner.lock().unwrap();
+            let entry = inner
+                .sessions
+                .get(session_id)
+                .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) {
+                return Err(format!(
+                    "Session '{session_id}' is not active (status: {:?}).",
+                    entry.summary.status
+                ));
+            }
+            entry.runtime.ensure_available()?;
+            entry.summary.status == SessionStatus::Interrupted
+                && entry.runtime.live.is_none()
+                && entry.summary.parent_session_id.as_deref() == Some(caller_id)
+        };
+        if !wake_interrupted_child {
+            return self.prompt(session_id, prompt).await;
+        }
+        let reacquired = self
+            .reacquire_for_resume(session_id, WakeIntent::Resume)
+            .await?;
+        let guard = match self.admit() {
+            Ok(g) => g,
+            Err(err) => {
+                if reacquired && self.live_summary(session_id).is_none() {
+                    self.pool.close_session(session_id);
+                }
+                return Err(err);
+            }
+        };
+        let should_wake = {
+            let mut inner = self.inner.lock().unwrap();
+            let entry = match inner.sessions.get(session_id) {
+                Some(entry) => entry,
+                None => {
+                    if reacquired {
+                        self.pool.close_session(session_id);
+                    }
+                    return Err(format!("Unknown session '{session_id}'."));
+                }
+            };
+            if matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            ) {
+                let status = entry.summary.status;
+                if reacquired {
+                    self.pool.close_session(session_id);
+                }
+                return Err(format!(
+                    "Session '{session_id}' is not active (status: {status:?})."
+                ));
+            }
+            if let Err(err) = entry.runtime.ensure_available() {
+                if reacquired && entry.runtime.live.is_none() {
+                    self.pool.close_session(session_id);
+                }
+                return Err(err);
+            }
+            let key = match self.comms.stage_prompt(
+                session_id,
+                entry.summary.channel_id.as_deref(),
+                prompt,
+            ) {
+                Ok(key) => key,
+                Err(err) => {
+                    if reacquired && entry.runtime.live.is_none() {
+                        self.pool.close_session(session_id);
+                    }
+                    return Err(err);
+                }
+            };
+            tracing::debug!(
+                recipient = session_id,
+                cause = %key.cause,
+                status = ?entry.summary.status,
+                "prompt staged by owning parent"
+            );
+            let should_wake = entry.summary.status == SessionStatus::Interrupted
+                && entry.runtime.live.is_none()
+                && entry.summary.parent_session_id.as_deref() == Some(caller_id);
+            if !should_wake {
+                self.reserve_admitted(&mut inner);
+            }
+            should_wake
+        };
+        if should_wake {
+            if let Err(err) = self.wake_session_locked(&guard, session_id, WakeIntent::Resume) {
+                if reacquired && self.live_summary(session_id).is_none() {
+                    self.pool.close_session(session_id);
+                }
+                return Err(err);
+            }
+            let mut inner = self.inner.lock().unwrap();
+            self.reserve_admitted(&mut inner);
+        }
+        drop(guard);
+        self.ensure_channel_router();
+        Ok(())
     }
 
     pub async fn prompt(self: &Arc<Self>, session_id: &str, prompt: String) -> Result<(), String> {

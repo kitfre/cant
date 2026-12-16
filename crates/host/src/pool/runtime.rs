@@ -205,6 +205,67 @@ impl PoolRuntime {
         }
     }
 
+    pub(crate) fn needs_rebind(&self, sid: &str, cwd: &Path) -> bool {
+        let path = resolved(cwd);
+        let state = self.state.lock().unwrap();
+        state.bindings.contains_key(sid) && state.check(sid, &path, true).is_err()
+    }
+
+    /// Re-lease and rebind `sid`'s own pooled slot at `cwd` when its in-memory
+    /// lease was lost (e.g. across daemon restart). Returns `Ok(true)` if this
+    /// call freshly reacquired and registered the slot, `Ok(false)` if `cwd` is
+    /// non-pooled or already actively bound to `sid`, or `Err` if `cwd` is a
+    /// bare, foreign, reused, busy, or quarantined pooled path.
+    pub(crate) async fn rebind_session_slot(
+        self: &Arc<Self>,
+        sid: &str,
+        cwd: &Path,
+    ) -> std::result::Result<bool, String> {
+        let path = resolved(cwd);
+        let (manager, slot_id) = {
+            let mut state = self.state.lock().unwrap();
+            match state.check(sid, &path, true) {
+                Ok(_) => return Ok(false),
+                Err(PoolError::StaleLease) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            if state.stopped {
+                return Err(PoolError::Busy.to_string());
+            }
+            let Some((slot_id, _)) = state.bindings.get(sid).cloned() else {
+                return Err("Pooled working directory: use pooled sessions/start instead".into());
+            };
+            state.draining.retain(|_, writers| !writers.is_empty());
+            if state.active.contains_key(&slot_id) || state.draining.contains_key(&slot_id) {
+                return Err(PoolError::StaleLease.to_string());
+            }
+            let manager = state
+                .manager
+                .clone()
+                .ok_or_else(|| PoolError::StaleLease.to_string())?;
+            let matches_path = manager
+                .snapshot()
+                .repos
+                .iter()
+                .flat_map(|r| &r.slots)
+                .any(|s| s.id == slot_id && resolved(&s.path) == path);
+            if !matches_path {
+                return Err(PoolError::StaleLease.to_string());
+            }
+            let admission = Admission {
+                manager,
+                _request: self.requests.token(),
+            };
+            (admission, slot_id)
+        };
+        let grant = manager
+            .reacquire(slot_id, sid.to_owned())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.register(sid, grant, true).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     /// No await between accepting the actor's grant and installing its supervisor.
     pub(crate) fn register(
         self: &Arc<Self>,

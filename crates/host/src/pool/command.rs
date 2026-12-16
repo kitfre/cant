@@ -60,6 +60,7 @@ impl From<Fence> for Cleanup {
 
 pub(super) enum Action {
     Acquire(Acquire),
+    Reacquire(SlotId, String),
     Release(SlotId, LeaseId, WriterStatus),
     Land(Cleanup, Revision),
     Discard(Cleanup),
@@ -244,7 +245,24 @@ impl WorkspacePoolManager {
         }
         args.claimant.validate()?;
         let lane = self.lanes.get(&args.repo).ok_or(PoolError::NotFound)?;
-        match self.request(lane, Action::Acquire(args)).await? {
+        self.receive_grant(lane, Action::Acquire(args)).await
+    }
+
+    pub(crate) async fn reacquire(&self, slot: SlotId, session_id: String) -> Result<LeaseGrant> {
+        if session_id.trim().is_empty()
+            || runtime::has_credential(&session_id)
+            || session_id.len() > 256
+            || session_id.chars().any(char::is_control)
+        {
+            return Err(PoolError::InvalidRequest);
+        }
+        let lane = self.lane(&slot)?;
+        self.receive_grant(lane, Action::Reacquire(slot, session_id))
+            .await
+    }
+
+    async fn receive_grant(&self, lane: &Lane, action: Action) -> Result<LeaseGrant> {
+        match self.request(lane, action).await? {
             Reply::Granted(grant, received) => {
                 // Check that a non-native grant is still claimed before the
                 // receipt transfers ownership to the caller.
@@ -278,7 +296,7 @@ impl WorkspacePoolManager {
         let slot = match &action {
             Action::Release(id, ..) | Action::Refresh(id, _) | Action::Reset(id, _) => id,
             Action::Land(fence, _) | Action::Discard(fence) => &fence.slot,
-            Action::Acquire(_) => unreachable!(),
+            Action::Acquire(_) | Action::Reacquire(..) => unreachable!(),
         };
         match self.request(self.lane(slot)?, action).await? {
             Reply::Updated(slot) => Ok(slot),
