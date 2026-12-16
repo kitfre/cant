@@ -901,6 +901,30 @@ impl ReplManager {
         }
     }
 
+    // The previous epoch is fully shut down and we own the socket again.
+    // Retain the configured language, catalog and drivers, not stopped jobs,
+    // runners or session state. Rehydrate from the same store as a normal boot.
+    pub(crate) fn reopen(&self) -> Result<Arc<Self>, String> {
+        let mut persistence = self.pool_config.persistence.clone();
+        persistence.enabled = self.store.is_persistent();
+        persistence.data_dir = self.store.data_dir().map(Path::to_owned);
+        let (store, notice) = StateStore::open(&persistence).map_err(|e| e.to_string())?;
+        if let Some(notice) = notice {
+            eprintln!("[cantd] {notice}");
+        }
+        Ok(Arc::new(
+            Self::with_launch(
+                self.steel.clone(),
+                self.catalog.clone(),
+                self.adapters.clone(),
+                Arc::new(JobManager::new(self.jobs.drivers.clone())),
+                Arc::new(store),
+                self.sessions.launch.clone(),
+            )
+            .with_pool_config(self.pool_config.clone()),
+        ))
+    }
+
     pub fn with_pool_config(mut self, cfg: crate::config::CantConfig) -> Self {
         self.pool_config = cfg;
         self

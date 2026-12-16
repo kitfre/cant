@@ -202,9 +202,8 @@ fn drain_flags_validate_and_legacy_daemon_never_receives_implicit_force() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--force"));
 }
 
-fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixStream>) {
+fn mock_pi(dir: &TestDir) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let socket = dir.0.join("cant.sock");
     let pi = dir.0.join("pi");
     std::fs::write(&pi, r#"#!/bin/sh
 read -r init || exit 1
@@ -218,6 +217,12 @@ done
 echo closed > eof
 "#).unwrap();
     std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+    pi
+}
+
+fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixStream>) {
+    let socket = dir.0.join("cant.sock");
+    let pi = mock_pi(dir);
     assert!(cli_command(&socket)
         .env("CANT_PI_BIN", pi)
         .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
@@ -250,6 +255,74 @@ fn next_permission(events: &mut BufReader<UnixStream>) -> Value {
             return event["request"]["requestId"].clone();
         }
     }
+}
+
+fn wait_for_ping(socket: &Path) -> Value {
+    // The old listener can still accept connections during shutdown. Wait for
+    // a reply from the replacement without using the auto-starting CLI.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let pong: Value = loop {
+        if let Ok(mut stream) = UnixStream::connect(socket) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut line = String::new();
+            if stream.write_all(b"{\"type\":\"ping\"}\n").is_ok()
+                && BufReader::new(stream)
+                    .read_line(&mut line)
+                    .is_ok_and(|n| n > 0)
+            {
+                break serde_json::from_str(&line).unwrap();
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(pong["type"], "pong");
+    pong
+}
+
+#[test]
+fn idle_restart_waits_for_steel_reply_and_preserves_relative_data_dir() {
+    let dir = TestDir::new("idle-restart");
+    let socket = dir.0.join("cant.sock");
+    std::fs::write(
+        dir.0.join("config.toml"),
+        r#"{"persistence":{"dataDir":"state"}}"#,
+    )
+    .unwrap();
+    let mut daemon = cli_command(&socket)
+        .current_dir(&dir.0)
+        .env_remove("CANT_DATA_DIR")
+        .env("CANT_PI_BIN", mock_pi(&dir))
+        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+        .arg("daemon")
+        .spawn()
+        .unwrap();
+    assert_eq!(wait_for_ping(&socket)["pid"], daemon.id());
+    assert!(dir.0.join("state/cant.db").is_file());
+    let started = exchange(&socket, json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"lead", "role":"steward"})).0;
+    let sid = started["session"]["id"].as_str().unwrap();
+    // Deliberately exceed the ordinary 250ms shutdown acknowledgement barrier.
+    let reply = eval_for(
+        &socket,
+        sid,
+        r#"
+        (daemon/restart)
+        (get (system/exec "sleep" (list "0.6")) 'ok)
+    "#,
+    );
+    assert_eval(reply, 1, "#t");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while daemon.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(daemon.wait().unwrap().success());
+    assert_ne!(wait_for_ping(&socket)["pid"], daemon.id());
+    let history = exchange(&socket, json!({"type":"session_history", "session_id":sid})).0;
+    assert_eq!(history["session"]["id"], sid, "{history}");
+    cli(&socket, "shutdown");
 }
 
 #[test]
@@ -340,27 +413,7 @@ fn steward_controls_via_steel_and_rpc_restart_only_the_test_daemon() {
     allow(first);
     allow(next_permission(&mut events));
     while events.read_line(&mut String::new()).unwrap() != 0 {}
-    // The old listener can still accept connections during shutdown. Wait for
-    // a reply from the replacement without using the auto-starting CLI.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let pong: Value = loop {
-        if let Ok(mut stream) = UnixStream::connect(&socket) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut line = String::new();
-            if stream.write_all(b"{\"type\":\"ping\"}\n").is_ok()
-                && BufReader::new(stream)
-                    .read_line(&mut line)
-                    .is_ok_and(|n| n > 0)
-            {
-                break serde_json::from_str(&line).unwrap();
-            }
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(pong["type"], "pong");
+    let pong = wait_for_ping(&socket);
     assert_ne!(pong["pid"], old_pid);
     assert_eq!(
         rpc(json!({"type":"session_history", "session_id":peer}))["turns"][3]["text"],

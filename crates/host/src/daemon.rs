@@ -259,25 +259,56 @@ pub async fn run_daemon_with_guard(
     guard: DaemonSocketGuard,
     manager: Arc<ReplManager>,
 ) -> Result<(), String> {
-    run_with_relaunch(guard, manager, |socket| async move {
-        ensure_daemon_ready(&socket).await
-    })
-    .await
+    run_with_relaunch(guard, manager, launch_replacement).await
 }
 
 pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(), String>>>(
-    guard: DaemonSocketGuard,
-    manager: Arc<ReplManager>,
-    relaunch: impl FnOnce(PathBuf) -> F,
+    mut guard: DaemonSocketGuard,
+    mut manager: Arc<ReplManager>,
+    mut relaunch: impl FnMut(PathBuf, std::process::Command) -> F,
 ) -> Result<(), String> {
+    let socket = guard.socket_path.clone();
+    loop {
+        let shutdown = CancellationToken::new();
+        let restart = serve_epoch(&guard, &manager, shutdown.clone()).await?;
+        // Preflight again after draining: the install may have changed. Capture
+        // the active DB directory before the detached child switches to `/`.
+        let command = restart.then(|| daemon_command(&socket, manager.store().data_dir()));
+        shutdown.cancel();
+        manager.shutdown().await;
+        let Some(command) = command else {
+            return guard.cleanup();
+        };
+        match command {
+            Err(e) => eprintln!("[cantd] restart preflight failed: {e}; restoring service"),
+            Ok(command) => {
+                guard.cleanup()?;
+                match relaunch(socket.clone(), command).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) => eprintln!("[cantd] restart failed: {e}; restoring service"),
+                }
+                let Some(reclaimed) = reclaim_socket(&socket).await? else {
+                    return Ok(());
+                };
+                guard = reclaimed;
+            }
+        }
+        manager = manager.reopen()?;
+    }
+}
+
+async fn serve_epoch(
+    guard: &DaemonSocketGuard,
+    manager: &Arc<ReplManager>,
+    shutdown: CancellationToken,
+) -> Result<bool, String> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let shutdown = CancellationToken::new();
     manager
         .sessions()
         .pool()
-        .boot(&manager, &manager.pool_config)
+        .boot(manager, &manager.pool_config)
         .await
         .map_err(|e| e.to_string())?;
     // Start channel router eagerly so hydrated Hibernated sessions wake lazily on @mention/message.
@@ -316,7 +347,7 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
             accept_res = guard.listener().accept() => {
                 match accept_res {
                     Ok((stream, _)) => {
-                        let mgr = Arc::clone(&manager);
+                        let mgr = Arc::clone(manager);
                         let shutdown = shutdown.clone();
                         tokio::spawn(async move {
                             handle_client(stream, mgr, shutdown).await;
@@ -330,14 +361,7 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
         }
     };
 
-    shutdown.cancel();
-    manager.shutdown().await;
-    let socket = guard.socket_path.clone();
-    guard.cleanup()?;
-    if restart {
-        relaunch(socket).await?;
-    }
-    Ok(())
+    Ok(restart)
 }
 
 async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: CancellationToken) {
@@ -444,13 +468,10 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => CasExpectation::Any,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
-        // An idle Steward can also schedule a restart directly or via REPL.
-        // Acquire before dispatch so the shutdown barrier covers its reply.
-        let _response_guard = matches!(
-            &req,
-            DaemonRequest::RequestDaemonRestart { .. } | DaemonRequest::Repl { .. }
-        )
-        .then(|| manager.sessions().response_guard());
+        let _response_guard = matches!(&req, DaemonRequest::RequestDaemonRestart { .. })
+            .then(|| manager.sessions().response_guard());
+        // Keep an idle restart's ticket through reply delivery, not just evaluation.
+        let repl_response;
         let mut ack = None;
         let mut reply_socket = None;
         let resp = match req {
@@ -461,6 +482,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 drivers: manager.jobs().drivers.ids(),
             },
             DaemonRequest::Repl { key, request } => {
+                repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
                 let track_sid = manager
                     .sessions()
@@ -485,7 +507,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 });
                 let result = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    result = manager.run(key, request) => result,
+                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), manager.run(key, request)) => result,
                 };
                 match result {
                     Ok(reply) => {
@@ -2113,10 +2135,6 @@ pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
 /// Stop the current listener, then require a working RPC on the new listener.
 pub async fn restart_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
     stop_daemon(path, mode).await?;
-    ensure_daemon_ready(path).await
-}
-
-async fn ensure_daemon_ready(path: &Path) -> Result<(), String> {
     match tokio::time::timeout(
         Duration::from_secs(5),
         send_daemon_request(path, &DaemonRequest::Ping),
@@ -2339,14 +2357,28 @@ fn strip_deleted_exe_path(path: &Path) -> &Path {
     }
 }
 
-pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> {
-    if let Ok(stream) = UnixStream::connect(socket_path).await {
-        return Ok(stream);
-    }
-    let abs_socket = absolutize_path(socket_path)?;
+pub(crate) fn daemon_executable() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed resolving current exe: {e}"))?;
-    let exe = strip_deleted_exe_path(&exe);
-    let mut cmd = std::process::Command::new(exe);
+    checked_executable(&exe)
+}
+
+fn checked_executable(path: &Path) -> Result<PathBuf, String> {
+    let exe = strip_deleted_exe_path(path);
+    if !exe.is_file() || rustix::fs::access(exe, rustix::fs::Access::EXEC_OK).is_err() {
+        return Err(format!(
+            "Missing or non-executable daemon binary: {}",
+            exe.display()
+        ));
+    }
+    Ok(exe.to_owned())
+}
+
+fn daemon_command(
+    socket_path: &Path,
+    data_dir: Option<&Path>,
+) -> Result<std::process::Command, String> {
+    let abs_socket = absolutize_path(socket_path)?;
+    let mut cmd = std::process::Command::new(daemon_executable()?);
     cmd.args(["daemon", "--socket"])
         .arg(&abs_socket)
         .stdin(Stdio::null())
@@ -2354,7 +2386,11 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
         .stderr(Stdio::null());
     strip_ephemeral_daemon_env(&mut cmd);
     absolutize_env_path(&mut cmd, "CANT_CONFIG");
-    absolutize_env_path(&mut cmd, "CANT_DATA_DIR");
+    if let Some(dir) = data_dir {
+        cmd.env("CANT_DATA_DIR", absolutize_path(dir)?);
+    } else {
+        absolutize_env_path(&mut cmd, "CANT_DATA_DIR");
+    }
     cmd.env("CANT_SOCKET", &abs_socket);
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     #[cfg(unix)]
@@ -2370,8 +2406,72 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
             });
         }
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed auto-starting cant daemon ({}): {e}", exe.display()))?;
+    Ok(cmd)
+}
+
+async fn ping_running(path: &Path) -> bool {
+    matches!(
+        send_daemon_request_if_running(path, &DaemonRequest::Ping).await,
+        Ok(Some(DaemonResponse::Pong { .. }))
+    )
+}
+
+pub(crate) async fn launch_replacement(
+    socket: PathBuf,
+    command: std::process::Command,
+) -> Result<(), String> {
+    let mut child = tokio::process::Command::from(command)
+        .spawn()
+        .map_err(|e| format!("Failed spawning replacement: {e}"))?;
+    tokio::select! {
+        status = child.wait() => Err(format!("Replacement exited before readiness: {status:?}")),
+        _ = async {
+            while !ping_running(&socket).await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        } => Ok(()),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {
+            // Never kill a competing listener. Only reap our own failed child.
+            let _ = child.kill().await;
+            Err("Replacement did not become ready".into())
+        }
+    }
+}
+
+// A concurrent auto-start may already be booting. Never reopen the database
+// without reacquiring the socket lock, or replace a live listener.
+async fn reclaim_socket(socket: &Path) -> Result<Option<DaemonSocketGuard>, String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(guard) = DaemonSocketGuard::bind(socket).await {
+                return Some(guard);
+            }
+            if ping_running(socket).await {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "Could not reclaim {} or verify another listener",
+            socket.display()
+        )
+    })
+}
+
+pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> {
+    if let Ok(stream) = UnixStream::connect(socket_path).await {
+        return Ok(stream);
+    }
+    let mut cmd = daemon_command(socket_path, None)?;
+    cmd.spawn().map_err(|e| {
+        format!(
+            "Failed auto-starting cant daemon ({}): {e}",
+            Path::new(cmd.get_program()).display()
+        )
+    })?;
 
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2396,6 +2496,18 @@ mod tests {
     use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
     use tokio::time::timeout;
 
+    #[tokio::test]
+    async fn restart_recovery_yields_to_a_live_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.sock");
+        let guard = DaemonSocketGuard::bind(&path).await.unwrap();
+        let server = tokio::spawn(run_daemon_with_guard(guard, test_manager()));
+        assert!(reclaim_socket(&path).await.unwrap().is_none());
+        assert!(ping_running(&path).await);
+        shutdown_daemon(&path).await.unwrap();
+        server.await.unwrap().unwrap();
+    }
+
     #[test]
     fn resolves_replaced_binary_without_changing_an_existing_filename() {
         let dir = tempfile::tempdir().unwrap();
@@ -2403,6 +2515,9 @@ mod tests {
         let marked = dir.path().join("demo (deleted)");
         assert_eq!(strip_deleted_exe_path(&marked), binary);
         assert_eq!(strip_deleted_exe_path(&binary), binary);
+        assert!(checked_executable(&marked).is_err());
+        std::fs::write(&binary, "").unwrap();
+        assert!(checked_executable(&marked).is_err());
         std::fs::write(&marked, "").unwrap();
         assert_eq!(strip_deleted_exe_path(&marked), marked);
     }

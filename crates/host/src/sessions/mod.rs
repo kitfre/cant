@@ -11,6 +11,7 @@ use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, Wake
 mod documents;
 mod drain;
 use cant_protocol::daemon::DrainPhase;
+pub(crate) use drain::REPL_RESPONSE;
 use drain::{Drain, Phase, Ticket};
 pub mod driver;
 pub mod pi_rpc;
@@ -541,7 +542,7 @@ pub struct SessionManager {
     drain: Arc<Drain>,
     comms: Arc<CommsHub>,
     store: Option<Arc<StateStore>>,
-    launch: InteractiveLaunchConfig,
+    pub(crate) launch: InteractiveLaunchConfig,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
     boot_candidates: Mutex<Vec<InterruptedChild>>,

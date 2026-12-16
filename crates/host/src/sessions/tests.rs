@@ -117,6 +117,109 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
 }
 
 #[tokio::test]
+async fn restart_can_be_cancelled_during_the_response_barrier_but_not_after_commit() {
+    use crate::daemon::{run_with_relaunch, send_daemon_request_if_running, DaemonSocketGuard};
+    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.sock");
+    let guard = DaemonSocketGuard::bind(&path).await.unwrap();
+    let manager = Arc::new(crate::repl::ReplManager::for_test());
+    let mgr = manager.sessions();
+    let response = mgr.response_guard();
+    *mgr.gate() = Phase::Draining {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        restart: true,
+    };
+    let server = tokio::spawn(run_with_relaunch(guard, manager.clone(), |_, _| async {
+        panic!("acknowledged operator shutdown must not relaunch")
+    }));
+    timeout(Duration::from_secs(1), async {
+        while !matches!(*mgr.gate(), Phase::Stopping { restart: true }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        send_daemon_request_if_running(&path, &DaemonRequest::Shutdown)
+            .await
+            .unwrap(),
+        Some(DaemonResponse::Ok)
+    ));
+    drop(response);
+    server.await.unwrap().unwrap();
+    assert!(!path.exists());
+    assert!(mgr.request_shutdown(None).is_err());
+}
+
+#[tokio::test]
+async fn restart_recovers_in_process_after_spawn_failure_or_early_exit() {
+    use crate::daemon::{
+        launch_replacement, run_with_relaunch, send_daemon_request_if_running, DaemonSocketGuard,
+    };
+    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+    for early_exit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.sock");
+        let guard = DaemonSocketGuard::bind(&path).await.unwrap();
+        let manager = Arc::new(crate::repl::ReplManager::for_test());
+        *manager.sessions().gate() = Phase::Draining {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            restart: true,
+        };
+        let (attempted, ready) = oneshot::channel();
+        let mut attempted = Some(attempted);
+        let server = tokio::spawn(run_with_relaunch(guard, manager, move |socket, _| {
+            let attempted = attempted.take().unwrap();
+            async move {
+                let program = if early_exit {
+                    let mut command = std::process::Command::new("/bin/sh");
+                    command.args(["-c", "exit 1"]);
+                    command
+                } else {
+                    std::process::Command::new(socket.with_extension("missing"))
+                };
+                let result = launch_replacement(socket, program).await;
+                let error = result.as_ref().unwrap_err();
+                assert!(
+                    error.contains(if early_exit {
+                        "exited before readiness"
+                    } else {
+                        "Failed spawning"
+                    }),
+                    "{error}"
+                );
+                attempted.send(()).unwrap();
+                result
+            }
+        }));
+        timeout(Duration::from_secs(8), async {
+            ready.await.unwrap();
+            loop {
+                if let Some(DaemonResponse::Pong { pid, .. }) =
+                    send_daemon_request_if_running(&path, &DaemonRequest::Ping)
+                        .await
+                        .unwrap()
+                {
+                    assert_eq!(pid, std::process::id());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(matches!(
+                send_daemon_request_if_running(&path, &DaemonRequest::Shutdown)
+                    .await
+                    .unwrap(),
+                Some(DaemonResponse::Ok)
+            ));
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn steward_restart_protects_the_requesting_ticket_then_bounds_peer_drain() {
     use crate::daemon::{run_with_relaunch, DaemonSocketGuard};
     let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}read -r command || exit 0"));
@@ -151,13 +254,14 @@ async fn steward_restart_protects_the_requesting_ticket_then_bounds_peer_drain()
     let peer = mgr.drain.ticket("peer", DrainPhase::Running);
     peer.set(DrainPhase::Running, Some(2));
     let (fired, mut received) = oneshot::channel();
+    let mut fired = Some(fired);
     let server = tokio::spawn(run_with_relaunch(
         guard,
         manager.clone(),
-        move |socket| async move {
+        move |socket, _| {
             assert!(!socket.exists());
-            fired.send(socket).unwrap();
-            Ok(())
+            fired.take().unwrap().send(socket).unwrap();
+            std::future::ready(Ok(()))
         },
     ));
     assert_eq!(

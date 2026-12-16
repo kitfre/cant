@@ -369,7 +369,9 @@ impl RunnerExecutor {
                         ChildMessage::ToolCall { run_id: rid, call_id, request } if rid == run_id => {
                             budget.pause(Instant::now());
                             let ctx_clone = ctx.clone();
-                            calls.spawn(async move {
+                            // JoinSet tasks do not inherit the originating REPL's task locals.
+                            let response = crate::sessions::REPL_RESPONSE.try_with(Clone::clone).unwrap_or_default();
+                            calls.spawn(crate::sessions::REPL_RESPONSE.scope(response, async move {
                                 let (value, error, pending) = match dispatch_host_call(&ctx_clone, request).await {
                                     Ok((value, pending)) => (Some(value), None, pending),
                                     Err(err) => (None, Some(SerializedError {
@@ -386,7 +388,7 @@ impl RunnerExecutor {
                                     error,
                                 };
                                 (result, pending)
-                            });
+                            }));
                         }
                         ChildMessage::Complete { run_id: rid, ok, value, error } if rid == run_id && calls.is_empty() => {
                             if ok {
