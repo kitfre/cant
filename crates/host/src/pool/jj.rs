@@ -842,22 +842,46 @@ async fn private_tip(p: &Path, op: &str, w: &str) -> Result<Revision> {
     revision(commit)
 }
 
+async fn checkout_tip(p: &Path, w: &str) -> Result<(String, Revision)> {
+    use std::fmt::Write;
+    let mut checkout = String::with_capacity(128);
+    for byte in checkout_op(p, w)? {
+        write!(checkout, "{byte:02x}").unwrap();
+    }
+    let old = private_tip(p, &checkout, w).await?;
+    Ok((checkout, old))
+}
+
+pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Result<String> {
+    let p = &s.path;
+    let w = workspace(repo, s);
+    let op = live(p).await?;
+    let tip = private_tip(p, &op, &w).await?;
+    let (checkout, old) = checkout_tip(p, &w).await?;
+    // Never snapshot to establish a discard fence. In particular a stale
+    // checkout must match its original tree before update-stale is safe.
+    let mode = if old == tip {
+        overlay::Inventory::Dirty
+    } else {
+        overlay::Inventory::Clean
+    };
+    let seed = format!("{}:{}", old.0, tip.0);
+    let digest = overlay::inventory(repo, s, &old, Some(&checkout), mode, &seed).await?;
+    ensure(live(p).await? == op)?;
+    Ok(digest)
+}
+
 pub(super) async fn reset(
     repo: &Repository,
     s: &SlotRecord,
     base: &Base,
     held: &overlay::Reservation,
 ) -> Result<()> {
-    use std::fmt::Write;
     let p = &s.path;
     let w = workspace(repo, s);
     let op = live(p).await?;
     let tip = private_tip(p, &op, &w).await?;
-    let mut checkout = String::with_capacity(128);
-    for byte in checkout_op(p, &w)? {
-        write!(checkout, "{byte:02x}").unwrap();
-    }
-    let old = private_tip(p, &checkout, &w).await?;
+    let (checkout, old) = checkout_tip(p, &w).await?;
     overlay::protect_cache(repo, p, &base.rev).await?;
     overlay::check_rules(repo, p, true).await?;
     if old != tip {

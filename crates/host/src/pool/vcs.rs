@@ -380,6 +380,18 @@ impl PoolBackend for VcsBackend {
     fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
         repo.registration(slot)
     }
+    async fn review_discard(&self, repo: &Repository, slot: &SlotRecord) -> Result<DiscardReview> {
+        let base = self
+            .preflight(repo, repo.config.base_ref.as_deref())
+            .await?;
+        repo.registration(slot)?;
+        let fingerprint = match repo.vcs {
+            Vcs::Git => git::discard_fingerprint(repo, slot).await?,
+            Vcs::Jj => jj::discard_fingerprint(repo, slot).await?,
+        };
+        repo.registration(slot)?;
+        Ok(DiscardReview { base, fingerprint })
+    }
     async fn preflight(&self, repo: &Repository, base_ref: Option<&str>) -> Result<Base> {
         repo.validate().await?;
         for path in repo.config.siblings.values() {
@@ -418,7 +430,7 @@ impl PoolBackend for VcsBackend {
         let reset = slot
             .pending
             .as_ref()
-            .is_some_and(|i| i.kind == Operation::Reset);
+            .is_some_and(|i| matches!(i.kind, Operation::Reset | Operation::Discard));
         if reset {
             anchor(slot)?;
             repo.registration(slot)?;

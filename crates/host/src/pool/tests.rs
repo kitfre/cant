@@ -23,6 +23,17 @@ struct Fake {
     mutations: AtomicUsize,
 }
 
+impl Fake {
+    fn current(&self, slot: &SlotRecord) -> Result<Observed> {
+        self.tree
+            .lock()
+            .unwrap()
+            .get(&slot.id)
+            .cloned()
+            .ok_or(PoolError::NotFound)
+    }
+}
+
 fn observation(head: &str, ahead: u32) -> Observed {
     Observed {
         target: Revision("base".into()),
@@ -54,12 +65,16 @@ impl PoolBackend for Fake {
             .ok_or(PoolError::Unsafe)
     }
     async fn inspect(&self, _: &Repository, slot: &SlotRecord) -> Result<Observed> {
-        self.tree
-            .lock()
-            .unwrap()
-            .get(&slot.id)
-            .cloned()
-            .ok_or(PoolError::NotFound)
+        let obs = self.current(slot)?;
+        if obs.dirty == Some(DirtyReason::Unsafe) {
+            return Err(PoolError::Unsafe);
+        }
+        Ok(obs)
+    }
+    async fn review_discard(&self, repo: &Repository, slot: &SlotRecord) -> Result<DiscardReview> {
+        let base = self.preflight(repo, None).await?;
+        let fingerprint = self.current(slot)?.fingerprint;
+        Ok(DiscardReview { base, fingerprint })
     }
     async fn preflight(&self, _: &Repository, requested: Option<&str>) -> Result<Base> {
         match requested {
@@ -74,7 +89,7 @@ impl PoolBackend for Fake {
     async fn provision(&self, _: &Repository, j: &mut Journal, base: &Base) -> Result<Provisioned> {
         assert!(matches!(
             j.slot().pending.as_ref().unwrap().kind,
-            Operation::Acquire | Operation::Reset
+            Operation::Acquire | Operation::Reset | Operation::Discard
         ));
         assert_eq!(j.slot().pending.as_ref().unwrap().phase, Phase::Prepared);
         fs::create_dir_all(&j.slot().path).unwrap();
@@ -297,6 +312,72 @@ async fn root_lock_is_private_exclusive_and_tied_to_the_database() {
         start(f.store.clone()).await,
         Err(PoolError::Unsafe)
     ));
+}
+
+async fn assert_default_exclusivity(f: &Fixture, pool: &WorkspacePoolManager) {
+    let hub = crate::comms::CommsHub::with_store(f.store.clone());
+    let repo = &pool.snapshot().repos[0];
+    assert_eq!(repo.limit, 5);
+    let request = |n| {
+        let session_id = format!("writer-{n}");
+        let channel = hub
+            .open_private_room(&session_id, "guide", &repo.repo, None, Default::default())
+            .unwrap();
+        pool.acquire(Acquire {
+            repo: repo.id.clone(),
+            claimant: Claimant::Session {
+                session_id,
+                handle: None,
+                channel_id: Some(channel.id),
+                bind_cwd: true,
+            },
+            ..acquire()
+        })
+    };
+    let (a, b, c, d, e) = tokio::join!(request(1), request(2), request(3), request(4), request(5));
+    let grants = [a, b, c, d, e].map(Result::unwrap);
+    assert_eq!(request(6).await, Err(PoolError::Exhausted));
+    let snapshot = pool.snapshot();
+    let mut channels = std::collections::BTreeSet::new();
+    for (i, g) in grants.iter().enumerate() {
+        let slot = snapshot.repos[0]
+            .slots
+            .iter()
+            .find(|s| s.id == g.slot_id)
+            .unwrap();
+        assert!(matches!(slot.state, SlotState::Leased { .. }));
+        let Some(LeaseOwner::Session {
+            session_id,
+            channel_id: Some(room),
+            ..
+        }) = slot.state.owner()
+        else {
+            panic!("missing owner")
+        };
+        assert_eq!(session_id, &format!("writer-{}", i + 1));
+        assert!(channels.insert(room));
+        for other in &grants[..i] {
+            assert_ne!(g.slot_id, other.slot_id);
+            assert_ne!(g.path, other.path);
+            assert_ne!(g.lease_id, other.lease_id);
+        }
+    }
+    assert_eq!(
+        pool.release(
+            grants[0].slot_id.clone(),
+            grants[1].lease_id.clone(),
+            WriterStatus::Quiescent
+        )
+        .await,
+        Err(PoolError::StaleLease)
+    );
+}
+
+#[tokio::test]
+async fn default_pool_is_exclusive_across_channels() {
+    let f = Fixture::new();
+    let pool = f.start(f.config.pool.slots).await;
+    assert_default_exclusivity(&f, &pool).await;
 }
 
 #[tokio::test]
@@ -602,6 +683,39 @@ async fn mutation_requires_current_token_version_head_and_fingerprint() {
     );
     assert_eq!(f.backend.mutations.load(Ordering::SeqCst), 2);
     pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsafe_discard_requires_exact_bound_owner_and_review() {
+    let f = Fixture::new();
+    let pool = f.start(1).await;
+    let g = pool
+        .acquire(Acquire {
+            claimant: Claimant::Session {
+                session_id: "writer".into(),
+                handle: None,
+                channel_id: None,
+                bind_cwd: true,
+            },
+            ..acquire()
+        })
+        .await
+        .unwrap();
+    let mut tree = observation("moved", 1);
+    tree.dirty = Some(DirtyReason::Unsafe);
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .insert(g.slot_id.clone(), tree);
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    let dirty = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty.head_rev, None);
+    let discard =
+        |sid: &str| pool.cleanup_bound(g.slot_id.clone(), sid.into(), dirty.version, None);
+    assert_eq!(discard("other").await, Err(PoolError::StaleLease));
+    assert_eq!(discard("writer").await.unwrap().state, SlotState::Idle);
+    assert_eq!(pool.acquire(acquire()).await.unwrap().slot_id, g.slot_id);
 }
 
 #[tokio::test]

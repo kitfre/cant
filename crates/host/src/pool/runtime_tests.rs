@@ -18,7 +18,7 @@ use tokio::{
     time::timeout,
 };
 
-fn manager(f: &Fixture) -> (Arc<ReplManager>, CallContext) {
+pub(super) fn manager(f: &Fixture) -> (Arc<ReplManager>, CallContext) {
     let mut launch = InteractiveLaunchConfig::default();
     let script = f.dir.path().join("driver.sh");
     put(
@@ -70,7 +70,7 @@ read -r done
     (mgr, ctx)
 }
 
-async fn call(ctx: &CallContext, name: &str, args: Value) -> Value {
+pub(super) async fn call(ctx: &CallContext, name: &str, args: Value) -> Value {
     ctx.catalog
         .get_by_tool_name(&format!("__cant_{name}"))
         .unwrap()

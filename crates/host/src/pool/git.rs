@@ -586,6 +586,14 @@ async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
         .collect()
 }
 
+pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Result<String> {
+    let p = &s.path;
+    detached(p).await?;
+    let current = head(p).await?;
+    let seed = format!("{}:{}", reflog(s, &current, true)?, status(p).await?);
+    overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, &seed).await
+}
+
 pub(super) async fn reset(
     repo: &Repository,
     s: &SlotRecord,

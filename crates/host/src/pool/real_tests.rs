@@ -84,6 +84,12 @@ fn sentinel(p: &Path) {
     fs::create_dir(p.join("target")).unwrap();
     put(p, "target/warm", "kept");
 }
+fn dirty_reason(state: &SlotState) -> DirtyReason {
+    match state {
+        SlotState::Dirty { reason, .. } => *reason,
+        _ => panic!("not dirty: {state:?}"),
+    }
+}
 fn ready(s: &SlotSummary) -> Revision {
     match &s.state {
         SlotState::ReadyToLand {
@@ -92,6 +98,124 @@ fn ready(s: &SlotSummary) -> Revision {
             ..
         } => head_rev.clone(),
         state => panic!("not ready: {state:?}"),
+    }
+}
+
+#[tokio::test]
+async fn git_default_pool_is_exclusive_across_channels() {
+    let (f, _) = init("git");
+    assert_default_exclusivity(&f, &start(&f).await).await;
+}
+
+#[tokio::test]
+async fn jj_discard_rebased_stack_reanchors_at_current_trunk() {
+    if !jj_available() {
+        return;
+    }
+    use runtime_tests::{call, manager};
+    use serde_json::{from_value, json};
+    let (f, r) = init("no-colocate");
+    let (mgr, ctx) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    let pool = mgr.sessions().pool().manager().unwrap();
+    let g = grant(&pool).await.unwrap();
+    let p = &g.path;
+    sentinel(p);
+    put(p, "draft", "work");
+    cmd(p, "jj commit -m local");
+    put(&r, "upstream", "advance");
+    cmd(&r, "jj commit -m advance");
+    cmd(&r, "jj bookmark move trunk --to @-");
+    let tip = jj_rev(&r, "trunk");
+    assert_ne!(tip, g.base_rev.0);
+    cmd(p, "jj rebase -s @- -o trunk");
+    assert_eq!(jj_rev(p, "@--"), tip);
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    let released = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty_reason(&released.state), DirtyReason::Unsafe);
+    let op = jj::live(p).await.unwrap();
+    let dirty: SlotSummary =
+        from_value(call(&ctx, "workspaces_refresh", json!({"slotId":g.slot_id})).await).unwrap();
+    assert_eq!(dirty.state, released.state);
+    assert_eq!(
+        pool.discard(fence(&g, released.version), true).await,
+        Err(PoolError::Changed)
+    );
+    assert_eq!(
+        pool.discard(fence(&g, dirty.version), false).await,
+        Err(PoolError::InvalidRequest)
+    );
+    assert_eq!(jj::live(p).await.unwrap(), op);
+    let args = json!({
+        "slotId": g.slot_id, "leaseId": g.lease_id,
+        "expectedVersion": dirty.version, "confirm": true
+    });
+    let idle: SlotSummary = from_value(call(&ctx, "workspaces_discard", args).await).unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(idle.base_rev, Some(Revision(tip.clone())));
+    assert_eq!(jj_rev(p, "@-"), tip);
+    assert_eq!(jj_rev(&r, "trunk"), tip);
+    assert!(!p.join("draft").exists());
+    assert_eq!(get(p, "target/warm"), "kept");
+    let next = grant(&pool).await.unwrap();
+    assert_eq!(next.slot_id, g.slot_id);
+    assert_ne!(next.lease_id, g.lease_id);
+    assert_eq!(next.base_rev.0, tip);
+    drop(pool);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn git_discard_unmerged_index_restores_detached_checkout() {
+    let (f, r) = init("git");
+    for side in ["left", "right"] {
+        cmd(&r, &format!("git switch -c {side} trunk"));
+        put(&r, "base", side);
+        cmd(&r, "git commit -am change");
+    }
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    cmd(&g.path, "git read-tree left");
+    cmd(&g.path, "git read-tree -i -m trunk left right");
+    let conflict = release(&pool, &g).await.unwrap();
+    assert_eq!(dirty_reason(&conflict.state), DirtyReason::Conflict);
+    let idle = pool
+        .discard(fence(&g, conflict.version), true)
+        .await
+        .unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(get(&g.path, "base"), "original\n");
+    assert_eq!(get(&r, "base"), "right");
+}
+
+#[tokio::test]
+async fn git_missing_lease_ref_recovers_on_default_base() {
+    for reset in [false, true] {
+        let (f, r) = init("git");
+        cmd(&r, "git branch temporary");
+        let pool = start(&f).await;
+        let g = pool
+            .acquire(Acquire {
+                repo: pool.snapshot().repos[0].id.clone(),
+                base_ref: Some("temporary".into()),
+                ..acquire()
+            })
+            .await
+            .unwrap();
+        put(&g.path, "base", "draft");
+        cmd(&r, "git branch -d temporary");
+        assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+        let dirty = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&dirty.state), DirtyReason::Missing);
+        let idle = if reset {
+            pool.reset(g.slot_id.clone(), dirty.version, true).await
+        } else {
+            pool.discard(fence(&g, dirty.version), true).await
+        }
+        .unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert_eq!(get(&g.path, "base"), "original\n");
+        assert_eq!(grant(&pool).await.unwrap().slot_id, g.slot_id);
     }
 }
 
@@ -118,18 +242,8 @@ async fn reset_jj_unsafe_stale_scratch_then_reuse_and_land() {
     cmd(&r, "jj squash");
     let tip = jj_rev(&r, "trunk");
     assert_ne!(tip, g.base_rev.0);
-    assert_eq!(
-        pool.refresh(g.slot_id.clone()).await,
-        Err(PoolError::Changed)
-    );
-    let dirty = &pool.snapshot().repos[0].slots[0];
-    assert!(matches!(
-        dirty.state,
-        SlotState::Dirty {
-            reason: DirtyReason::Unsafe,
-            ..
-        }
-    ));
+    let dirty = pool.refresh(g.slot_id.clone()).await.unwrap();
+    assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
     assert_eq!(get(p, "base"), "original\n");
     put(&r, ".env", "after");
     let old = jj_rev(p, "@");
@@ -338,18 +452,8 @@ async fn reset_git_reflog_drift_clears_only_the_slot_pin() {
     let pin = format!("refs/cant/pool/{}", g.slot_id.0);
     assert_eq!(cmd(&r, &format!("git rev-parse {pin}")), head.0);
     cmd(&g.path, "git checkout --detach trunk");
-    assert_eq!(
-        pool.refresh(g.slot_id.clone()).await,
-        Err(PoolError::Changed)
-    );
-    let dirty = &pool.snapshot().repos[0].slots[0];
-    assert!(matches!(
-        dirty.state,
-        SlotState::Dirty {
-            reason: DirtyReason::Unsafe,
-            ..
-        }
-    ));
+    let dirty = pool.refresh(g.slot_id.clone()).await.unwrap();
+    assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
     let idle = pool.reset(g.slot_id, dirty.version, true).await.unwrap();
     assert_eq!(idle.state, SlotState::Idle);
     assert!(cmd(&r, &format!("git for-each-ref {pin}")).is_empty());
@@ -357,7 +461,7 @@ async fn reset_git_reflog_drift_clears_only_the_slot_pin() {
 }
 
 #[tokio::test]
-async fn reset_refuses_symlinked_slot_without_touching_checkout() {
+async fn reset_and_discard_refuse_symlinked_slot_without_touching_checkout() {
     let (f, _) = init("git");
     let pool = start(&f).await;
     let g = grant(&pool).await.unwrap();
@@ -367,11 +471,15 @@ async fn reset_refuses_symlinked_slot_without_touching_checkout() {
     fs::rename(&g.path, &moved).unwrap();
     symlink(&moved, &g.path).unwrap();
     assert_eq!(
-        pool.reset(g.slot_id, dirty.version, true).await,
+        pool.reset(g.slot_id.clone(), dirty.version, true).await,
         Err(PoolError::Unsafe)
     );
-    assert_eq!(get(&moved, "base"), "keep");
     assert_eq!(pool.snapshot().repos[0].slots[0], dirty);
+    assert_eq!(
+        pool.discard(fence(&g, dirty.version), true).await,
+        Err(PoolError::RecoveryRequired)
+    );
+    assert_eq!(get(&moved, "base"), "keep");
 }
 
 #[tokio::test]
@@ -852,10 +960,22 @@ async fn unchecked_git_cas_pin_and_reflog_drift() {
     cmd(&g.path, "git commit -am side");
     cmd(&g.path, "git reset --hard HEAD^");
     assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
-    assert!(matches!(
-        pool.snapshot().repos[0].slots[0].state,
-        SlotState::Dirty { .. }
-    ));
+    let dirty = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+    put(&g.path, "late", "not reviewed");
+    assert_eq!(
+        pool.discard(fence(&g, dirty.version), true).await,
+        Err(PoolError::Changed)
+    );
+    assert_eq!(get(&g.path, "late"), "not reviewed");
+    let reviewed = pool.refresh(g.slot_id.clone()).await.unwrap();
+    let idle = pool
+        .discard(fence(&g, reviewed.version), true)
+        .await
+        .unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert!(!g.path.join("late").exists());
+    assert_eq!(get(&r, "base"), "dirty primary");
 }
 
 #[tokio::test]
@@ -1234,20 +1354,14 @@ async fn jj_rejects_foreign_commits_side_tips_and_shared_rewrites_before_snapsho
         put(p, "unsnapped", "keep");
         assert_eq!(release(&pool, &g).await, Err(PoolError::Changed), "{case}");
         let slot = &pool.snapshot().repos[0].slots[0];
-        assert!(matches!(
-            slot.state,
-            SlotState::Dirty {
-                reason: DirtyReason::Unsafe,
-                ..
-            }
-        ));
+        assert_eq!(dirty_reason(&slot.state), DirtyReason::Unsafe);
         assert_eq!(
             pool.discard(fence(&g, slot.version), true).await,
-            Err(PoolError::Changed)
+            Err(PoolError::RecoveryRequired)
         );
         assert_eq!(
-            pool.refresh(g.slot_id.clone()).await,
-            Err(PoolError::Changed)
+            pool.refresh(g.slot_id.clone()).await.unwrap().state,
+            slot.state
         );
         assert_eq!(jj::live(p).await.unwrap(), before);
         assert_eq!(jj_rev(&r, "trunk"), g.base_rev.0);
@@ -1295,23 +1409,13 @@ async fn jj_idle_destination_rewrite_then_advance_recovers_on_refresh_boot_and_r
             // Dirty bytes must block before a snapshot, even on the stale path.
             put(p, "base", "modified\n");
             let op = jj::live(p).await.unwrap();
-            assert_eq!(
-                pool.refresh(g.slot_id.clone()).await,
-                Err(PoolError::Changed)
-            );
+            let slot = pool.refresh(g.slot_id.clone()).await.unwrap();
             assert_eq!(jj::live(p).await.unwrap(), op);
             assert_eq!(get(p, "base"), "modified\n");
-            let slot = &pool.snapshot().repos[0].slots[0];
-            assert!(matches!(
-                slot.state,
-                SlotState::Dirty {
-                    reason: DirtyReason::Unsafe,
-                    ..
-                }
-            ));
+            assert_eq!(dirty_reason(&slot.state), DirtyReason::Unsafe);
             assert_eq!(
                 pool.discard(fence(&g, slot.version), true).await,
-                Err(PoolError::Changed)
+                Err(PoolError::RecoveryRequired)
             );
             put(p, "base", "original\n");
             pool.refresh(g.slot_id.clone()).await.unwrap();
@@ -1374,7 +1478,8 @@ async fn jj_idle_recovery_rejects_changed_tree_lineage_or_shared_scratch() {
         }
         assert_ne!(jj_rev(&g.path, "@-"), g.base_rev.0);
         let op = jj::live(&r).await.unwrap();
-        assert_eq!(pool.refresh(g.slot_id).await, Err(PoolError::Changed));
+        let dirty = pool.refresh(g.slot_id).await.unwrap();
+        assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
         assert_eq!(op, jj::live(&r).await.unwrap());
         assert_eq!(get(&g.path, "base"), "original\n");
     }

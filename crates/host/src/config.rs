@@ -80,7 +80,7 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            slots: 3,
+            slots: 5,
             sccache: SccacheMode::Auto,
             repos: BTreeMap::new(),
         }

@@ -88,6 +88,15 @@ impl Observed {
     }
 }
 
+/// A read-only fence for discarding a registered checkout whose lineage cannot
+/// be proved. Never substitute this for an observation or advance its cursor.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardReview {
+    pub base: Base,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Base {
     pub name: String,
     pub rev: Revision,
@@ -146,6 +155,8 @@ pub struct SlotRecord {
     pub state: SlotState,
     pub anchor: Option<Anchor>,
     pub observed: Option<Observed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discard_review: Option<DiscardReview>,
     pub overlay_manifest: BTreeMap<PathBuf, String>,
     pub pending: Option<Intent>,
     lease_hash: Option<[u8; 32]>,
@@ -214,6 +225,7 @@ pub trait PoolBackend: Send + Sync + 'static {
     /// On a pending land, return a clean candidate only after verifying both
     /// publication and completed cleanup. Never replay an interrupted operation.
     async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed>;
+    async fn review_discard(&self, repo: &Repository, slot: &SlotRecord) -> Result<DiscardReview>;
     /// Resolve and pin a literal local ref. No slot creation or other side effects.
     async fn preflight(&self, repo: &Repository, base_ref: Option<&str>) -> Result<Base>;
     /// The actor has already journaled Prepared for the pinned base.

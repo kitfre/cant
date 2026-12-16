@@ -54,7 +54,10 @@ impl SlotRecord {
             }
             *task = task.replace(char::is_control, " ");
         }
-        let observed = self.observed.as_ref();
+        let observed = self
+            .observed
+            .as_ref()
+            .filter(|_| !self.unverified_lineage());
         SlotSummary {
             id: self.id.clone(),
             version: self.version,
@@ -67,10 +70,40 @@ impl SlotRecord {
                 .and_then(|o| o.head_subject.clone()),
             head_label: observed.and_then(|o| o.head_label.clone()),
             ahead: observed.map(|o| o.ahead),
-            observed_at_ms: self.observed_at_ms,
+            observed_at_ms: observed.and(self.observed_at_ms),
             busy: self.busy,
             sccache: self.sccache,
         }
+    }
+
+    fn unverified_lineage(&self) -> bool {
+        matches!(
+            self.state,
+            SlotState::Dirty {
+                reason: DirtyReason::Unsafe | DirtyReason::Missing,
+                ..
+            }
+        )
+    }
+
+    async fn failed_inspection(
+        &mut self,
+        repo: &Repository,
+        backend: &dyn PoolBackend,
+        error: PoolError,
+    ) {
+        if error == PoolError::RecoveryRequired {
+            self.dirty(DirtyReason::Incomplete);
+            return;
+        }
+        self.dirty(if error == PoolError::NotFound {
+            DirtyReason::Missing
+        } else {
+            DirtyReason::Unsafe
+        });
+        // Keep the last verified observation for refresh/lineage. A separate
+        // read-only inventory can authorize discard, never land or reuse.
+        self.discard_review = backend.review_discard(repo, self).await.ok();
     }
 
     fn quarantined(&self) -> bool {
@@ -104,6 +137,7 @@ impl SlotRecord {
     }
 
     fn dirty(&mut self, reason: DirtyReason) {
+        self.discard_review = None;
         let (last_owner, task) = self.owner_task();
         self.state = SlotState::Dirty {
             last_owner,
@@ -114,6 +148,7 @@ impl SlotRecord {
     }
 
     fn observe(&mut self, observed: Observed) {
+        self.discard_review = None;
         let (last_owner, task) = self.owner_task();
         let anchor = self.anchor.as_mut().expect("validated anchor");
         self.state = if let Some(reason) = observed.dirty {
@@ -307,16 +342,17 @@ impl Actor {
                     Ok(obs) => {
                         // Backfill display metadata without reclassifying the slot
                         // or invalidating a review fence on upgrade.
-                        if slot.observed.as_ref().is_some_and(|old| {
-                            old.same_work(&obs) && old.verified_op == obs.verified_op
-                        }) {
+                        if !slot.unverified_lineage()
+                            && slot.observed.as_ref().is_some_and(|old| {
+                                old.same_work(&obs) && old.verified_op == obs.verified_op
+                            })
+                        {
                             slot.observed = Some(obs);
                             continue;
                         }
                         slot.record_inspection(obs);
                     }
-                    Err(PoolError::NotFound) => slot.dirty(DirtyReason::Missing),
-                    Err(_) => slot.dirty(DirtyReason::Unsafe),
+                    Err(e) => slot.failed_inspection(&repo, backend.as_ref(), e).await,
                 }
             }
             store.pool_cas(slot, None).await?;
@@ -470,6 +506,7 @@ impl Actor {
                     },
                     anchor: None,
                     observed: None,
+                    discard_review: None,
                     overlay_manifest: BTreeMap::new(),
                     pending: None,
                     busy: false,
@@ -504,10 +541,16 @@ impl Actor {
                 if slot.version != fence.version {
                     return Err(PoolError::Changed);
                 }
-                if slot.quarantined() {
+                if slot.quarantined() || slot.pending.is_some() {
                     return Err(PoolError::RecoveryRequired);
                 }
                 let op = match (action, &slot.state) {
+                    (Action::Discard(_), _) if slot.unverified_lineage() => {
+                        slot.discard_review
+                            .as_ref()
+                            .ok_or(PoolError::RecoveryRequired)?;
+                        Operation::Discard
+                    }
                     (Action::Land(_, head), SlotState::ReadyToLand { head_rev, .. })
                         if head == head_rev =>
                     {
@@ -530,20 +573,7 @@ impl Actor {
                 if slot.busy {
                     return Err(PoolError::Busy);
                 }
-                if slot.version != *version
-                    || !matches!(
-                        slot.state,
-                        SlotState::Dirty {
-                            reason: DirtyReason::Unsafe
-                                | DirtyReason::WriterUnverified
-                                | DirtyReason::Incomplete
-                                | DirtyReason::Drift
-                                | DirtyReason::Edits
-                                | DirtyReason::Conflict,
-                            ..
-                        }
-                    )
-                {
+                if slot.version != *version || !matches!(slot.state, SlotState::Dirty { .. }) {
                     return Err(PoolError::Changed);
                 }
                 // Even an interrupted checkout must have a durable identity.
@@ -752,7 +782,11 @@ impl Actor {
                 PoolError::Changed | PoolError::Conflict | PoolError::Unsupported
             ) && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
                 && slot.anchor.is_some();
-            if intent.kind == Operation::Reset || (!unverified && !unchanged) {
+            let resetting = intent.kind == Operation::Reset
+                || (intent.kind == Operation::Discard
+                    && intent.phase == Phase::Prepared
+                    && slot.unverified_lineage());
+            if resetting || (!unverified && !unchanged) {
                 slot.dirty(DirtyReason::Incomplete);
                 slot.pending = Some(intent.clone());
             }
@@ -920,7 +954,7 @@ impl Journal {
         backend: &dyn PoolBackend,
         root: &root::RootLock,
         action: Action,
-        base: Option<Base>,
+        mut base: Option<Base>,
     ) -> Result<Option<Grant>> {
         if root.verify().is_err()
             || (self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err())
@@ -932,16 +966,29 @@ impl Journal {
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Ok(None);
         }
-        // Reset replaces the old lineage proof, never the registered directory.
-        if self.slot.anchor.is_some() && !matches!(action, Action::Reset(..)) {
+        // A confirmed discard of unprovable lineage uses the same in-place
+        // reset as the operator, but only against the reviewed bytes and base.
+        if matches!(action, Action::Discard(_)) && self.slot.unverified_lineage() {
+            let review = backend.review_discard(repo, &self.slot).await.ok();
+            if review != self.slot.discard_review {
+                self.slot.discard_review = review;
+                return Err(PoolError::Changed);
+            }
+            let reviewed = review.ok_or(PoolError::RecoveryRequired)?.base;
+            self.checkpoint(Phase::Prepared, reviewed.rev.clone(), None)
+                .await?;
+            base = Some(reviewed);
+        } else if self.slot.anchor.is_some() && !matches!(action, Action::Reset(..)) {
             let obs = match backend.inspect(repo, &self.slot).await {
                 Ok(obs) => obs,
                 Err(e) => {
-                    self.slot.dirty(if e == PoolError::NotFound {
-                        DirtyReason::Missing
-                    } else {
-                        DirtyReason::Unsafe
-                    });
+                    self.slot.failed_inspection(repo, backend, e).await;
+                    if e == PoolError::RecoveryRequired {
+                        return Err(e);
+                    }
+                    if matches!(action, Action::Refresh(..)) {
+                        return Ok(None);
+                    }
                     return Err(PoolError::Changed);
                 }
             };
@@ -953,8 +1000,7 @@ impl Journal {
                 return Err(PoolError::Changed);
             }
         }
-        if matches!(action, Action::Acquire(_) | Action::Reset(..)) {
-            let base = base.ok_or(PoolError::RecoveryRequired)?;
+        if let Some(base) = base {
             let provisioned = backend.provision(repo, self, &base).await?;
             let obs = provisioned.observed;
             if obs.dirty.is_some()
@@ -1023,6 +1069,7 @@ impl Journal {
             self.slot.sccache = provisioned.sccache;
             self.slot.overlay_manifest = provisioned.overlay_manifest;
             self.slot.observed = Some(obs);
+            self.slot.discard_review = None;
             self.slot.observed_at_ms = Some(now_ms());
             if self.slot.verify(root, repo, backend).is_err() {
                 self.slot.dirty(DirtyReason::WriterUnverified);
@@ -1030,6 +1077,7 @@ impl Journal {
                 return Err(PoolError::RecoveryRequired);
             }
             if grant.is_none() {
+                self.slot.lease_hash = None;
                 self.slot.state = SlotState::Idle;
             }
             return Ok(grant);
