@@ -606,8 +606,12 @@ fn topic_rooms_accept_steel_group_and_atomic_mount_edits() {
         r##"
         (define topic (get (channels/open #:name "notes" #:visibility "private" #:group "Drafts" #:workspaces (list)) 'channel))
         (define grouped (channels/update "#notes" #:group "Garden"))
+        (channels/open #:name "flowers" #:group "Garden")
+        (define promoted (channels/update "#flowers" #:hub #t))
+        (define demoted (channels/update "#flowers" #:hub #f))
         (define changed (channels/set-workspaces "#notes" (list {:?} (obj (path {:?}) (label "Ideas"))) #:expected-rev 0))
-        (and (equal? (get topic 'visibility) "private") (equal? (get topic 'group) "Drafts")
+        (and (get topic 'hub) (get grouped 'hub) (get promoted 'hub) (not (get demoted 'hub))
+             (equal? (get topic 'visibility) "private") (equal? (get topic 'group) "Drafts")
              (equal? (get grouped 'group) "Garden") (= (get changed 'workspacesRev) 1)
              (equal? (get (cadr (get changed 'workspaces)) 'label) "Ideas"))
     "##,
@@ -626,7 +630,7 @@ fn topic_rooms_accept_steel_group_and_atomic_mount_edits() {
         (channels/set-workspaces "#notes" (list) #:expected-rev 1)
         (channels/archive "#notes")
         (define restored (channels/restore "#notes"))
-        (and (not (hash-contains? ungrouped "group")) (= (get restored 'workspacesRev) 2))
+        (and (not (get ungrouped 'hub)) (not (hash-contains? ungrouped "group")) (= (get restored 'workspacesRev) 2))
     "##),
         1,
         "#t",

@@ -853,6 +853,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 topic,
                 visibility,
                 pinned,
+                hub,
             } => match manager
                 .sessions()
                 .update_channel(
@@ -864,6 +865,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         topic,
                         visibility,
                         pinned,
+                        hub,
                     },
                 )
                 .await
@@ -3370,6 +3372,7 @@ pub(crate) mod tests {
 
         let patch = |session_id| DaemonRequest::ChannelUpdate {
             group: Some(None),
+            hub: None,
             channel: "#ws-room".into(),
             session_id,
             name: None,

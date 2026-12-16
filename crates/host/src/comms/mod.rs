@@ -5,6 +5,7 @@ pub mod coordination;
 use coordination::{Coordination, NoticeKey, Pending};
 pub mod env;
 pub mod env_capabilities;
+mod groups;
 mod privacy;
 mod workspaces;
 use crate::now_ms;
@@ -17,9 +18,9 @@ use crate::sessions::{skills::WorkbenchSkills, CleanupAuthority};
 use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
-    ChannelWorkspace, ChannelWorkspaceInput, DaemonEvent, HarnessKind, PeerReachability,
-    PeerSummary, ReplyPosition, RoomBinding, RoomEnvChange, RoomEnvSnapshot, RoomPrompts,
-    SessionStatus, SessionSummary,
+    ChannelWorkspace, ChannelWorkspaceInput, DaemonEvent, HarnessKind, MessageOrigin,
+    PeerReachability, PeerSummary, ReplyPosition, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
+    RoomPrompts, SessionStatus, SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -59,6 +60,7 @@ pub(crate) struct ChannelUpdate {
     pub topic: Option<String>,
     pub visibility: Option<ChannelVisibility>,
     pub pinned: Option<bool>,
+    pub hub: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,6 +318,7 @@ struct ChannelRecord {
     updated_at: u64,
     members: BTreeSet<String>,
     group: Option<String>,
+    hub: bool,
     workspaces_rev: u64,
     workspaces: Vec<ChannelWorkspace>,
     prompts: Option<RoomPrompts>,
@@ -345,6 +348,7 @@ impl ChannelRecord {
             pinned: self.pinned,
             archived_at: self.archived_at,
             group: self.group.clone(),
+            hub: self.hub,
             workspaces_rev: self.workspaces_rev,
             workspaces: self.workspaces.clone(),
             prompts: self.prompts.clone(),
@@ -407,62 +411,22 @@ impl ChannelRecord {
         Ok(())
     }
 
-    fn commit_update(
-        &mut self,
-        update: ChannelUpdate,
-        aliases: &mut HashMap<String, String>,
-        store: Option<&StateStore>,
-    ) -> Result<(), String> {
-        let privatizing = self.privatizing(&update);
-        let topic = match update.topic {
-            Some(topic) => {
-                let topic = topic.trim();
-                (!topic.is_empty()).then(|| topic.to_owned())
-            }
-            None => self.topic.clone(),
-        };
-        let group = match update.group {
-            Some(group) => group.as_deref().map(normalize_group).transpose()?,
-            None => self.group.clone(),
-        };
-        let visibility = update.visibility.unwrap_or(self.visibility);
-        let pinned = update.pinned.unwrap_or(self.pinned);
-        let updated_at = now_ms();
-        if let Some(store) = store {
-            let mut row = self.to_row();
-            if let Some(name) = &update.name {
-                row.name = Some(name.clone());
-            }
-            row.topic = topic.clone();
-            row.group = group.clone();
-            row.visibility = visibility;
-            row.pinned = pinned;
-            row.updated_at = updated_at;
-            store.commit(if privatizing {
-                StoreOp::PrivatizeChannel(row)
-            } else {
-                StoreOp::UpsertChannel(row)
-            })?;
-        }
+    fn updated_row(&self, update: ChannelUpdate) -> Result<ChannelRow, String> {
+        let mut row = self.to_row();
         if let Some(name) = update.name {
-            if let Some(old) = self.name.replace(name.clone()) {
-                if aliases.get(&old) == Some(&self.id) {
-                    aliases.remove(&old);
-                }
-            }
-            aliases.insert(name, self.id.clone());
+            row.name = Some(name);
         }
-        if privatizing {
-            self.env.retain_member_watches(&self.members);
-            self.pending
-                .retain(|k, _| self.members.contains(&k.recipient));
+        if let Some(topic) = update.topic {
+            let topic = topic.trim();
+            row.topic = (!topic.is_empty()).then(|| topic.to_owned());
         }
-        self.topic = topic;
-        self.group = group;
-        self.visibility = visibility;
-        self.pinned = pinned;
-        self.updated_at = updated_at;
-        Ok(())
+        if let Some(group) = update.group {
+            row.group = group.as_deref().map(normalize_group).transpose()?;
+        }
+        row.visibility = update.visibility.unwrap_or(self.visibility);
+        row.pinned = update.pinned.unwrap_or(self.pinned);
+        row.updated_at = now_ms();
+        Ok(row)
     }
 
     fn read(
@@ -600,6 +564,7 @@ impl ChannelRecord {
                 .map_or(self.created_at, |m| m.timestamp_ms),
             unread,
             group: self.group.clone(),
+            hub: self.hub,
             workspaces_rev: self.workspaces_rev,
             workspaces: self.workspaces.clone(),
             prompts: self.prompts.clone(),
@@ -657,6 +622,22 @@ pub struct ActiveGuard {
 }
 
 impl CommsInner {
+    fn restore_sender(
+        &mut self,
+        id: &str,
+        previous: Option<PeerRecord>,
+        displaced: Vec<(String, String)>,
+    ) {
+        if let Some(peer) = previous {
+            self.peers.insert(id.into(), peer);
+        } else {
+            self.peers.remove(id);
+        }
+        for (sid, handle) in displaced {
+            self.peers.get_mut(&sid).unwrap().handle = handle;
+        }
+    }
+
     /// The managed registry outlives transport records. Only the session
     /// manager's locked view can authorize staging work for a managed inbox.
     fn plan_delivery(
@@ -737,6 +718,13 @@ impl CommsInner {
         };
         (managed(disposition), Some(notice))
     }
+}
+
+enum PostMode {
+    /// Peer capabilities never imply membership, even for unmanaged peers.
+    Peer,
+    /// Ordinary client posts may join a public room, but not as a managed identity.
+    Client(Option<ReplyPosition>),
 }
 
 enum PostTarget {
@@ -860,6 +848,7 @@ impl CommsHub {
                                 updated_at: pc.row.updated_at,
                                 members: pc.row.members,
                                 group: pc.row.group,
+                                hub: pc.row.hub,
                                 workspaces_rev: pc.row.workspaces_rev,
                                 workspaces: pc.row.workspaces,
                                 prompts: pc.row.prompts,
@@ -1150,19 +1139,14 @@ impl CommsHub {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, channel)?;
         inner.channels[&ch_id].ensure_room_editor(caller_id, &inner.peers)?;
-        let ch = inner.channels.get_mut(&ch_id).unwrap();
+        let ch = &inner.channels[&ch_id];
         // The archive timestamp is also the delete confirmation token. A quick
         // restore and re-archive must invalidate it even within one clock tick.
         let ts = now_ms().max(ch.updated_at.saturating_add(1));
-        if let Some(store) = &self.store {
-            store.commit(StoreOp::SetChannelArchived {
-                channel_id: ch_id.clone(),
-                archived_at: archived.then_some(ts),
-                updated_at: ts,
-            })?;
-        }
-        ch.archived_at = archived.then_some(ts);
-        ch.updated_at = ts;
+        let mut row = ch.to_row();
+        row.archived_at = archived.then_some(ts);
+        row.updated_at = ts;
+        self.commit_room_change(&mut inner, row, None)?;
         if archived {
             let CommsInner {
                 channels, managed, ..
@@ -1179,9 +1163,7 @@ impl CommsHub {
         } else {
             self.coordination_ready.notify_one();
         }
-        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
-        let _ = self.channel_updates_tx.send((ch_id, None));
-        Ok(out)
+        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers))
     }
 
     pub fn touch_peer(&self, session_id: &str, cwd: &Path, harness: HarnessKind) -> PeerSummary {
@@ -1499,16 +1481,7 @@ impl CommsHub {
                     .ok()
             })
             .unwrap_or_default();
-        send(&mut inner, now).inspect_err(|_| {
-            if let Some(peer) = previous {
-                inner.peers.insert(id.into(), peer);
-            } else {
-                inner.peers.remove(id);
-            }
-            for (sid, handle) in displaced {
-                inner.peers.get_mut(&sid).unwrap().handle = handle;
-            }
-        })
+        send(&mut inner, now).inspect_err(|_| inner.restore_sender(id, previous, displaced))
     }
 
     pub fn open_channel(
@@ -1669,14 +1642,14 @@ impl CommsHub {
                 opts.topic,
                 target_peer_ids,
             );
-            ch.group = group;
+            ch.set_initial_group(inner, group);
             ch.workspaces = mounts;
             ch.prompts = opts.prompts.and_then(RoomPrompts::normalized);
             PostTarget::New(Box::new(ch))
         };
         let (channel_id, message, deliveries) = if let Some(body) = opts.message {
             let sent = self
-                .post_locked(inner, caller_id, target, body, None, recipients)
+                .post_locked(inner, caller_id, target, body, PostMode::Peer, recipients)
                 .inspect_err(|_| {
                     if let Some((id, members, topic, prompts, handles)) = rollback {
                         let ch = inner.channels.get_mut(&id).unwrap();
@@ -1690,8 +1663,13 @@ impl CommsHub {
                 })?;
             (sent.channel_id, Some(sent.message), sent.deliveries)
         } else {
-            let id = target.install(inner);
-            self.publish_locked(inner, id.clone());
+            let id = match target {
+                PostTarget::New(ch) => self.commit_new_channel(inner, *ch)?,
+                PostTarget::Existing(id) => {
+                    self.publish_locked(inner, id.clone());
+                    id
+                }
+            };
             (id, None, Vec::new())
         };
         Ok(OpenChannelResult {
@@ -1884,7 +1862,14 @@ impl CommsHub {
                         members,
                     )))
                 };
-                self.post_locked(inner, caller_id, target, body, None, recipients)
+                self.post_locked(
+                    inner,
+                    caller_id,
+                    target,
+                    body,
+                    PostMode::Client(None),
+                    recipients,
+                )
             },
         )
     }
@@ -1929,6 +1914,25 @@ impl CommsHub {
         reply_position: Option<ReplyPosition>,
         recipients: Recipients<'_>,
     ) -> Result<SendResult, String> {
+        self.send_to_channel(
+            caller_id,
+            caller_cwd,
+            channel,
+            body,
+            PostMode::Client(reply_position),
+            recipients,
+        )
+    }
+
+    fn send_to_channel(
+        &self,
+        caller_id: &str,
+        caller_cwd: &Path,
+        channel: &str,
+        body: String,
+        mode: PostMode,
+        recipients: Recipients<'_>,
+    ) -> Result<SendResult, String> {
         self.with_sender(caller_id, caller_cwd, None, |inner, _| {
             let ch_id = resolve_channel_locked(inner, channel)?;
             self.post_locked(
@@ -1936,7 +1940,7 @@ impl CommsHub {
                 caller_id,
                 PostTarget::Existing(ch_id),
                 body,
-                reply_position,
+                mode,
                 recipients,
             )
         })
@@ -2135,8 +2139,11 @@ impl CommsHub {
             && update.group.is_none()
             && update.visibility.is_none()
             && update.pinned.is_none()
+            && update.hub.is_none()
         {
-            return Err("Specify at least one of name, topic, group, visibility or pinned.".into());
+            return Err(
+                "Specify at least one of name, topic, group, visibility, pinned or hub.".into(),
+            );
         }
         let mut inner = self.inner.lock().unwrap();
         let ch_id = resolve_channel_locked(&inner, &update.channel)?;
@@ -2151,18 +2158,10 @@ impl CommsHub {
             .as_deref()
             .map(|raw| checked_room_name(&inner, &ch_id, raw))
             .transpose()?;
-        // Keep the hub locked through commit: the store never calls back into sessions or comms.
-        let CommsInner {
-            channels,
-            room_by_name,
-            peers,
-            ..
-        } = &mut *inner;
-        let ch = channels.get_mut(&ch_id).unwrap();
-        ch.commit_update(update, room_by_name, self.store.as_deref())?;
-        let out = ch.summary(caller_id, peers);
-        let _ = self.channel_updates_tx.send((ch_id, None));
-        Ok(out)
+        let hub = update.hub;
+        let row = ch.updated_row(update)?;
+        self.commit_room_change(&mut inner, row, hub)?;
+        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers))
     }
 
     pub fn close_channel(
@@ -2182,7 +2181,7 @@ impl CommsHub {
     ) -> Result<ChannelSummary, String> {
         let mut inner = self.inner.lock().unwrap();
         let id = resolve_channel_locked(&inner, channel)?;
-        let ch = inner.channels.get_mut(&id).unwrap();
+        let ch = &inner.channels[&id];
         ch.ensure_access(caller_id)?;
         let mut row = ch.to_row();
         row.closed = true;
@@ -2190,18 +2189,12 @@ impl CommsHub {
         if let Some(text) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             row.summary = Some(text.into());
         }
-        if let Some(store) = &self.store {
-            store.commit(StoreOp::UpsertChannel(row.clone()))?;
-        }
-        ch.closed = true;
-        ch.summary = row.summary;
-        ch.updated_at = row.updated_at;
+        self.commit_room_change(&mut inner, row, None)?;
+        let ch = inner.channels.get_mut(&id).unwrap();
         ch.pending.clear();
         ch.claimed_watches.clear();
         inner.retire_home(&id);
-        let summary = inner.channels[&id].summary(caller_id, &inner.peers);
-        let _ = self.channel_updates_tx.send((id, None));
-        Ok(summary)
+        Ok(inner.channels[&id].summary(caller_id, &inner.peers))
     }
 
     pub fn attach_worker_to_channels(
@@ -2435,7 +2428,7 @@ impl CommsHub {
         caller_id: &str,
         target: PostTarget,
         body: String,
-        reply_position: Option<ReplyPosition>,
+        mode: PostMode,
         recipients: Recipients<'_>,
     ) -> Result<SendResult, String> {
         if body.trim().is_empty() {
@@ -2449,14 +2442,32 @@ impl CommsHub {
         // Stage metadata, never clone the transcript or mutate live inboxes
         // until the channel, message and every addressed notice have committed.
         let mut row = ch.to_row();
-        row.members.insert(caller_id.into());
+        let origin = if row.members.contains(caller_id) {
+            None
+        } else if matches!(mode, PostMode::Peer)
+            || inner.managed.contains_key(caller_id)
+            || recipients.get(caller_id).is_some()
+        {
+            Some(
+                inner
+                    .hub_origin(caller_id, ch, recipients)
+                    .ok_or("Join this room before sending a message.")?,
+            )
+        } else {
+            row.members.insert(caller_id.into());
+            None
+        };
         row.next_seq += 1;
         row.updated_at = now_ms();
         let seq = row.next_seq;
         let sender = inner.peers.get(caller_id);
         let message = ChannelMessage {
+            origin,
             history: None,
-            reply_position,
+            reply_position: match mode {
+                PostMode::Peer => None,
+                PostMode::Client(position) => position,
+            },
             seq,
             channel_id: row.id.clone(),
             from: caller_id.into(),
@@ -2591,6 +2602,7 @@ fn stage_channel(
         updated_at: ts,
         members,
         group: None,
+        hub: false,
         workspaces_rev: 0,
         workspaces: Vec::new(),
         workbench_skills: WorkbenchSkills::default(),

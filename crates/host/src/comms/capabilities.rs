@@ -420,12 +420,12 @@ impl Capability for ChannelsSend {
         let res = ctx
             .sessions
             .publish(|recipients| {
-                ctx.comms.send_message_with_position(
+                ctx.comms.send_to_channel(
                     &ctx.session_id,
                     &ctx.cwd,
                     ch,
                     body.to_string(),
-                    None,
+                    super::PostMode::Peer,
                     recipients,
                 )
             })
@@ -596,7 +596,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "topic": { "type": "string", "description": "Empty string clears the topic." },
                     "group": { "type": ["string", "null"], "description": "Room group (1–48 characters). Empty string or json-null ungroups." },
                     "visibility": { "type": "string", "enum": ["public", "private"] },
-                    "pinned": { "type": "boolean" }
+                    "pinned": { "type": "boolean" },
+                    "hub": { "type": "boolean", "description": "Promote this active grouped room or transfer hub status to the oldest other active room." }
                 }
             }),
             result_schema: json!({ "type": "object" }),
@@ -665,7 +666,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_send".into(),
             api_path: vec!["channels".into(), "send".into()],
-            description: "Send a message to a channel by ID or #room name; returns per-recipient delivery status (pushed, woken, queued).".into(),
+            description: "Send a message to a channel by ID or #room name. A live group hub steward can post to active public sibling rooms without joining. Returns per-recipient delivery status (pushed, woken, queued).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

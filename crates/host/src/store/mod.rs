@@ -57,6 +57,8 @@ pub struct ChannelRow {
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
+    pub hub: bool,
+    #[serde(default)]
     pub workspaces_rev: u64,
     pub workspaces: Vec<ChannelWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +237,7 @@ pub enum StoreOp {
         pinned: bool,
     },
     SetChannelArchived {
+        hub: bool,
         channel_id: String,
         updated_at: u64,
         archived_at: Option<u64>,
@@ -1027,14 +1030,15 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, group_name, workspaces_rev
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, group_name, workspaces_rev, is_hub
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
                  ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind, name=excluded.name, topic=excluded.topic,
                     closed=excluded.closed, summary=excluded.summary,
                     pinned=excluded.pinned, archived_at=excluded.archived_at,
                     workspaces_json=excluded.workspaces_json,
                     group_name=excluded.group_name, workspaces_rev=excluded.workspaces_rev,
+                    is_hub=excluded.is_hub,
                     members_json=excluded.members_json,
                     read_cursors_json=excluded.read_cursors_json,
                     notified_cursors_json=excluded.notified_cursors_json,
@@ -1062,7 +1066,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.updated_at as i64,
                     prompts_json,
                     row.visibility == ChannelVisibility::Private,
-                    row.group, row.workspaces_rev,
+                    row.group, row.workspaces_rev, row.hub,
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
@@ -1114,8 +1118,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 .execute(
                     "INSERT OR REPLACE INTO channel_messages(
                     channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes,
-                    timestamp_ms, history_json, reply_position_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    timestamp_ms, history_json, reply_position_json, origin_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![
                         channel_id,
                         message.seq as i64,
@@ -1137,6 +1141,12 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                             .map(serde_json::to_string)
                             .transpose()
                             .map_err(|e| format!("serialize reply position: {e}"))?,
+                        message
+                            .origin
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()
+                            .map_err(|e| format!("serialize message origin: {e}"))?,
                     ],
                 )
                 .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
@@ -1487,14 +1497,15 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             );
         }
         StoreOp::SetChannelArchived {
+            hub,
             channel_id,
             archived_at,
             updated_at,
         } => {
             let n = conn
                 .execute(
-                    "UPDATE channels SET archived_at = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![channel_id, archived_at, updated_at],
+                    "UPDATE channels SET archived_at = ?2, updated_at = ?3, is_hub = ?4 WHERE id = ?1",
+                    params![channel_id, archived_at, updated_at, hub],
                 )
                 .map_err(|e| format!("archive room: {e}"))?;
             require_one(n, "archive room")?;
@@ -1652,7 +1663,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json, group_name, workspaces_rev
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json, group_name, workspaces_rev, is_hub
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
@@ -1679,6 +1690,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                 topic: r.get(3)?,
                 group: r.get(20)?,
                 workspaces_rev: r.get(21)?,
+                hub: r.get(22)?,
                 closed: r.get::<_, i64>(4)? != 0,
                 summary: r.get(5)?,
                 pinned: r.get::<_, i64>(6)? != 0,
@@ -1709,7 +1721,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
             let mut stmt = conn
                 .prepare(
                     "SELECT seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes,
-                            timestamp_ms, history_json, reply_position_json
+                            timestamp_ms, history_json, reply_position_json, origin_json
                      FROM channel_messages WHERE channel_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load messages: {e}"))?;
@@ -1728,6 +1740,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     Ok(ChannelMessage {
                         history: optional_json(r, 7)?,
                         reply_position: optional_json(r, 8)?,
+                        origin: optional_json(r, 9)?,
                         seq,
                         channel_id: cid.clone(),
                         from: r.get(1)?,
@@ -2146,6 +2159,7 @@ mod tests {
                 pinned: false,
                 archived_at: None,
                 group: None,
+                hub: false,
                 workspaces_rev: 0,
                 workspaces: vec![],
                 prompts: None,
@@ -2161,6 +2175,7 @@ mod tests {
             store.send(StoreOp::InsertMessage {
                 channel_id: "ch-3".into(),
                 message: ChannelMessage {
+                    origin: None,
                     history: None,
                     reply_position: None,
                     seq: 1,
@@ -2639,6 +2654,7 @@ mod tests {
             pinned: false,
             archived_at: None,
             group: None,
+            hub: false,
             workspaces_rev: 0,
             workspaces: vec![],
             prompts: None,

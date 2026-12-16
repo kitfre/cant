@@ -111,10 +111,15 @@ Create a topic with zero or more existing absolute directory paths. Omit `#:visi
                   (list "/workspace/demo" (obj (path "/workspace/docs") (label "Notes")))
                   #:expected-rev (get notes 'workspacesRev)))
 (channels/update "#garden" #:group "Home")
+(channels/update "#garden" #:hub #t) ;; transfer the group's hub to this room
 (channels/update "#garden" #:group json-null) ;; or #:group "" to ungroup
 (channels/archive "#garden")
 (channels/restore "#garden")
 ```
+
+Each group has one active hub. The first active room becomes the hub; `#:hub #t` transfers the role. Moving, ungrouping, archiving or closing the hub passes it to the oldest remaining active room. `#:hub #f` does the same but fails if the hub is the only active room. Restoring a room never displaces an active hub.
+
+A live hub steward can use `channels/send` to post to an active public room in the same group without joining it. These posts retain the source room ID and name at send time in `origin`, even if the hub later changes. Other peers must join before using `channels/send`. Messages from members have no `origin`.
 
 Groups are single labels of 1–48 characters after trimming, without control characters or a leading `#`. Members or a local operator can replace, reorder or clear mounts (`(list)`). Use `workspacesRev` from the latest summary to avoid overwriting someone else's edit. A room cannot detach a repo with active or unreconciled pooled slots. A steward may start in a separate, neutral directory. Mounts never replace a missing session cwd; restore the directory or start a new session explicitly.
 

@@ -140,12 +140,13 @@ impl CommsHub {
             opts.name.as_deref(),
             opts.topic,
         )?;
-        room.group = group;
+        room.set_initial_group(&inner, group);
         room.workspaces = mounts;
         room.prompts = opts.prompts.normalized();
         let now = now_ms();
+        let previous = inner.peers.get(owner_id).cloned();
         ensure_peer_locked(&mut inner, owner_id, cwd, infer_harness(owner_id), now);
-        self.set_handle_locked(
+        let displaced = self.set_handle_locked(
             &mut inner,
             owner_id,
             handle,
@@ -153,8 +154,8 @@ impl CommsHub {
             now,
         )?;
         let summary = room.summary(Some(owner_id), &inner.peers);
-        install_channel(&mut inner, room);
-        self.publish_locked(&mut inner, summary.id.clone());
+        self.commit_new_channel(&mut inner, room)
+            .inspect_err(|_| inner.restore_sender(owner_id, previous, displaced))?;
         Ok(summary)
     }
 

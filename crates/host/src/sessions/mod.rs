@@ -567,6 +567,20 @@ pub struct SessionManager {
 pub(crate) struct Recipients<'a>(Option<&'a SessionsInner>);
 
 impl Recipients<'_> {
+    pub(crate) fn live_steward_home(&self, id: &str) -> Option<&str> {
+        let entry = self.0?.sessions.get(id)?;
+        if !entry.runtime.active()
+            || entry.summary.role != AgentRole::Steward
+            || matches!(
+                entry.summary.status,
+                SessionStatus::Stopped | SessionStatus::Error
+            )
+        {
+            return None;
+        }
+        entry.summary.channel_id.as_deref()
+    }
+
     pub(crate) fn addressed(
         &self,
         id: &str,

@@ -547,6 +547,14 @@ async fn channels_open_without_join_leaves_the_handle_free_in_the_new_room() {
         json!(maps.path().canonicalize().unwrap())
     );
     assert_eq!(room["workspaces"][0]["label"], "Maps");
+    let send = north
+        .catalog
+        .get_by_api_path(&["channels".into(), "send".into()])
+        .unwrap();
+    assert!(send
+        .call(&north, json!({"channel":id, "body":"hello"}))
+        .await
+        .is_err());
     let stored = hub.channel_summary(Some("south"), id).unwrap();
     assert!(stored.member_ids.is_empty());
 
@@ -1529,6 +1537,96 @@ async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
     assert_eq!(snap.bindings.len(), 1);
 }
 
+#[test]
+fn hub_transfers_commit_before_broadcast_and_cover_both_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(store.clone());
+    let open = |name: &str, group: &str| {
+        hub.open_channel(
+            "cli",
+            dir.path(),
+            OpenChannelOpts {
+                name: Some(name.into()),
+                group: Some(group.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+    };
+    let a = open("apple", "Fruit");
+    let b = open("berry", "Fruit");
+    let c = open("cherry", "Fruit");
+    let d = open("daisy", "Flowers");
+    assert!(a.hub && !b.hub && !c.hub && d.hub);
+    let patch = |args| hub.update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0);
+    let is_hub = |id: &str| hub.channel_summary(None, id).unwrap().hub;
+    let mut events = hub.subscribe_channel_updates();
+    let mut changed = |expected: &[&str]| {
+        let mut ids = BTreeSet::new();
+        while let Ok((id, message)) = events.try_recv() {
+            assert!(message.is_none() && ids.insert(id));
+        }
+        assert_eq!(ids, expected.iter().map(|id| id.to_string()).collect());
+    };
+    assert!(patch(json!({"channel":d.id,"hub":false})).is_err());
+    changed(&[]);
+    assert!(patch(json!({"channel":c.id,"hub":true})).unwrap().hub);
+    changed(&[&a.id, &c.id]);
+    assert!(!is_hub(&a.id));
+    assert!(!patch(json!({"channel":c.id,"hub":false})).unwrap().hub);
+    changed(&[&a.id, &c.id]);
+    assert!(is_hub(&a.id));
+
+    // The destination incumbent must be demoted before the move. A failed
+    // replacement in the old group must roll back all three writes.
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_successor BEFORE UPDATE OF is_hub ON channels
+        WHEN NEW.name='berry' AND NEW.is_hub=1 BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+    )
+    .unwrap();
+    let movement = json!({"channel":a.id,"group":"Flowers","hub":true});
+    assert!(patch(movement.clone()).unwrap_err().contains("rejected"));
+    changed(&[]);
+    for view in [&hub, &CommsHub::with_store(store.clone())] {
+        let apple = view.channel_summary(None, &a.id).unwrap();
+        assert!(apple.hub && apple.group == a.group);
+        assert!(view.channel_summary(None, &d.id).unwrap().hub);
+    }
+    db.execute_batch("DROP TRIGGER reject_successor").unwrap();
+    assert!(patch(movement).unwrap().hub);
+    changed(&[&a.id, &b.id, &d.id]);
+    assert!(is_hub(&b.id) && !is_hub(&d.id));
+    assert!(!patch(json!({"channel":a.id,"group":null})).unwrap().hub);
+    changed(&[&a.id, &d.id]);
+    assert!(is_hub(&d.id));
+    assert!(!hub.archive_channel(None, &b.id, true).unwrap().hub);
+    changed(&[&b.id, &c.id]);
+    assert!(is_hub(&c.id));
+    assert!(patch(json!({"channel":b.id,"hub":true})).is_err());
+    assert!(!hub.archive_channel(None, &b.id, false).unwrap().hub);
+    changed(&[&b.id]);
+    assert!(!hub.close_channel("cli", &c.id, None).unwrap().hub);
+    changed(&[&b.id, &c.id]);
+    assert!(is_hub(&b.id));
+    hub.archive_channel(None, &b.id, true).unwrap();
+    assert!(hub.archive_channel(None, &b.id, false).unwrap().hub);
+    let restored = CommsHub::with_store(store.clone());
+    for room in [&a, &b, &c, &d] {
+        assert_eq!(
+            restored.channel_summary(None, &room.id).unwrap().hub,
+            is_hub(&room.id)
+        );
+    }
+    store.shutdown();
+}
+
 #[tokio::test]
 async fn channel_update_failed_watch_revocation_rolls_back_the_entire_patch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1574,6 +1672,7 @@ async fn channel_update_failed_watch_revocation_rolls_back_the_entire_patch() {
             None,
             ChannelUpdate {
                 group: None,
+                hub: None,
                 channel: room.id.clone(),
                 name: Some("grove".into()),
                 topic: Some("draft".into()),
@@ -1625,6 +1724,7 @@ async fn channel_update_rejects_invalid_patches_atomically() {
     let mut events = hub.subscribe_channel_updates();
     for args in [
         json!({"channel":room.id}),
+        json!({"channel":room.id,"hub":true}),
         json!({"channel":room.id,"group":"   ","pinned":true}),
         json!({"channel":room.id,"group":"  #room"}),
         json!({"channel":room.id,"group":"bad\n"}),
@@ -1658,7 +1758,7 @@ async fn channel_update_rejects_invalid_patches_atomically() {
         .channel;
     for channel in [room.id, dm.id] {
         assert!(update
-            .call(&ctx, json!({"channel":channel,"pinned":true}))
+            .call(&ctx, json!({"channel":channel,"pinned":true,"hub":true}))
             .await
             .is_err());
     }

@@ -2447,6 +2447,7 @@ done
         None,
         ChannelUpdate {
             group: None,
+            hub: None,
             channel: room.into(),
             name: None,
             topic: None,
@@ -6056,6 +6057,159 @@ done
         assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
         assert_eq!(w.db().query_row("SELECT count(*) FROM session_turns WHERE session_id=?1 AND direct=1 AND role='user'", [CHILD], |r| r.get::<_,usize>(0)).unwrap(), 2);
         w.no_chat(&mgr);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn hub_steward_post_wakes_sibling_without_joining_and_replays_original_source() {
+        let w = World::new(false, false);
+        let store = Arc::new(StateStore::open(&w.cfg).unwrap().0);
+        let hub = CommsHub::with_store(store.clone());
+        let home = hub
+            .open_channel(
+                "cli",
+                w.fixture.dir.path(),
+                OpenChannelOpts {
+                    name: Some("grove".into()),
+                    group: Some("Garden".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        store.shutdown();
+        // Both stewards use the same room-local handle.
+        w.db()
+            .execute(
+                "UPDATE sessions SET channel_id=?1,role='steward',handle='chief' WHERE id=?2",
+                (&home.id, CHILD),
+            )
+            .unwrap();
+        let mgr = w.boot();
+        let mut ctx = session_context_with_hub(&w.fixture, mgr.comms.clone());
+        ctx.sessions = mgr.clone();
+        ctx.session_id = CHILD.into();
+        crate::comms::register_comms_capabilities(&ctx.catalog);
+        let send = ctx
+            .catalog
+            .get_by_api_path(&["channels".into(), "send".into()])
+            .unwrap();
+        let patch = |args| {
+            mgr.comms
+                .update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0)
+                .unwrap()
+        };
+        let topic = patch(json!({"channel":w.room, "group":"Garden"}));
+        assert!(!topic.member_ids.iter().any(|id| id == CHILD));
+        let args = json!({"channel":"#orchard", "body":"@chief check the apples"});
+        assert!(send.call(&ctx, args.clone()).await.is_err()); // not live
+        let _sender = attach(&mgr, CHILD);
+        let mut updates = mgr.comms.subscribe_channel_updates();
+        let mut events = mgr.subscribe_events();
+        let sent = send.call(&ctx, args).await.unwrap();
+        let origin = json!({"channelId":home.id,"channelName":"grove","isHub":true});
+        assert_eq!(sent["message"]["origin"], origin);
+        let (channel, message) = updates.try_recv().unwrap();
+        assert_eq!(channel, w.room);
+        assert_eq!(json!(message.unwrap().origin), origin);
+        let reports = sent["deliveries"].as_array().unwrap();
+        assert!(reports
+            .iter()
+            .any(|r| r["peer"] == CHIEF && r["status"] == "persisted"));
+        assert!(reports.iter().any(|r| r["peer"] == "cli"));
+        assert!(!reports.iter().any(|r| r["peer"] == CHILD));
+        let (after, posts) = mgr
+            .comms
+            .read_channel(Some("cli"), &w.room, true, 10)
+            .unwrap();
+        assert_eq!(after.member_ids, topic.member_ids);
+        assert_eq!(json!(posts[0].origin), origin);
+        assert_eq!(w.pending(&mgr).len(), 1);
+        mgr.start_channel_router();
+        wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        assert!(mgr.session_history(CHIEF).unwrap().1[0]
+            .text
+            .ends_with("@chief check the apples"));
+        assert!(mgr.session_history(CHILD).unwrap().1.is_empty());
+        assert!(w.pending(&mgr).is_empty());
+        patch(json!({"channel":home.id,"name":"renamed","hub":false}));
+        drop(ctx);
+        w.close(mgr);
+
+        let mgr = w.boot();
+        let (restored, posts) = mgr.comms.peek_channel(None, &w.room, 10).unwrap();
+        assert!(restored.hub);
+        assert_eq!(restored.member_ids, topic.member_ids);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(json!(posts[0].origin), origin);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn hub_send_requires_a_live_hub_steward_and_an_active_public_sibling() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _steward = attach(&mgr, CHIEF);
+        let _peer = attach(&mgr, CHILD);
+        let hub = &mgr.comms;
+        let cwd = w.fixture.dir.path();
+        let patch = |args| {
+            hub.update_channel(None, None, serde_json::from_value(args).unwrap(), |_| 0)
+                .unwrap()
+        };
+        patch(json!({"channel":w.room,"group":"Garden"}));
+        let topic = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("grove".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        let send = |sender, channel: &str| {
+            mgr.publish(|recipients| {
+                hub.send_message_with_position(
+                    sender,
+                    cwd,
+                    channel,
+                    "test".into(),
+                    None,
+                    recipients,
+                )
+            })
+        };
+        let id = &topic.id;
+        assert!(send(CHIEF, id).is_err());
+        patch(json!({"channel":id,"group":"garden"}));
+        assert!(send(CHIEF, id).is_err());
+        patch(json!({"channel":id,"group":"Garden","visibility":"private"}));
+        assert!(send(CHIEF, id).is_err());
+        patch(json!({"channel":id,"visibility":"public"}));
+        assert!(send(CHILD, id).is_err());
+        let dm = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    to: Some(CHILD.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(send(CHIEF, &dm.channel.id).is_err());
+        hub.archive_channel(None, id, true).unwrap();
+        assert!(send(CHIEF, id).is_err());
+        hub.archive_channel(None, id, false).unwrap();
+        patch(json!({"channel":id,"hub":true}));
+        assert!(send(CHIEF, id).is_err());
+        let after = hub.channel_summary(None, id).unwrap();
+        assert_eq!(after.member_ids, topic.member_ids);
+        assert_eq!(after.message_count, 0);
+        assert!(send(CHIEF, &w.room).unwrap().message.origin.is_none());
         w.close(mgr);
     }
 

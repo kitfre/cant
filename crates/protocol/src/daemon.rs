@@ -344,9 +344,22 @@ pub struct ReplyPosition {
     pub ordinal: u64,
 }
 
+/// Server-stamped source at send time, independent of subsequent room changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageOrigin {
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub is_hub: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<crate::conversation::HistoricalOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +477,8 @@ pub struct ChannelSummary {
     pub workspaces_rev: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    #[serde(default)]
+    pub hub: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<RoomPrompts>,
     #[serde(default)]
@@ -1075,6 +1090,8 @@ pub enum DaemonRequest {
         visibility: Option<ChannelVisibility>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub: Option<bool>,
     },
     ChannelClose {
         channel: String,
@@ -1767,6 +1784,45 @@ mod tests {
             let parsed: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
         }
+    }
+
+    #[test]
+    fn room_hub_and_message_origin_are_backward_compatible() {
+        use super::{ChannelMessage, ChannelSummary, DaemonRequest};
+        use serde_json::json;
+
+        let mut room: ChannelSummary = serde_json::from_value(json!({
+            "id":"ch-1", "kind":"room", "closed":false, "members":[], "memberIds":[],
+            "messageCount":0, "unread":0
+        }))
+        .unwrap();
+        assert!(!room.hub);
+        room.hub = true;
+        let wire = serde_json::to_value(room).unwrap();
+        assert_eq!(wire["hub"], true);
+        assert!(serde_json::from_value::<ChannelSummary>(wire).unwrap().hub);
+
+        for hub in [None, Some(false), Some(true)] {
+            let mut patch = json!({"type":"channel_update", "channel":"ch-1"});
+            if let Some(flag) = hub {
+                patch["hub"] = json!(flag);
+            }
+            let request: DaemonRequest = serde_json::from_value(patch.clone()).unwrap();
+            assert!(
+                matches!(request, DaemonRequest::ChannelUpdate {hub: value, ..} if value == hub)
+            );
+            assert_eq!(serde_json::to_value(request).unwrap(), patch);
+        }
+
+        let mut wire = json!({"seq":1, "channelId":"ch-2", "from":"s", "fromHandle":"lead",
+            "body":"hello", "timestampMs":100});
+        let plain: ChannelMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert!(plain.origin.is_none());
+        assert_eq!(serde_json::to_value(plain).unwrap(), wire);
+        wire["origin"] = json!({"channelId":"ch-1", "channelName":"garden", "isHub":true});
+        let post: ChannelMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert!(post.origin.as_ref().unwrap().is_hub);
+        assert_eq!(serde_json::to_value(post).unwrap(), wire);
     }
 
     #[test]

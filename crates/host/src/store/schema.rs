@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub const CURRENT_SCHEMA_VERSION: u32 = 17;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -450,6 +450,20 @@ CREATE TRIGGER stop_coordination AFTER UPDATE OF status ON sessions WHEN new.sta
 END;
 "#;
 
+const MIGRATION_V17: &str = r#"
+ALTER TABLE channels ADD COLUMN is_hub INTEGER NOT NULL DEFAULT 0 CHECK(is_hub IN (0, 1));
+ALTER TABLE channel_messages ADD COLUMN origin_json TEXT;
+UPDATE channels SET is_hub = 1 WHERE id IN (
+    SELECT id FROM (
+        SELECT id, row_number() OVER (PARTITION BY group_name ORDER BY created_at, id) AS position
+        FROM channels
+        WHERE group_name IS NOT NULL AND kind = 'room' AND closed = 0 AND archived_at IS NULL
+    ) WHERE position = 1
+);
+CREATE UNIQUE INDEX idx_channels_one_active_hub_per_group ON channels(group_name)
+    WHERE group_name IS NOT NULL AND is_hub = 1 AND archived_at IS NULL AND closed = 0;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -653,6 +667,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v16", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v16 migration", e))?;
+    }
+    if version < 17 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v17 migration", e))?;
+        tx.execute_batch(MIGRATION_V17)
+            .map_err(|e| classify_migration_error("apply v17 migration", e))?;
+        tx.pragma_update(None, "user_version", 17u32)
+            .map_err(|e| classify_migration_error("set user_version v17", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v17 migration", e))?;
     }
     Ok(())
 }
@@ -960,10 +985,8 @@ mod tests {
         assert_eq!(migrated, (3, None, false, 0));
     }
 
-    #[test]
-    fn coordination_v16_migrates_wake_intent_and_accepts_headless_inputs() {
-        let mut old = Connection::open_in_memory().unwrap();
-        configure_connection(&old, false).unwrap();
+    fn create_v15(old: &Connection) {
+        configure_connection(old, false).unwrap();
         for migration in [
             MIGRATION_V1,
             MIGRATION_V2,
@@ -983,6 +1006,85 @@ mod tests {
         ] {
             old.execute_batch(migration).unwrap();
         }
+    }
+
+    #[test]
+    fn hubs_v17_backfill_only_oldest_active_rooms_and_enforce_uniqueness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        let db = Connection::open(&path).unwrap();
+        create_v15(&db);
+        db.execute_batch(MIGRATION_V16).unwrap();
+        db.execute_batch(
+            "PRAGMA user_version=16;
+            INSERT INTO channels(id,kind,group_name,created_at,updated_at,archived_at,closed) VALUES
+                ('archived','room','A',1,1,1,0), ('closed','room','A',1,1,NULL,1),
+                ('dm','direct','A',1,1,NULL,0), ('plain','room',NULL,1,1,NULL,0),
+                ('c','room','A',2,2,NULL,0), ('b','room','A',2,2,NULL,0),
+                ('a','room','A',3,3,NULL,0), ('d','room','B',3,3,NULL,0);",
+        )
+        .unwrap();
+        drop(db);
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let store = StateStore::open(&cfg).unwrap().0;
+        let db = Connection::open(&path).unwrap();
+        let hubs = db
+            .prepare("SELECT id FROM channels WHERE is_hub ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(hubs, ["b", "d"]);
+        let err = db
+            .execute("UPDATE channels SET is_hub=1 WHERE id='c'", [])
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        let origin = cant_protocol::daemon::MessageOrigin {
+            channel_id: "b".into(),
+            channel_name: Some("garden".into()),
+            is_hub: true,
+        };
+        store
+            .commit(StoreOp::InsertMessage {
+                channel_id: "c".into(),
+                message: ChannelMessage {
+                    seq: 1,
+                    channel_id: "c".into(),
+                    from: "s".into(),
+                    from_handle: "lead".into(),
+                    body: "hello".into(),
+                    timestamp_ms: 4,
+                    history: None,
+                    reply_position: None,
+                    origin: Some(origin.clone()),
+                },
+            })
+            .unwrap();
+        store.shutdown();
+        drop(db);
+        let reopened = StateStore::open(&cfg).unwrap().0;
+        let room = reopened
+            .load_comms_snapshot()
+            .unwrap()
+            .channels
+            .into_iter()
+            .find(|ch| ch.row.id == "c")
+            .unwrap();
+        assert_eq!(room.messages[0].origin.as_ref(), Some(&origin));
+        reopened.shutdown();
+    }
+
+    #[test]
+    fn coordination_v16_migrates_wake_intent_and_accepts_headless_inputs() {
+        let mut old = Connection::open_in_memory().unwrap();
+        create_v15(&old);
         old.execute_batch("INSERT INTO channels(id,kind,created_at,updated_at) VALUES ('ch-1','room',1,1);
             INSERT INTO sessions(id,channel_id,driver,cwd,created_at,updated_at) VALUES ('guide','ch-1','pi','/workspace/demo',1,1);
             INSERT INTO coordination(channel_id,recipient,cause,revision,payload) VALUES
@@ -1003,7 +1105,7 @@ mod tests {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                     .unwrap(),
-                16
+                CURRENT_SCHEMA_VERSION
             );
             db.execute_batch("INSERT INTO sessions(id,driver,cwd,created_at,updated_at) VALUES ('worker','pi','/workspace/demo',1,1);
                 INSERT INTO coordination(recipient,cause,revision,payload,queue_order) VALUES ('worker','prompt:1',1,'task',1);").unwrap();
@@ -1147,6 +1249,7 @@ mod tests {
                 store.send(StoreOp::InsertMessage {
                     channel_id: "ch-1".into(),
                     message: ChannelMessage {
+                        origin: None,
                         history: None,
                         reply_position,
                         seq,
