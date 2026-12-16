@@ -926,7 +926,6 @@ impl SessionManager {
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
              - Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
-             - Workbench UI (`ui/*`, when attached): inspect `(capabilities/list #:namespace \"ui\")` to reconfigure panes, splits, layouts, sidebar, Brief drawer, tabs, and views.\n\
              - Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
                 .into(),
         );

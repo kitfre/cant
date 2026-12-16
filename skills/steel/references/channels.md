@@ -146,7 +146,6 @@ When you are running as a managed session attached to a collaborative room:
 - **Mentions route wakeups:** In multi-agent rooms, only `@mention` another agent when you intentionally want to wake them (mentions inside inline code spans `` `@handle` `` or fenced code blocks are ignored by the router).
 - **Mounted workspaces:** Rooms can mount multiple repo directories (`channels/add-workspace` / `channels/remove-workspace`). Inspect `(channels/list)` to see all mounted paths.
 - **Shared Room Env (`room/*`):** Keep chat concise and human-readable; publish reusable lists, parsed data, and verification helpers into the Room Env instead of pasting big tables into chat. See [Shared room environment](room-env.md).
-- **Workbench UI (`ui/*`, when attached):** Discover the live tools with `(capabilities/list #:namespace "ui")`. If `ui/pane` is available, inspect `(capabilities/describe 'ui/pane)` for supported layouts and targets.
 
 ## Pooled workspaces
 

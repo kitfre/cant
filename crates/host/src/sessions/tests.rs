@@ -2796,6 +2796,37 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     assert!(!custom_peer.contains("Role: Peer."));
 }
 
+#[test]
+fn build_room_primer_omits_workbench_ui_and_brief_drawer_guidance() {
+    let comms = Arc::new(CommsHub::new());
+    let mgr =
+        SessionManager::with_launch_config(Arc::clone(&comms), InteractiveLaunchConfig::default());
+    let opened = comms
+        .open_channel(
+            "human",
+            Path::new("/workspace/demo"),
+            crate::comms::OpenChannelOpts {
+                name: Some("demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for (session_id, handle, role) in [
+        ("s-st", "steward", AgentRole::Steward),
+        ("s-pr", "peer", AgentRole::Peer),
+    ] {
+        let primer = mgr
+            .build_room_primer(session_id, &opened.channel.id, Some(handle), role, None)
+            .unwrap();
+        assert!(primer.contains("[workbench-context]"));
+        assert!(primer.contains("Room mechanics:"));
+        assert!(!primer.contains("Workbench UI"));
+        assert!(!primer.contains("ui/*"));
+        assert!(!primer.contains("Brief drawer"));
+    }
+}
+
 fn human_post(mgr: &Arc<SessionManager>, room: &str, body: &str) {
     mgr.publish(|recipients| {
         mgr.comms.send_message_with_position(
