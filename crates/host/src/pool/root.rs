@@ -61,6 +61,40 @@ fn child(parent: &File, name: &std::ffi::CStr, flags: i32) -> std::io::Result<Fi
     }
 }
 
+pub fn capture_external_slot(
+    allowed_root: &Path,
+    slot_path: &Path,
+) -> Result<SlotIdentity, PoolError> {
+    use super::vcs::{canonical, ensure, safe};
+    ensure(allowed_root.is_absolute() && !allowed_root.ancestors().any(Path::is_symlink))?;
+    let relative = safe(slot_path.strip_prefix(allowed_root))?;
+    ensure(!relative.as_os_str().is_empty())?;
+    let mut dir = safe(File::open("/"))?;
+    for part in allowed_root
+        .components()
+        .skip(1)
+        .chain(relative.components())
+    {
+        let Component::Normal(name) = part else {
+            return Err(PoolError::Unsafe);
+        };
+        let name = safe(CString::new(name.as_bytes()))?;
+        dir = safe(child(&dir, &name, libc::O_RDONLY | libc::O_DIRECTORY))?;
+    }
+    let identity = SlotIdentity::from_metadata(safe(dir.metadata())?)?;
+    canonical(slot_path)?;
+    ensure(identity == SlotIdentity::capture(slot_path)?)?;
+    Ok(identity)
+}
+
+pub fn verify_external_slot(
+    allowed_root: &Path,
+    slot_path: &Path,
+    expected: &SlotIdentity,
+) -> Result<(), PoolError> {
+    super::vcs::ensure(&capture_external_slot(allowed_root, slot_path)? == expected)
+}
+
 impl RootLock {
     pub fn acquire(path: PathBuf) -> Result<(Self, String, bool), PoolError> {
         let mut directory = File::open("/").map_err(|_| PoolError::Unsafe)?;
@@ -230,4 +264,34 @@ fn final_guard_unlocks_even_if_a_fork_retains_the_description() {
     assert!(!fresh);
     assert_eq!(identity, reopened);
     drop(inherited);
+}
+
+#[cfg(test)]
+#[test]
+fn external_slot_requires_a_strict_descendant_and_stable_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let root = dir.join("trees");
+    let slot = root.join("group/demo");
+    fs::create_dir_all(&slot).unwrap();
+    fs::create_dir_all(dir.join("outside/demo")).unwrap();
+    std::os::unix::fs::symlink(dir.join("outside"), root.join("link")).unwrap();
+    std::os::unix::fs::symlink(&root, dir.join("alias")).unwrap();
+    for invalid in [
+        root.clone(),
+        root.join("link/demo"),
+        root.join("group/../group/demo"),
+        dir.join("outside/demo"),
+    ] {
+        assert!(capture_external_slot(&root, &invalid).is_err());
+    }
+    assert!(capture_external_slot(&dir.join("alias"), &dir.join("alias/group/demo")).is_err());
+    let id = capture_external_slot(&root, &slot).unwrap();
+    verify_external_slot(&root, &slot, &id).unwrap();
+    fs::rename(&slot, root.join("old")).unwrap();
+    fs::create_dir(&slot).unwrap();
+    assert_eq!(
+        verify_external_slot(&root, &slot, &id),
+        Err(PoolError::Unsafe)
+    );
 }

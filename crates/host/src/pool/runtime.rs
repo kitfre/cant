@@ -31,6 +31,7 @@ struct State {
     error: Option<PoolError>,
     root: Option<PathBuf>,
     previous: Vec<PathBuf>,
+    external_roots: Vec<PathBuf>,
     mode: SccacheMode,
     manager: Option<WorkspacePoolManager>,
     bindings: HashMap<String, (SlotId, SlotVersion)>,
@@ -53,6 +54,7 @@ impl State {
     fn pooled(&self, path: &Path) -> bool {
         self.root.as_ref().is_some_and(|p| path.starts_with(p))
             || self.previous.iter().any(|p| path.starts_with(p))
+            || self.external_roots.iter().any(|p| path.starts_with(p))
     }
 
     fn check(&self, sid: &str, path: &Path, bound: bool) -> Result<Option<&Arc<Lease>>> {
@@ -138,6 +140,16 @@ impl PoolRuntime {
             {
                 let mut state = self.state.lock().unwrap();
                 state.root = Some(settings.root.clone());
+                state.external_roots = settings
+                    .config
+                    .repos
+                    .values()
+                    .filter_map(|cfg| {
+                        cfg.external_git
+                            .as_ref()
+                            .map(|ext| ext.allowed_root.clone())
+                    })
+                    .collect();
                 state.mode = settings.config.sccache;
             }
             WorkspacePoolManager::start(store.clone(), settings, backend)

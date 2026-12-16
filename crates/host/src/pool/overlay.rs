@@ -75,6 +75,13 @@ pub(super) struct Reservation {
     pub identity: SlotIdentity,
 }
 impl Reservation {
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        canonical(path)?;
+        let dir = root(path)?;
+        let identity = SlotIdentity::from_metadata(safe(dir.metadata())?)?;
+        Ok(Self { dir, identity })
+    }
+
     pub fn existing(slot: &SlotRecord) -> Result<Self> {
         Self::acquire(&slot.path, Some(&anchor(slot)?.identity))
     }
@@ -275,6 +282,9 @@ async fn check_ignore(p: &Path, paths: &Paths) -> Result<()> {
 pub(super) async fn tracked(repo: &Repository, p: &Path, op: Option<&str>) -> Result<Paths> {
     let live;
     let list = match repo.vcs {
+        Vcs::Git if repo.config.external_git.is_some() => {
+            git::git(p, &["ls-files", "-v", "-z"]).await?
+        }
         Vcs::Git => git::git(p, &["ls-files", "-z"]).await?,
         Vcs::Jj => run(
             p,
@@ -298,10 +308,22 @@ pub(super) async fn tracked(repo: &Repository, p: &Path, op: Option<&str>) -> Re
         .await?
         .success()?,
     };
-    let paths: Paths = list.split_terminator('\0').map(PathBuf::from).collect();
-    for path in &paths {
+    let mut paths = Paths::new();
+    for entry in list.split_terminator('\0') {
+        let (skipped, name) = if repo.config.external_git.is_some() {
+            let (flag, name) = entry.split_once(' ').ok_or(PoolError::Unsafe)?;
+            ensure(matches!(flag, "S" | "H" | "M"))?;
+            (flag == "S", name)
+        } else {
+            (false, entry)
+        };
+        let path = Path::new(name);
         valid(path)?;
         ensure(!overlaps(&repo.config.overlay, path))?;
+        // Sparse paths must be absent, not exempt from the disk inventory.
+        if !skipped {
+            paths.insert(path.to_owned());
+        }
     }
     Ok(paths)
 }

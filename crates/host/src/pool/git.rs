@@ -1,5 +1,5 @@
-//! Detached, locked Git worktrees. Replay only computes objects: the only
-//! publication paths are an expected-old CAS or the primary's clean FF.
+//! Native locked worktrees and verified external Git worktrees. Replay only
+//! computes objects; publish by expected-old CAS or the primary's clean FF.
 use super::{vcs::*, *};
 
 pub(super) async fn git(p: &Path, args: &[&str]) -> Result<String> {
@@ -33,6 +33,9 @@ pub(super) fn common(p: &Path) -> Result<PathBuf> {
 // Read through the Git config parser, explicitly *without* includes, from
 // outside the repository. Unknown execution/configuration surfaces fail closed.
 pub(super) async fn validate(dir: &Path) -> Result<()> {
+    validate_for(dir, false).await
+}
+pub(super) async fn validate_for(dir: &Path, external: bool) -> Result<()> {
     canonical(dir)?;
     for name in ["objects", "refs", "HEAD", "config"] {
         canonical(&dir.join(name))?;
@@ -43,8 +46,6 @@ pub(super) async fn validate(dir: &Path) -> Result<()> {
         "info/grafts",
         "modules",
         "shallow",
-        "config.worktree",
-        "info/sparse-checkout",
     ] {
         ensure(absent(&dir.join(name)))?;
     }
@@ -61,14 +62,41 @@ pub(super) async fn validate(dir: &Path) -> Result<()> {
     ] {
         ensure(!dir.join(name).is_symlink())?;
     }
-    let cfg = dir.join("config");
-    metadata_bytes(&cfg)?;
+    if external {
+        validate_sparse(dir).await?;
+    } else {
+        for name in ["config.worktree", "info/sparse-checkout"] {
+            ensure(absent(&dir.join(name)))?;
+        }
+    }
+    validate_config(&dir.join("config"), external).await
+}
+
+pub(super) async fn validate_worktree(path: &Path) -> Result<()> {
+    validate_sparse(&admin(path)?).await
+}
+
+async fn validate_sparse(dir: &Path) -> Result<()> {
+    let config = dir.join("config.worktree");
+    if !absent(&config) {
+        validate_config(&config, true).await?;
+    }
+    let patterns = dir.join("info/sparse-checkout");
+    ensure(!dir.join("info").is_symlink())?;
+    if !absent(&patterns) {
+        metadata_bytes(&patterns)?;
+    }
+    Ok(())
+}
+
+async fn validate_config(cfg: &Path, external: bool) -> Result<()> {
+    metadata_bytes(cfg)?;
     let entries = git(
         Path::new("/"),
         &[
             "config",
             "--file",
-            string(&cfg)?,
+            string(cfg)?,
             "--no-includes",
             "--list",
             "-z",
@@ -97,11 +125,19 @@ pub(super) async fn validate(dir: &Path) -> Result<()> {
                     | "push.default"
                     | "pull.rebase"
                     | "pull.ff"
-            ) || (k.starts_with("remote.")
+            ) || (external
                 && matches!(
-                    k.rsplit('.').next(),
-                    Some("url" | "fetch" | "pushurl" | "push" | "tagopt")
+                    k,
+                    "core.sparsecheckout"
+                        | "core.sparsecheckoutcone"
+                        | "extensions.worktreeconfig"
+                        | "index.sparse"
                 ))
+                || (k.starts_with("remote.")
+                    && matches!(
+                        k.rsplit('.').next(),
+                        Some("url" | "fetch" | "pushurl" | "push" | "tagopt")
+                    ))
                 || (k.starts_with("branch.")
                     && matches!(
                         k.rsplit('.').next(),
@@ -111,9 +147,12 @@ pub(super) async fn validate(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(super) async fn identify(p: &Path) -> Result<(RepoId, Vcs)> {
+pub(super) async fn identify(p: &Path, external: bool) -> Result<(RepoId, Vcs)> {
     let dir = common(p)?;
-    validate(&dir).await?;
+    validate_for(&dir, external).await?;
+    if external && admin(p)? != dir {
+        validate_worktree(p).await?;
+    }
     // A Git-only linked checkout must not open a second mutation lane
     // against the Git backend of a colocated jj source.
     ensure(absent(&dir.parent().ok_or(PoolError::Unsafe)?.join(".jj")))?;
@@ -137,8 +176,9 @@ pub(super) fn registration(repo: &Repository, s: &SlotRecord) -> Result<()> {
     ensure(
         absent(&s.path.join(".jj"))
             && dir.parent() == Some(repo.store()?.join("worktrees").as_path())
-            && metadata(&dir.join("locked"))? == "cant-pool"
-            && absent(&dir.join("config.worktree")),
+            && (repo.config.external_git.is_some()
+                || (metadata(&dir.join("locked"))? == "cant-pool"
+                    && absent(&dir.join("config.worktree")))),
     )?;
     for file in ["HEAD", "index", "logs/HEAD"] {
         let file = dir.join(file);
@@ -206,17 +246,52 @@ async fn detached(p: &Path) -> Result<()> {
             == 1,
     )
 }
-async fn checkout(p: &Path, to: &Revision, held: &overlay::Reservation) -> Result<()> {
-    detached(p).await?;
+async fn checkout(s: &SlotRecord, to: &Revision, held: &overlay::Reservation) -> Result<()> {
+    let p = &s.path;
+    let branch = anchor(s)?.branch.as_deref();
+    check_head_mode(p, branch).await?;
     if head(p).await? != *to {
-        held.run(
-            p,
-            Vcs::Git,
-            &["checkout", "--detach", "--no-overwrite-ignore", &to.0],
-        )
-        .await?;
+        if let Some(name) = branch {
+            check_ref_paths(p, &format!("refs/heads/{name}"))?;
+            held.run(
+                p,
+                Vcs::Git,
+                &["checkout", "--no-overwrite-ignore", "-B", name, &to.0],
+            )
+            .await?;
+        } else {
+            held.run(
+                p,
+                Vcs::Git,
+                &["checkout", "--detach", "--no-overwrite-ignore", &to.0],
+            )
+            .await?;
+        }
     }
     Ok(())
+}
+
+pub(super) async fn acquired_branch(p: &Path, base: &Base) -> Result<Option<String>> {
+    let output = run(p, Vcs::Git, &["symbolic-ref", "-q", "HEAD"]).await?;
+    if output.code == 1 {
+        return Ok(None);
+    }
+    let name = output.success()?;
+    let name = name
+        .strip_suffix('\n')
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .ok_or(PoolError::Unsafe)?;
+    ensure(crate::config::valid_base_ref(name) && name != base.name)?;
+    Ok(Some(name.to_owned()))
+}
+
+async fn check_head_mode(p: &Path, expected_branch: Option<&str>) -> Result<()> {
+    match expected_branch {
+        None => detached(p).await,
+        Some(branch) => ensure(
+            git(p, &["symbolic-ref", "-q", "HEAD"]).await? == format!("refs/heads/{branch}\n"),
+        ),
+    }
 }
 pub(super) async fn provision(
     repo: &Repository,
@@ -241,11 +316,11 @@ pub(super) async fn provision(
         )
         .await?;
     } else {
-        checkout(&s.path, &base.rev, reservation).await?;
+        checkout(s, &base.rev, reservation).await?;
     }
     reservation.verify(&s.path)
 }
-async fn status(p: &Path) -> Result<String> {
+async fn status(p: &Path, external: bool) -> Result<String> {
     let dir = admin(p)?;
     for name in [
         "MERGE_HEAD",
@@ -257,15 +332,15 @@ async fn status(p: &Path) -> Result<String> {
         "sequencer",
         "BISECT_START",
         "index.lock",
-        "info/sparse-checkout",
     ] {
         ensure(absent(&dir.join(name)))?;
     }
+    ensure(external || absent(&dir.join("info/sparse-checkout")))?;
     let flags = git(p, &["ls-files", "-v", "-z"]).await?;
     ensure(
-        flags
-            .split_terminator('\0')
-            .all(|f| f.starts_with("H ") || f.starts_with("M ")),
+        flags.split_terminator('\0').all(|f| {
+            f.starts_with("H ") || f.starts_with("M ") || (external && f.starts_with("S "))
+        }),
     )?;
     git(
         p,
@@ -373,23 +448,36 @@ pub(super) async fn inspect(
     fresh: bool,
 ) -> Result<Observed> {
     let p = &s.path;
-    detached(p).await?;
     let h = head(p).await?;
+    let external = repo.config.external_git.is_some();
+    let branch = s.anchor.as_ref().and_then(|a| a.branch.as_deref());
+    ensure(branch.is_none_or(|b| external && b != name && crate::config::valid_base_ref(b)))?;
+    check_head_mode(p, branch).await?;
     let t = repo.target(name).await?;
     let trees = git(&repo.source, &["worktree", "list", "--porcelain", "-z"]).await?;
-    ensure(
-        trees
-            .split("\0\0")
-            .filter(|r| {
-                *r == format!(
-                    "worktree {}\0HEAD {}\0detached\0locked cant-pool",
-                    p.display(),
-                    h.0
-                )
-            })
-            .count()
-            == 1,
-    )?;
+    let path = format!("worktree {}", p.display());
+    let mut records = trees
+        .split("\0\0")
+        .filter_map(|r| r.strip_prefix(&path)?.strip_prefix('\0'));
+    let mode = branch.map_or_else(
+        || "detached".into(),
+        |name| format!("branch refs/heads/{name}"),
+    );
+    let prefix = format!("HEAD {}\0{mode}", h.0);
+    let lock = records
+        .next()
+        .and_then(|r| r.strip_prefix(&prefix))
+        .ok_or(PoolError::Unsafe)?;
+    ensure(records.next().is_none())?;
+    ensure(if external {
+        lock.is_empty()
+            || lock == "\0locked"
+            || lock
+                .strip_prefix("\0locked ")
+                .is_some_and(|reason| !reason.contains('\0'))
+    } else {
+        lock == "\0locked cant-pool"
+    })?;
     let cursor = reflog(s, &h, fresh)?;
     if !fresh {
         let b = &anchor(s)?.base_rev;
@@ -403,7 +491,7 @@ pub(super) async fn inspect(
             .trim()
             .parse(),
     )?;
-    let status = status(p).await?;
+    let status = status(p, external).await?;
     let dirty = if status.split('\0').any(|r| r.starts_with("u ")) {
         Some(DirtyReason::Conflict)
     } else {
@@ -456,7 +544,9 @@ pub(super) async fn checked_out(repo: &Repository, name: &str, t: &Revision) -> 
                 || !rec.starts_with(&format!("worktree {}\0", p.display()))
                 || git(p, &["symbolic-ref", "HEAD"]).await?.trim() != branch
                 || head(p).await? != *t
-                || !status(p).await?.is_empty()
+                || !status(p, repo.config.external_git.is_some())
+                    .await?
+                    .is_empty()
             {
                 return Err(PoolError::Changed);
             }
@@ -563,9 +653,14 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
     j.checkpoint(Phase::Published, t.clone(), Some(c.clone()))
         .await?;
     repo.registration(&s)?;
-    ensure(head(&s.path).await? == *h && status(&s.path).await?.is_empty())?;
+    ensure(
+        head(&s.path).await? == *h
+            && status(&s.path, repo.config.external_git.is_some())
+                .await?
+                .is_empty(),
+    )?;
     let held = overlay::Reservation::existing(&s)?;
-    checkout(&s.path, &c, &held).await?;
+    checkout(&s, &c, &held).await?;
     unpin(&s, h, &held).await?;
     repo.observe(&s, name, Some(&held)).await
 }
@@ -588,9 +683,13 @@ async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
 
 pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Result<String> {
     let p = &s.path;
-    detached(p).await?;
+    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
     let current = head(p).await?;
-    let seed = format!("{}:{}", reflog(s, &current, true)?, status(p).await?);
+    let seed = format!(
+        "{}:{}",
+        reflog(s, &current, true)?,
+        status(p, repo.config.external_git.is_some()).await?
+    );
     overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, &seed).await
 }
 
@@ -601,7 +700,7 @@ pub(super) async fn reset(
     held: &overlay::Reservation,
 ) -> Result<()> {
     let p = &s.path;
-    detached(p).await?;
+    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
     let current = head(p).await?;
     // Ignore the old lineage, not admin-file safety, index flags, or the
     // inventory. A restore must never touch tracked target/ or overlay files.
@@ -609,19 +708,7 @@ pub(super) async fn reset(
     overlay::incoming(repo, &current, false).await?;
     overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, "").await?;
     let allowed = removals(repo, p).await?;
-    let name = pin_name(s);
-    check_ref_paths(p, &name)?;
-    let pin = run(p, Vcs::Git, &["rev-parse", "--verify", "-q", &name]).await?;
-    let pinned = match pin.code {
-        0 => {
-            let rev = revision(pin.out.trim())?;
-            ensure(rev == current || s.observed.as_ref().is_some_and(|o| o.head == rev))?;
-            ensure(run(p, Vcs::Git, &["symbolic-ref", "-q", &name]).await?.code == 1)?;
-            Some(rev)
-        }
-        1 => None,
-        _ => return Err(PoolError::Unsafe),
-    };
+    let pinned = discard_pin(s, &current).await?;
     repo.registration(s)?;
     ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;
     restore(repo, s, &base.rev, allowed, held).await?;
@@ -631,10 +718,36 @@ pub(super) async fn reset(
     Ok(())
 }
 
+async fn discard_pin(s: &SlotRecord, current: &Revision) -> Result<Option<Revision>> {
+    let p = &s.path;
+    let name = pin_name(s);
+    check_ref_paths(p, &name)?;
+    let pin = run(p, Vcs::Git, &["rev-parse", "--verify", "-q", &name]).await?;
+    Ok(match pin.code {
+        0 => {
+            let rev = revision(pin.out.trim())?;
+            ensure(&rev == current || s.observed.as_ref().is_some_and(|o| o.head == rev))?;
+            ensure(run(p, Vcs::Git, &["symbolic-ref", "-q", &name]).await?.code == 1)?;
+            Some(rev)
+        }
+        1 => None,
+        _ => return Err(PoolError::Unsafe),
+    })
+}
+
+// A discard hook may remove the checkout, so retire Cant's private pin first.
+pub(super) async fn prepare_discard_hook(s: &SlotRecord) -> Result<()> {
+    let p = &s.path;
+    if let Some(rev) = discard_pin(s, &head(p).await?).await? {
+        unpin(s, &rev, &overlay::Reservation::existing(s)?).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
     let obs = previous(s)?;
     let p = &s.path;
-    detached(p).await?;
+    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
     ensure(head(p).await? == obs.head)?;
     // Restore can itself change .gitignore. The old HEAD must protect all
     // overlays, and no newly unignored path is authorized for removal.
@@ -657,9 +770,9 @@ async fn restore(
     held: &overlay::Reservation,
 ) -> Result<()> {
     let p = &s.path;
-    detached(p).await?;
+    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
     // An empty tree with only untracked files has no restore pathspec.
-    if status(p)
+    if status(p, repo.config.external_git.is_some())
         .await?
         .split_terminator('\0')
         .any(|row| !row.starts_with("? "))
@@ -686,7 +799,7 @@ async fn restore(
         .await?;
     }
     repo.registration(s)?;
-    detached(p).await?;
+    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
     ensure(removals(repo, p).await? == allowed)?;
     for files in allowed.chunks(64) {
         let mut clean = vec!["--literal-pathspecs", "clean", "-n", "-e", "/target/", "--"];
@@ -700,6 +813,10 @@ async fn restore(
         clean[2] = "-f";
         held.run(p, Vcs::Git, &clean).await?;
     }
-    ensure(status(p).await?.is_empty())?;
-    checkout(p, target, held).await
+    ensure(
+        status(p, repo.config.external_git.is_some())
+            .await?
+            .is_empty(),
+    )?;
+    checkout(s, target, held).await
 }

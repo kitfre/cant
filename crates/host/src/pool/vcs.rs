@@ -143,10 +143,10 @@ impl Drop for Group {
         }
     }
 }
-async fn drain(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+async fn drain(pipe: impl AsyncRead + Unpin, cap: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    safe(pipe.take(8 << 20).read_to_end(&mut buf).await)?;
-    ensure(buf.len() < 8 << 20)?;
+    safe(pipe.take(cap + 1).read_to_end(&mut buf).await)?;
+    ensure(buf.len() as u64 <= cap)?;
     Ok(buf)
 }
 pub(super) struct Output {
@@ -254,9 +254,13 @@ async fn execute(
     } else {
         cmd.current_dir(cwd);
     }
+    bounded(cmd.args(args), Duration::from_secs(60), (8 << 20) - 1).await
+}
+
+// process_group(0) sets setpgid(0, 0) in the child before exec.
+pub(super) async fn bounded(cmd: &mut Command, timeout: Duration, cap: u64) -> Result<Output> {
     let mut child = safe(
-        cmd.args(args)
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -266,8 +270,8 @@ async fn execute(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let mut group = Group(Some(child));
-    let result = tokio::time::timeout(Duration::from_secs(60), async {
-        let (out, err) = tokio::try_join!(drain(stdout), drain(stderr))?;
+    let result = tokio::time::timeout(timeout, async {
+        let (out, err) = tokio::try_join!(drain(stdout, cap), drain(stderr, cap))?;
         let status = safe(group.0.as_mut().unwrap().wait().await)?;
         group.0 = None;
         Ok((status.code().ok_or(PoolError::Unsafe)?, out, err))
@@ -309,7 +313,12 @@ impl Repository {
     }
     pub(super) async fn validate(&self) -> Result<()> {
         canonical(&self.source)?;
-        git::validate(&self.git_dir()?).await?;
+        let dir = self.git_dir()?;
+        let external = self.config.external_git.is_some();
+        git::validate_for(&dir, external).await?;
+        if external && self.source.join(".git") != dir {
+            git::validate_worktree(&self.source).await?;
+        }
         ensure((self.vcs == Vcs::Jj) == !absent(&self.source.join(".jj")))
     }
     pub(super) async fn target(&self, name: &str) -> Result<Revision> {
@@ -322,14 +331,17 @@ impl Repository {
         }
     }
     pub(super) fn registration(&self, slot: &SlotRecord) -> Result<()> {
-        ensure(
-            slot.repo == self.id && slot.path == self.bucket.join(format!("slot-{}", slot.index)),
-        )?;
-        canonical(&slot.path)?;
-        if let Some(a) = &slot.anchor {
-            ensure(a.identity == SlotIdentity::capture(&slot.path)?)?;
+        ensure(slot.repo == self.id)?;
+        if let Some(ext) = &self.config.external_git {
+            root::verify_external_slot(&ext.allowed_root, &slot.path, &anchor(slot)?.identity)?;
+        } else {
+            ensure(slot.path == self.bucket.join(format!("slot-{}", slot.index)))?;
+            canonical(&slot.path)?;
+            if let Some(a) = &slot.anchor {
+                ensure(a.identity == SlotIdentity::capture(&slot.path)?)?;
+            }
+            overlay::siblings(self, false)?;
         }
-        overlay::siblings(self, false)?;
         match self.vcs {
             Vcs::Git => git::registration(self, slot),
             Vcs::Jj => jj::registration(self, slot),
@@ -342,6 +354,9 @@ impl Repository {
         fresh: Option<&overlay::Reservation>,
     ) -> Result<Observed> {
         self.registration(slot)?;
+        if self.config.external_git.is_some() {
+            git::validate_worktree(&slot.path).await?;
+        }
         let mut obs = match self.vcs {
             Vcs::Git => git::inspect(self, slot, name, fresh.is_some()).await?,
             Vcs::Jj => jj::inspect(self, slot, name, fresh).await?,
@@ -374,8 +389,37 @@ impl PoolBackend for VcsBackend {
         if !absent(&source.join(".jj")) {
             jj::identify(source).await
         } else {
-            git::identify(source).await
+            git::identify(source, false).await
         }
+    }
+    async fn identify_external(&self, source: &Path) -> Result<(RepoId, Vcs)> {
+        canonical(source)?;
+        if !absent(&source.join(".jj")) {
+            return Err(PoolError::InvalidConfig);
+        }
+        git::identify(source, true).await
+    }
+    async fn release_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+        external::release(repo, slot, false).await
+    }
+    async fn discard_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+        repo.validate().await?;
+        repo.registration(slot)?;
+        git::validate_worktree(&slot.path).await?;
+        if let Some(review) = &slot.discard_review {
+            if self.review_discard(repo, slot).await? != *review {
+                return Err(PoolError::Changed);
+            }
+        } else if slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Discard)
+        {
+            repo.recheck(slot).await?;
+        }
+        git::prepare_discard_hook(slot).await?;
+        repo.registration(slot)?;
+        external::release(repo, slot, true).await
     }
     fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
         repo.registration(slot)
@@ -385,6 +429,9 @@ impl PoolBackend for VcsBackend {
             .preflight(repo, repo.config.base_ref.as_deref())
             .await?;
         repo.registration(slot)?;
+        if repo.config.external_git.is_some() {
+            git::validate_worktree(&slot.path).await?;
+        }
         let fingerprint = match repo.vcs {
             Vcs::Git => git::discard_fingerprint(repo, slot).await?,
             Vcs::Jj => jj::discard_fingerprint(repo, slot).await?,
@@ -431,6 +478,31 @@ impl PoolBackend for VcsBackend {
             .pending
             .as_ref()
             .is_some_and(|i| matches!(i.kind, Operation::Reset | Operation::Discard));
+        if repo.config.external_git.is_some() {
+            repo.registration(slot)?;
+            let held = overlay::Reservation::open_existing(&slot.path)?;
+            ensure(held.identity == anchor(slot)?.identity)?;
+            git::validate_worktree(&slot.path).await?;
+            let mut prepared = slot.clone();
+            if reset {
+                git::reset(repo, slot, base, &held).await?;
+            } else {
+                let branch = git::acquired_branch(&slot.path, base).await?;
+                prepared.anchor.as_mut().ok_or(PoolError::Unsafe)?.branch = branch;
+            }
+            let observed = repo.observe(&prepared, &base.name, Some(&held)).await?;
+            held.verify(&slot.path)?;
+            let (sccache, env) = slot_sccache(repo.sccache, &[]);
+            return Ok(Provisioned {
+                identity: held.identity,
+                path: slot.path.clone(),
+                branch: anchor(&prepared)?.branch.clone(),
+                observed,
+                overlay_manifest: BTreeMap::new(),
+                env,
+                sccache,
+            });
+        }
         if reset {
             anchor(slot)?;
             repo.registration(slot)?;
@@ -460,6 +532,8 @@ impl PoolBackend for VcsBackend {
         let (sccache, env) = slot_sccache(repo.sccache, &[]);
         Ok(Provisioned {
             identity,
+            path: slot.path.clone(),
+            branch: None,
             observed,
             overlay_manifest: prepared.overlay_manifest,
             env,

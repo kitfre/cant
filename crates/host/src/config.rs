@@ -59,6 +59,76 @@ pub struct OverlayEntry {
     pub mode: OverlayMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalGitPoolConfig {
+    pub allowed_root: PathBuf,
+    pub acquire_cmd: Vec<String>,
+    pub release_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_cmd: Option<Vec<String>>,
+    #[serde(default = "default_hook_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_hook_timeout_secs() -> u64 {
+    120
+}
+
+// Parse once, left to right: substituted values are never themselves templates.
+pub(crate) fn expand_hook_arg<'a>(
+    arg: &str,
+    value: impl Fn(&str) -> Option<&'a str>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = arg;
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let (key, tail) = rest[i..].strip_prefix('{')?.split_once('}')?;
+        out.push_str(value(key)?);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+impl ExternalGitPoolConfig {
+    fn validate(&self, repo: &Path) -> Result<(), String> {
+        if !canonical_dir(&self.allowed_root)
+            || self.allowed_root.ancestors().any(Path::is_symlink)
+            || self.allowed_root.starts_with(repo)
+            || repo.starts_with(&self.allowed_root)
+        {
+            return Err(
+                "allowedRoot must be an existing canonical directory disjoint from the repo".into(),
+            );
+        }
+        if !(1..=600).contains(&self.timeout_secs) {
+            return Err("timeoutSecs must be in 1..=600".into());
+        }
+        for (name, args) in [
+            ("acquireCmd", Some(&self.acquire_cmd)),
+            ("releaseCmd", Some(&self.release_cmd)),
+            ("discardCmd", self.discard_cmd.as_ref()),
+        ] {
+            let Some(args) = args else { continue };
+            if args.is_empty() || args[0].trim().is_empty() || args.iter().any(|a| a.contains('\0'))
+            {
+                return Err(format!("expected a nonempty {name} with no NUL bytes"));
+            }
+            for arg in args {
+                expand_hook_arg(arg, |key| match key {
+                    "repo" | "baseRef" | "baseRev" | "branch" | "slotId" => Some(""),
+                    "slotPath" if name != "acquireCmd" => Some(""),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("invalid placeholder in {name}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoPoolConfig {
@@ -67,6 +137,8 @@ pub struct RepoPoolConfig {
     pub overlay: Vec<OverlayEntry>,
     pub siblings: BTreeMap<String, PathBuf>,
     pub run_cmd: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_git: Option<ExternalGitPoolConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +247,16 @@ impl PoolConfig {
                 ));
             }
 
+            if let Some(ext) = &cfg.external_git {
+                if !cfg.siblings.is_empty() || !cfg.overlay.is_empty() {
+                    return Err(format!(
+                        "{}: externalGit cannot be combined with siblings or overlay",
+                        repo.display()
+                    ));
+                }
+                ext.validate(repo)
+                    .map_err(|msg| format!("{}: externalGit: {msg}", repo.display()))?;
+            }
             for (name, target) in &cfg.siblings {
                 if !valid_base_ref(name) || name.contains('/') || name.starts_with("slot-") {
                     return Err(format!("{}: invalid sibling name {name:?}", repo.display()));
@@ -572,6 +654,76 @@ mod tests {
         bad.pool_dir = Some(alias.join("pool"));
         assert_eq!(bad.pool_settings().unwrap_err(), PoolError::Unsafe);
         assert!(check_separate(&source, &alias.join("demo/data")).is_err());
+    }
+
+    #[test]
+    fn external_git_validates_roots_commands_and_placeholders() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let source = dir.join("demo");
+        let root = dir.join("trees");
+        std::fs::create_dir_all(source.join("inner")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&root, dir.join("alias")).unwrap();
+        let valid = json!({"externalGit": {
+            "allowedRoot":root,
+            "acquireCmd":["claim", "{repo}", "--at={baseRev}", "{baseRef}", "{branch}", "{slotId}"],
+            "releaseCmd":["return", "{slotPath}"],
+            "discardCmd":["discard", "{slotPath}:{slotId}"]
+        }});
+        let parse = |entry| {
+            serde_json::from_value::<PoolConfig>(
+                json!({"repos":{(source.to_str().unwrap()):entry}}),
+            )
+            .unwrap()
+        };
+        let pool = parse(valid.clone());
+        pool.validate().unwrap();
+        assert_eq!(
+            pool.repos[&source]
+                .external_git
+                .as_ref()
+                .unwrap()
+                .timeout_secs,
+            120
+        );
+        for (key, value) in [
+            ("allowedRoot", json!(dir.join("trees/../trees"))),
+            ("allowedRoot", json!(dir.join("alias"))),
+            ("allowedRoot", json!(dir.join("missing"))),
+            ("allowedRoot", json!(source.join("inner"))),
+            ("allowedRoot", json!(dir)),
+            ("allowedRoot", json!(source)),
+            ("acquireCmd", json!([])),
+            ("acquireCmd", json!([" "])),
+            ("releaseCmd", json!(["x", "\0"])),
+            ("acquireCmd", json!(["x", "{slotPath}"])),
+            ("discardCmd", json!(["x", "{unknown}"])),
+            ("releaseCmd", json!(["x", "{repo"])),
+            ("acquireCmd", json!(["x", "foo}"])),
+            ("timeoutSecs", json!(0)),
+            ("timeoutSecs", json!(601)),
+        ] {
+            let mut bad = valid.clone();
+            bad["externalGit"][key] = value;
+            assert_eq!(
+                parse(bad).validate(),
+                Err(PoolError::InvalidConfig),
+                "{key}"
+            );
+        }
+        for (key, value) in [
+            ("siblings", json!({"support":root})),
+            ("overlay", json!([{"path":"local"}])),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(parse(bad)
+                .validate_detailed()
+                .unwrap_err()
+                .contains("externalGit"));
+        }
     }
 
     #[test]

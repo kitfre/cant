@@ -85,6 +85,7 @@ pub struct WorkspacePoolManager {
     lanes: Arc<BTreeMap<RepoId, Lane>>,
     latest: watch::Receiver<Arc<PoolSnapshot>>,
     root: Arc<root::RootLock>,
+    active_external: ExternalClaims,
 }
 
 impl WorkspacePoolManager {
@@ -98,23 +99,50 @@ impl WorkspacePoolManager {
             .ok_or(PoolError::PersistenceUnavailable)?
             .to_owned();
         let path = settings.root;
-        let (guard, identity, fresh) = tokio::task::spawn_blocking(move || {
+        let config = settings.config;
+        let ((guard, identity, fresh), settings) = tokio::task::spawn_blocking(move || {
             check_separate(&path, &data)?;
-            root::RootLock::acquire(path)
+            for ext in config
+                .repos
+                .values()
+                .filter_map(|c| c.external_git.as_ref())
+            {
+                check_separate(&ext.allowed_root, &data)?;
+                check_separate(&ext.allowed_root, &path)?;
+            }
+            root::RootLock::acquire(path).map(|lock| (lock, config))
         })
         .await
         .map_err(|_| PoolError::Unsafe)??;
         let root = Arc::new(guard);
         let mut records = BTreeMap::<RepoId, Vec<SlotRecord>>::new();
+        // Check the entire journal before recovery can return any claim.
+        // Native slots are always below the pool root, external slots never are.
+        let mut active = BTreeSet::new();
         for slot in store.pool_load(identity, fresh).await? {
+            if slot.anchor.is_some()
+                && !slot.path.starts_with(&root.path)
+                && !active.insert(slot.path.clone())
+            {
+                return Err(PoolError::RecoveryRequired);
+            }
             records.entry(slot.repo.clone()).or_default().push(slot);
         }
+        let active_external = Arc::new(std::sync::Mutex::new(active));
         let mut buckets = BTreeSet::new();
         let mut actors = BTreeMap::new();
         let mut sources = Vec::new();
         let mut capacity = 0;
-        for (source, config) in settings.config.repos {
-            let (id, vcs) = backend.identify(&source).await?;
+        for (source, config) in settings.repos {
+            let (id, vcs) = if config.external_git.is_some() {
+                let result = backend.identify_external(&source).await?;
+                if result.1 != Vcs::Git {
+                    return Err(PoolError::InvalidConfig);
+                }
+                result
+            } else {
+                backend.identify(&source).await?
+            };
             let slug: String = source
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -136,10 +164,11 @@ impl WorkspacePoolManager {
                 id: id.clone(),
                 source,
                 vcs,
-                limit: config.slots.unwrap_or(settings.config.slots),
+                limit: config.slots.unwrap_or(settings.slots),
                 config,
-                sccache: settings.config.sccache,
+                sccache: settings.sccache,
                 bucket,
+                active_external: active_external.clone(),
             };
             let slots = records.remove(&id).unwrap_or_default();
             capacity += repo.limit as usize + slots.iter().filter(|s| s.index > repo.limit).count();
@@ -171,6 +200,7 @@ impl WorkspacePoolManager {
             lanes: Arc::new(lanes),
             latest,
             root,
+            active_external,
         })
     }
 
@@ -216,6 +246,17 @@ impl WorkspacePoolManager {
         let lane = self.lanes.get(&args.repo).ok_or(PoolError::NotFound)?;
         match self.request(lane, Action::Acquire(args)).await? {
             Reply::Granted(grant, received) => {
+                // Check that a non-native grant is still claimed before the
+                // receipt transfers ownership to the caller.
+                if !grant.path.starts_with(&self.root.path)
+                    && !self
+                        .active_external
+                        .lock()
+                        .map_err(|_| PoolError::RecoveryRequired)?
+                        .contains(&grant.path)
+                {
+                    return Err(PoolError::RecoveryRequired);
+                }
                 received.send(()).map_err(|_| PoolError::StaleLease)?;
                 Ok(grant)
             }

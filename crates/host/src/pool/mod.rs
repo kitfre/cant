@@ -3,6 +3,7 @@
 mod actor;
 mod author;
 mod command;
+mod external;
 mod git;
 mod jj;
 mod overlay;
@@ -31,6 +32,8 @@ use std::{
 
 type Result<T> = std::result::Result<T, PoolError>;
 
+type ExternalClaims = Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>;
+
 pub struct Repository {
     pub id: RepoId,
     pub source: PathBuf,
@@ -39,10 +42,13 @@ pub struct Repository {
     pub sccache: SccacheMode,
     bucket: PathBuf,
     limit: u32,
+    active_external: ExternalClaims,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Anchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub identity: SlotIdentity,
     pub base_ref: String,
     pub base_rev: Revision,
@@ -103,6 +109,8 @@ pub struct Base {
 }
 
 pub struct Provisioned {
+    pub path: PathBuf,
+    pub branch: Option<String>,
     /// Captured at exclusive directory reservation and checked after registration.
     pub identity: SlotIdentity,
     pub observed: Observed,
@@ -219,6 +227,15 @@ impl Journal {
 pub trait PoolBackend: Send + Sync + 'static {
     /// The stable ID is the full shared-store identity, not the checkout alias.
     async fn identify(&self, source: &Path) -> Result<(RepoId, Vcs)>;
+    async fn identify_external(&self, source: &Path) -> Result<(RepoId, Vcs)> {
+        self.identify(source).await
+    }
+    async fn release_external(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
+        Ok(())
+    }
+    async fn discard_external(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
+        Err(PoolError::Unsupported)
+    }
     /// Cheap, read-only registration evidence (no subprocess or WC snapshot).
     /// May run during a sibling's mutation while the writer is still live.
     fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()>;
