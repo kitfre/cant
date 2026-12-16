@@ -45,8 +45,19 @@ pub struct Repository {
     active_external: ExternalClaims,
 }
 
+/// Persisted before a hook can transfer or remove a worktree. An interrupted
+/// return requires operator reconciliation, never an automatic replay.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ExternalReturn {
+    Release,
+    Discard,
+    Compensate,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Anchor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    returning: Option<ExternalReturn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub identity: SlotIdentity,
@@ -172,6 +183,9 @@ pub struct SlotRecord {
     deadline: Option<tokio::time::Instant>,
     #[serde(skip)]
     busy: bool,
+    /// Path to unclaim only once the idle placeholder is durable.
+    #[serde(skip)]
+    returned_path: Option<PathBuf>,
     observed_at_ms: Option<u64>,
     sccache: SccacheStatus,
 }

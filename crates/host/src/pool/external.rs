@@ -20,6 +20,7 @@ struct Hook<'a> {
     base_ref: &'a str,
     base_rev: &'a Revision,
     path: Option<&'a Path>,
+    branch: Option<&'a str>,
 }
 
 fn expand_argv(template: &[String], hook: &Hook<'_>, branch: &str) -> Result<Vec<String>> {
@@ -57,8 +58,9 @@ fn parse_acquire_path(stdout: &str) -> Result<PathBuf> {
 }
 
 async fn run_hook(template: &[String], hook: Hook<'_>, timeout_secs: u64) -> Result<String> {
-    let branch = slot_branch_name(hook.id);
-    let argv = expand_argv(template, &hook, &branch)?;
+    let suggested = slot_branch_name(hook.id);
+    let branch = hook.branch.unwrap_or(&suggested);
+    let argv = expand_argv(template, &hook, branch)?;
     let (program, args) = argv.split_first().ok_or(PoolError::InvalidConfig)?;
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(hook.repo).env_clear();
@@ -116,6 +118,7 @@ pub(super) async fn acquire(
         id,
         base_ref: &base.name,
         base_rev: &base.rev,
+        branch: None,
         path: None,
     };
     let path = parse_acquire_path(&run_hook(&ext.acquire_cmd, hook, ext.timeout_secs).await?)?;
@@ -138,6 +141,7 @@ pub(super) async fn release(repo: &Repository, slot: &SlotRecord, discard: bool)
         id: &slot.id,
         base_ref: &a.base_ref,
         base_rev: &a.base_rev,
+        branch: a.branch.as_deref(),
         path: Some(&slot.path),
     };
     let argv = if discard {
@@ -185,6 +189,7 @@ mod tests {
         let hook = Hook {
             repo: tmp.path(),
             id: &SlotId("abc-123".into()),
+            branch: None,
             base_ref: "trunk",
             base_rev: &Revision("123".into()),
             path: Some(Path::new("/workspace/{repo}; rm -rf /")),
@@ -213,6 +218,7 @@ mod tests {
         let hook = Hook {
             repo: tmp.path(),
             id: &SlotId("demo".into()),
+            branch: None,
             base_ref: "trunk",
             base_rev: &Revision("123".into()),
             path: None,

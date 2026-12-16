@@ -264,7 +264,7 @@ impl SlotRecord {
 
     fn clear_external(&mut self, repo: &Repository) {
         if self.anchor.take().is_some() {
-            repo.active_external.lock().unwrap().remove(&self.path);
+            self.returned_path = Some(self.path.clone());
         }
         self.path = repo.bucket.join(format!("slot-{}", self.index));
         self.state = SlotState::Idle;
@@ -276,23 +276,59 @@ impl SlotRecord {
         self.sccache = SccacheStatus::Off;
     }
 
+    async fn commit(
+        &mut self,
+        repo: &Repository,
+        store: &StateStore,
+        binding: Option<String>,
+    ) -> Result<()> {
+        store.pool_cas(self, binding).await?;
+        // Another lane may journal this path as soon as the mutex is released.
+        // On any failed write the previous durable owner must retain its claim.
+        if let Some(path) = self.returned_path.take() {
+            repo.active_external.lock().unwrap().remove(&path);
+        }
+        Ok(())
+    }
+
+    fn mark_returning(&mut self, kind: ExternalReturn) -> Result<()> {
+        self.anchor
+            .as_mut()
+            .ok_or(PoolError::RecoveryRequired)?
+            .returning = Some(kind);
+        self.lease_hash = None;
+        // The backend still needs the reviewed discard fence before invoking
+        // a destructive hook. Quarantine must not erase it prematurely.
+        let review = self.discard_review.take();
+        self.dirty(DirtyReason::Incomplete);
+        self.discard_review = review;
+        Ok(())
+    }
+
+    async fn run_return(&mut self, repo: &Repository, backend: &dyn PoolBackend) -> Result<()> {
+        match vcs::anchor(self)?
+            .returning
+            .ok_or(PoolError::RecoveryRequired)?
+        {
+            ExternalReturn::Discard => backend.discard_external(repo, self).await?,
+            ExternalReturn::Release | ExternalReturn::Compensate => {
+                backend.release_external(repo, self).await?
+            }
+        }
+        self.clear_external(repo);
+        Ok(())
+    }
+
     async fn return_external(
         &mut self,
         repo: &Repository,
         backend: &dyn PoolBackend,
-        discard: bool,
+        store: &StateStore,
+        kind: ExternalReturn,
     ) -> Result<()> {
-        let result = if discard {
-            backend.discard_external(repo, self).await
-        } else {
-            backend.release_external(repo, self).await
-        };
-        if result.is_ok() {
-            self.clear_external(repo);
-        } else {
-            self.dirty(DirtyReason::Incomplete);
-        }
-        result
+        self.mark_returning(kind)?;
+        store.pool_cas(self, None).await?;
+        self.run_return(repo, backend).await
     }
 
     async fn release_if_idle(
@@ -303,20 +339,10 @@ impl SlotRecord {
     ) -> Result<()> {
         if repo.config.external_git.is_some()
             && self.anchor.is_some()
-            && matches!(self.state, SlotState::Idle)
+            && self.state == SlotState::Idle
         {
-            // Recovery and a completed land can otherwise be replayed. Before
-            // handing the tree back, leave a durable quarantine for crashes
-            // during the hook. Other pending intents already prevent replay.
-            if self
-                .pending
-                .as_ref()
-                .is_none_or(|i| i.kind == Operation::Land)
-            {
-                self.dirty(DirtyReason::Incomplete);
-                store.pool_cas(self, None).await?;
-            }
-            self.return_external(repo, backend, false).await?;
+            self.return_external(repo, backend, store, ExternalReturn::Release)
+                .await?;
         }
         Ok(())
     }
@@ -367,11 +393,19 @@ impl Actor {
             let placeholder = repo.bucket.join(format!("slot-{}", slot.index));
             if repo.config.external_git.is_some() {
                 if slot.anchor.is_some() {
-                    if slot.state == SlotState::Idle {
-                        return Err(PoolError::RecoveryRequired);
+                    if slot.quarantined() {
+                        continue;
                     }
-                    slot.verify(&root, &repo, backend.as_ref())
-                        .map_err(|_| PoolError::RecoveryRequired)?;
+                    if slot.state == SlotState::Idle
+                        || slot.verify(&root, &repo, backend.as_ref()).is_err()
+                    {
+                        // The pool may have removed or reassigned a tree before a
+                        // crash. Fence only this slot until a confirmed reset.
+                        slot.dirty(DirtyReason::Incomplete);
+                        slot.lease_hash = None;
+                        store.pool_cas(slot, None).await?;
+                        continue;
+                    }
                 } else if slot.path == placeholder
                     && (slot.quarantined()
                         || (slot.state == SlotState::Idle && slot.pending.is_none()))
@@ -400,7 +434,7 @@ impl Actor {
                 }
                 if slot.reconcile_land(&repo, backend.as_ref()).await {
                     let _ = slot.release_if_idle(&repo, backend.as_ref(), &store).await;
-                    store.pool_cas(slot, None).await?;
+                    slot.commit(&repo, &store, None).await?;
                     continue;
                 }
                 slot.dirty(if matches!(slot.state, SlotState::Leased { .. }) {
@@ -440,7 +474,7 @@ impl Actor {
                     Err(e) => slot.failed_inspection(&repo, backend.as_ref(), e).await,
                 }
             }
-            store.pool_cas(slot, None).await?;
+            slot.commit(&repo, &store, None).await?;
         }
         Ok(Self {
             repo: Arc::new(repo),
@@ -596,6 +630,7 @@ impl Actor {
                     pending: None,
                     busy: false,
                     lease_hash: None,
+                    returned_path: None,
                     deadline: None,
                     observed_at_ms: None,
                     sccache: SccacheStatus::Off,
@@ -661,8 +696,9 @@ impl Actor {
                 if slot.version != *version || !matches!(slot.state, SlotState::Dirty { .. }) {
                     return Err(PoolError::Changed);
                 }
-                // Even an interrupted checkout must have a durable identity.
-                if slot.anchor.is_some() || self.repo.config.external_git.is_none() {
+                // An external return can legitimately remove the checkout.
+                // The worker reconciles that case without touching its path.
+                if self.repo.config.external_git.is_none() {
                     slot.verify(&self.root, &self.repo, self.backend.as_ref())?;
                 }
                 (id, Operation::Reset)
@@ -789,7 +825,9 @@ impl Actor {
                 (Action::Acquire(_), _) | (Action::Reset(..), None) => true,
                 (Action::Reset(id, _), Some(ext)) => {
                     ext.discard_cmd.is_none()
-                        && self.slots.iter().any(|s| &s.id == id && s.anchor.is_some())
+                        && self.slots.iter().any(|s| {
+                            &s.id == id && s.verify(&root, &repo, backend.as_ref()).is_ok()
+                        })
                 }
                 _ => false,
             };
@@ -873,25 +911,34 @@ impl Actor {
         Ok(())
     }
 
+    // No binding committed: persist the same quarantine used by post-CAS
+    // retraction before allowing an external hook to transfer the directory.
     async fn retract(
         &mut self,
         slot: &mut SlotRecord,
         renewals: &mut mpsc::Receiver<Renewal>,
         tx: &Latest,
     ) -> Result<()> {
-        slot.undelivered();
         if self.repo.config.external_git.is_none() {
+            slot.undelivered();
             return Ok(());
         }
+        slot.mark_returning(ExternalReturn::Release)?;
+        self.store.pool_cas(slot, None).await?;
+        self.return_undelivered(slot, renewals, tx).await
+    }
+
+    async fn return_undelivered(
+        &mut self,
+        slot: &mut SlotRecord,
+        renewals: &mut mpsc::Receiver<Renewal>,
+        tx: &Latest,
+    ) -> Result<()> {
         let repo = self.repo.clone();
         let backend = self.backend.clone();
         // A failed return leaves the path claimed and quarantined for reset.
         let _ = self
-            .during(
-                slot.return_external(&repo, backend.as_ref(), false),
-                renewals,
-                tx,
-            )
+            .during(slot.run_return(&repo, backend.as_ref()), renewals, tx)
             .await?;
         Ok(())
     }
@@ -952,7 +999,7 @@ impl Actor {
         // Concurrent repo lanes may race for a SID despite admission checks;
         // the loser never bound it. Quarantine rejected backend metadata, not
         // the whole lane: other writers still need renewals and expiry.
-        if let Err(err) = self.store.pool_cas(&mut slot, binding).await {
+        if let Err(err) = slot.commit(&self.repo, &self.store, binding).await {
             match err {
                 PoolError::StaleLease => self.retract(&mut slot, renewals, tx).await?,
                 PoolError::Unsafe
@@ -975,7 +1022,7 @@ impl Actor {
                     return Err(err);
                 }
             }
-            self.store.pool_cas(&mut slot, None).await?;
+            slot.commit(&self.repo, &self.store, None).await?;
             outcome = Err(err);
         }
         self.slots[i] = slot;
@@ -1030,18 +1077,31 @@ impl Actor {
         // leave the quarantine in place rather than overriding it.
         if self.slots[i].version == generation {
             let mut slot = self.slots[i].clone();
-            if !verified
-                || slot
+            let valid = verified
+                && slot
                     .verify(&self.root, &self.repo, self.backend.as_ref())
-                    .is_err()
-            {
-                slot.undelivered();
-                slot.dirty(DirtyReason::WriterUnverified);
+                    .is_ok();
+            let returning = valid && self.repo.config.external_git.is_some();
+            if returning {
+                slot.mark_returning(ExternalReturn::Release)?;
             } else {
-                self.slots[i].deadline = None;
-                self.retract(&mut slot, renewals, tx).await?;
+                slot.undelivered();
+                if !valid {
+                    slot.dirty(DirtyReason::WriterUnverified);
+                }
             }
+            // Atomically revoke this exact generation and its binding before
+            // the hook can hand the tree to another writer.
             self.store.pool_retract(&mut slot, grant.binding).await?;
+            if returning {
+                self.slots[i] = slot.clone();
+                self.slots[i].busy = true;
+                self.publish(tx);
+                self.return_undelivered(&mut slot, renewals, tx).await?;
+                if slot.state == SlotState::Idle {
+                    slot.commit(&self.repo, &self.store, None).await?;
+                }
+            }
             self.slots[i] = slot;
             self.publish(tx);
         }
@@ -1122,7 +1182,10 @@ impl Journal {
             if self.slot.anchor.is_some() {
                 // A verified, newly claimed directory is ours even when Git
                 // rejected its registration. Never compensate a duplicate.
-                let _ = self.slot.return_external(repo, backend, false).await;
+                let _ = self
+                    .slot
+                    .return_external(repo, backend, &self.store, ExternalReturn::Compensate)
+                    .await;
             } else if matches!(outcome, Err(PoolError::Busy)) {
                 self.slot.clear_external(repo);
             }
@@ -1142,9 +1205,22 @@ impl Journal {
         action: Action,
         mut base: Option<Base>,
     ) -> Result<Option<Grant>> {
-        if root.verify().is_err()
-            || (self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err())
-        {
+        if root.verify().is_err() {
+            self.slot.dirty(DirtyReason::WriterUnverified);
+            return Err(PoolError::RecoveryRequired);
+        }
+        if self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err() {
+            // Only a confirmed reset may forget a missing checkout or an
+            // unverified acquisition/return. Never run a hook on a replacement.
+            if matches!(action, Action::Reset(..))
+                && repo.config.external_git.is_some()
+                && (vcs::absent(&self.slot.path)
+                    || self.slot.observed.is_none()
+                    || vcs::anchor(&self.slot)?.returning.is_some())
+            {
+                self.slot.clear_external(repo);
+                return Ok(None);
+            }
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Err(PoolError::RecoveryRequired);
         }
@@ -1204,7 +1280,9 @@ impl Journal {
                     )
                     .await?;
                 }
-                self.slot.return_external(repo, backend, true).await?;
+                self.slot
+                    .return_external(repo, backend, &self.store, ExternalReturn::Discard)
+                    .await?;
                 return Ok(None);
             }
             if matches!(action, Action::Acquire(_)) {
@@ -1216,6 +1294,7 @@ impl Journal {
                     identity,
                     branch: None,
                     base_ref: base.name.clone(),
+                    returning: None,
                     base_rev: base.rev.clone(),
                     expected_head: base.rev.clone(),
                     cursor: String::new(),
@@ -1286,6 +1365,7 @@ impl Journal {
             self.slot.anchor = Some(Anchor {
                 bound_session: grant.as_ref().is_some_and(|g| g.binding.is_some()),
                 branch: provisioned.branch,
+                returning: None,
                 identity: provisioned.identity,
                 base_ref: base.name,
                 base_rev: obs.head.clone(),

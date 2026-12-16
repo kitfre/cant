@@ -472,8 +472,6 @@ impl PoolBackend for VcsBackend {
     ) -> Result<Provisioned> {
         let slot = j.slot();
         repo.validate().await?;
-        ensure(repo.target(&base.name).await? == base.rev)?;
-        overlay::incoming(repo, &base.rev, true).await?;
         let reset = slot
             .pending
             .as_ref()
@@ -483,26 +481,34 @@ impl PoolBackend for VcsBackend {
             let held = overlay::Reservation::open_existing(&slot.path)?;
             ensure(held.identity == anchor(slot)?.identity)?;
             git::validate_worktree(&slot.path).await?;
-            let mut prepared = slot.clone();
+            if !reset {
+                // A later base, inventory or cleanliness check can reject the
+                // checkout. Compensation and reset still need its actual mode.
+                let branch = git::acquired_branch(&slot.path, base).await?;
+                j.slot.anchor.as_mut().ok_or(PoolError::Unsafe)?.branch = branch;
+                j.store.pool_cas(&mut j.slot, None).await?;
+            }
+            let slot = j.slot();
+            ensure(repo.target(&base.name).await? == base.rev)?;
+            overlay::incoming(repo, &base.rev, true).await?;
             if reset {
                 git::reset(repo, slot, base, &held).await?;
-            } else {
-                let branch = git::acquired_branch(&slot.path, base).await?;
-                prepared.anchor.as_mut().ok_or(PoolError::Unsafe)?.branch = branch;
             }
-            let observed = repo.observe(&prepared, &base.name, Some(&held)).await?;
+            let observed = repo.observe(slot, &base.name, Some(&held)).await?;
             held.verify(&slot.path)?;
             let (sccache, env) = slot_sccache(repo.sccache, &[]);
             return Ok(Provisioned {
                 identity: held.identity,
                 path: slot.path.clone(),
-                branch: anchor(&prepared)?.branch.clone(),
+                branch: anchor(slot)?.branch.clone(),
                 observed,
                 overlay_manifest: BTreeMap::new(),
                 env,
                 sccache,
             });
         }
+        ensure(repo.target(&base.name).await? == base.rev)?;
+        overlay::incoming(repo, &base.rev, true).await?;
         if reset {
             anchor(slot)?;
             repo.registration(slot)?;

@@ -1626,6 +1626,10 @@ acquire)
     if ! test -d "$path"; then
         case $mode in
         branch) git worktree add -b "$4" "$path" "$5" >&2;;
+        custom|dirty-branch)
+            git worktree add -b work/custom-branch "$path" "$5" >&2
+            if test "$mode" = dirty-branch; then echo edited > "$path/base"; fi;;
+        unregistered) mkdir "$path";;
         destination) git worktree add --force "$path" trunk >&2;;
         sparse) git worktree add --detach "$path" "$5" >&2
                 git -C "$path" sparse-checkout set --cone --sparse-index kept >&2;;
@@ -1635,9 +1639,18 @@ acquire)
     printf '%s\n' "$path";;
 release|discard)
     test "$4" = "$CANT_POOL_SLOT_PATH"
+    test "$5" = "$CANT_POOL_BRANCH"
+    case $mode in
+    custom|dirty-branch) test "$5" = work/custom-branch;;
+    esac
+    if test -f "$root/pause-return"; then
+        touch "$root/returning"
+        while test -f "$root/pause-return"; do sleep 0.02; done
+    fi
     test ! -f "$root/fail"
     if test "$op" = discard; then
         git worktree remove --force "$4"
+        test ! -f "$root/fail-after-removal"
     else
         test -z "$(git -C "$4" status --porcelain)"
     fi;;
@@ -1659,8 +1672,8 @@ esac
         Some(crate::config::ExternalGitPoolConfig {
             allowed_root: root.clone(),
             acquire_cmd: argv("acquire", &["{branch}", "{baseRev}", "{slotId}"]),
-            release_cmd: argv("release", &["{slotPath}"]),
-            discard_cmd: discard.then(|| argv("discard", &["{slotPath}"])),
+            release_cmd: argv("release", &["{slotPath}", "{branch}"]),
+            discard_cmd: discard.then(|| argv("discard", &["{slotPath}", "{branch}"])),
             timeout_secs: 10,
         });
     (f, repo, root)
@@ -1794,9 +1807,8 @@ async fn external_git_restart_preserves_ready_claim_and_returned_placeholder() {
     );
 }
 
-#[tokio::test]
-async fn external_git_duplicate_claims_are_exclusive_across_repository_lanes() {
-    let (mut f, repo, root) = external_pool("detached", false);
+fn two_external_lanes(discard: bool) -> (Fixture, PathBuf) {
+    let (mut f, repo, root) = external_pool("detached", discard);
     let other = f.dir.path().join("other");
     fs::create_dir(&other).unwrap();
     cmd(&other, "git init -b trunk");
@@ -1805,6 +1817,12 @@ async fn external_git_duplicate_claims_are_exclusive_across_repository_lanes() {
         .pool
         .repos
         .insert(other, f.config.pool.repos[&repo].clone());
+    (f, root)
+}
+
+#[tokio::test]
+async fn external_git_duplicate_claims_are_exclusive_across_repository_lanes() {
+    let (f, root) = two_external_lanes(false);
     let pool = start(&f).await;
     let owner = grant(&pool).await.unwrap();
     let other = pool
@@ -2011,4 +2029,218 @@ async fn external_git_still_rejects_unknown_worktree_config_and_foreign_stores()
         assert!(matches!(grant(&pool).await, Err(PoolError::Unsafe)));
         assert!(get(&root, "log").ends_with("acquire\nrelease\n"));
     }
+}
+
+#[test]
+fn external_git_no_receipt_retracts_durably_before_the_return_hook() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    for bound in [true, false] {
+        let (f, _, root) = external_pool("detached", false);
+        put(&root, "pause-return", "");
+        runtime().block_on(async {
+            let pool = start(&f).await;
+            let mut pending = Box::pin(pool.acquire(Acquire {
+                repo: pool.snapshot().repos[0].id.clone(),
+                ..if bound { session("uncollected") } else { acquire() }
+            }));
+            tokio::select! {biased; _ = &mut pending => panic!("unexpected grant"), _ = std::future::ready(()) => {}}
+            let mut watch = pool.subscribe();
+            tokio::time::timeout(Duration::from_secs(5), watch.wait_for(|s| {
+                s.repos[0].slots.first().is_some_and(|s| matches!(s.state, SlotState::Leased { .. }))
+            })).await.unwrap().unwrap();
+            assert_eq!(f.store.pool_binding("uncollected".into()).await.unwrap().is_some(), bound);
+            drop(pending);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !root.join("returning").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+            let slot = f.record();
+            assert_eq!(dirty_reason(&slot.state), DirtyReason::Incomplete);
+            assert!(slot.anchor.unwrap().returning == Some(ExternalReturn::Release));
+            assert!(slot.lease_hash.is_none());
+            assert!(f.store.pool_binding("uncollected".into()).await.unwrap().is_none());
+            // Drop the executor with the hook suspended, before a final CAS.
+        });
+        fs::remove_file(root.join("pause-return")).unwrap();
+        runtime().block_on(async {
+            let pool = start(&f).await;
+            let s = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&s.state), DirtyReason::Incomplete);
+            assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+            assert_eq!(
+                pool.reset(s.id.clone(), s.version, true)
+                    .await
+                    .unwrap()
+                    .state,
+                SlotState::Idle
+            );
+            pool.shutdown().await.unwrap();
+        });
+    }
+}
+
+#[tokio::test]
+async fn external_git_failed_placeholder_cas_keeps_the_cross_lane_claim() {
+    let (f, root) = two_external_lanes(false);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    // The hook succeeds, but its durable owner cannot commit the placeholder.
+    let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_placeholder BEFORE UPDATE ON pool_slots
+        WHEN json_type(OLD.record_json, '$.anchor') = 'object'
+         AND json_type(NEW.record_json, '$.anchor') = 'null'
+        BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        release(&pool, &g).await,
+        Err(PoolError::PersistenceUnavailable)
+    );
+    assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+    let slot = f.record();
+    assert_eq!(slot.path, g.path);
+    assert_eq!(dirty_reason(&slot.state), DirtyReason::Incomplete);
+    let other = pool
+        .acquire(Acquire {
+            repo: pool.snapshot().repos[1].id.clone(),
+            ..acquire()
+        })
+        .await;
+    assert!(matches!(other, Err(PoolError::Busy)));
+    assert_eq!(get(&root, "log"), "acquire\nrelease\nacquire\n");
+    assert_eq!(
+        pool.shutdown().await,
+        Err(PoolError::PersistenceUnavailable)
+    );
+}
+
+#[tokio::test]
+async fn external_git_rejected_branch_acquisition_preserves_mode_for_reset() {
+    let (f, _, root) = external_pool("dirty-branch", false);
+    let pool = start(&f).await;
+    // The hook refuses to return dirty work; the branch must survive both failures.
+    assert!(matches!(grant(&pool).await, Err(PoolError::Unsafe)));
+    let s = f.record();
+    assert_eq!(dirty_reason(&s.state), DirtyReason::Incomplete);
+    let a = s.anchor.unwrap();
+    assert_eq!(a.branch.as_deref(), Some("work/custom-branch"));
+    assert!(a.returning == Some(ExternalReturn::Compensate));
+    assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+    pool.shutdown().await.unwrap();
+    cmd(&s.path, "git restore base");
+    let pool = start(&f).await;
+    let idle = pool.reset(s.id, s.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(get(&root, "log"), "acquire\nrelease\nrelease\n");
+}
+
+#[tokio::test]
+async fn external_git_missing_or_reassigned_returns_are_reconciled_without_replay() {
+    for replace in [false, true] {
+        let (f, root) = two_external_lanes(true);
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        put(&g.path, "base", "dirty");
+        let s = release(&pool, &g).await.unwrap();
+        put(&root, "fail-after-removal", "");
+        assert_eq!(
+            pool.discard(fence(&g, s.version), true).await,
+            Err(PoolError::Unsafe)
+        );
+        assert!(!g.path.exists());
+        pool.shutdown().await.unwrap();
+        if replace {
+            fs::create_dir(&g.path).unwrap();
+            put(&g.path, "sentinel", "unrelated");
+        }
+        let pool = start(&f).await;
+        let s = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&s.state), DirtyReason::Incomplete);
+        put(&root, "second", "");
+        let other = pool
+            .acquire(Acquire {
+                repo: pool.snapshot().repos[1].id.clone(),
+                ..acquire()
+            })
+            .await
+            .unwrap();
+        release(&pool, &other).await.unwrap();
+        let before = get(&root, "log");
+        assert_eq!(
+            pool.reset(s.id.clone(), s.version, true)
+                .await
+                .unwrap()
+                .state,
+            SlotState::Idle
+        );
+        assert_eq!(get(&root, "log"), before);
+        if replace {
+            assert_eq!(get(&g.path, "sentinel"), "unrelated");
+        } else {
+            fs::remove_file(root.join("second")).unwrap();
+            let reused = grant(&pool).await.unwrap();
+            assert_eq!(reused.path, g.path);
+            release(&pool, &reused).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_git_missing_live_checkout_quarantines_only_its_slot() {
+    let (f, _, root) = external_pool("detached", false);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    pool.shutdown().await.unwrap();
+    fs::remove_dir_all(&g.path).unwrap();
+    let pool = start(&f).await;
+    let s = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(dirty_reason(&s.state), DirtyReason::Incomplete);
+    let idle = pool.reset(s.id.clone(), s.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(get(&root, "log"), "acquire\n");
+}
+
+#[tokio::test]
+async fn external_git_failed_unregistered_compensation_is_reconciled_without_hooks() {
+    let (f, _, root) = external_pool("unregistered", false);
+    put(&root, "fail", "");
+    let pool = start(&f).await;
+    assert!(matches!(grant(&pool).await, Err(PoolError::Unsafe)));
+    let slot = f.record();
+    assert!(slot.anchor.unwrap().returning == Some(ExternalReturn::Compensate));
+    pool.shutdown().await.unwrap();
+    let pool = start(&f).await;
+    let idle = pool.reset(slot.id, slot.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert!(slot.path.exists());
+    assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+}
+
+#[tokio::test]
+async fn external_git_return_hooks_receive_the_verified_custom_branch() {
+    let (f, _, root) = external_pool("custom", true);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    assert_eq!(
+        cmd(&g.path, "git branch --show-current"),
+        "work/custom-branch"
+    );
+    // Both hooks check the argv substitution and CANT_POOL_BRANCH.
+    assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+    let next = grant(&pool).await.unwrap();
+    put(&next.path, "base", "dirty");
+    let s = release(&pool, &next).await.unwrap();
+    assert_eq!(
+        pool.discard(fence(&next, s.version), true)
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    assert_eq!(get(&root, "log"), "acquire\nrelease\nacquire\ndiscard\n");
 }
