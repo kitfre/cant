@@ -4922,6 +4922,7 @@ async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
             text: "old bloated prompt".into(),
             timestamp_ms: 1,
         });
+        entry.next_turn_seq = 2;
         entry.driver_handle_json = Some("{\"kind\":\"agy\",\"session_id\":\"old\"}".into());
         let row = entry.to_store_row(Some(store.daemon_epoch_id().into()));
         store.send(StoreOp::UpsertSession(row));
@@ -4972,6 +4973,7 @@ async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
         .find(|s| s.row.summary.id == agent.id)
         .unwrap();
     assert_eq!(persisted.row.summary.status, SessionStatus::Hibernated);
+    assert_eq!(persisted.row.next_turn_seq, 0);
     assert!(persisted.row.driver_handle_json.is_none());
     assert!(persisted.row.resume_mode.is_none());
     assert!(persisted.turns.is_empty());
@@ -5112,7 +5114,267 @@ async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() 
     let snap = store2.load_sessions_snapshot().unwrap();
     assert_eq!(snap.sessions.len(), 1);
     assert_eq!(snap.sessions[0].row.summary.id, steward.id);
+    assert_eq!(snap.sessions[0].row.next_turn_seq, 0);
     assert!(snap.sessions[0].row.driver_handle_json.is_none());
+    store2.shutdown();
+}
+
+#[tokio::test]
+async fn reset_session_resets_next_turn_seq_and_restarts_at_one() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"read_file","status":"in_progress"}}}}}}'
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","title":"read_file","status":"completed"}}}}}}'
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"reply ok"}}}}}}}}'
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+done
+"#
+    ));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub.clone(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store.clone(),
+    ));
+    let viewer = previews::local_kea_id();
+    let dir = fixture.dir.path();
+    let room = hub
+        .open_private_room(
+            &viewer,
+            "local",
+            dir,
+            Some("turn-seq-room"),
+            Default::default(),
+        )
+        .unwrap()
+        .id;
+
+    let mut events = mgr.subscribe_events();
+    let agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+
+    // Run an initial turn (user seq 1, assistant seq 2) with an activity on turn 1.
+    mgr.prompt(&agent.id, "before reset".into()).await.unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+    store.flush();
+
+    let (_, turns_before) = mgr.session_history(&agent.id).unwrap();
+    let seqs_before: Vec<u64> = turns_before.iter().map(|t| t.seq).collect();
+    assert_eq!(seqs_before, vec![1, 2]);
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&agent.id].next_turn_seq,
+        2
+    );
+    let acts_before = store.load_session_activities(&agent.id, 10).unwrap();
+    assert_eq!(acts_before.len(), 1);
+    assert_eq!(acts_before[0].turn_seq, 1);
+
+    // Reset clears turns, activities, and resets next_turn_seq back to 0.
+    mgr.reset_session(&agent.id).unwrap();
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&agent.id].next_turn_seq,
+        0
+    );
+    assert!(mgr.session_history(&agent.id).unwrap().1.is_empty());
+    assert!(store
+        .load_session_activities(&agent.id, 10)
+        .unwrap()
+        .is_empty());
+    // An UpsertSession while hibernated must not resurrect the old next_turn_seq.
+    mgr.rename_session(&agent.id, "fresh-steward").unwrap();
+    store.flush();
+    let mid_snap = store.load_sessions_snapshot().unwrap();
+    let mid_row = mid_snap
+        .sessions
+        .iter()
+        .find(|s| s.row.summary.id == agent.id)
+        .unwrap();
+    assert_eq!(mid_row.row.next_turn_seq, 0);
+    assert!(mid_row.turns.is_empty());
+
+    // Next turn wakes the hibernated session and starts cleanly at turn_seq = 1.
+    mgr.prompt(&agent.id, "after reset".into()).await.unwrap();
+    wait_for_status(&mut events, &agent.id, SessionStatus::Running).await;
+    wait_for_status(&mut events, &agent.id, SessionStatus::Idle).await;
+    store.flush();
+
+    let (_, turns_after) = mgr.session_history(&agent.id).unwrap();
+    let seqs_after: Vec<u64> = turns_after.iter().map(|t| t.seq).collect();
+    assert_eq!(seqs_after, vec![1, 2]);
+    assert_eq!(turns_after[0].text, "after reset");
+    assert_eq!(turns_after[1].text, "reply ok");
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&agent.id].next_turn_seq,
+        2
+    );
+    let acts_after = store.load_session_activities(&agent.id, 10).unwrap();
+    assert_eq!(acts_after.len(), 1);
+    assert_eq!(acts_after[0].turn_seq, 1);
+
+    // Reload from SQLite and verify turns, activities, and next_turn_seq persisted cleanly.
+    mgr.shutdown_all();
+    store.shutdown();
+    let store2 = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let snap = store2.load_sessions_snapshot().unwrap();
+    let persisted = snap
+        .sessions
+        .iter()
+        .find(|s| s.row.summary.id == agent.id)
+        .unwrap();
+    assert_eq!(persisted.row.next_turn_seq, 2);
+    let persisted_seqs: Vec<u64> = persisted.turns.iter().map(|t| t.seq).collect();
+    assert_eq!(persisted_seqs, vec![1, 2]);
+    assert_eq!(persisted.turns[0].text, "after reset");
+    let persisted_acts = store2.load_session_activities(&agent.id, 10).unwrap();
+    assert_eq!(persisted_acts.len(), 1);
+    assert_eq!(persisted_acts[0].turn_seq, 1);
+    store2.shutdown();
+}
+
+#[tokio::test]
+async fn reset_channel_resets_steward_next_turn_seq_and_restarts_at_one() {
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"read_file","status":"in_progress"}}}}}}'
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","title":"read_file","status":"completed"}}}}}}'
+    printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"steward reply"}}}}}}}}'
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+done
+"#
+    ));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let mgr = Arc::new(SessionManager::with_store(
+        hub.clone(),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+        store.clone(),
+    ));
+    let viewer = previews::local_kea_id();
+    let dir = fixture.dir.path();
+    let room = hub
+        .open_private_room(
+            &viewer,
+            "local",
+            dir,
+            Some("room-seq-reset"),
+            Default::default(),
+        )
+        .unwrap()
+        .id;
+
+    let mut events = mgr.subscribe_events();
+    let steward = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let peer = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("scout".into()),
+            role: AgentRole::Peer,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+    // Run turns on the steward so next_turn_seq advances to 2.
+    mgr.prompt(&steward.id, "pre-reset room turn".into())
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    store.flush();
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&steward.id].next_turn_seq,
+        2
+    );
+
+    // Room reset prunes the peer and resets the preserved steward's next_turn_seq to 0.
+    let (_, pruned, reset) = mgr.reset_channel(&viewer, &room).unwrap();
+    assert_eq!(pruned, vec![peer.id.clone()]);
+    assert_eq!(reset.len(), 1);
+    assert_eq!(reset[0].id, steward.id);
+    assert_eq!(
+        mgr.inner.lock().unwrap().sessions[&steward.id].next_turn_seq,
+        0
+    );
+    assert!(mgr.session_history(&steward.id).unwrap().1.is_empty());
+    assert!(store
+        .load_session_activities(&steward.id, 10)
+        .unwrap()
+        .is_empty());
+
+    // Next turn on the preserved steward starts at turn_seq = 1.
+    mgr.prompt(&steward.id, "post-reset room turn".into())
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Running).await;
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    store.flush();
+
+    let (_, turns_after) = mgr.session_history(&steward.id).unwrap();
+    let seqs_after: Vec<u64> = turns_after.iter().map(|t| t.seq).collect();
+    assert_eq!(seqs_after, vec![1, 2]);
+    assert_eq!(turns_after[0].text, "post-reset room turn");
+    let acts_after = store.load_session_activities(&steward.id, 10).unwrap();
+    assert_eq!(acts_after.len(), 1);
+    assert_eq!(acts_after[0].turn_seq, 1);
+
+    // Reload from SQLite and verify persisted state.
+    mgr.shutdown_all();
+    store.shutdown();
+    let store2 = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let snap = store2.load_sessions_snapshot().unwrap();
+    assert_eq!(snap.sessions.len(), 1);
+    assert_eq!(snap.sessions[0].row.summary.id, steward.id);
+    assert_eq!(snap.sessions[0].row.next_turn_seq, 2);
+    let persisted_seqs: Vec<u64> = snap.sessions[0].turns.iter().map(|t| t.seq).collect();
+    assert_eq!(persisted_seqs, vec![1, 2]);
+    let persisted_acts = store2.load_session_activities(&steward.id, 10).unwrap();
+    assert_eq!(persisted_acts.len(), 1);
+    assert_eq!(persisted_acts[0].turn_seq, 1);
     store2.shutdown();
 }
 

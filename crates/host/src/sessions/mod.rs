@@ -2739,6 +2739,7 @@ impl SessionManager {
         entry.imported_through = None;
         entry.driver_handle_json = None;
         entry.turns.clear();
+        entry.next_turn_seq = 0;
         entry.runtime.auto_paused = false;
         entry.runtime.turn = TurnState::Idle;
         entry.resume_mode = None;

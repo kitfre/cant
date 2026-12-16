@@ -207,6 +207,7 @@ pub(super) fn reset_session_tx(
             recovery_attempted_seq = NULL,
             resume_mode = NULL,
             last_error = NULL,
+            next_turn_seq = 0,
             updated_at = ?3
          WHERE id = ?1",
         params![session_id, status, updated_at as i64],
