@@ -381,8 +381,17 @@ done"#
     for body in ["@helper first", "@helper second"] {
         let posted = mgr
             .publish(
-                || ctx.comms.send_message("cli", &ctx.cwd, &room, body.into()),
-                |r| Some(&r.message),
+                |recipients| {
+                    ctx.comms.send_message_with_position(
+                        "cli",
+                        &ctx.cwd,
+                        &room,
+                        body.into(),
+                        None,
+                        recipients,
+                    )
+                },
+                |r| (Some(&r.message), &mut r.deliveries),
             )
             .unwrap();
         mgr.route_addressed(&posted.message, Some(&sid));
@@ -5733,14 +5742,15 @@ done
             .await
             .unwrap_err()
             .contains("recovery busy"));
-        mgr.comms
-            .send_message(
-                "cli",
-                w.fixture.dir.path(),
-                &w.room,
-                "@chief new request".into(),
-            )
-            .unwrap();
+        let sent = post(&mgr, &w.room, "@chief new request").unwrap();
+        let chief = sent.deliveries.iter().find(|r| r.peer == CHIEF).unwrap();
+        assert_eq!(
+            chief.delivery,
+            DeliveryOutcome::Managed(TurnDisposition::Deferred {
+                reason: DeferReason::Recovering,
+                persisted: false
+            })
+        );
         timeout(Duration::from_secs(3), async {
             while mgr.inner.lock().unwrap().sessions[CHIEF]
                 .runtime
@@ -5826,6 +5836,453 @@ done
             panic!("expected pending notice")
         };
         key
+    }
+
+    fn post(
+        mgr: &Arc<SessionManager>,
+        target: &str,
+        body: &str,
+    ) -> Result<crate::comms::SendResult, String> {
+        mgr.publish(
+            |recipients| {
+                mgr.comms.send_to_target_with(
+                    "cli",
+                    Path::new("/workspace/demo"),
+                    None,
+                    target,
+                    body.into(),
+                    recipients,
+                )
+            },
+            |r| (Some(&r.message), &mut r.deliveries),
+        )
+    }
+
+    fn stored(mgr: &SessionManager, channel: &str) -> crate::store::PersistedChannel {
+        mgr.store
+            .as_ref()
+            .unwrap()
+            .load_comms_snapshot()
+            .unwrap()
+            .channels
+            .into_iter()
+            .find(|c| c.row.id == channel)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_capabilities_wake_then_deliver_in_order_without_room_effects() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut events = mgr.subscribe_events();
+        let mut stream = mgr.subscribe_events();
+        let mut ctx = session_context_with_hub(&w.fixture, mgr.comms.clone());
+        ctx.sessions = mgr.clone();
+        crate::comms::register_comms_capabilities(&ctx.catalog);
+        let cap = |name: &str| {
+            ctx.catalog
+                .get_by_api_path(&["channels".into(), name.into()])
+                .unwrap()
+        };
+        let open = cap("open")
+            .call(&ctx, json!({"to":"scout","message":"first note"}))
+            .await
+            .unwrap();
+        let dm = open["channel"]["id"].as_str().unwrap();
+        assert_eq!(
+            open["deliveries"][0]["delivery"]["managed"]["kind"],
+            "persisted"
+        );
+        let channel = stored(&mgr, dm);
+        assert_eq!(channel.messages[0].body, "first note");
+        assert_eq!(channel.pending[0].0.cause, "dm:1");
+        assert!(!channel.row.notified_cursors.contains_key(CHILD));
+        assert!(!w
+            .db()
+            .query_row("SELECT payload FROM coordination", [], |r| r
+                .get::<_, String>(0))
+            .unwrap()
+            .contains("first note"));
+        mgr.start_channel_router();
+        for i in 1..=3 {
+            if i > 1 {
+                let result = cap("send")
+                    .call(&ctx, json!({"channel":dm,"body":format!("note {i}")}))
+                    .await
+                    .unwrap();
+                assert_eq!(result["deliveries"][0]["status"], "persisted");
+                assert_eq!(result["deliveries"][0]["transport"], "push");
+            }
+            wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+            wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+        }
+        let turns = mgr.session_history(CHILD).unwrap().1;
+        assert_eq!(turns.len(), 6);
+        for (i, text) in ["first note", "note 2", "note 3"].iter().enumerate() {
+            let prompt = &turns[2 * i].text;
+            assert!(prompt.starts_with(&format!("[direct-message {dm} #{} from @", i + 1)));
+            assert!(
+                prompt.contains(&format!("(channels/send \"{dm}\" \"...\")"))
+                    && prompt.ends_with(text)
+            );
+        }
+        let channel = stored(&mgr, dm);
+        assert_eq!(channel.row.notified_cursors[CHILD], 3);
+        assert!(channel.pending.is_empty());
+        while let Ok((_, event)) = stream.try_recv() {
+            assert!(!matches!(event, DaemonEvent::SessionDelta { .. }));
+        }
+        assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
+        assert!(w.pending(&mgr).is_empty());
+        w.no_chat(&mgr);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn daemon_receipts_cover_direct_wake_and_room_open_and_decode_legacy_responses() {
+        use crate::daemon::tests::rpc;
+        use cant_protocol::daemon::{DaemonRequest, DaemonResponse, DeliveryStatus};
+        let w = World::new(false, false);
+        let repl = Arc::new(crate::repl::ReplManager::with_launch(
+            Arc::new(StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(crate::adapter::AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+            Arc::new(StateStore::open(&w.cfg).unwrap().0),
+            InteractiveLaunchConfig {
+                agy: w.fixture.launch_config(),
+                ..Default::default()
+            },
+        ));
+        let mgr = repl.sessions();
+        let mut events = mgr.subscribe_events();
+        mgr.start_channel_router();
+        let legacy = |response: &DaemonResponse| {
+            let mut json = serde_json::to_value(response).unwrap();
+            json.as_object_mut().unwrap().remove("deliveries").unwrap();
+            match serde_json::from_value::<DaemonResponse>(json).unwrap() {
+                DaemonResponse::ChannelSent { deliveries, .. }
+                | DaemonResponse::ChannelOpened { deliveries, .. } => {
+                    assert!(deliveries.is_empty())
+                }
+                _ => panic!("expected a post receipt"),
+            }
+        };
+        for text in ["first", "second"] {
+            let sent = rpc(
+                &repl,
+                &DaemonRequest::ChannelSend {
+                    target: "chief".into(),
+                    body: text.into(),
+                    session_id: None,
+                    handle: None,
+                    cwd: None,
+                    reply_capabilities: vec![],
+                },
+            )
+            .await;
+            legacy(&sent);
+            let DaemonResponse::ChannelSent { deliveries, .. } = sent else {
+                unreachable!()
+            };
+            assert_eq!(deliveries[0].status, DeliveryStatus::Persisted);
+            wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+            wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        }
+        w.no_chat(mgr);
+        let opened = rpc(
+            &repl,
+            &DaemonRequest::ChannelOpen {
+                name: Some("orchard".into()),
+                message: Some("@chief question".into()),
+                session_id: None,
+                handle: None,
+                cwd: None,
+                group: None,
+                topic: None,
+                workspaces: vec![],
+                prompts: None,
+            },
+        )
+        .await;
+        legacy(&opened);
+        let DaemonResponse::ChannelOpened { deliveries, .. } = opened else {
+            unreachable!()
+        };
+        for report in deliveries {
+            assert_eq!(
+                report.status,
+                if report.peer == CHIEF {
+                    DeliveryStatus::Enqueued
+                } else {
+                    DeliveryStatus::NotAddressed
+                }
+            );
+        }
+        wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        w.close(mgr.clone());
+    }
+
+    #[test]
+    fn direct_backpressure_and_claim_are_fifo_and_atomic() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        let _push = mgr.comms.acquire_push(CHIEF);
+        let tx = mgr.inner.lock().unwrap().sessions[CHIEF]
+            .runtime
+            .commands()
+            .unwrap();
+        let full = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        let dm = post(&mgr, CHIEF, "one").unwrap().channel_id;
+        for n in 2..=10 {
+            post(&mgr, &dm, &n.to_string()).unwrap();
+        }
+        mgr.scan_pending();
+        assert!(inbox.cmd_rx.try_recv().is_err());
+        drop(full);
+        let key = queued_key(&mgr, &mut inbox);
+        assert_eq!(key.cause, "dm:1");
+        mgr.comms.read_channel(Some(CHIEF), &dm, false, 20).unwrap();
+        assert!(mgr.comms.drain_notices(CHIEF).is_empty());
+        let conn = w.db();
+        conn.execute_batch("CREATE TRIGGER fail_claim BEFORE INSERT ON session_turns BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(mgr.begin_coordination(&key, 1).is_err());
+        conn.execute_batch("DROP TRIGGER fail_claim").unwrap();
+        let channel = stored(&mgr, &dm);
+        assert_eq!(channel.pending.len(), 10);
+        assert!(!channel.row.notified_cursors.contains_key(CHIEF));
+        for seq in 1..=10 {
+            let key = queued_key(&mgr, &mut inbox);
+            assert_eq!(key.cause, format!("dm:{seq}"));
+            let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            assert_eq!(stored(&mgr, &dm).row.notified_cursors[CHIEF], seq);
+            mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed("ok"), |_| false)
+                .unwrap();
+        }
+        assert!(stored(&mgr, &dm).pending.is_empty());
+        w.close(mgr);
+    }
+
+    #[test]
+    fn failed_posts_do_not_publish_messages_channels_or_wakes() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let conn = w.db();
+        let mut events = mgr.comms.subscribe_channel_updates();
+        conn.execute_batch(FAIL_HANDOFF).unwrap();
+        assert!(post(&mgr, CHIEF, "not committed").is_err());
+        assert_eq!(mgr.comms.list_channels(Some(CHIEF), true).len(), 1);
+        assert_eq!(
+            mgr.store
+                .as_ref()
+                .unwrap()
+                .load_comms_snapshot()
+                .unwrap()
+                .channels
+                .len(),
+            1
+        );
+        assert!(mgr.comms.pending_notices().is_empty());
+        assert!(events.try_recv().is_err());
+        conn.execute_batch("DROP TRIGGER fail_handoff").unwrap();
+        let dm = post(&mgr, CHIEF, "committed").unwrap().channel_id;
+        assert_eq!(dm, "ch-2");
+        conn.execute_batch("CREATE TRIGGER no_message BEFORE INSERT ON channel_messages BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        for id in [&dm, &w.room] {
+            let before = mgr.comms.last_message_seq(id);
+            assert!(post(&mgr, id, "ignored").is_err());
+            assert_eq!(mgr.comms.last_message_seq(id), before);
+            assert_eq!(stored(&mgr, id).row.next_seq, before);
+        }
+        let opts = OpenChannelOpts {
+            name: Some("orchard".into()),
+            topic: Some("tentative".into()),
+            message: Some("ignore".into()),
+            ..Default::default()
+        };
+        assert!(mgr
+            .comms
+            .open_channel("guest", w.fixture.dir.path(), opts)
+            .is_err());
+        let room = mgr.comms.channel_summary(None, &w.room).unwrap();
+        assert!(room.topic.is_none() && !room.member_ids.iter().any(|id| id == "guest"));
+        assert_eq!(mgr.comms.pending_notices().len(), 1);
+        w.close(mgr);
+    }
+
+    #[test]
+    fn direct_claim_skips_pruned_or_mismatched_messages_after_reopen() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let dm = post(&mgr, CHIEF, "first").unwrap().channel_id;
+        post(&mgr, &dm, "second").unwrap();
+        post(&mgr, &dm, "third").unwrap();
+        w.close(mgr);
+        w.db()
+            .execute_batch(
+                "DELETE FROM channel_messages WHERE seq=1;
+            UPDATE channel_messages SET from_id='other' WHERE seq=2;",
+            )
+            .unwrap();
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        for _ in 0..2 {
+            let key = queued_key(&mgr, &mut inbox);
+            assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+        }
+        assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
+        assert_eq!(stored(&mgr, &dm).pending.len(), 1);
+        let key = queued_key(&mgr, &mut inbox);
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.ends_with("third"));
+        assert!(stored(&mgr, &dm).pending.is_empty());
+        w.close(mgr);
+    }
+
+    #[test]
+    fn direct_revocation_before_claim_purges_notices() {
+        for action in ["leave", "close", "archive", "reset", "stop", "remove"] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let dm = post(&mgr, CHIEF, "pending").unwrap().channel_id;
+            let key = if matches!(action, "leave" | "close" | "archive") {
+                queued_key(&mgr, &mut attach(&mgr, CHIEF))
+            } else {
+                mgr.comms.pending_notices()[0].0.clone()
+            };
+            match action {
+                "leave" => {
+                    mgr.comms.leave_channel(CHIEF, &dm).unwrap();
+                }
+                "close" => {
+                    mgr.comms.close_channel("cli", &dm, None).unwrap();
+                }
+                "archive" => {
+                    mgr.comms.archive_channel(None, &w.room, true).unwrap();
+                }
+                "reset" => {
+                    mgr.reset_session(CHIEF).unwrap();
+                }
+                "stop" => mgr.stop_session(CHIEF).unwrap(),
+                _ => {
+                    mgr.remove_session(CHIEF).unwrap();
+                }
+            }
+            assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+            assert!(!mgr.comms.authorized_notice(&key, Some(&w.room)));
+            assert!(mgr.comms.pending_notices().is_empty(), "{action}");
+            assert!(stored(&mgr, &dm).pending.is_empty(), "{action}");
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn direct_terminal_and_deferred_receipts_do_not_advance_cursors() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        for (id, reason) in [
+            (CHIEF, DeferReason::InterruptedHold),
+            (CHILD, DeferReason::AutoPaused),
+        ] {
+            if id == CHILD {
+                mgr.inner
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .get_mut(id)
+                    .unwrap()
+                    .runtime
+                    .auto_paused = true;
+            }
+            let sent = post(&mgr, id, "wait").unwrap();
+            assert_eq!(
+                sent.deliveries[0].delivery,
+                DeliveryOutcome::Managed(TurnDisposition::Deferred {
+                    reason,
+                    persisted: true
+                })
+            );
+            mgr.scan_pending();
+            assert_eq!(stored(&mgr, &sent.channel_id).pending.len(), 1);
+        }
+        mgr.comms.leave_channel("sess_fern", &w.room).unwrap();
+        let sent = post(&mgr, "sess_fern", "not authorized").unwrap();
+        assert_eq!(
+            sent.deliveries[0].delivery,
+            DeliveryOutcome::Managed(TurnDisposition::Failed {
+                reason: FailReason::Unauthorized
+            })
+        );
+        assert!(stored(&mgr, &sent.channel_id).pending.is_empty());
+        mgr.stop_session(CHIEF).unwrap();
+        mgr.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(CHILD)
+            .unwrap()
+            .summary
+            .status = SessionStatus::Error;
+        for (id, reason) in [(CHIEF, FailReason::Stopped), (CHILD, FailReason::Errored)] {
+            // Stop and driver detach remove the transport record, not the session.
+            mgr.comms.detach_peer(id);
+            let sent = post(&mgr, id, "not admitted").unwrap();
+            assert_eq!(
+                sent.deliveries[0].delivery,
+                DeliveryOutcome::Managed(TurnDisposition::Failed { reason })
+            );
+            let ch = stored(&mgr, &sent.channel_id);
+            assert!(ch.pending.is_empty() && !ch.row.notified_cursors.contains_key(id));
+        }
+        w.close(mgr);
+    }
+
+    #[test]
+    fn room_receipts_follow_admission_not_push_reachability() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHILD);
+        let _push = mgr.comms.acquire_push(CHILD);
+        let _quiet = mgr.comms.acquire_push("sess_fern");
+        mgr.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(CHIEF)
+            .unwrap()
+            .runtime
+            .hold_through = 1;
+        let sent = post(&mgr, &w.room, "@chief @scout review").unwrap();
+        let report = |id: &str| sent.deliveries.iter().find(|r| r.peer == id).unwrap();
+        assert_eq!(
+            report(CHILD).delivery,
+            DeliveryOutcome::Managed(TurnDisposition::Enqueued)
+        );
+        assert_eq!(
+            report(CHIEF).delivery,
+            DeliveryOutcome::Managed(TurnDisposition::Deferred {
+                reason: DeferReason::InterruptedHold,
+                persisted: false
+            })
+        );
+        assert_eq!(
+            report("sess_fern").delivery,
+            DeliveryOutcome::Managed(TurnDisposition::NotAddressed {
+                reason: NotAddressedReason::NotMentioned
+            })
+        );
+        assert!(sent
+            .deliveries
+            .iter()
+            .all(|r| r.status == r.delivery.status()));
+        assert!(inbox.cmd_rx.try_recv().is_ok());
+        let cursors = stored(&mgr, &w.room).row.notified_cursors;
+        assert_eq!(cursors[CHILD], 1);
+        assert_eq!(cursors[CHIEF], 1);
+        assert!(!cursors.contains_key("sess_fern"));
+        w.close(mgr);
     }
 
     #[test]

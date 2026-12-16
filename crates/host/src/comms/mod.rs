@@ -33,24 +33,14 @@ pub const MAX_NOTICE_BODY_BYTES: usize = 4096;
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 30;
 pub const MAX_WAIT_TIMEOUT_SECS: u64 = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DeliveryStatus {
-    Pushed,
-    Woken,
-    Queued,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeliveryReport {
-    pub peer: String,
-    pub handle: String,
-    pub status: DeliveryStatus,
-}
+use crate::sessions::Recipients;
+pub use cant_protocol::daemon::{
+    DeferReason, DeliveryOutcome, DeliveryReport, DeliveryStatus, FailReason, NotAddressedReason,
+    TransportHint, TurnDisposition, UnmanagedDelivery,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenMode {
+pub(crate) enum OpenMode {
     Join,
     /// Create a named public room for a handoff, without claiming a handle in it.
     CreateOnly,
@@ -441,81 +431,12 @@ impl ChannelRecord {
         Ok(())
     }
 
-    fn append_message(
-        &mut self,
-        peers: &HashMap<String, PeerRecord>,
-        caller_id: &str,
-        body: String,
-        reply_position: Option<ReplyPosition>,
-        now: u64,
-    ) -> Result<(SendResult, ChannelNotice), String> {
-        if body.trim().is_empty() {
-            return Err("Message body cannot be empty.".into());
-        }
-        let (from_handle, from_harness) = peers
-            .get(caller_id)
-            .map(|p| (p.handle.clone(), p.harness))
-            .unwrap_or_else(|| (caller_id.to_string(), infer_harness(caller_id)));
-
-        self.ensure_open(Some(caller_id))?;
-        self.members.insert(caller_id.to_string());
-        self.next_seq += 1;
-        let seq = self.next_seq;
-        let message = ChannelMessage {
-            history: None,
-            reply_position,
-            seq,
-            channel_id: self.id.clone(),
-            from: caller_id.to_string(),
-            from_handle,
-            body,
-            timestamp_ms: now,
-        };
-        self.messages.push(message.clone());
-
-        let notice = build_notice(self, &message, from_harness);
-        let mut deliveries = Vec::new();
-
-        for member_id in &self.members {
-            if member_id == caller_id {
-                continue;
-            }
-            let (handle, reachability) = peers
-                .get(member_id)
-                .map(|p| (p.handle.clone(), p.reachability()))
-                .unwrap_or_else(|| (member_id.clone(), PeerReachability::Idle));
-
-            let status = match reachability {
-                PeerReachability::Listening => DeliveryStatus::Woken,
-                PeerReachability::Push => {
-                    let n = self.notified_cursors.entry(member_id.clone()).or_insert(0);
-                    *n = (*n).max(seq);
-                    DeliveryStatus::Pushed
-                }
-                PeerReachability::Active | PeerReachability::Idle => DeliveryStatus::Queued,
-            };
-            deliveries.push(DeliveryReport {
-                peer: member_id.clone(),
-                handle,
-                status,
-            });
-        }
-
-        Ok((
-            SendResult {
-                channel_id: self.id.clone(),
-                message,
-                deliveries,
-            },
-            notice,
-        ))
-    }
-
     fn read(
         &mut self,
         caller_id: Option<&str>,
         limit: usize,
         mode: ReadMode,
+        managed: bool,
     ) -> Result<Vec<ChannelMessage>, String> {
         self.ensure_access(caller_id)?;
         let picked: Vec<ChannelMessage> = if matches!(mode, ReadMode::Consume { unread_only: true })
@@ -541,8 +462,10 @@ impl ChannelRecord {
             if let (Some(cid), Some(last)) = (caller_id, picked.last()) {
                 let r = self.read_cursors.entry(cid.to_string()).or_insert(0);
                 *r = (*r).max(last.seq);
-                let n = self.notified_cursors.entry(cid.to_string()).or_insert(0);
-                *n = (*n).max(last.seq);
+                if !managed {
+                    let n = self.notified_cursors.entry(cid.to_string()).or_insert(0);
+                    *n = (*n).max(last.seq);
+                }
             }
         }
         Ok(picked)
@@ -691,6 +614,104 @@ pub struct ListenGuard {
 }
 pub struct ActiveGuard {
     _guard: PeerGuard,
+}
+
+impl CommsInner {
+    /// The managed registry outlives transport records. Only the session
+    /// manager's locked view can authorize staging work for a direct inbox.
+    fn plan_delivery(
+        &self,
+        ch: &ChannelRecord,
+        id: &str,
+        message: &ChannelMessage,
+        recipients: Recipients<'_>,
+        durable: bool,
+    ) -> (DeliveryReport, Option<Coordination>) {
+        let peer = self.peers.get(id);
+        let transport = peer.map_or(TransportHint::Idle, PeerRecord::reachability);
+        let session = recipients.get(id);
+        let handle = peer
+            .map(|p| p.handle.as_str())
+            .or_else(|| session.and_then(|(s, _)| s.handle.as_deref()))
+            .unwrap_or(id);
+        let report = |delivery: DeliveryOutcome| DeliveryReport {
+            peer: id.into(),
+            handle: handle.into(),
+            transport,
+            delivery,
+            status: delivery.status(),
+        };
+        if session.is_none() && !self.managed.contains_key(id) {
+            let outcome = match transport {
+                TransportHint::Listening => UnmanagedDelivery::Woken,
+                TransportHint::Push => UnmanagedDelivery::Pushed,
+                TransportHint::Active | TransportHint::Idle => UnmanagedDelivery::Queued,
+            };
+            return (report(DeliveryOutcome::Unmanaged(outcome)), None);
+        }
+        let managed = |d| report(DeliveryOutcome::Managed(d));
+        let failed = |reason| (managed(TurnDisposition::Failed { reason }), None);
+        match session.map(|(s, _)| s.status) {
+            Some(SessionStatus::Stopped) => return failed(FailReason::Stopped),
+            Some(SessionStatus::Error) => return failed(FailReason::Errored),
+            _ => {}
+        }
+        if ch.kind == ChannelKind::Room {
+            let home = session
+                .map(|(s, _)| s.channel_id.as_ref())
+                .unwrap_or_else(|| self.managed[id].as_ref());
+            // Synchronous publish replaces this provisional outcome. Internal
+            // room replies are admitted later by the ordered broadcast.
+            let disposition = if home == Some(&ch.id) {
+                TurnDisposition::Deferred {
+                    reason: DeferReason::AwaitingAdmission,
+                    persisted: false,
+                }
+            } else {
+                TurnDisposition::NotAddressed {
+                    reason: NotAddressedReason::OtherHomeRoom,
+                }
+            };
+            return (managed(disposition), None);
+        }
+        let Some((session, hold)) = session else {
+            return failed(FailReason::Unauthorized);
+        };
+        if !ch.direct_member(id) || !self.active_home(id, session.channel_id.as_deref()) {
+            return failed(FailReason::Unauthorized);
+        }
+        let disposition = match (hold, durable) {
+            (None, true) => TurnDisposition::Persisted,
+            (reason, persisted) => TurnDisposition::Deferred {
+                reason: reason.unwrap_or(DeferReason::AwaitingAdmission),
+                persisted,
+            },
+        };
+        let dm = Coordination::Direct {
+            source: ch.id.clone(),
+            seq: message.seq,
+            sender: message.from.clone(),
+        };
+        (managed(disposition), Some(dm))
+    }
+}
+
+enum PostTarget {
+    Existing(String),
+    New(Box<ChannelRecord>),
+}
+
+impl PostTarget {
+    fn install(self, inner: &mut CommsInner) -> String {
+        match self {
+            Self::Existing(id) => id,
+            Self::New(channel) => {
+                let id = channel.id.clone();
+                install_channel(inner, *channel);
+                id
+            }
+        }
+    }
 }
 
 pub struct CommsHub {
@@ -934,43 +955,15 @@ impl CommsHub {
         }
     }
 
-    // Membership, sequence allocation and persistence share one lock. Queue the
-    // exact row and message before broadcasting; never re-resolve an alias here.
-    fn publish_locked(
-        &self,
-        inner: &mut CommsInner,
-        id: String,
-        post: Option<(&SendResult, ChannelNotice)>,
-    ) {
+    // Non-message updates only. Posts commit their own row and message atomically.
+    fn publish_locked(&self, inner: &mut CommsInner, id: String) {
         if let Some(store) = &self.store {
             let ch = inner.channels.get_mut(&id).expect("installed channel");
             ch.updated_at = now_ms();
             store.send(StoreOp::SetNextChannelNum(inner.next_channel_num));
             store.send(StoreOp::UpsertChannel(ch.to_row()));
-            if let Some((sent, _)) = &post {
-                store.send(StoreOp::InsertMessage {
-                    channel_id: id.clone(),
-                    message: sent.message.clone(),
-                });
-            }
         }
-        let message = post.map(|(sent, notice)| {
-            for delivery in &sent.deliveries {
-                if delivery.status == DeliveryStatus::Pushed {
-                    let _ = self.event_tx.send((
-                        delivery.peer.clone(),
-                        DaemonEvent::ChannelMessage {
-                            notice: notice.clone(),
-                        },
-                    ));
-                }
-            }
-            for delivery in &sent.deliveries {
-                let _ = self.wait_tx.send((delivery.peer.clone(), id.clone()));
-            }
-            sent.message.clone()
-        });
-        let _ = self.channel_updates_tx.send((id, message));
+        let _ = self.channel_updates_tx.send((id, None));
     }
 
     pub fn pin_channel(
@@ -1138,6 +1131,21 @@ impl CommsHub {
         }
         ch.archived_at = archived.then_some(ts);
         ch.updated_at = ts;
+        if archived {
+            let CommsInner {
+                channels, managed, ..
+            } = &mut *inner;
+            for thread in channels
+                .values_mut()
+                .filter(|ch| ch.kind == ChannelKind::Direct)
+            {
+                thread.pending.retain(|k, p| {
+                    !matches!(p.notice, Coordination::Direct { .. })
+                        || (k.room != ch_id
+                            && managed.get(&k.recipient).and_then(Option::as_ref) != Some(&ch_id))
+                });
+            }
+        }
         let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
         let _ = self.channel_updates_tx.send((ch_id, None));
         Ok(out)
@@ -1283,7 +1291,7 @@ impl CommsHub {
             }
         }
         for ch_id in affected_channels {
-            self.publish_locked(&mut inner, ch_id, None);
+            self.publish_locked(&mut inner, ch_id);
         }
     }
 
@@ -1401,15 +1409,22 @@ impl CommsHub {
         caller_cwd: &Path,
         opts: OpenChannelOpts,
     ) -> Result<OpenChannelResult, String> {
-        self.open_channel_with_mode(caller_id, caller_cwd, opts, OpenMode::Join)
+        self.open_channel_with_mode(
+            caller_id,
+            caller_cwd,
+            opts,
+            OpenMode::Join,
+            Recipients::default(),
+        )
     }
 
-    fn open_channel_with_mode(
+    pub(crate) fn open_channel_with_mode(
         &self,
         caller_id: &str,
         caller_cwd: &Path,
         opts: OpenChannelOpts,
         mode: OpenMode,
+        recipients: Recipients<'_>,
     ) -> Result<OpenChannelResult, String> {
         let group = opts.group.as_deref().map(normalize_group).transpose()?;
         let mut mounts = workspaces::initial(opts.workspaces)?;
@@ -1434,13 +1449,19 @@ impl CommsHub {
         if mode == OpenMode::Join {
             target_peer_ids.insert(caller_id.to_string());
         }
-        if let Some(ref to) = opts.to {
-            let resolved = resolve_peer_locked(&inner, caller_id, to, now, self.stale_after_ms)?;
-            target_peer_ids.insert(resolved);
-        }
-        for member in &opts.members {
-            let resolved =
-                resolve_peer_locked(&inner, caller_id, member, now, self.stale_after_ms)?;
+        for member in opts.to.iter().chain(&opts.members) {
+            let resolved = if opts.name.is_none() {
+                resolve_direct_locked(
+                    &inner,
+                    caller_id,
+                    member,
+                    now,
+                    self.stale_after_ms,
+                    recipients,
+                )?
+            } else {
+                resolve_peer_locked(&inner, caller_id, member, now, self.stale_after_ms)?
+            };
             target_peer_ids.insert(resolved);
         }
 
@@ -1448,94 +1469,109 @@ impl CommsHub {
             ws.added_by = Some(inner.peers[caller_id].handle.clone());
         }
 
-        let channel_id = if let Some(ref raw_name) = opts.name {
-            let room_name = normalize_room_name(raw_name)?;
-            let open_existing = inner
-                .room_by_name
-                .get(&room_name)
-                .filter(|id| inner.channels.get(*id).is_some_and(|ch| !ch.closed))
-                .cloned();
-            if let Some(existing_id) = open_existing {
-                if mode == OpenMode::CreateOnly
-                    || inner.channels[&existing_id].visibility == ChannelVisibility::Private
-                {
-                    return Err("Room name is unavailable.".into());
-                }
-                if group.is_some() || !mounts.is_empty() {
-                    return Err("Room already exists. Use channels/update or channels/set-workspaces to edit it.".into());
-                }
-                admit_members_locked(
-                    &mut inner,
-                    &existing_id,
-                    &target_peer_ids,
-                    now,
-                    self.stale_after_ms,
-                )?;
-                let ch = inner.channels.get_mut(&existing_id).unwrap();
-                if let Some(ref topic) = opts.topic {
-                    let trimmed = topic.trim();
-                    if !trimmed.is_empty() && ch.topic.is_none() {
-                        ch.topic = Some(trimmed.to_string());
-                    }
-                }
-                existing_id
-            } else {
+        let name = opts.name.as_deref().map(normalize_room_name).transpose()?;
+        let existing = name
+            .as_ref()
+            .and_then(|name| inner.room_by_name.get(name))
+            .filter(|id| inner.channels.get(*id).is_some_and(|ch| !ch.closed))
+            .cloned();
+        let mut rollback = None;
+        let target = if let Some(id) = existing {
+            let ch = &inner.channels[&id];
+            if mode == OpenMode::CreateOnly || ch.visibility == ChannelVisibility::Private {
+                return Err("Room name is unavailable.".into());
+            }
+            if group.is_some() || !mounts.is_empty() {
+                return Err("Room already exists. Use channels/update or channels/set-workspaces to edit it.".into());
+            }
+            // Joining can also disambiguate handles. These tentative edits are
+            // private to the mutation lock and must not escape a failed post.
+            if opts.message.is_some() {
+                let handles = ch
+                    .members
+                    .union(&target_peer_ids)
+                    .filter_map(|sid| {
+                        inner
+                            .peers
+                            .get(sid)
+                            .map(|p| (sid.clone(), p.handle.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                rollback = Some((
+                    id.clone(),
+                    ch.members.clone(),
+                    ch.topic.clone(),
+                    ch.prompts.clone(),
+                    handles,
+                ));
+            }
+            admit_members_locked(&mut inner, &id, &target_peer_ids, now, self.stale_after_ms)?;
+            let ch = inner.channels.get_mut(&id).unwrap();
+            if ch.topic.is_none() {
+                ch.topic = opts
+                    .topic
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+            }
+            if ch.prompts.is_none() {
+                ch.prompts = opts.prompts.and_then(RoomPrompts::normalized);
+            }
+            PostTarget::Existing(id)
+        } else {
+            let kind = if let Some(name) = &name {
                 check_room_admission_locked(
                     &inner,
-                    &format!("#{room_name}"),
+                    &format!("#{name}"),
                     &BTreeSet::new(),
                     &target_peer_ids,
                     now,
                     self.stale_after_ms,
                 )?;
-                create_channel_locked(
-                    &mut inner,
-                    ChannelKind::Room,
-                    Some(room_name),
-                    opts.topic.clone(),
-                    target_peer_ids,
-                )
-            }
-        } else if opts.to.is_none() && opts.members.is_empty() {
-            let has_topic = opts.topic.as_deref().is_some_and(|t| !t.trim().is_empty());
-            if mounts.is_empty() && !has_topic && group.is_none() {
-                return Err("channels/open requires #:name (for a room) or #:to / #:members (for a direct channel).".into());
-            }
-            create_channel_locked(
-                &mut inner,
-                ChannelKind::Room,
-                None,
-                opts.topic.clone(),
+                ChannelKind::Room
+            } else if opts.to.is_none() && opts.members.is_empty() {
+                let has_topic = opts.topic.as_deref().is_some_and(|t| !t.trim().is_empty());
+                if mounts.is_empty() && !has_topic && group.is_none() {
+                    return Err("channels/open requires #:name (for a room) or #:to / #:members (for a direct channel).".into());
+                }
+                ChannelKind::Room
+            } else {
+                if group.is_some() || !mounts.is_empty() {
+                    return Err("Only rooms can have groups or mounted workspaces.".into());
+                }
+                ChannelKind::Direct
+            };
+            let mut ch = stage_channel(
+                &inner,
+                kind,
+                ChannelVisibility::Public,
+                name,
+                opts.topic,
                 target_peer_ids,
-            )
-        } else {
-            if group.is_some() || !mounts.is_empty() {
-                return Err("Only rooms can have groups or mounted workspaces.".into());
-            }
-            create_channel_locked(
-                &mut inner,
-                ChannelKind::Direct,
-                None,
-                opts.topic.clone(),
-                target_peer_ids,
-            )
-        };
-
-        let ch = inner.channels.get_mut(&channel_id).unwrap();
-        if group.is_some() || !mounts.is_empty() {
+            );
             ch.group = group;
             ch.workspaces = mounts;
-        }
-        if ch.prompts.is_none() {
             ch.prompts = opts.prompts.and_then(RoomPrompts::normalized);
-        }
-        let (message, deliveries) = if let Some(body) = opts.message {
-            let sent =
-                self.post_locked(&mut inner, caller_id, channel_id.clone(), body, None, now)?;
-            (Some(sent.message), sent.deliveries)
+            PostTarget::New(Box::new(ch))
+        };
+        let (channel_id, message, deliveries) = if let Some(body) = opts.message {
+            let sent = self
+                .post_locked(&mut inner, caller_id, target, body, None, recipients)
+                .inspect_err(|_| {
+                    if let Some((id, members, topic, prompts, handles)) = rollback {
+                        let ch = inner.channels.get_mut(&id).unwrap();
+                        ch.members = members;
+                        ch.topic = topic;
+                        ch.prompts = prompts;
+                        for (sid, handle) in handles {
+                            inner.peers.get_mut(&sid).unwrap().handle = handle;
+                        }
+                    }
+                })?;
+            (sent.channel_id, Some(sent.message), sent.deliveries)
         } else {
-            self.publish_locked(&mut inner, channel_id.clone(), None);
-            (None, Vec::new())
+            let id = target.install(&mut inner);
+            self.publish_locked(&mut inner, id.clone());
+            (id, None, Vec::new())
         };
         Ok(OpenChannelResult {
             channel: inner.channels[&channel_id].summary(Some(caller_id), &inner.peers),
@@ -1631,7 +1667,7 @@ impl CommsHub {
             self.stale_after_ms,
         )?;
         let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
-        self.publish_locked(&mut inner, ch_id, None);
+        self.publish_locked(&mut inner, ch_id);
         Ok(summary)
     }
 
@@ -1673,6 +1709,25 @@ impl CommsHub {
         target: &str,
         body: String,
     ) -> Result<SendResult, String> {
+        self.send_to_target_with(
+            caller_id,
+            caller_cwd,
+            handle_override,
+            target,
+            body,
+            Recipients::default(),
+        )
+    }
+
+    pub(crate) fn send_to_target_with(
+        &self,
+        caller_id: &str,
+        caller_cwd: &Path,
+        handle_override: Option<&str>,
+        target: &str,
+        body: String,
+        recipients: Recipients<'_>,
+    ) -> Result<SendResult, String> {
         if let Some(h) = handle_override {
             let _ = self.announce(caller_id, caller_cwd, Some(h), None, None);
         }
@@ -1687,22 +1742,35 @@ impl CommsHub {
             now,
         );
         // Prefer existing channel/room first; never mask channel errors by falling back to peers.
-        let channel_id = if let Some(ch_id) = lookup_channel_locked(&inner, trimmed) {
-            ch_id
+        let target = if let Some(ch_id) = lookup_channel_locked(&inner, trimmed) {
+            PostTarget::Existing(ch_id)
         } else if trimmed.starts_with('#') {
             return Err(format!("Unknown channel '{trimmed}'."));
         } else {
             if body.trim().is_empty() {
                 return Err("Message body cannot be empty.".into());
             }
-            let resolved_peer =
-                resolve_peer_locked(&inner, caller_id, trimmed, now, self.stale_after_ms)?;
+            let resolved_peer = resolve_direct_locked(
+                &inner,
+                caller_id,
+                trimmed,
+                now,
+                self.stale_after_ms,
+                recipients,
+            )?;
             let mut members = BTreeSet::new();
             members.insert(caller_id.to_string());
             members.insert(resolved_peer);
-            create_channel_locked(&mut inner, ChannelKind::Direct, None, None, members)
+            PostTarget::New(Box::new(stage_channel(
+                &inner,
+                ChannelKind::Direct,
+                ChannelVisibility::Public,
+                None,
+                None,
+                members,
+            )))
         };
-        self.post_locked(&mut inner, caller_id, channel_id, body, None, now)
+        self.post_locked(&mut inner, caller_id, target, body, None, recipients)
     }
 
     /// Snapshot the display anchor without reserving a delivery sequence or posting a message.
@@ -1726,7 +1794,14 @@ impl CommsHub {
         channel: &str,
         body: String,
     ) -> Result<SendResult, String> {
-        self.send_message_with_position(caller_id, caller_cwd, channel, body, None)
+        self.send_message_with_position(
+            caller_id,
+            caller_cwd,
+            channel,
+            body,
+            None,
+            Recipients::default(),
+        )
     }
 
     pub(crate) fn send_message_with_position(
@@ -1736,6 +1811,7 @@ impl CommsHub {
         channel: &str,
         body: String,
         reply_position: Option<ReplyPosition>,
+        recipients: Recipients<'_>,
     ) -> Result<SendResult, String> {
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
@@ -1747,7 +1823,14 @@ impl CommsHub {
             now,
         );
         let ch_id = resolve_channel_locked(&inner, channel)?;
-        self.post_locked(&mut inner, caller_id, ch_id, body, reply_position, now)
+        self.post_locked(
+            &mut inner,
+            caller_id,
+            PostTarget::Existing(ch_id),
+            body,
+            reply_position,
+            recipients,
+        )
     }
 
     /// Read backwards without changing unread cursors or delivering historical messages.
@@ -1822,11 +1905,12 @@ impl CommsHub {
         let ch_id = resolve_channel_locked(&inner, channel)?;
         let limit = limit.clamp(1, 500);
 
+        let managed = caller_id.is_some_and(|id| inner.managed.contains_key(id));
         let messages = inner
             .channels
             .get_mut(&ch_id)
             .unwrap()
-            .read(caller_id, limit, mode)?;
+            .read(caller_id, limit, mode, managed)?;
         let summary = inner.channels[&ch_id].summary(caller_id, &inner.peers);
         Ok((summary, messages))
     }
@@ -1925,7 +2009,7 @@ impl CommsHub {
         ch.ensure_open(caller_id)?;
         ch.prompts = prompts.and_then(RoomPrompts::normalized);
         let summary = inner.channels[&id].summary(caller_id, &inner.peers);
-        self.publish_locked(&mut inner, id, None);
+        self.publish_locked(&mut inner, id);
         Ok(summary)
     }
 
@@ -2131,7 +2215,7 @@ impl CommsHub {
         }
 
         for ch_id in &channel_ids {
-            self.publish_locked(&mut inner, ch_id.clone(), None);
+            self.publish_locked(&mut inner, ch_id.clone());
         }
         let guard = WorkerPeerGuard {
             hub: Arc::clone(self),
@@ -2148,8 +2232,29 @@ impl CommsHub {
         ))
     }
 
+    pub(crate) fn mark_room_admitted(&self, room: &str, sid: &str, seq: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(ch) = inner
+            .channels
+            .get_mut(room)
+            .filter(|ch| ch.active_member(sid))
+        else {
+            return;
+        };
+        let cursor = ch.notified_cursors.entry(sid.to_owned()).or_default();
+        if *cursor < seq {
+            *cursor = seq;
+            if let Some(store) = &self.store {
+                store.send(StoreOp::UpsertChannel(ch.to_row()));
+            }
+        }
+    }
+
     pub fn drain_notices(&self, session_id: &str) -> Vec<ChannelNotice> {
         let mut inner = self.inner.lock().unwrap();
+        if inner.managed.contains_key(session_id) {
+            return Vec::new();
+        }
         let mut notices = Vec::new();
         let peer_harnesses: HashMap<String, HarnessKind> = inner
             .peers
@@ -2193,6 +2298,7 @@ impl CommsHub {
         target_ch_id: Option<&str>,
     ) -> Option<Vec<ChannelMessage>> {
         let mut inner = self.inner.lock().unwrap();
+        let managed = inner.managed.contains_key(caller_id);
         let mut collected = Vec::new();
         for ch in inner.channels.values_mut() {
             if let Some(want) = target_ch_id {
@@ -2216,11 +2322,13 @@ impl CommsHub {
             }
             if max_seq > cursor {
                 ch.read_cursors.insert(caller_id.to_string(), max_seq);
-                let n = ch
-                    .notified_cursors
-                    .entry(caller_id.to_string())
-                    .or_insert(0);
-                *n = (*n).max(max_seq);
+                if !managed {
+                    let n = ch
+                        .notified_cursors
+                        .entry(caller_id.to_string())
+                        .or_insert(0);
+                    *n = (*n).max(max_seq);
+                }
             }
         }
         if collected.is_empty() {
@@ -2235,18 +2343,105 @@ impl CommsHub {
         &self,
         inner: &mut CommsInner,
         caller_id: &str,
-        channel_id: String,
+        target: PostTarget,
         body: String,
-        position: Option<ReplyPosition>,
-        now: u64,
+        reply_position: Option<ReplyPosition>,
+        recipients: Recipients<'_>,
     ) -> Result<SendResult, String> {
-        let ch = inner
-            .channels
-            .get_mut(&channel_id)
-            .expect("resolved channel");
-        let (sent, notice) = ch.append_message(&inner.peers, caller_id, body, position, now)?;
-        self.publish_locked(inner, channel_id, Some((&sent, notice)));
-        Ok(sent)
+        if body.trim().is_empty() {
+            return Err("Message body cannot be empty.".into());
+        }
+        let (ch, next_num) = match &target {
+            PostTarget::Existing(id) => (&inner.channels[id], inner.next_channel_num),
+            PostTarget::New(ch) => (ch.as_ref(), inner.next_channel_num + 1),
+        };
+        ch.ensure_open(Some(caller_id))?;
+        // Stage metadata, never clone the transcript or mutate live inboxes
+        // until the channel, message and every direct notice have committed.
+        let mut row = ch.to_row();
+        row.members.insert(caller_id.into());
+        row.next_seq += 1;
+        row.updated_at = now_ms();
+        let seq = row.next_seq;
+        let sender = inner.peers.get(caller_id);
+        let message = ChannelMessage {
+            history: None,
+            reply_position,
+            seq,
+            channel_id: row.id.clone(),
+            from: caller_id.into(),
+            from_handle: sender.map_or_else(|| caller_id.into(), |p| p.handle.clone()),
+            body,
+            timestamp_ms: row.updated_at,
+        };
+        let notice = build_notice(
+            ch,
+            &message,
+            sender.map_or_else(|| infer_harness(caller_id), |p| p.harness),
+        );
+        let mut deliveries = Vec::new();
+        let mut pending = Vec::new();
+        let durable = self.store.as_ref().is_some_and(|s| s.is_persistent());
+        for id in row.members.iter().filter(|id| *id != caller_id) {
+            let (report, dm) = inner.plan_delivery(ch, id, &message, recipients, durable);
+            if let Some(dm) = dm {
+                pending.push((dm.key(&ch.id, id), dm));
+            }
+            if report.delivery == DeliveryOutcome::Unmanaged(UnmanagedDelivery::Pushed) {
+                row.notified_cursors.insert(id.clone(), seq);
+            }
+            deliveries.push(report);
+        }
+        if let Some(store) = &self.store {
+            let mut ops = vec![
+                StoreOp::SetNextChannelNum(next_num),
+                StoreOp::UpsertChannel(row.clone()),
+                StoreOp::InsertMessage {
+                    channel_id: row.id.clone(),
+                    message: message.clone(),
+                },
+            ];
+            ops.extend(
+                pending
+                    .iter()
+                    .map(|(key, dm)| StoreOp::PutNotice(key.clone(), Box::new(dm.clone()))),
+            );
+            store.commit(StoreOp::Atomic(ops))?;
+        }
+        let channel_id = target.install(inner);
+        let ch = inner.channels.get_mut(&channel_id).unwrap();
+        ch.members = row.members;
+        ch.notified_cursors = row.notified_cursors;
+        ch.updated_at = row.updated_at;
+        ch.next_seq = seq;
+        ch.messages.push(message.clone());
+        if !pending.is_empty() {
+            ch.pending.extend(
+                pending
+                    .into_iter()
+                    .map(|(key, notice)| (key, Pending { notice, wake: true })),
+            );
+            self.coordination_ready.notify_one();
+        }
+        for report in &deliveries {
+            if report.status == DeliveryStatus::Pushed {
+                let _ = self.event_tx.send((
+                    report.peer.clone(),
+                    DaemonEvent::ChannelMessage {
+                        notice: notice.clone(),
+                    },
+                ));
+            }
+            let _ = self.wait_tx.send((report.peer.clone(), channel_id.clone()));
+        }
+        let _ = self
+            .channel_updates_tx
+            .send((channel_id.clone(), Some(message.clone())));
+        Ok(SendResult {
+            channel_id,
+            message,
+            deliveries,
+        })
     }
 }
 
@@ -2365,6 +2560,34 @@ fn ensure_peer_locked<'a>(
 /// Resolves a peer by session id, `handle@room` (`steward@beta`, `steward@#beta`,
 /// `steward@ch-2`), or bare handle. A bare handle shared by live peers in different rooms
 /// is ambiguous and the error lists the qualified candidates.
+// A detached driver may have no transport record. An exact durable id is
+// still addressable for a DM, but never turn detached handles into aliases or
+// bypass private home visibility (including after membership was revoked).
+fn resolve_direct_locked(
+    inner: &CommsInner,
+    caller_id: &str,
+    target: &str,
+    now: u64,
+    stale_after_ms: u64,
+    recipients: Recipients<'_>,
+) -> Result<String, String> {
+    let id = target.trim().trim_start_matches('@');
+    if !inner.peers.contains_key(id) {
+        if let Some((session, _)) = recipients.get(id) {
+            let visible = session.channel_id.as_ref().is_none_or(|room| {
+                inner
+                    .channels
+                    .get(room)
+                    .is_some_and(|ch| ch.can_access(Some(caller_id)))
+            });
+            if visible && inner.peer_view(Some(caller_id), id) != PeerView::Hidden {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+    resolve_peer_locked(inner, caller_id, target, now, stale_after_ms)
+}
+
 fn resolve_peer_locked(
     inner: &CommsInner,
     caller_id: &str,

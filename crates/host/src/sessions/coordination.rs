@@ -16,6 +16,7 @@ pub(super) enum RecoveryPhase {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoticeKind {
+    Direct,
     Ordinary,
     Recovery,
     RecoveryOnly,
@@ -221,7 +222,7 @@ impl SessionManager {
                 }
             }
         }
-        for (key, wake) in self.comms.pending_notices() {
+        for (key, wake) in self.comms.ready_notices() {
             let Ok(guard) = self.admit() else {
                 return;
             };
@@ -230,6 +231,7 @@ impl SessionManager {
                 continue;
             };
             if entry.runtime.recovering()
+                || entry.runtime.auto_paused
                 || !self
                     .comms
                     .authorized_notice(&key, entry.summary.channel_id.as_deref())
@@ -506,9 +508,22 @@ impl SessionManager {
         let home = e.summary.channel_id.clone();
         let claimed =
             self.comms
-                .claim_notice(key, home.as_deref(), |notice, label, delta, members| {
-                    let recovery = matches!(notice, Coordination::Recovered { .. });
+                .claim_notice(key, home.as_deref(), |ctx| {
+                    let crate::comms::coordination::ClaimContext { notice, label, delta, members, message, consume } = ctx;
+                    let kind = match notice {
+                        Coordination::Direct { .. } => NoticeKind::Direct,
+                        Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
+                        Coordination::Recovered { .. } => NoticeKind::Recovery,
+                        _ => NoticeKind::Ordinary,
+                    };
                     let prompt = match notice {
+                        Coordination::Direct { source, seq, .. } => {
+                            let msg = message.expect("verified direct message");
+                            Some(format!(
+                                "[direct-message {source} #{seq} from @{}]\nYour answer stays in session history. Reply in this direct thread with (channels/send \"{source}\" \"...\") if needed.\n\n{}",
+                                msg.from_handle, msg.body
+                            ))
+                        }
                         Coordination::Watch {
                             watch_id,
                             change,
@@ -546,10 +561,9 @@ impl SessionManager {
                             inner.recovery_prompt(key, label, children, members, parked)
                         }
                     };
-                    let delete = StoreOp::DeleteNotice(key.clone(), notice.revision());
                     let Some(prompt) = prompt else {
                         if let Some(store) = &self.store {
-                            store.commit(delete)?;
+                            store.commit(consume)?;
                         }
                         return Ok(None);
                     };
@@ -564,23 +578,16 @@ impl SessionManager {
                         &turn,
                         TurnAudience::Coordination,
                         parked_seq,
-                        Some(delete),
+                        Some(consume),
                     )?;
-                    Ok(Some((turn, recovery)))
+                    Ok(Some((turn, kind)))
                 })?;
-        let Some((turn, recovery)) = claimed.flatten() else {
+        let Some((turn, kind)) = claimed.flatten() else {
             return Ok(None);
         };
         let entry = inner.sessions.get_mut(id).unwrap();
         let prompt = turn.text.clone();
         self.publish_claim(entry, turn);
-        let kind = if parked {
-            NoticeKind::RecoveryOnly
-        } else if recovery {
-            NoticeKind::Recovery
-        } else {
-            NoticeKind::Ordinary
-        };
         Ok(Some(NoticeClaim { prompt, seq, kind }))
     }
 

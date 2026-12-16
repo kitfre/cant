@@ -958,12 +958,14 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             }
         }
         StoreOp::SetNextChannelNum(n) => {
-            conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('next_channel_num', ?1)
+            let n = conn
+                .execute(
+                    "INSERT INTO meta(key, value) VALUES ('next_channel_num', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![n.to_string()],
-            )
-            .map_err(|e| format!("set next_channel_num: {e}"))?;
+                    params![n.to_string()],
+                )
+                .map_err(|e| format!("set next_channel_num: {e}"))?;
+            require_one(n, "set next_channel_num")?;
         }
         StoreOp::UpsertChannel(row) | StoreOp::PrivatizeChannel(row) => {
             let ws_json = serde_json::to_string(&row.workspaces).unwrap_or_else(|_| "[]".into());
@@ -977,7 +979,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 serde_json::to_string(&row.read_cursors).unwrap_or_else(|_| "{}".into());
             let notif_json =
                 serde_json::to_string(&row.notified_cursors).unwrap_or_else(|_| "{}".into());
-            conn.execute(
+            let n = conn.execute(
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
@@ -1020,6 +1022,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
+            require_one(n, "upsert channel")?;
             if row.closed {
                 conn.execute(
                     "DELETE FROM room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)",
@@ -1066,35 +1069,37 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             if let Some(ref h) = payload.blob_hash {
                 record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
             }
-            conn.execute(
-                "INSERT OR REPLACE INTO channel_messages(
+            let n = conn
+                .execute(
+                    "INSERT OR REPLACE INTO channel_messages(
                     channel_id, seq, from_id, from_handle, body, body_blob_hash, body_raw_bytes,
                     timestamp_ms, history_json, reply_position_json
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                params![
-                    channel_id,
-                    message.seq as i64,
-                    message.from,
-                    message.from_handle,
-                    payload.inline_text,
-                    payload.blob_hash,
-                    payload.raw_bytes as i64,
-                    message.timestamp_ms as i64,
-                    message
-                        .history
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(|e| format!("serialize historical origin: {e}"))?,
-                    message
-                        .reply_position
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(|e| format!("serialize reply position: {e}"))?,
-                ],
-            )
-            .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
+                    params![
+                        channel_id,
+                        message.seq as i64,
+                        message.from,
+                        message.from_handle,
+                        payload.inline_text,
+                        payload.blob_hash,
+                        payload.raw_bytes as i64,
+                        message.timestamp_ms as i64,
+                        message
+                            .history
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()
+                            .map_err(|e| format!("serialize historical origin: {e}"))?,
+                        message
+                            .reply_position
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()
+                            .map_err(|e| format!("serialize reply position: {e}"))?,
+                    ],
+                )
+                .map_err(|e| format!("insert message {channel_id}#{}: {e}", message.seq))?;
+            require_one(n, "insert message")?;
             // A bulk import already wrote its final sequence and activity time.
             if message.history.is_none() {
                 let _ = conn.execute(
@@ -1433,6 +1438,14 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 )
                 .map_err(|e| format!("archive room: {e}"))?;
             require_one(n, "archive room")?;
+            if archived_at.is_some() {
+                conn.execute(
+                    "DELETE FROM coordination WHERE cause LIKE 'dm:%' AND
+                     (channel_id=?1 OR recipient IN (SELECT id FROM sessions WHERE channel_id=?1))",
+                    [channel_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())

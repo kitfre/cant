@@ -199,6 +199,106 @@ pub enum PeerReachability {
     Idle,
 }
 
+/// Transport reachability is a hint, never proof of managed turn admission.
+pub use PeerReachability as TransportHint;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnmanagedDelivery {
+    Woken,
+    Pushed,
+    Queued,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotAddressedReason {
+    NotMentioned,
+    OtherHomeRoom,
+    ImportedHistory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeferReason {
+    AwaitingAdmission,
+    Recovering,
+    InterruptedHold,
+    AutoPaused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailReason {
+    Stopped,
+    Errored,
+    Unauthorized,
+    WakeFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TurnDisposition {
+    Persisted,
+    Enqueued,
+    NotAddressed {
+        reason: NotAddressedReason,
+    },
+    Deferred {
+        reason: DeferReason,
+        persisted: bool,
+    },
+    Failed {
+        reason: FailReason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryOutcome {
+    Unmanaged(UnmanagedDelivery),
+    Managed(TurnDisposition),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeliveryStatus {
+    Pushed,
+    Woken,
+    Queued,
+    Persisted,
+    Enqueued,
+    NotAddressed,
+    Deferred,
+    Failed,
+}
+
+impl DeliveryOutcome {
+    pub fn status(self) -> DeliveryStatus {
+        match self {
+            Self::Unmanaged(UnmanagedDelivery::Pushed) => DeliveryStatus::Pushed,
+            Self::Unmanaged(UnmanagedDelivery::Woken) => DeliveryStatus::Woken,
+            Self::Unmanaged(UnmanagedDelivery::Queued) => DeliveryStatus::Queued,
+            Self::Managed(TurnDisposition::Persisted) => DeliveryStatus::Persisted,
+            Self::Managed(TurnDisposition::Enqueued) => DeliveryStatus::Enqueued,
+            Self::Managed(TurnDisposition::NotAddressed { .. }) => DeliveryStatus::NotAddressed,
+            Self::Managed(TurnDisposition::Deferred { .. }) => DeliveryStatus::Deferred,
+            Self::Managed(TurnDisposition::Failed { .. }) => DeliveryStatus::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryReport {
+    pub peer: String,
+    pub handle: String,
+    pub transport: TransportHint,
+    pub delivery: DeliveryOutcome,
+    /// Compatibility summary of `delivery`, not of `transport`.
+    pub status: DeliveryStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSummary {
@@ -1528,11 +1628,15 @@ pub enum DaemonResponse {
     ChannelSent {
         channel_id: String,
         message: ChannelMessage,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deliveries: Vec<DeliveryReport>,
     },
     ChannelOpened {
         channel: ChannelSummary,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<ChannelMessage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deliveries: Vec<DeliveryReport>,
     },
     ChannelUpdatedResp {
         channel: ChannelSummary,

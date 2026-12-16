@@ -279,6 +279,34 @@ fn direct_channel_and_named_room_with_dual_watermarks() {
         .is_err());
 }
 
+#[test]
+fn unmanaged_receipts_keep_transport_and_cursor_semantics() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let _push = hub.acquire_push("push");
+    let _listen = hub.acquire_listen("listen");
+    let _active = hub.acquire_active("active");
+    hub.peer_me("idle", cwd);
+    for (id, transport, delivery) in [
+        ("push", TransportHint::Push, UnmanagedDelivery::Pushed),
+        ("listen", TransportHint::Listening, UnmanagedDelivery::Woken),
+        ("active", TransportHint::Active, UnmanagedDelivery::Queued),
+        ("idle", TransportHint::Idle, UnmanagedDelivery::Queued),
+    ] {
+        let sent = hub
+            .send_to_target("sender", cwd, None, id, "hello".into())
+            .unwrap();
+        let report = &sent.deliveries[0];
+        assert_eq!(report.transport, transport);
+        assert_eq!(report.delivery, DeliveryOutcome::Unmanaged(delivery));
+        assert_eq!(report.status, report.delivery.status());
+        assert_eq!(
+            hub.drain_notices(id).is_empty(),
+            transport == TransportHint::Push
+        );
+    }
+}
+
 #[tokio::test]
 async fn push_subscriber_receives_channel_event_and_waiter_wakes_immediately() {
     let hub = Arc::new(CommsHub::new());
@@ -529,8 +557,15 @@ fn concurrent_reply_positions_preserve_start_order_without_reserving_sequences()
     assert_eq!(note.seq, 2);
     assert_eq!(note.reply_position, None);
     for (peer, position) in [("beta", second), ("alpha", first)] {
-        hub.send_message_with_position(peer, cwd, id, "Done".into(), Some(position))
-            .unwrap();
+        hub.send_message_with_position(
+            peer,
+            cwd,
+            id,
+            "Done".into(),
+            Some(position),
+            Recipients::default(),
+        )
+        .unwrap();
     }
     let notices = hub.drain_notices("user");
     assert_eq!(

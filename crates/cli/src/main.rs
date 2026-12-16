@@ -474,6 +474,7 @@ async fn main() {
                 Ok(DaemonResponse::ChannelSent {
                     channel_id,
                     message,
+                    ..
                 }) => {
                     println!(
                         "Sent #{} to {} as {}.",

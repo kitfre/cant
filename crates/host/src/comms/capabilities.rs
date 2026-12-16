@@ -211,14 +211,15 @@ impl Capability for ChannelsOpen {
             return Ok(json!({"channel": channel}));
         }
         let posting = opts.message.is_some();
-        let open = || {
+        let open = |recipients: crate::sessions::Recipients<'_>| {
             ctx.comms
-                .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode)
+                .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode, recipients)
         };
         let res = if posting {
-            ctx.sessions.publish(open, |r| r.message.as_ref())
+            ctx.sessions
+                .publish(open, |r| (r.message.as_ref(), &mut r.deliveries))
         } else {
-            open()
+            open(Default::default())
         }
         .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))
@@ -410,11 +411,17 @@ impl Capability for ChannelsSend {
         let res = ctx
             .sessions
             .publish(
-                || {
-                    ctx.comms
-                        .send_message(&ctx.session_id, &ctx.cwd, ch, body.to_string())
+                |recipients| {
+                    ctx.comms.send_message_with_position(
+                        &ctx.session_id,
+                        &ctx.cwd,
+                        ch,
+                        body.to_string(),
+                        None,
+                        recipients,
+                    )
                 },
-                |r| Some(&r.message),
+                |r| (Some(&r.message), &mut r.deliveries),
             )
             .map_err(|e| CapabilityError::exec("CommsError", e))?;
         serde_json::to_value(res).map_err(|e| CapabilityError::exec("CommsError", e.to_string()))

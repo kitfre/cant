@@ -154,7 +154,7 @@ impl CommsHub {
         )?;
         let summary = room.summary(Some(owner_id), &inner.peers);
         install_channel(&mut inner, room);
-        self.publish_locked(&mut inner, summary.id.clone(), None);
+        self.publish_locked(&mut inner, summary.id.clone());
         Ok(summary)
     }
 
@@ -197,7 +197,7 @@ impl CommsHub {
             create_channel_locked(&mut inner, ChannelKind::Room, Some(name), None, members)
         };
         let handle = inner.peers[id].handle.clone();
-        self.publish_locked(&mut inner, ch_id.clone(), None);
+        self.publish_locked(&mut inner, ch_id.clone());
         Ok((ch_id, handle))
     }
 

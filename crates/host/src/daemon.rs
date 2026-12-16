@@ -693,13 +693,18 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
-                let send = || {
-                    manager
-                        .comms()
-                        .send_to_target(&sid, cwd_path, handle.as_deref(), &target, body)
-                };
                 let sent = manager.sessions().publish(
-                    || {
+                    |recipients| {
+                        let send = || {
+                            manager.comms().send_to_target_with(
+                                &sid,
+                                cwd_path,
+                                handle.as_deref(),
+                                &target,
+                                body,
+                                recipients,
+                            )
+                        };
                         if !reply_capabilities.is_empty() {
                             manager
                                 .sessions()
@@ -713,12 +718,13 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                             send()
                         }
                     },
-                    |r| Some(&r.message),
+                    |r| (Some(&r.message), &mut r.deliveries),
                 );
                 match sent {
                     Ok(res) => DaemonResponse::ChannelSent {
                         channel_id: res.channel_id,
                         message: res.message,
+                        deliveries: res.deliveries,
                     },
                     Err(message) => DaemonResponse::Error { message },
                 }
@@ -746,6 +752,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Ok(channel) => DaemonResponse::ChannelOpened {
                     channel,
                     message: None,
+                    deliveries: Vec::new(),
                 },
                 Err(message) => DaemonResponse::Error { message },
             },
@@ -763,7 +770,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
                 let posting = message.is_some();
-                let open = || {
+                let open = |recipients: crate::sessions::Recipients<'_>| {
                     if let Some(h) = handle.as_deref() {
                         let scope = name
                             .as_deref()
@@ -772,7 +779,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                             });
                         let _ = manager.comms().claim_handle(&sid, cwd_path, h, scope);
                     }
-                    manager.comms().open_channel(
+                    manager.comms().open_channel_with_mode(
                         &sid,
                         cwd_path,
                         crate::comms::OpenChannelOpts {
@@ -785,16 +792,21 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                             prompts,
                             message,
                         },
+                        crate::comms::OpenMode::Join,
+                        recipients,
                     )
                 };
                 match if posting {
-                    manager.sessions().publish(open, |r| r.message.as_ref())
+                    manager
+                        .sessions()
+                        .publish(open, |r| (r.message.as_ref(), &mut r.deliveries))
                 } else {
-                    open()
+                    open(Default::default())
                 } {
                     Ok(res) => DaemonResponse::ChannelOpened {
                         channel: res.channel,
                         message: res.message,
+                        deliveries: res.deliveries,
                     },
                     Err(message) => DaemonResponse::Error { message },
                 }
@@ -2486,7 +2498,7 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::adapter::AdapterHub;
     use crate::capability::CapabilityCatalog;
@@ -2526,7 +2538,7 @@ mod tests {
         Arc::new(ReplManager::for_test())
     }
 
-    async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+    pub(crate) async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
         let (server, client) = UnixStream::pair().unwrap();
         let sd = CancellationToken::new();
         let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
@@ -3762,6 +3774,7 @@ mod tests {
         let DaemonResponse::ChannelOpened {
             channel,
             message: None,
+            ..
         } = exchange_on_stream(client, &req).await.unwrap()
         else {
             panic!("expected a new private room")

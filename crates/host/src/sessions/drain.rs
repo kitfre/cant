@@ -177,13 +177,14 @@ impl SessionManager {
     // ordered broadcast retires the same per-recipient push watermarks.
     pub(crate) fn publish<T>(
         self: &Arc<Self>,
-        send: impl FnOnce() -> Result<T, String>,
-        message: impl FnOnce(&T) -> Option<&ChannelMessage>,
+        send: impl FnOnce(Recipients<'_>) -> Result<T, String>,
+        post: impl FnOnce(&mut T) -> (Option<&ChannelMessage>, &mut [DeliveryReport]),
     ) -> Result<T, String> {
         let gate = self.admit()?;
-        let result = send()?;
-        if let Some(msg) = message(&result) {
-            self.route_locked(&gate, msg, None, false);
+        let mut result = send(Recipients(Some(&self.inner.lock().unwrap())))?;
+        let (message, reports) = post(&mut result);
+        if let Some(msg) = message {
+            self.route_locked(&gate, msg, None, false, reports);
         }
         Ok(result)
     }

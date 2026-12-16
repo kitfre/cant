@@ -30,6 +30,9 @@ use self::driver::{
     InteractiveLaunchConfig, InteractiveSpawnEnv, SessionEvent, SetModelError,
 };
 use crate::comms::{ChannelUpdate, CommsHub, HandleScope, PushGuard, SessionAdmission};
+use crate::comms::{
+    DeferReason, DeliveryOutcome, DeliveryReport, FailReason, NotAddressedReason, TurnDisposition,
+};
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime};
 use crate::store::{SessionRow, StateStore, StoreOp};
@@ -553,6 +556,27 @@ pub struct SessionManager {
     inner: Mutex<SessionsInner>,
 }
 
+/// Borrowed only while publishing (admission gate → sessions → comms). The
+/// recipient cannot detach or become terminal between inspection and commit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Recipients<'a>(Option<&'a SessionsInner>);
+
+impl Recipients<'_> {
+    pub(crate) fn get(&self, id: &str) -> Option<(&SessionSummary, Option<DeferReason>)> {
+        let e = self.0?.sessions.get(id)?;
+        let hold = if e.runtime.recovering() {
+            Some(DeferReason::Recovering)
+        } else if e.summary.status == SessionStatus::Interrupted {
+            Some(DeferReason::InterruptedHold)
+        } else if e.runtime.auto_paused {
+            Some(DeferReason::AutoPaused)
+        } else {
+            None
+        };
+        Some((&e.summary, hold))
+    }
+}
+
 impl SessionManager {
     pub fn new(comms: Arc<CommsHub>) -> Self {
         Self::with_launch_config(comms, InteractiveLaunchConfig::default())
@@ -795,7 +819,7 @@ impl SessionManager {
         let Ok(guard) = self.admit() else {
             return;
         };
-        self.route_locked(&guard, msg, pushed, pushed.is_none());
+        self.route_locked(&guard, msg, pushed, pushed.is_none(), &mut []);
     }
 
     fn route_locked(
@@ -804,8 +828,21 @@ impl SessionManager {
         msg: &ChannelMessage,
         pushed: Option<&str>,
         ordered: bool,
+        reports: &mut [DeliveryReport],
     ) {
         let room = &msg.channel_id;
+        let mut report = |sid: &str, disposition: TurnDisposition| {
+            if matches!(
+                disposition,
+                TurnDisposition::Enqueued | TurnDisposition::Deferred { .. }
+            ) {
+                self.comms.mark_room_admitted(room, sid, msg.seq);
+            }
+            if let Some(r) = reports.iter_mut().find(|r| r.peer == sid) {
+                r.delivery = DeliveryOutcome::Managed(disposition);
+                r.status = r.delivery.status();
+            }
+        };
         let mut inner = self.inner.lock().unwrap();
         let audience = TurnAudience::from_sender(&inner, &msg.from);
         let bound = |e: &SessionEntry| {
@@ -842,7 +879,16 @@ impl SessionManager {
                     continue;
                 }
             }
-            if sid == &msg.from || entry.imported_through.is_some_and(|last| msg.seq <= last) {
+            if sid == &msg.from {
+                continue;
+            }
+            if entry.imported_through.is_some_and(|last| msg.seq <= last) {
+                report(
+                    sid,
+                    TurnDisposition::NotAddressed {
+                        reason: NotAddressedReason::ImportedHistory,
+                    },
+                );
                 continue;
             }
             let hold = entry.runtime.recovering()
@@ -857,7 +903,22 @@ impl SessionManager {
             } else {
                 audience == TurnAudience::Room && entry.summary.role == AgentRole::Steward
             };
-            if !addressed || !self.comms.authorized_members(room, &[sid]) {
+            if !addressed {
+                report(
+                    sid,
+                    TurnDisposition::NotAddressed {
+                        reason: NotAddressedReason::NotMentioned,
+                    },
+                );
+                continue;
+            }
+            if !self.comms.authorized_members(room, &[sid]) {
+                report(
+                    sid,
+                    TurnDisposition::Failed {
+                        reason: FailReason::Unauthorized,
+                    },
+                );
                 continue;
             }
             if hold {
@@ -866,6 +927,17 @@ impl SessionManager {
                     prompt: format!("[{}]: {}", msg.from_handle, msg.body),
                     audience,
                 });
+                report(
+                    sid,
+                    TurnDisposition::Deferred {
+                        reason: if entry.runtime.recovering() {
+                            DeferReason::Recovering
+                        } else {
+                            DeferReason::InterruptedHold
+                        },
+                        persisted: false,
+                    },
+                );
             } else {
                 targets.push((sid.clone(), entry.runtime.live.is_none()));
             }
@@ -874,6 +946,12 @@ impl SessionManager {
         for (sid, detached) in targets {
             if detached {
                 if let Err(err) = self.wake_session_locked(guard, &sid, WakeIntent::Addressed) {
+                    report(
+                        &sid,
+                        TurnDisposition::Failed {
+                            reason: FailReason::WakeFailed,
+                        },
+                    );
                     let mut inner = self.inner.lock().unwrap();
                     if let Some(entry) = inner.sessions.get_mut(&sid) {
                         entry.summary.last_error = Some(redact(err));
@@ -894,12 +972,33 @@ impl SessionManager {
                 .get_mut(&sid)
                 .filter(|e| e.runtime.active() && !e.runtime.recovering())
             else {
+                report(
+                    &sid,
+                    TurnDisposition::Failed {
+                        reason: FailReason::WakeFailed,
+                    },
+                );
                 continue;
             };
             if !self.comms.authorized_members(room, &[&sid]) {
+                report(
+                    &sid,
+                    TurnDisposition::Failed {
+                        reason: FailReason::Unauthorized,
+                    },
+                );
                 continue;
             }
             let live = entry.runtime.live.as_mut().unwrap();
+            if live.cmd_tx.is_closed() {
+                report(
+                    &sid,
+                    TurnDisposition::Failed {
+                        reason: FailReason::WakeFailed,
+                    },
+                );
+                continue;
+            }
             let prompt = match self.comms.take_env_delta_for_channel(&sid, room) {
                 Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
                 None => format!("[{}]: {}", msg.from_handle, msg.body),
@@ -915,10 +1014,12 @@ impl SessionManager {
             if live.overflow.is_empty() {
                 if let Ok(permit) = live.cmd_tx.try_reserve() {
                     permit.send(command);
+                    report(&sid, TurnDisposition::Enqueued);
                     continue;
                 }
             }
             live.overflow.insert(msg.seq, command);
+            report(&sid, TurnDisposition::Enqueued);
             live.overflow_ready.notify_one();
         }
     }
@@ -2020,7 +2121,13 @@ impl SessionManager {
                     source_seq,
                 } => {
                     while cancel_rx.try_recv().is_ok() {}
-                    let recovery = claim.is_some_and(|(_, kind)| kind != NoticeKind::Ordinary);
+                    let recovery = matches!(
+                        claim,
+                        Some((_, NoticeKind::Recovery | NoticeKind::RecoveryOnly))
+                    );
+                    // A direct thread has its own reply instruction. Never forward
+                    // its response excerpt to a home-room parent as a handoff.
+                    let direct = matches!(claim, Some((_, NoticeKind::Direct)));
                     let replay = replay.filter(|_| !recovery);
                     replay_pending = false;
                     let turn_seq = match claim {
@@ -2044,7 +2151,7 @@ impl SessionManager {
                     };
 
                     ticket.set(DrainPhase::Running, Some(turn_seq));
-                    let prompt = match channel_id.as_deref() {
+                    let prompt = match channel_id.as_deref().filter(|_| !direct) {
                         Some(room) => format!("{}\n{prompt}", audience.instruction(room)),
                         None => prompt,
                     };
@@ -2081,7 +2188,7 @@ impl SessionManager {
 
                     let before = channel_id
                         .as_deref()
-                        .filter(|_| !recovery)
+                        .filter(|_| !recovery && !direct)
                         .and_then(|ch_id| mgr.snapshot_child_status_rev(&session_id, ch_id));
                     let stamp = TurnStamp {
                         generation: runtime_gen,
@@ -2239,6 +2346,7 @@ impl SessionManager {
                                             room,
                                             text.to_owned(),
                                             reply_position,
+                                            Recipients::default(),
                                         )
                                         .is_ok()
                                 })
@@ -3323,7 +3431,10 @@ impl SessionManager {
                             audience: stamp.audience,
                         };
                     }
-                    RuntimeEnd::Stopped => entry.summary.status = SessionStatus::Stopped,
+                    RuntimeEnd::Stopped => {
+                        entry.summary.status = SessionStatus::Stopped;
+                        self.comms.remove_peer(session_id);
+                    }
                     RuntimeEnd::Error(error) => {
                         entry.summary.status = SessionStatus::Error;
                         entry.summary.last_error = Some(redact(error));
