@@ -638,7 +638,8 @@ impl SessionManager {
                     Coordination::RoomPost { .. } => {
                         let msg = message.expect("verified room post");
                         let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
-                        Some(format!("{delta}[{}]: {}", msg.from_handle, msg.body))
+                        let header = crate::comms::coordination::room_header(msg);
+                        Some(format!("{delta}{header}{}", msg.body))
                     }
                     Coordination::Direct { .. } => {
                         let msg = message.expect("verified direct message");

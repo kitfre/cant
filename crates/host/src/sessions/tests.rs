@@ -6062,7 +6062,9 @@ done
 
     #[tokio::test]
     async fn hub_steward_post_wakes_sibling_without_joining_and_replays_original_source() {
-        let w = World::new(false, false);
+        let mut w = World::new(false, false);
+        w.cfg.inline_threshold_bytes = 1024;
+        w.cfg.max_blob_bytes = 8192;
         let store = Arc::new(StateStore::open(&w.cfg).unwrap().0);
         let hub = CommsHub::with_store(store.clone());
         let home = hub
@@ -6105,10 +6107,31 @@ done
         assert!(send.call(&ctx, args.clone()).await.is_err()); // not live
         let _sender = attach(&mgr, CHILD);
         let mut updates = mgr.comms.subscribe_channel_updates();
+        let _push = mgr.comms.acquire_push("cli", Some(&w.room));
+        let mut notices = mgr.comms.subscribe_events();
+        // The body fits with the local handle alone, but not with hub attribution.
+        let prefix = "[hub #grove · @chief]: @chief ";
+        let body = format!(
+            "@chief {}",
+            "x".repeat(w.cfg.max_blob_bytes - prefix.len() + 1)
+        );
+        let oversized = json!({"channel":"#orchard", "body":body});
+        assert!(send
+            .call(&ctx, oversized)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("lossless"));
         let mut events = mgr.subscribe_events();
         let sent = send.call(&ctx, args).await.unwrap();
         let origin = json!({"channelId":home.id,"channelName":"grove","isHub":true});
         assert_eq!(sent["message"]["origin"], origin);
+        let (recipient, DaemonEvent::ChannelMessage { notice }) = notices.try_recv().unwrap()
+        else {
+            panic!("expected a pushed channel notice");
+        };
+        assert_eq!(recipient, "cli");
+        assert_eq!(json!(notice)["origin"], origin);
         let (channel, message) = updates.try_recv().unwrap();
         assert_eq!(channel, w.room);
         assert_eq!(json!(message.unwrap().origin), origin);
@@ -6130,7 +6153,7 @@ done
         wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
         assert!(mgr.session_history(CHIEF).unwrap().1[0]
             .text
-            .ends_with("@chief check the apples"));
+            .ends_with("[hub #grove · @chief]: @chief check the apples"));
         assert!(mgr.session_history(CHILD).unwrap().1.is_empty());
         assert!(w.pending(&mgr).is_empty());
         patch(json!({"channel":home.id,"name":"renamed","hub":false}));

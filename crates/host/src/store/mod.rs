@@ -1740,7 +1740,13 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     Ok(ChannelMessage {
                         history: optional_json(r, 7)?,
                         reply_position: optional_json(r, 8)?,
-                        origin: optional_json(r, 9)?,
+                        origin: r.get::<_, Option<String>>(9)?.and_then(|raw| {
+                            // Provenance is optional; a bad stamp must not hide room history.
+                            serde_json::from_str(raw.trim()).unwrap_or_else(|error| {
+                                tracing::warn!(channel = %cid, seq, %error, "ignoring malformed origin_json");
+                                None
+                            })
+                        }),
                         seq,
                         channel_id: cid.clone(),
                         from: r.get(1)?,

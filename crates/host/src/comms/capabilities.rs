@@ -666,7 +666,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_send".into(),
             api_path: vec!["channels".into(), "send".into()],
-            description: "Send a message to a channel by ID or #room name. A live group hub steward can post to active public sibling rooms without joining. Returns per-recipient delivery status (pushed, woken, queued).".into(),
+            description: "Send a message to a channel by ID or #room name. A live group hub steward can post to active public sibling rooms without joining. Reports per-recipient transport (pushed, woken, queued) or managed turn status (persisted, deferred, notAddressed, failed).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

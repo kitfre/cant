@@ -56,6 +56,15 @@ pub enum Coordination {
     },
 }
 
+pub(crate) fn room_header(msg: &ChannelMessage) -> String {
+    let Some(origin) = &msg.origin else {
+        return format!("[{}]: ", msg.from_handle);
+    };
+    let source = origin.channel_name.as_deref().unwrap_or(&origin.channel_id);
+    let label = if origin.is_hub { "hub " } else { "" };
+    format!("[{label}#{source} · @{}]: ", msg.from_handle)
+}
+
 pub(crate) fn direct_header(msg: &ChannelMessage) -> String {
     format!(
         "[direct-message {source} #{seq} from @{sender}]\nYour answer stays in session history. Reply in this direct thread with (channels/send \"{source}\" \"...\") if needed.\n\n",

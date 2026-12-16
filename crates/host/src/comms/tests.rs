@@ -1538,6 +1538,60 @@ async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
 }
 
 #[test]
+fn malformed_and_null_origins_preserve_rooms_and_allocator_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(store.clone());
+    let open = |hub: &CommsHub, name: &str| {
+        hub.open_channel(
+            "cli",
+            dir.path(),
+            OpenChannelOpts {
+                name: Some(name.into()),
+                group: Some(name.into()),
+                message: Some(format!("hello {name}")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+    };
+    let rooms = [open(&hub, "apple"), open(&hub, "daisy")];
+    // Keep the high-water mark distinct from the largest surviving room ID.
+    store.commit(StoreOp::SetNextChannelNum(8)).unwrap();
+    store.shutdown();
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    for (room, raw) in rooms.iter().zip(["{broken", "  null  "]) {
+        assert_eq!(
+            db.execute(
+                "UPDATE channel_messages SET origin_json=?1 WHERE channel_id=?2",
+                (raw, &room.id),
+            )
+            .unwrap(),
+            1
+        );
+    }
+    drop(db);
+
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let restored = CommsHub::with_store(store.clone());
+    for room in rooms {
+        let (summary, messages) = restored.peek_channel(None, &room.id, 10).unwrap();
+        assert_eq!(summary.id, room.id);
+        assert!(summary.hub);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, format!("hello {}", room.name.unwrap()));
+        assert!(messages[0].origin.is_none());
+    }
+    assert_eq!(open(&restored, "mint").id, "ch-9");
+    store.shutdown();
+}
+
+#[test]
 fn hub_transfers_commit_before_broadcast_and_cover_both_groups() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::PersistenceConfig {

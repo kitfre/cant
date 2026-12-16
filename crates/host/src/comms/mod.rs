@@ -2502,7 +2502,7 @@ impl CommsHub {
             if !pending.is_empty()
                 && message.body.len().saturating_add(match ch.kind {
                     ChannelKind::Direct => coordination::direct_header(&message).len(),
-                    ChannelKind::Room => message.from_handle.len() + 4,
+                    ChannelKind::Room => coordination::room_header(&message).len(),
                 }) > store.max_blob_bytes
             {
                 return Err(format!(
@@ -3122,6 +3122,7 @@ fn build_notice(
 ) -> ChannelNotice {
     let (body, truncated) = truncate_utf8(&msg.body, MAX_NOTICE_BODY_BYTES);
     ChannelNotice {
+        origin: msg.origin.clone(),
         channel_id: ch.id.clone(),
         channel_name: ch.name.clone(),
         topic: ch.topic.clone(),

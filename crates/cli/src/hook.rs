@@ -903,6 +903,7 @@ mod tests {
     fn formats_channel_messages_for_agy_and_codex_hooks() {
         use cant_protocol::daemon::{ChannelNotice, HarnessKind};
         let ch = vec![ChannelNotice {
+            origin: None,
             reply_position: None,
             channel_id: "ch-1".into(),
             channel_name: None,

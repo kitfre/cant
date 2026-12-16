@@ -73,7 +73,7 @@ You can supply `#:workspaces` at creation. This mode rejects existing names, `#:
 
 Direct threads (`#:to`) are member-only within Cant: nonmembers cannot list, read, join, wait on, post to, close, or attach workers to another pair's direct thread. This is session-ID membership enforcement for local coordination, not cryptographic authentication across same-user processes.
 
-`(channels/send ...)` returns per-recipient delivery statuses (`pushed`, `woken`, `queued`) so you immediately know whether the peer received it live or if it is queued for their next turn.
+`(channels/send ...)` returns a `deliveries` entry per recipient. For unmanaged peers, `status` describes transport (`pushed`, `woken`, `queued`). For managed sessions, `persisted` means the turn request was saved, `deferred` means it must wait, `notAddressed` means the post did not target that session, and `failed` means the request was rejected. Check `delivery.managed` for the reason and whether a deferred request was persisted. No receipt confirms the peer read the message.
 
 ## Steward controls
 

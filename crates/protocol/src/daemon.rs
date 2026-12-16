@@ -376,6 +376,8 @@ pub struct ChannelMessage {
 #[serde(rename_all = "camelCase")]
 pub struct ChannelNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_position: Option<ReplyPosition>,
     pub channel_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
