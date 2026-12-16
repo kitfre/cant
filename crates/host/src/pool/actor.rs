@@ -304,11 +304,7 @@ impl SlotRecord {
             .ok_or(PoolError::RecoveryRequired)?
             .returning = Some(kind);
         self.lease_hash = None;
-        // The backend still needs the reviewed discard fence before invoking
-        // a destructive hook. Quarantine must not erase it prematurely.
-        let review = self.discard_review.take();
         self.dirty(DirtyReason::Incomplete);
-        self.discard_review = review;
         Ok(())
     }
 
@@ -333,6 +329,11 @@ impl SlotRecord {
         store: &StateStore,
         kind: ExternalReturn,
     ) -> Result<()> {
+        if kind == ExternalReturn::Discard {
+            // Keep the pending intent and review fence until all worktree
+            // checks and pin cleanup finish. The marker forbids any replay.
+            backend.prepare_discard_external(repo, self).await?;
+        }
         self.mark_returning(kind)?;
         store.pool_cas(self, None).await?;
         self.run_return(repo, backend).await
@@ -1221,23 +1222,24 @@ impl Journal {
         }
         // A hook may already have transferred the checkout in place. Even an
         // identical directory and registration cannot prove we still own it.
-        if repo.config.external_git.is_some()
-            && matches!(action, Action::Reset(..))
-            && (self.slot.anchor.is_none() || self.slot.returning())
+        let reset_external =
+            repo.config.external_git.is_some() && matches!(action, Action::Reset(..));
+        let reconcile = reset_external && (self.slot.returning() || self.slot.anchor.is_none());
+        let invalid = !reconcile
+            && self.slot.anchor.is_some()
+            && self.slot.verify(root, repo, backend).is_err();
+        if reconcile
+            || (reset_external
+                && invalid
+                && (self.slot.observed.is_none() || vcs::absent(&self.slot.path)))
         {
+            // A private ref can outlive the checkout. Reconcile it through
+            // the source before making this slot ID available again.
+            git::retire_external_pin(repo, &self.slot).await?;
             self.slot.clear_external(repo);
             return Ok(None);
         }
-        if self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err() {
-            // Only a confirmed reset may forget a missing checkout or an
-            // unverified acquisition/return. Never run a hook on a replacement.
-            if matches!(action, Action::Reset(..))
-                && repo.config.external_git.is_some()
-                && (vcs::absent(&self.slot.path) || self.slot.observed.is_none())
-            {
-                self.slot.clear_external(repo);
-                return Ok(None);
-            }
+        if invalid {
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Err(PoolError::RecoveryRequired);
         }

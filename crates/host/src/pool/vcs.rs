@@ -426,7 +426,7 @@ impl PoolBackend for VcsBackend {
     async fn release_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
         external::release(repo, slot, false).await
     }
-    async fn discard_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+    async fn prepare_discard_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
         repo.validate().await?;
         repo.registration(slot)?;
         git::validate_worktree(&slot.path).await?;
@@ -442,7 +442,9 @@ impl PoolBackend for VcsBackend {
             repo.recheck(slot).await?;
         }
         git::prepare_discard_hook(slot).await?;
-        repo.registration(slot)?;
+        repo.registration(slot)
+    }
+    async fn discard_external(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
         external::release(repo, slot, true).await
     }
     fn verify_registration(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {

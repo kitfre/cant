@@ -2350,3 +2350,145 @@ async fn external_git_reset_after_failed_cas_never_touches_in_place_reassignment
         release(&pool, &next).await.unwrap();
     }
 }
+
+async fn pinned_external_slot(
+    pool: &WorkspacePoolManager,
+    repo: &Path,
+) -> (LeaseGrant, SlotSummary, String) {
+    let g = grant(pool).await.unwrap();
+    put(&g.path, "base", "work");
+    cmd(&g.path, "git commit -am local");
+    let s = release(pool, &g).await.unwrap();
+    let pin = format!("refs/cant/pool/{}", g.slot_id.0);
+    assert_eq!(cmd(repo, &format!("git rev-parse {pin}")), ready(&s).0);
+    (g, s, pin)
+}
+
+#[tokio::test]
+async fn external_git_discard_retires_pin_before_handoff_marker() {
+    let (f, repo, root) = external_pool("detached", true);
+    let pool = start(&f).await;
+    let (g, s, pin) = pinned_external_slot(&pool, &repo).await;
+    // Stop at the marker CAS. The durable intent still permits recovery, but
+    // the private ref must already be gone and the hook must not have run.
+    let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_discard BEFORE UPDATE ON pool_slots
+        WHEN json_extract(NEW.record_json, '$.anchor.returning') = 'Discard'
+        BEGIN SELECT RAISE(ABORT, 'stop before handoff'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        pool.discard(fence(&g, s.version), true).await,
+        Err(PoolError::PersistenceUnavailable)
+    );
+    assert_eq!(
+        pool.shutdown().await,
+        Err(PoolError::PersistenceUnavailable)
+    );
+    db.execute_batch("DROP TRIGGER interrupt_discard").unwrap();
+    let slot = f.record();
+    assert!(slot.anchor.unwrap().returning.is_none());
+    let intent = slot.pending.unwrap();
+    assert_eq!(
+        (intent.kind, intent.phase),
+        (Operation::Discard, Phase::Prepared)
+    );
+    assert!(cmd(&repo, &format!("git for-each-ref {pin}")).is_empty());
+    assert_eq!(get(&root, "log"), "acquire\n");
+    let pool = start(&f).await;
+    let s = &pool.snapshot().repos[0].slots[0];
+    let idle = pool.reset(s.id.clone(), s.version, true).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert!(!g.path.exists());
+    let next = grant(&pool).await.unwrap();
+    assert_eq!(next.slot_id, g.slot_id);
+    assert_eq!(get(&root, "log"), "acquire\ndiscard\nacquire\n");
+    release(&pool, &next).await.unwrap();
+}
+
+#[tokio::test]
+async fn external_git_reset_retires_stale_source_pin_and_reuses_slot_id() {
+    for handed_off in [false, true] {
+        let (f, repo, root) = external_pool("detached", true);
+        let pool = start(&f).await;
+        let (g, s, pin) = pinned_external_slot(&pool, &repo).await;
+        if handed_off {
+            let db = reject_placeholder(&f);
+            assert_eq!(
+                pool.discard(fence(&g, s.version), true).await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            assert_eq!(
+                pool.shutdown().await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            db.execute_batch("DROP TRIGGER reject_placeholder").unwrap();
+            assert!(f.record().anchor.unwrap().returning == Some(ExternalReturn::Discard));
+            // Reproduce a legacy handoff with the old private ref still present.
+            cmd(&repo, &format!("git update-ref {pin} {}", ready(&s).0));
+            fs::create_dir(&g.path).unwrap();
+            put(&g.path, "sentinel", "another assignment");
+        } else {
+            pool.shutdown().await.unwrap();
+            fs::remove_dir_all(&g.path).unwrap();
+        }
+        let before = get(&root, "log");
+        let pool = start(&f).await;
+        let dirty = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&dirty.state), DirtyReason::Incomplete);
+        assert_eq!(cmd(&repo, &format!("git rev-parse {pin}")), ready(&s).0);
+        let idle = pool
+            .reset(dirty.id.clone(), dirty.version, true)
+            .await
+            .unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert!(cmd(&repo, &format!("git for-each-ref {pin}")).is_empty());
+        assert_eq!(get(&root, "log"), before);
+        if handed_off {
+            assert_eq!(get(&g.path, "sentinel"), "another assignment");
+        }
+        put(&root, "second", "");
+        let next = grant(&pool).await.unwrap();
+        assert_eq!(next.slot_id, g.slot_id);
+        assert_ne!(next.path, g.path);
+        release(&pool, &next).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn external_git_source_reconciliation_refuses_symbolic_or_changed_pins() {
+    let (f, repo, root) = external_pool("detached", false);
+    let pool = start(&f).await;
+    let (g, s, pin) = pinned_external_slot(&pool, &repo).await;
+    pool.shutdown().await.unwrap();
+    fs::remove_dir_all(&g.path).unwrap();
+    let pool = start(&f).await;
+    cmd(&repo, &format!("git branch retained {}", ready(&s).0));
+    cmd(
+        &repo,
+        &format!("git symbolic-ref {pin} refs/heads/retained"),
+    );
+    let reset = || {
+        pool.reset(
+            g.slot_id.clone(),
+            pool.snapshot().repos[0].slots[0].version,
+            true,
+        )
+    };
+    assert_eq!(reset().await, Err(PoolError::Unsafe));
+    assert_eq!(
+        cmd(&repo, &format!("git symbolic-ref {pin}")),
+        "refs/heads/retained"
+    );
+    cmd(&repo, &format!("git update-ref --no-deref {pin} trunk"));
+    assert_eq!(reset().await, Err(PoolError::Unsafe));
+    assert_eq!(cmd(&repo, &format!("git rev-parse {pin}")), g.base_rev.0);
+    let loose = repo.join(".git").join(&pin);
+    fs::write(&loose, "invalid\n").unwrap();
+    assert_eq!(reset().await, Err(PoolError::Unsafe));
+    assert_eq!(fs::read_to_string(loose).unwrap(), "invalid\n");
+    assert_eq!(cmd(&repo, "git rev-parse retained"), ready(&s).0);
+    assert_eq!(get(&root, "log"), "acquire\n");
+    assert_eq!(dirty_reason(&f.record().state), DirtyReason::Incomplete);
+}

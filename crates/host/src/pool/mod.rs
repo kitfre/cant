@@ -259,6 +259,10 @@ pub trait PoolBackend: Send + Sync + 'static {
     async fn release_external(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
         Ok(())
     }
+    /// Verify the discard fence and retire the private pin before handoff.
+    async fn prepare_discard_external(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
+        Err(PoolError::Unsupported)
+    }
     async fn discard_external(&self, _repo: &Repository, _slot: &SlotRecord) -> Result<()> {
         Err(PoolError::Unsupported)
     }

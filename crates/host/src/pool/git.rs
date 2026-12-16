@@ -713,20 +713,46 @@ pub(super) async fn reset(
 }
 
 async fn discard_pin(s: &SlotRecord, current: &Revision) -> Result<Option<Revision>> {
-    let p = &s.path;
+    let pin = read_pin(&s.path, &pin_name(s)).await?;
+    if let Some(rev) = &pin {
+        ensure(rev == current || s.observed.as_ref().is_some_and(|o| &o.head == rev))?;
+    }
+    Ok(pin)
+}
+
+async fn read_pin(p: &Path, name: &str) -> Result<Option<Revision>> {
+    check_ref_paths(p, name)?;
+    ensure(run(p, Vcs::Git, &["symbolic-ref", "-q", name]).await?.code == 1)?;
+    let pin = run(p, Vcs::Git, &["rev-parse", "--verify", "-q", name]).await?;
+    if pin.code == 1 {
+        // A malformed loose ref is not the same as a missing pin.
+        ensure(absent(&common(p)?.join(name)))?;
+        return Ok(None);
+    }
+    let rev = revision(pin.success()?.trim())?;
+    ensure(git(p, &["cat-file", "-t", &rev.0]).await? == "commit\n")?;
+    Ok(Some(rev))
+}
+
+/// Confirmed reconciliation has no authority over the old checkout. Only
+/// delete Cant's own shared ref, fenced by the last recorded pin and its OID.
+pub(super) async fn retire_external_pin(repo: &Repository, s: &SlotRecord) -> Result<()> {
+    repo.validate().await?;
+    let p = &repo.source;
     let name = pin_name(s);
+    let Some(rev) = read_pin(p, &name).await? else {
+        return Ok(());
+    };
+    let expected = s
+        .observed
+        .as_ref()
+        .filter(|o| o.ahead > 0)
+        .map(|o| &o.head)
+        .or_else(|| s.anchor.as_ref().map(|a| &a.expected_head));
+    ensure(expected.is_none_or(|head| head == &rev))?;
     check_ref_paths(p, &name)?;
-    let pin = run(p, Vcs::Git, &["rev-parse", "--verify", "-q", &name]).await?;
-    Ok(match pin.code {
-        0 => {
-            let rev = revision(pin.out.trim())?;
-            ensure(&rev == current || s.observed.as_ref().is_some_and(|o| o.head == rev))?;
-            ensure(run(p, Vcs::Git, &["symbolic-ref", "-q", &name]).await?.code == 1)?;
-            Some(rev)
-        }
-        1 => None,
-        _ => return Err(PoolError::Unsafe),
-    })
+    git(p, &["update-ref", "--no-deref", "-d", &name, &rev.0]).await?;
+    Ok(())
 }
 
 // A discard hook may remove the checkout, so retire Cant's private pin first.
