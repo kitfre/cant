@@ -15,7 +15,8 @@
       "./src/index.ts"
     ],
     "skills": [
-      "../../skills/steel"
+      "../../skills/steel",
+      "../../skills/pools"
     ]
   },
   "peerDependencies": {

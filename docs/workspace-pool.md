@@ -4,7 +4,7 @@ Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**
 
 ## Configure the daemon
 
-Use operator-owned JSON (`CANT_CONFIG` or the usual Cant `config.json`) and persistent storage. Restart the daemon after changing it. With no configured repositories Cant creates no pool.
+Use operator-owned JSON (`~/.config/cant/config.json` or `$CANT_CONFIG`) and persistent storage. Never load pool configuration or hooks from a repository. Restart the daemon after changing it. With no configured repositories Cant creates no pool.
 
 ```json
 {
@@ -25,13 +25,52 @@ Use operator-owned JSON (`CANT_CONFIG` or the usual Cant `config.json`) and pers
 
 Use canonical, absolute sources. `CANT_POOL_DIR` overrides `poolDir`, otherwise the default is `$XDG_CACHE_HOME/cant/workspaces` or `~/.cache/cant/workspaces`. Choose a private, non-evicting location outside source, configuration and data directories: purging a cache can destroy unlanded work. A single daemon locks the root.
 
-Cant creates slots on demand, up to **5 per repository** by default. Set `pool.slots` to change that default or `slots` on a repository to override it. Each slot has one lease at a time; increasing the limit creates separate checkouts, not shared leases.
+Cant creates slots on demand, up to **5 per repository** by default. Set `pool.slots` to change that default or `slots` on a repository to override it (1–64 in either case). Each slot has one lease at a time; increasing the limit creates separate checkouts, not shared leases.
 
 To keep socket snapshots bounded, Cant accepts up to 256 slots total (including draining slots), 128 KiB of encoded pool configuration and a 1 KiB encoded root. Public task summaries are limited to 256 bytes. Malformed configuration, missing storage or unsafe recovery fails pool operations rather than falling back to the source checkout.
 
 Use literal local branches/bookmarks. Without a configured base, Cant tries `trunk`, `main`, then `master`. Optional overlays are ignored files at the same relative location. `symlink` overlays and explicitly approved adjacent siblings **write through**. Keep `target/` disposable. Auto sccache injects only `RUSTC_WRAPPER` when an executable is available and no wrapper was specified, even an empty one. Set `sccache` to `off` to opt out.
 
 For scratch changes and replays, the daemon reads only `user.name` and `user.email` from `~/.gitconfig` (or `$XDG_CONFIG_HOME/git/config`) and `$XDG_CONFIG_HOME/jj/config.toml`; the default config directory is `~/.config`. Each tool prefers its own complete identity, then the other tool’s, then `Cant <pool@example.com>`. Git includes and repository-local identities are not used for this lookup. Restart the daemon after changing your identity. Peer commands still use their own environment. On reuse, a clean jj scratch change with a different author is replaced with a fresh one; existing commits retain their authors.
+
+## External Git worktree pools
+
+To reuse fixed worktree paths for build and language-server caches, set `externalGit` on a Git repository in the user-local config. Do not combine it with `siblings` or `overlay`.
+
+```json
+{
+  "poolDir": "/workspace/cache/pool",
+  "pool": {
+    "slots": 5,
+    "sccache": "auto",
+    "repos": {
+      "/workspace/demo": {
+        "slots": 5,
+        "baseRef": "main",
+        "externalGit": {
+          "allowedRoot": "/workspace/demo-pool",
+          "acquireCmd": ["pool-ctl", "acquire", "--base", "{baseRev}", "--branch", "{branch}"],
+          "releaseCmd": ["pool-ctl", "release", "--path", "{slotPath}"],
+          "discardCmd": ["pool-ctl", "discard", "--path", "{slotPath}"],
+          "timeoutSecs": 120
+        }
+      }
+    }
+  }
+}
+```
+
+`allowedRoot` is required. Use an existing canonical directory with no symlinks in its ancestry, separate from the source, `poolDir` and `dataDir`. Cant checks that each returned path is canonical and strictly inside this root (`openat` with `O_NOFOLLOW`), owned by the daemon’s effective user and not leased by any active Cant slot. It verifies a clean linked Git worktree of the same shared repository.
+
+Cant runs each argv array **without a shell**. All hooks accept `{repo}`, `{baseRef}`, `{baseRev}`, `{branch}` and `{slotId}`. `releaseCmd` and `discardCmd` also accept `{slotPath}`.
+
+- **`acquireCmd`** (required): check out `{baseRev}` with detached `HEAD` or on a local non-base branch. `{branch}` is Cant’s suggested `cant/slot-<8-hex>` name. Print only the absolute path on stdout, either as one trimmed line or as a single-line JSON object like `{"path":"/workspace/demo-pool/slot-1"}`.
+- **`releaseCmd`** (required): return a clean tree after clean release, successful land, clean discard or retraction of an undelivered lease. For both return hooks, `{branch}` is the checked-out branch or, if detached, the slot branch name.
+- **`discardCmd`** (optional): reset, clean and return dirty or abandoned worktrees on confirmed discard or operator reset. If omitted, Cant runs `git restore`, a bounded `git clean` and a reset to base on the verified tree before calling `releaseCmd`.
+
+`timeoutSecs` defaults to 120 (1–600). Cant runs hooks in a sanitized environment with minimal `CANT_POOL_*` variables and bounded stdout/stderr capture. On timeout or cancellation it kills and reaps the process group.
+
+Native Git `inspect`, the Slots view and safe fast-forward `land` also work with sparse checkouts and checked-out slot branches. For a PR instead of local land, push the branch from the slot, verify the remote tip, then release, review and call `workspaces/discard` with `confirm: true` to return the worktree.
 
 ## `cant pool` CLI
 
@@ -86,7 +125,7 @@ cant pool reset "$slot" --version "$version" --confirm
 
 Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Steel and MCP expose no reset operation; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots, including those with a missing lease ref. Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
 
-Reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
+For native pools, reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
 
 ## Local socket
 
