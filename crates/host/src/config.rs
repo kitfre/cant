@@ -1,6 +1,5 @@
 //! Optional user configuration (`~/.config/cant/config.json` or `$CANT_CONFIG`).
 
-use cant_protocol::daemon::AgentProfile;
 use cant_protocol::pool::PoolError;
 pub use cant_protocol::pool::SccacheMode;
 use serde::{Deserialize, Serialize};
@@ -22,12 +21,6 @@ pub struct CantConfig {
     /// Enable strict mode in PreToolUse hooks (blocks direct file/shell tools in favor of cant repl).
     #[serde(default)]
     pub strict: Option<bool>,
-    /// Optional default room steward profile (auto-ready on new rooms, lazy-woken by default).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_steward: Option<AgentProfile>,
-    /// Optional named specialist profiles selectable in rooms or by stewards.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agent_profiles: Vec<AgentProfile>,
     /// Durable daemon persistence & bounded retention configuration.
     #[serde(default)]
     pub persistence: PersistenceConfig,
@@ -541,14 +534,6 @@ impl CantConfig {
         Ok(())
     }
 
-    pub fn save(&self) -> Result<PathBuf, String> {
-        let path = Self::config_path().ok_or_else(|| {
-            "Unable to resolve Cant config path (HOME/CANT_CONFIG unset).".to_string()
-        })?;
-        self.save_to(&path)?;
-        Ok(path)
-    }
-
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if self.pool_parse_error {
             return Err(PoolError::InvalidConfig.to_string());
@@ -570,7 +555,6 @@ impl CantConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cant_protocol::daemon::{AgentRole, WakeMode};
 
     #[test]
     fn pool_parse_failures_do_not_enable_defaults_or_drop_non_pool_settings() {
@@ -727,35 +711,78 @@ mod tests {
     }
 
     #[test]
-    fn saves_and_loads_default_steward_and_profiles_atomically() {
+    fn saves_and_loads_config_atomically() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cant").join("config.json");
         let cfg = CantConfig {
             worker_driver: Some("pi".into()),
-            default_steward: Some(AgentProfile {
-                id: "steward".into(),
-                handle: "chief".into(),
-                driver: "pi".into(),
-                model: Some("sonnet".into()),
-                system_prompt: Some("Be concise.".into()),
-                role: AgentRole::Steward,
-                wake: WakeMode::Lazy,
-            }),
-            agent_profiles: vec![AgentProfile {
-                id: "scout".into(),
-                handle: "scout".into(),
-                driver: "codex".into(),
-                model: None,
-                system_prompt: None,
-                role: AgentRole::Peer,
-                wake: WakeMode::Lazy,
-            }],
+            worker_model: Some("demo-model".into()),
+            strict: Some(true),
             ..Default::default()
         };
         cfg.save_to(&path).expect("save config");
         let loaded = CantConfig::load_from(&path);
-        assert_eq!(loaded.default_steward, cfg.default_steward);
-        assert_eq!(loaded.agent_profiles, cfg.agent_profiles);
         assert_eq!(loaded.worker_driver.as_deref(), Some("pi"));
+        assert_eq!(loaded.worker_model.as_deref(), Some("demo-model"));
+        assert_eq!(loaded.strict, Some(true));
+    }
+
+    #[test]
+    fn loads_legacy_default_steward_and_agent_profiles_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().unwrap();
+        let source = root.join("demo");
+        let config_dir = root.join("config");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&config_dir).unwrap();
+        let pool_dir = root.join("pool");
+        let path = config_dir.join("config.json");
+        let legacy = serde_json::json!({
+            "workerDriver": "pi",
+            "defaultSteward": {
+                "id": "steward",
+                "handle": "chief",
+                "driver": "pi",
+                "model": "demo-model",
+                "role": "steward",
+                "wake": "lazy"
+            },
+            "agentProfiles": [
+                {
+                    "id": "scout",
+                    "handle": "scout",
+                    "driver": "codex",
+                    "role": "peer",
+                    "wake": "eager"
+                }
+            ],
+            "poolDir": pool_dir,
+            "pool": {
+                "slots": 4,
+                "sccache": "off",
+                "repos": {
+                    (source.to_str().unwrap()): {
+                        "slots": 2,
+                        "baseRef": "trunk"
+                    }
+                }
+            }
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let loaded = CantConfig::load_from(&path);
+        assert!(!loaded.pool_parse_error);
+        assert_eq!(loaded.worker_driver.as_deref(), Some("pi"));
+        assert_eq!(loaded.pool_dir.as_deref(), Some(pool_dir.as_path()));
+        let settings = loaded.pool_settings().expect("pool settings");
+        assert_eq!(settings.root, pool_dir);
+        assert_eq!(settings.config.slots, 4);
+        assert_eq!(settings.config.sccache, SccacheMode::Off);
+        let repo = settings
+            .config
+            .repos
+            .get(&source)
+            .expect("demo repo config");
+        assert_eq!(repo.slots, Some(2));
+        assert_eq!(repo.base_ref.as_deref(), Some("trunk"));
     }
 }

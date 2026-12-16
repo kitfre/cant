@@ -649,30 +649,6 @@ pub enum AgentRole {
     Steward,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeMode {
-    #[default]
-    Lazy,
-    Eager,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentProfile {
-    pub id: String,
-    pub handle: String,
-    pub driver: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
-    #[serde(default)]
-    pub role: AgentRole,
-    #[serde(default)]
-    pub wake: WakeMode,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOption {
@@ -1177,10 +1153,6 @@ pub enum DaemonRequest {
     },
     WorkspacePool {
         request: crate::pool::PoolRequest,
-    },
-    GetAgentProfiles,
-    SetDefaultSteward {
-        profile: AgentProfile,
     },
     SessionPrompt {
         session_id: String,
@@ -1700,12 +1672,6 @@ pub enum DaemonResponse {
     },
     StorageGc {
         report: StorageGcReport,
-    },
-    AgentProfiles {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        default_steward: Option<AgentProfile>,
-        #[serde(default)]
-        profiles: Vec<AgentProfile>,
     },
     SessionRenamed {
         session: SessionSummary,

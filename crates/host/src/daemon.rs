@@ -975,24 +975,6 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 });
                 DaemonResponse::WorkspacePool { reply }
             }
-            DaemonRequest::GetAgentProfiles => {
-                let cfg = crate::config::CantConfig::load();
-                DaemonResponse::AgentProfiles {
-                    default_steward: cfg.default_steward,
-                    profiles: cfg.agent_profiles,
-                }
-            }
-            DaemonRequest::SetDefaultSteward { profile } => {
-                let mut cfg = crate::config::CantConfig::load();
-                cfg.default_steward = Some(profile);
-                match cfg.save() {
-                    Ok(_) => DaemonResponse::AgentProfiles {
-                        default_steward: cfg.default_steward,
-                        profiles: cfg.agent_profiles,
-                    },
-                    Err(message) => DaemonResponse::Error { message },
-                }
-            }
             DaemonRequest::SessionPrompt { session_id, prompt } => {
                 match manager.sessions().prompt(&session_id, prompt).await {
                     Ok(()) => DaemonResponse::Ok,

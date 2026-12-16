@@ -665,9 +665,7 @@ fn pool_config_round_trip_is_offline_and_preserves_other_settings() {
     for name in ["demo", "library", "config"] {
         std::fs::create_dir(root.join(name)).unwrap();
     }
-    let steward =
-        json!({"id":"helper", "handle":"helper", "driver":"pi", "role":"steward", "wake":"lazy"});
-    let original = json!({"defaultSteward":steward, "persistence":{"maxTotalMb":48,"enabled":false}, "strict":true});
+    let original = json!({"workerDriver":"pi", "disabledNamespaces":["web"], "persistence":{"maxTotalMb":48,"enabled":false}, "strict":true});
     std::fs::write(&path, original.to_string()).unwrap();
     let stored = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
     let run = |args: &[&str]| pool_ok(&root, args);
@@ -721,7 +719,8 @@ fn pool_config_round_trip_is_offline_and_preserves_other_settings() {
     let cfg = stored();
     assert!(cfg.get("poolDir").is_none());
     assert_eq!(cfg["pool"]["repos"], json!({}));
-    assert_eq!(cfg["defaultSteward"], steward);
+    assert_eq!(cfg["workerDriver"], "pi");
+    assert_eq!(cfg["disabledNamespaces"], json!(["web"]));
     assert_eq!(cfg["persistence"]["maxTotalMb"], 48);
     assert_eq!(cfg["persistence"]["enabled"], false);
     assert_eq!(cfg["strict"], true);
