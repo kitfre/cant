@@ -212,8 +212,14 @@ impl Capability for ChannelsOpen {
         }
         let posting = opts.message.is_some();
         let open = |recipients: crate::sessions::Recipients<'_>| {
-            ctx.comms
-                .open_channel_with_mode(&ctx.session_id, &ctx.cwd, opts, mode, recipients)
+            ctx.comms.open_channel_with_mode(
+                &ctx.session_id,
+                &ctx.cwd,
+                opts,
+                mode,
+                None,
+                recipients,
+            )
         };
         let res = if posting {
             ctx.sessions

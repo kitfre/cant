@@ -5871,6 +5871,38 @@ done
     }
 
     #[tokio::test]
+    async fn interrupted_direct_retry_keeps_the_thread_private_after_reopen() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let dm = post(&mgr, CHILD, "private question").unwrap().channel_id;
+        let key = queued_key(&mgr, &mut attach(&mgr, CHILD));
+        mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        // Simulate a crash after the durable claim, before driver completion.
+        w.close(mgr);
+        let mgr = w.boot();
+        assert!(matches!(
+            mgr.inner.lock().unwrap().sessions[CHILD].runtime.turn,
+            TurnState::Interrupted {
+                audience: TurnAudience::Direct,
+                ..
+            }
+        ));
+        let mut events = mgr.subscribe_events();
+        mgr.wake_session(CHILD, true).unwrap();
+        wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+        let received = fs::read_to_string(w.fixture.dir.path().join("received")).unwrap();
+        assert!(received.contains(&format!("[direct-message {dm} #1")));
+        assert!(!received.contains("[coordination ·") && !received.contains("[room reply ·"));
+        assert!(!received.contains(&format!(r#"(channels/send \"{}\""#, w.room)));
+        assert!(w.pending(&mgr).is_empty());
+        assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
+        assert_eq!(w.db().query_row("SELECT count(*) FROM session_turns WHERE session_id=?1 AND direct=1 AND role='user'", [CHILD], |r| r.get::<_,usize>(0)).unwrap(), 2);
+        w.no_chat(&mgr);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
     async fn direct_capabilities_wake_then_deliver_in_order_without_room_effects() {
         let w = World::new(false, false);
         let mgr = w.boot();
@@ -6113,6 +6145,46 @@ done
     }
 
     #[test]
+    fn direct_inbox_rejects_lossy_posts_and_never_claims_a_blob_preview() {
+        let mut w = World::new(false, false);
+        w.cfg.inline_threshold_bytes = 1024;
+        w.cfg.max_blob_bytes = 8192;
+        let mgr = w.boot();
+        assert!(post(&mgr, CHIEF, &"x".repeat(8193))
+            .unwrap_err()
+            .contains("lossless"));
+        assert!(mgr.comms.pending_notices().is_empty());
+        let dm = post(&mgr, CHIEF, &"y".repeat(6000)).unwrap().channel_id;
+        assert_eq!(dm, "ch-2");
+        let hash: String = w
+            .db()
+            .query_row(
+                "SELECT body_blob_hash FROM channel_messages WHERE channel_id=?1",
+                [&dm],
+                |r| r.get(0),
+            )
+            .unwrap();
+        w.close(mgr);
+        fs::remove_file(
+            w.fixture
+                .dir
+                .path()
+                .join("blobs")
+                .join(&hash[..2])
+                .join(format!("{hash}.zst")),
+        )
+        .unwrap();
+        let mgr = w.boot();
+        let key = queued_key(&mgr, &mut attach(&mgr, CHIEF));
+        assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+        let thread = stored(&mgr, &dm);
+        assert!(thread.messages[0].body.contains("preview shown"));
+        assert!(thread.pending.is_empty() && !thread.row.notified_cursors.contains_key(CHIEF));
+        assert!(mgr.session_history(CHIEF).unwrap().1.is_empty());
+        w.close(mgr);
+    }
+
+    #[test]
     fn direct_claim_skips_pruned_or_mismatched_messages_after_reopen() {
         let w = World::new(false, false);
         let mgr = w.boot();
@@ -6239,6 +6311,73 @@ done
         w.close(mgr);
     }
 
+    #[tokio::test]
+    async fn stopped_and_reset_sessions_never_drain_or_acknowledge_as_transport_peers() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        mgr.stop_session(CHIEF).unwrap();
+        let dm = post(&mgr, CHIEF, "first").unwrap().channel_id;
+        let check = |mgr: Arc<SessionManager>, dm: String| async move {
+            let hub = &mgr.comms;
+            let _push = hub.acquire_push(CHIEF);
+            let cwd = Path::new("/workspace/demo");
+            assert!(hub.drain_notices(CHIEF).is_empty());
+            let sent = hub.send_message("cli", cwd, &dm, "second".into()).unwrap();
+            assert!(matches!(
+                sent.deliveries[0].delivery,
+                DeliveryOutcome::Managed(_)
+            ));
+            assert!(!hub
+                .wait_for_messages(CHIEF, cwd, Some(&dm), Duration::ZERO)
+                .await
+                .unwrap()
+                .messages
+                .is_empty());
+            hub.read_channel(Some(CHIEF), &dm, false, 10).unwrap();
+            post(&mgr, &dm, "persist cursors").unwrap();
+            let thread = stored(&mgr, &dm);
+            assert!(thread.row.read_cursors.contains_key(CHIEF));
+            assert!(!thread.row.notified_cursors.contains_key(CHIEF));
+            assert!(hub.drain_notices(CHIEF).is_empty());
+        };
+        check(mgr.clone(), dm.clone()).await;
+        w.close(mgr);
+        let mgr = w.boot();
+        assert!(!stored(&mgr, &dm).row.notified_cursors.contains_key(CHIEF));
+        check(mgr.clone(), dm.clone()).await;
+        mgr.reset_session(CHIEF).unwrap();
+        check(mgr.clone(), dm).await;
+        w.close(mgr);
+    }
+
+    #[test]
+    fn discarded_room_hold_does_not_acknowledge_the_post() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        mgr.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(CHIEF)
+            .unwrap()
+            .runtime
+            .hold_through = 1;
+        post(&mgr, &w.room, "@chief wait").unwrap();
+        mgr.comms.leave_channel(CHIEF, &w.room).unwrap();
+        let mut inbox = attach(&mgr, CHIEF);
+        mgr.scan_pending();
+        assert!(inbox.cmd_rx.try_recv().is_err());
+        assert!(mgr.inner.lock().unwrap().sessions[CHIEF]
+            .runtime
+            .held
+            .is_empty());
+        assert!(!stored(&mgr, &w.room)
+            .row
+            .notified_cursors
+            .contains_key(CHIEF));
+        w.close(mgr);
+    }
+
     #[test]
     fn room_receipts_follow_admission_not_push_reachability() {
         let w = World::new(true, false);
@@ -6280,8 +6419,23 @@ done
         assert!(inbox.cmd_rx.try_recv().is_ok());
         let cursors = stored(&mgr, &w.room).row.notified_cursors;
         assert_eq!(cursors[CHILD], 1);
-        assert_eq!(cursors[CHIEF], 1);
+        assert!(!cursors.contains_key(CHIEF));
         assert!(!cursors.contains_key("sess_fern"));
+        let mut chief = attach(&mgr, CHIEF);
+        let tx = mgr.inner.lock().unwrap().sessions[CHIEF]
+            .runtime
+            .commands()
+            .unwrap();
+        let full = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        mgr.scan_pending();
+        assert!(!stored(&mgr, &w.room)
+            .row
+            .notified_cursors
+            .contains_key(CHIEF));
+        drop(full);
+        mgr.scan_pending();
+        assert!(chief.cmd_rx.try_recv().is_ok());
+        assert_eq!(stored(&mgr, &w.room).row.notified_cursors[CHIEF], 1);
         w.close(mgr);
     }
 

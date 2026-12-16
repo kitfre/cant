@@ -771,14 +771,6 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
                 let posting = message.is_some();
                 let open = |recipients: crate::sessions::Recipients<'_>| {
-                    if let Some(h) = handle.as_deref() {
-                        let scope = name
-                            .as_deref()
-                            .map_or(crate::comms::HandleScope::Current, |room| {
-                                crate::comms::HandleScope::Room(room)
-                            });
-                        let _ = manager.comms().claim_handle(&sid, cwd_path, h, scope);
-                    }
                     manager.comms().open_channel_with_mode(
                         &sid,
                         cwd_path,
@@ -793,6 +785,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                             message,
                         },
                         crate::comms::OpenMode::Join,
+                        handle.as_deref(),
                         recipients,
                     )
                 };

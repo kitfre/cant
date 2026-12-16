@@ -279,6 +279,90 @@ fn direct_channel_and_named_room_with_dual_watermarks() {
         .is_err());
 }
 
+#[tokio::test]
+async fn failed_post_rpcs_restore_new_and_existing_senders_and_displaced_handles() {
+    use crate::daemon::tests::rpc;
+    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let manager = Arc::new(crate::repl::ReplManager::with_store(
+        Arc::new(StubLang),
+        Arc::new(CapabilityCatalog::new()),
+        Arc::new(crate::adapter::AdapterHub::new()),
+        Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+        Arc::new(StateStore::open(&cfg).unwrap().0),
+    ));
+    let hub = manager.comms();
+    let cwd = Path::new("/workspace/demo");
+    hub.announce("host", cwd, Some("garden"), None, None)
+        .unwrap();
+    let room = hub
+        .open_channel(
+            "host",
+            cwd,
+            OpenChannelOpts {
+                name: Some("orchard".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    hub.announce("outside", cwd, Some("grove"), None, None)
+        .unwrap();
+    hub.announce("existing", Path::new(""), Some("original"), None, None)
+        .unwrap();
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        for id in ["host", "outside", "existing"] {
+            inner.peers.get_mut(id).unwrap().last_seen_ms = 0;
+        }
+    }
+    manager.store().flush();
+    rusqlite::Connection::open(dir.path().join("cant.db")).unwrap().execute_batch(
+        "CREATE TRIGGER reject_post BEFORE INSERT ON channel_messages BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
+    ).unwrap();
+    for id in ["new", "existing"] {
+        for req in [
+            DaemonRequest::ChannelSend {
+                session_id: Some(id.into()),
+                handle: Some("grove".into()),
+                cwd: Some("/workspace/demo".into()),
+                target: room.clone(),
+                body: "draft".into(),
+                reply_capabilities: vec![],
+            },
+            DaemonRequest::ChannelOpen {
+                session_id: Some(id.into()),
+                handle: Some("garden".into()),
+                cwd: Some("/workspace/demo".into()),
+                name: Some("orchard".into()),
+                message: Some("draft".into()),
+                group: None,
+                topic: None,
+                workspaces: vec![],
+                prompts: None,
+            },
+        ] {
+            assert!(
+                matches!(rpc(&manager, &req).await, DaemonResponse::Error { message } if message.contains("rejected"))
+            );
+            let inner = hub.inner.lock().unwrap();
+            assert!(!inner.peers.contains_key("new"));
+            assert_eq!(inner.peers["existing"].handle, "original");
+            assert!(inner.peers["existing"].cwd.as_os_str().is_empty());
+            assert_eq!(inner.peers["existing"].last_seen_ms, 0);
+            assert_eq!(inner.peers["outside"].handle, "grove");
+            assert_eq!(inner.peers["host"].handle, "garden");
+            assert_eq!(inner.channels[&room].members.len(), 1);
+        }
+    }
+    manager.store().shutdown();
+}
+
 #[test]
 fn unmanaged_receipts_keep_transport_and_cursor_semantics() {
     let hub = Arc::new(CommsHub::new());

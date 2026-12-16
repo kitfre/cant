@@ -41,6 +41,13 @@ pub enum Coordination {
     },
 }
 
+pub(crate) fn direct_header(msg: &ChannelMessage) -> String {
+    format!(
+        "[direct-message {source} #{seq} from @{sender}]\nYour answer stays in session history. Reply in this direct thread with (channels/send \"{source}\" \"...\") if needed.\n\n",
+        source = msg.channel_id, seq = msg.seq, sender = msg.from_handle,
+    )
+}
+
 impl Coordination {
     pub(crate) fn revision(&self) -> u64 {
         match self {
@@ -343,7 +350,9 @@ impl CommsHub {
                 .binary_search_by_key(seq, |m| m.seq)
                 .ok()
                 .map(|i| &ch.messages[i])
-                .filter(|m| &m.from == sender && m.history.is_none());
+                .filter(|m| {
+                    &m.from == sender && m.history.is_none() && !ch.unavailable_bodies.contains(seq)
+                });
             if message.is_none() {
                 if let Some(store) = &self.store {
                     store.commit(consume)?;

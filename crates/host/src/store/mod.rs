@@ -88,6 +88,7 @@ pub struct PersistedChannel {
     pub(crate) workbench_skills: Vec<String>,
     pub row: ChannelRow,
     pub messages: Vec<ChannelMessage>,
+    pub(crate) unavailable_bodies: BTreeSet<u64>,
     pub bindings: Vec<RoomBinding>,
     pub changelog: Vec<RoomEnvChange>,
     pub watches: Vec<PersistedWatch>,
@@ -294,6 +295,7 @@ pub struct StateStore {
     daemon_epoch_id: String,
     data_dir: Option<PathBuf>,
     persistent: bool,
+    pub(crate) max_blob_bytes: usize,
 }
 
 impl StateStore {
@@ -364,6 +366,7 @@ impl StateStore {
         let data_dir = db_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let max_blob_bytes = blobs.max_blob_bytes();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
         let handle = std::thread::Builder::new()
             .name("cant-store".into())
@@ -378,6 +381,7 @@ impl StateStore {
             daemon_epoch_id,
             data_dir,
             persistent,
+            max_blob_bytes,
         }
     }
 
@@ -1290,14 +1294,20 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             turn,
             audience,
         } => {
+            if *audience == TurnAudience::Direct
+                && turn.role == "user"
+                && turn.text.len() > blobs.max_blob_bytes()
+            {
+                return Err("Direct prompt exceeds lossless storage limit".into());
+            }
             let payload = blobs.put_text(&turn.text)?;
             if let Some(ref h) = payload.blob_hash {
                 record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
             }
             let n = conn.execute(
                 "INSERT INTO session_turns(
-                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     session_id,
                     turn.seq as i64,
@@ -1307,6 +1317,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     payload.raw_bytes as i64,
                     turn.timestamp_ms as i64,
                     *audience == TurnAudience::Room,
+                    *audience == TurnAudience::Direct,
                 ],
             )
             .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
@@ -1616,6 +1627,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
     let mut channels = Vec::with_capacity(rows.len());
     for (row, skills) in rows {
         let cid = row.id.clone();
+        let mut unavailable_bodies = BTreeSet::new();
         let messages = {
             let mut stmt = conn
                 .prepare(
@@ -1629,14 +1641,21 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                     let inline: String = r.get(3)?;
                     let hash: Option<String> = r.get(4)?;
                     let raw_bytes = r.get::<_, i64>(5)?.max(0) as usize;
+                    let seq = r.get::<_, i64>(0)?.max(0) as u64;
+                    let body = blobs
+                        .resolve_text(&inline, hash.as_deref(), raw_bytes)
+                        .unwrap_or_else(|preview| {
+                            unavailable_bodies.insert(seq);
+                            preview
+                        });
                     Ok(ChannelMessage {
                         history: optional_json(r, 7)?,
                         reply_position: optional_json(r, 8)?,
-                        seq: r.get::<_, i64>(0)?.max(0) as u64,
+                        seq,
                         channel_id: cid.clone(),
                         from: r.get(1)?,
                         from_handle: r.get(2)?,
-                        body: blobs.get_text(&inline, hash.as_deref(), raw_bytes),
+                        body,
                         timestamp_ms: r.get::<_, i64>(6)?.max(0) as u64,
                     })
                 })
@@ -1756,6 +1775,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         }
         channels.push(PersistedChannel {
             pending,
+            unavailable_bodies,
             workbench_skills: skills
                 .and_then(|json| serde_json::from_str(&json).ok())
                 .unwrap_or_default(),
@@ -1851,7 +1871,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         let turns = {
             let mut tstmt = conn
                 .prepare(
-                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply
+                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct
                      FROM session_turns WHERE session_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load turns: {e}"))?;
@@ -1860,21 +1880,31 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     let inline: String = r.get(2)?;
                     let hash: Option<String> = r.get(3)?;
                     let raw_bytes = r.get::<_, i64>(4)?.max(0) as usize;
+                    let text = blobs.resolve_text(&inline, hash.as_deref(), raw_bytes);
+                    let unavailable = text.is_err();
                     let turn = SessionTurn {
                         seq: r.get(0)?,
                         role: r.get(1)?,
-                        text: blobs.get_text(&inline, hash.as_deref(), raw_bytes),
+                        text: text.unwrap_or_else(|preview| preview),
                         timestamp_ms: r.get::<_, i64>(5)?.max(0) as u64,
                     };
-                    if Some(turn.seq) == row.interrupted_turn_seq
-                        && turn.role == "user"
-                        && r.get::<_, i64>(6)? == 1
-                    {
-                        interrupted_audience = TurnAudience::Room;
+                    if Some(turn.seq) == row.interrupted_turn_seq && turn.role == "user" {
+                        interrupted_audience = if r.get::<_, bool>(7)? {
+                            TurnAudience::Direct
+                        } else if r.get::<_, bool>(6)? {
+                            TurnAudience::Room
+                        } else {
+                            TurnAudience::Coordination
+                        };
+                        // Never retry a display preview as a direct prompt.
+                        if unavailable && interrupted_audience == TurnAudience::Direct {
+                            return Ok(None);
+                        }
                     }
-                    Ok(turn)
+                    Ok(Some(turn))
                 })
                 .map_err(|e| format!("query turns: {e}"))?
+                .filter_map(Result::transpose)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
             out

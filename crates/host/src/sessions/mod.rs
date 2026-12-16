@@ -73,6 +73,8 @@ pub struct StartSessionOpts {
 pub enum TurnAudience {
     Room,
     Coordination,
+    /// Source-scoped coordination, including on an explicit retry.
+    Direct,
 }
 
 impl TurnAudience {
@@ -84,14 +86,15 @@ impl TurnAudience {
         }
     }
 
-    fn instruction(self, room: &str) -> String {
-        match self {
+    fn instruction(self, room: &str) -> Option<String> {
+        Some(match self {
+            Self::Direct => return None,
             Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
                  If the human needs a result, decision, material disagreement or failure, deliberately send a concise message with (channels/send \"{room}\" \"...\")."
             ),
-        }
+        })
     }
 }
 
@@ -622,9 +625,7 @@ impl SessionManager {
                     for ps in snap.sessions {
                         let sid = ps.row.summary.id.clone();
                         let summary = &ps.row.summary;
-                        if summary.status != SessionStatus::Stopped {
-                            comms.register_managed(&sid, summary.channel_id.as_deref());
-                        }
+                        comms.register_managed(&sid, summary.channel_id.as_deref());
                         if !ps.left_room {
                             if let Err(e) = comms.restore_session_peer(summary) {
                                 reconciled = false;
@@ -832,10 +833,7 @@ impl SessionManager {
     ) {
         let room = &msg.channel_id;
         let mut report = |sid: &str, disposition: TurnDisposition| {
-            if matches!(
-                disposition,
-                TurnDisposition::Enqueued | TurnDisposition::Deferred { .. }
-            ) {
+            if disposition == TurnDisposition::Enqueued {
                 self.comms.mark_room_admitted(room, sid, msg.seq);
             }
             if let Some(r) = reports.iter_mut().find(|r| r.peer == sid) {
@@ -2088,7 +2086,7 @@ impl SessionManager {
                             SessionCommand::Prompt {
                                 prompt,
                                 source_seq: None,
-                                audience: TurnAudience::Coordination,
+                                audience: kind.audience(),
                             },
                             Some((seq, kind)),
                         ),
@@ -2127,7 +2125,7 @@ impl SessionManager {
                     );
                     // A direct thread has its own reply instruction. Never forward
                     // its response excerpt to a home-room parent as a handoff.
-                    let direct = matches!(claim, Some((_, NoticeKind::Direct)));
+                    let direct = audience == TurnAudience::Direct;
                     let replay = replay.filter(|_| !recovery);
                     replay_pending = false;
                     let turn_seq = match claim {
@@ -2151,8 +2149,11 @@ impl SessionManager {
                     };
 
                     ticket.set(DrainPhase::Running, Some(turn_seq));
-                    let prompt = match channel_id.as_deref().filter(|_| !direct) {
-                        Some(room) => format!("{}\n{prompt}", audience.instruction(room)),
+                    let prompt = match channel_id
+                        .as_deref()
+                        .and_then(|room| audience.instruction(room))
+                    {
+                        Some(instruction) => format!("{instruction}\n{prompt}"),
                         None => prompt,
                     };
                     let effective_prompt = if !primer_sent {
@@ -2221,7 +2222,8 @@ impl SessionManager {
                                     timing.on_delta(Instant::now());
                                     // A room client treats every delta as a chat bubble, even
                                     // without a reply position. Keep unbound driver streams intact.
-                                    if claim.is_some()
+                                    if direct
+                                        || claim.is_some()
                                         || (channel_id.is_some() && reply_channel.is_none())
                                     {
                                         return;
@@ -2956,6 +2958,8 @@ impl SessionManager {
         entry.resume_mode = None;
         entry.summary.status = SessionStatus::Hibernated;
         entry.summary.last_error = None;
+        self.comms
+            .register_managed(session_id, entry.summary.channel_id.as_deref());
         entry.summary.resume_mode = None;
         entry.summary.interrupted_turn_seq = None;
         entry.summary.last_turn_metrics = None;
@@ -3192,7 +3196,7 @@ impl SessionManager {
             live.stop.cancel();
         }
         let resolved_perms = entry.pending_permissions.into_keys();
-        self.comms.remove_peer(session_id);
+        self.comms.remove_managed(session_id);
         if let Some(channel_id) = entry.summary.channel_id.as_deref() {
             self.comms.retire_room_bindings(channel_id, session_id);
         }

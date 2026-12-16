@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 14;
+pub const CURRENT_SCHEMA_VERSION: u32 = 15;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -420,6 +420,11 @@ ALTER TABLE channels ADD COLUMN group_name TEXT;
 ALTER TABLE channels ADD COLUMN workspaces_rev INTEGER NOT NULL DEFAULT 0;
 "#;
 
+const MIGRATION_V15: &str = r#"
+ALTER TABLE session_turns ADD COLUMN direct INTEGER NOT NULL DEFAULT 0
+    CHECK(direct IN (0, 1) AND (direct=0 OR room_reply=0));
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -601,6 +606,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v14", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v14 migration", e))?;
+    }
+    if version < 15 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v15 migration", e))?;
+        tx.execute_batch(MIGRATION_V15)
+            .map_err(|e| classify_migration_error("apply v15 migration", e))?;
+        tx.pragma_update(None, "user_version", 15u32)
+            .map_err(|e| classify_migration_error("set user_version v15", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v15 migration", e))?;
     }
     Ok(())
 }

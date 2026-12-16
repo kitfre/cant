@@ -22,6 +22,15 @@ pub(super) enum NoticeKind {
     RecoveryOnly,
 }
 
+impl NoticeKind {
+    pub(super) fn audience(self) -> TurnAudience {
+        match self {
+            Self::Direct => TurnAudience::Direct,
+            Self::Ordinary | Self::Recovery | Self::RecoveryOnly => TurnAudience::Coordination,
+        }
+    }
+}
+
 pub(super) struct NoticeClaim {
     pub prompt: String,
     pub seq: u64,
@@ -202,23 +211,30 @@ impl SessionManager {
             for entry in inner.sessions.values_mut().filter(|e| {
                 !e.runtime.held.is_empty() && e.runtime.active() && !e.runtime.recovering()
             }) {
-                if !entry
+                let sid = &entry.summary.id;
+                let Some(room) = entry
                     .summary
                     .channel_id
                     .as_deref()
-                    .is_some_and(|ch| self.comms.authorized_members(ch, &[&entry.summary.id]))
-                {
+                    .filter(|ch| self.comms.authorized_members(ch, &[sid]))
+                else {
                     entry.runtime.held.clear();
                     continue;
-                }
+                };
                 let live = entry.runtime.live.as_ref().unwrap();
                 while !entry.runtime.held.is_empty() {
                     let Ok(permit) = live.cmd_tx.try_reserve() else {
                         break;
                     };
-                    permit.send(
-                        self.admitted(&entry.summary.id, entry.runtime.held.pop_front().unwrap()),
-                    );
+                    let command = entry.runtime.held.pop_front().unwrap();
+                    let source = match &command {
+                        SessionCommand::Prompt { source_seq, .. } => *source_seq,
+                        _ => None,
+                    };
+                    permit.send(self.admitted(sid, command));
+                    if let Some(seq) = source {
+                        self.comms.mark_room_admitted(room, sid, seq);
+                    }
                 }
             }
         }
@@ -506,82 +522,78 @@ impl SessionManager {
         let parked_seq = e.summary.interrupted_turn_seq;
         let seq = e.next_turn_seq + 1;
         let home = e.summary.channel_id.clone();
-        let claimed =
-            self.comms
-                .claim_notice(key, home.as_deref(), |ctx| {
-                    let crate::comms::coordination::ClaimContext { notice, label, delta, members, message, consume } = ctx;
-                    let kind = match notice {
-                        Coordination::Direct { .. } => NoticeKind::Direct,
-                        Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
-                        Coordination::Recovered { .. } => NoticeKind::Recovery,
-                        _ => NoticeKind::Ordinary,
+        let claimed = self.comms.claim_notice(key, home.as_deref(), |ctx| {
+            let crate::comms::coordination::ClaimContext {
+                notice,
+                label,
+                delta,
+                members,
+                message,
+                consume,
+            } = ctx;
+            let kind = match notice {
+                Coordination::Direct { .. } => NoticeKind::Direct,
+                Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
+                Coordination::Recovered { .. } => NoticeKind::Recovery,
+                _ => NoticeKind::Ordinary,
+            };
+            let prompt = match notice {
+                Coordination::Direct { .. } => {
+                    let msg = message.expect("verified direct message");
+                    Some(crate::comms::coordination::direct_header(msg) + &msg.body)
+                }
+                Coordination::Watch {
+                    watch_id,
+                    change,
+                    note,
+                    count,
+                } => {
+                    let detail = change.diff.as_deref().unwrap_or(&change.shape);
+                    let note = note
+                        .as_ref()
+                        .map(|n| format!("\n  note: {n}"))
+                        .unwrap_or_default();
+                    let hits = if *count > 1 {
+                        format!(" ({count} matches)")
+                    } else {
+                        String::new()
                     };
-                    let prompt = match notice {
-                        Coordination::Direct { source, seq, .. } => {
-                            let msg = message.expect("verified direct message");
-                            Some(format!(
-                                "[direct-message {source} #{seq} from @{}]\nYour answer stays in session history. Reply in this direct thread with (channels/send \"{source}\" \"...\") if needed.\n\n{}",
-                                msg.from_handle, msg.body
-                            ))
-                        }
-                        Coordination::Watch {
-                            watch_id,
-                            change,
-                            note,
-                            count,
-                        } => {
-                            let detail = change.diff.as_deref().unwrap_or(&change.shape);
-                            let note = note
-                                .as_ref()
-                                .map(|n| format!("\n  note: {n}"))
-                                .unwrap_or_default();
-                            let hits = if *count > 1 {
-                                format!(" ({count} matches)")
-                            } else {
-                                String::new()
-                            };
-                            Some(format!(
-                            "[room-watch {label} r{} · {watch_id}]{hits}\n  {} {}  (by {}){note}",
-                            change.rev, change.key, detail, change.by_handle
-                        ))
-                        }
-                        Coordination::ChildEnded {
-                            handle,
-                            failed,
-                            excerpt,
-                            ..
-                        } => {
-                            let kind = if *failed { "error" } else { "idle" };
-                            let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
-                            Some(format!(
-                                "{delta}[peer-turn-ended @{handle} ({kind})]: {excerpt}"
-                            ))
-                        }
-                        Coordination::Recovered { children } => {
-                            inner.recovery_prompt(key, label, children, members, parked)
-                        }
-                    };
-                    let Some(prompt) = prompt else {
-                        if let Some(store) = &self.store {
-                            store.commit(consume)?;
-                        }
-                        return Ok(None);
-                    };
-                    let turn = SessionTurn {
-                        seq,
-                        role: "user".into(),
-                        text: redact(prompt),
-                        timestamp_ms: now_ms(),
-                    };
-                    self.commit_claim(
-                        id,
-                        &turn,
-                        TurnAudience::Coordination,
-                        parked_seq,
-                        Some(consume),
-                    )?;
-                    Ok(Some((turn, kind)))
-                })?;
+                    Some(format!(
+                        "[room-watch {label} r{} · {watch_id}]{hits}\n  {} {}  (by {}){note}",
+                        change.rev, change.key, detail, change.by_handle
+                    ))
+                }
+                Coordination::ChildEnded {
+                    handle,
+                    failed,
+                    excerpt,
+                    ..
+                } => {
+                    let kind = if *failed { "error" } else { "idle" };
+                    let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
+                    Some(format!(
+                        "{delta}[peer-turn-ended @{handle} ({kind})]: {excerpt}"
+                    ))
+                }
+                Coordination::Recovered { children } => {
+                    inner.recovery_prompt(key, label, children, members, parked)
+                }
+            };
+            let Some(prompt) = prompt else {
+                if let Some(store) = &self.store {
+                    store.commit(consume)?;
+                }
+                return Ok(None);
+            };
+            let turn = SessionTurn {
+                seq,
+                role: "user".into(),
+                text: redact(prompt),
+                timestamp_ms: now_ms(),
+            };
+            self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
+            Ok(Some((turn, kind)))
+        })?;
         let Some((turn, kind)) = claimed.flatten() else {
             return Ok(None);
         };

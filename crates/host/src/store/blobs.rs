@@ -104,16 +104,31 @@ impl BlobStore {
         })
     }
 
-    /// Resolve a stored payload, falling back gracefully to its inline preview if the blob was pruned.
-    pub fn get_text(&self, inline_text: &str, blob_hash: Option<&str>, raw_bytes: usize) -> String {
+    pub(super) fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
+    }
+
+    /// Err contains a display-only preview, never executable input.
+    pub(super) fn resolve_text(
+        &self,
+        inline_text: &str,
+        blob_hash: Option<&str>,
+        raw_bytes: usize,
+    ) -> Result<String, String> {
         let Some(hash) = blob_hash else {
-            return inline_text.to_string();
+            return if raw_bytes == 0 || raw_bytes == inline_text.len() {
+                Ok(inline_text.to_owned())
+            } else {
+                Err(inline_text.to_owned())
+            };
         };
         if let Some(path) = self.blob_path(hash) {
             if let Ok(compressed) = fs::read(&path) {
                 if let Ok(raw) = zstd::decode_all(compressed.as_slice()) {
-                    if let Ok(text) = String::from_utf8(raw) {
-                        return text;
+                    if blake3::hash(&raw).to_hex().as_str() == hash {
+                        if let Ok(text) = String::from_utf8(raw) {
+                            return Ok(text);
+                        }
                     }
                 }
             }
@@ -123,7 +138,14 @@ impl BlobStore {
         } else {
             "blob evicted".into()
         };
-        format!("{inline_text}\n\n[output pruned ({size_note}) — head/tail preview shown]")
+        Err(format!(
+            "{inline_text}\n\n[output pruned ({size_note}) — head/tail preview shown]"
+        ))
+    }
+
+    pub fn get_text(&self, inline_text: &str, blob_hash: Option<&str>, raw_bytes: usize) -> String {
+        self.resolve_text(inline_text, blob_hash, raw_bytes)
+            .unwrap_or_else(|preview| preview)
     }
 
     pub fn delete_blob(&self, hash: &str) -> u64 {
