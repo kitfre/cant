@@ -40,6 +40,9 @@ pub enum Coordination {
         change: Box<RoomEnvChange>,
         note: Option<String>,
         count: u64,
+        // This exact payload replaced a child-ended notification at commit.
+        #[serde(default)]
+        handoff: bool,
     },
     ChildEnded {
         child_id: String,
@@ -129,7 +132,51 @@ impl Pending {
     }
 }
 
+/// A candidate, not a notice: only the room-locked decision may turn it
+/// into a fallback or rely on a specific committed watch payload instead.
+pub(crate) struct ChildHandoff {
+    pub room: String,
+    pub parent: String,
+    pub before: u64,
+    pub child_id: String,
+    pub turn_seq: u64,
+    pub handle: String,
+    pub failed: bool,
+    pub excerpt: String,
+}
+
+enum WatchProof<'a> {
+    Claimed,
+    Pending(&'a NoticeKey, &'a mut Pending),
+}
+
 impl ChannelRecord {
+    fn watch_proof(
+        &mut self,
+        child: &str,
+        handle: &str,
+        parent: &str,
+        before: u64,
+    ) -> Option<WatchProof<'_>> {
+        let (binding, revision) = self.env.child_status(child, handle)?;
+        if revision <= before {
+            return None;
+        }
+        if self.claimed_watches.get(&(binding.clone(), parent.into())) == Some(&revision) {
+            return Some(WatchProof::Claimed);
+        }
+        self.pending.iter_mut().find_map(|(k, p)| {
+            if k.recipient == parent
+                && matches!(&p.notice, Coordination::Watch { change, .. }
+                if change.key == binding && change.rev == revision)
+            {
+                Some(WatchProof::Pending(k, p))
+            } else {
+                None
+            }
+        })
+    }
+
     pub(super) fn active_member(&self, sid: &str) -> bool {
         self.is_open_room()
             && self.archived_at.is_none()
@@ -170,27 +217,13 @@ impl ChannelRecord {
 impl CommsInner {
     // All reservations stay in pending until claimed. A watch can replace
     // only its own tail, never step across a later item in another channel.
-    pub(super) fn watch_tail(
-        &self,
-        room: &str,
-        recipient: &str,
-        watch: &str,
-    ) -> Option<(NoticeKey, u64, u64)> {
-        let (key, pending) = self
-            .channels
+    pub(super) fn pending_tail(&self, recipient: &str) -> Option<(&NoticeKey, &Pending)> {
+        self.channels
             .values()
             .flat_map(|ch| &ch.pending)
             .chain(&self.headless)
             .filter(|(k, _)| k.recipient == recipient)
-            .max_by_key(|(k, p)| (p.order, &k.cause))?;
-        match &pending.notice {
-            Coordination::Watch {
-                watch_id, count, ..
-            } if key.room.as_deref() == Some(room) && watch_id == watch => {
-                Some((key.clone(), pending.order, *count))
-            }
-            _ => None,
-        }
+            .max_by_key(|(k, p)| (p.order, &k.cause))
     }
 
     /// Closure is the synchronization point with GC: only closed rooms can be
@@ -388,30 +421,62 @@ impl CommsHub {
     // when access is revoked mid-turn we must still finalize the child.
     pub(crate) fn commit_handoff(
         &self,
-        room: &str,
-        recipient: &str,
-        notice: Coordination,
+        candidate: ChildHandoff,
         commit: impl FnOnce(Option<StoreOp>) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
-        let Some(Some(home)) = inner.managed.get(recipient) else {
+        let ChildHandoff {
+            room,
+            parent,
+            before,
+            child_id,
+            handle,
+            turn_seq,
+            failed,
+            excerpt,
+        } = candidate;
+        let Some(Some(home)) = inner.managed.get(&parent) else {
             return commit(None);
         };
-        if !inner.active_home(recipient, Some(home)) {
+        if !inner.active_home(&parent, Some(home)) {
             return commit(None);
         }
         let order = inner.last_order + 1;
         let Some(ch) = inner
             .channels
-            .get_mut(room)
-            .filter(|ch| ch.can_access(Some(recipient)))
+            .get_mut(&room)
+            .filter(|ch| ch.can_access(Some(&parent)) && ch.active_member(&child_id))
         else {
             return commit(None);
         };
-        if !matches!(&notice,Coordination::ChildEnded{child_id,..} if ch.active_member(child_id)) {
-            return commit(None);
+        // Hold the room lock across proof validation and turn release. A
+        // pending proof becomes immutable in the very same SQLite transaction.
+        if !failed {
+            if let Some(proof) = ch.watch_proof(&child_id, &handle, &parent, before) {
+                tracing::debug!(child = %child_id, parent = %parent, before, reason = "watch proof", "parent handoff suppressed");
+                return match proof {
+                    WatchProof::Claimed => commit(None),
+                    WatchProof::Pending(key, pending) => {
+                        let mut pinned = pending.clone();
+                        if let Coordination::Watch { handoff, .. } = &mut pinned.notice {
+                            *handoff = true;
+                        }
+                        commit(Some(pinned.put(key)))?;
+                        *pending = pinned;
+                        Ok(())
+                    }
+                };
+            }
         }
-        let key = notice.key(Some(room), recipient);
+        tracing::debug!(child = %child_id, parent = %parent, before, failed, "staging parent handoff");
+        let notice = Coordination::ChildEnded {
+            child_id,
+            turn_seq,
+            handle,
+            failed,
+            excerpt,
+        };
+        let key = notice.key(Some(&room), &parent);
         if ch.pending.contains_key(&key) {
             return commit(None);
         }

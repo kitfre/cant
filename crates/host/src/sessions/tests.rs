@@ -2458,7 +2458,7 @@ done
     .unwrap();
     for error in [None, Some("private error")] {
         assert!(mgr
-            .parent_handoff(
+            .handoff_candidate(
                 &mgr.inner.lock().unwrap(),
                 &worker.id,
                 TurnStamp {
@@ -5256,24 +5256,12 @@ done
         let w = World::new(false, false);
         let mgr = w.boot();
         let mut rx = mgr.subscribe_events();
-        let before = mgr.snapshot_child_room_rev(CHILD, &w.room).unwrap();
+        let _child = attach(&mgr, CHILD);
+        let turn = begin_child(&mgr, &w.room);
         w.watch(&mgr, true);
         w.hit(&mgr);
-        assert!(mgr
-            .parent_handoff(
-                &mgr.inner.lock().unwrap(),
-                CHILD,
-                TurnStamp {
-                    generation: 1,
-                    seq: 1,
-                    audience: TurnAudience::Coordination,
-                    before: Some(before)
-                },
-                &[],
-                "finished",
-                None
-            )
-            .is_none());
+        mgr.finalize_turn(CHILD, turn, completed("finished"), |_, _| Vec::new())
+            .unwrap();
         assert_eq!(w.pending(&mgr).len(), 1);
         // The broadcast was lost before the router even subscribed.
         mgr.start_channel_router();
@@ -5911,6 +5899,17 @@ done
         let entry = inner.sessions.get_mut(sid).unwrap();
         entry.summary.status = SessionStatus::Idle;
         entry.runtime.attach(None)
+    }
+
+    fn begin_child(mgr: &SessionManager, room: &str) -> TurnStamp {
+        let seq = mgr
+            .begin_prompt(CHILD, 1, "task", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        TurnStamp {
+            before: mgr.snapshot_child_room_rev(CHILD, room),
+            ..stamp(1, seq)
+        }
     }
 
     fn queued_key(mgr: &Arc<SessionManager>, inbox: &mut Inbox) -> NoticeKey {
@@ -7250,13 +7249,16 @@ done
             ("stop", "UPDATE OF status ON sessions"),
             ("remove", "DELETE ON sessions"),
             ("leave", "DELETE ON coordination"),
+            ("leave", "DELETE ON room_env_watches"),
+            ("stop", "DELETE ON room_env_watches"),
+            ("remove", "DELETE ON room_env_watches"),
         ] {
             let w = World::new(false, false);
             let mgr = w.boot();
             w.watch(&mgr, false);
             post(&mgr, &w.room, "@chief pending").unwrap();
             let db = w.db();
-            let rejection = if action == "leave" {
+            let rejection = if action == "leave" || trigger.ends_with("room_env_watches") {
                 "IGNORE"
             } else {
                 "ABORT,'rejected'"
@@ -7357,7 +7359,8 @@ done
                 w.hit(&mgr);
                 mgr.rename_session(CHILD, "walker").unwrap();
             }
-            let before = mgr.snapshot_child_room_rev(CHILD, &w.room);
+            let _child = attach(&mgr, CHILD);
+            let turn = begin_child(&mgr, &w.room);
             match case {
                 "other writer" => {
                     let room = hub
@@ -7403,18 +7406,14 @@ done
                     assert!(w.pending(&mgr).is_empty());
                 }
             }
-            let handoff = mgr.parent_handoff(
-                &mgr.inner.lock().unwrap(),
-                CHILD,
-                TurnStamp {
-                    before,
-                    ..stamp(1, 1)
-                },
-                &[],
-                "finished",
-                None,
+            mgr.finalize_turn(CHILD, turn, completed("finished"), |_, _| Vec::new())
+                .unwrap();
+            assert!(
+                w.pending(&mgr)
+                    .iter()
+                    .any(|(_, n)| matches!(n, Coordination::ChildEnded { .. })),
+                "{case}"
             );
-            assert!(handoff.is_some(), "{case}");
             w.close(mgr);
         }
     }
@@ -7456,7 +7455,10 @@ done
             let mut mgr = w.boot();
             let mut inbox = attach(&mgr, CHIEF);
             let end = |seq, message: &str| {
-                let child = Coordination::ChildEnded {
+                let child = ChildHandoff {
+                    room: w.room.clone(),
+                    parent: CHIEF.into(),
+                    before: 0,
                     child_id: CHILD.into(),
                     turn_seq: seq,
                     handle: "scout".into(),
@@ -7464,9 +7466,7 @@ done
                     excerpt: message.into(),
                 };
                 mgr.comms
-                    .commit_handoff(&w.room, CHIEF, child, |op| {
-                        mgr.store.as_ref().unwrap().commit(op.unwrap())
-                    })
+                    .commit_handoff(child, |op| mgr.store.as_ref().unwrap().commit(op.unwrap()))
                     .unwrap();
             };
             end(1, "first error");
@@ -7751,6 +7751,281 @@ done
         let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
         assert!(claim.prompt.contains("@fern"));
         assert!(!claim.prompt.contains("@scout"));
+        w.close(mgr);
+    }
+
+    fn wildcard(mgr: &SessionManager, room: &str) {
+        mgr.comms
+            .room_env_watch(
+                CHIEF,
+                Some(room),
+                "*",
+                RoomWatchFilter::AnyChange,
+                false,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_handoff_survives_later_wildcard_hits_while_parent_is_busy() {
+        for reopen in [false, true] {
+            let w = World::new(false, false);
+            let mut mgr = w.boot();
+            let mut parent = attach(&mgr, CHIEF);
+            let busy = mgr
+                .begin_prompt(CHIEF, 1, "busy", TurnAudience::Coordination)
+                .unwrap()
+                .unwrap();
+            let _child = attach(&mgr, CHILD);
+            let turn = begin_child(&mgr, &w.room);
+            wildcard(&mgr, &w.room);
+            w.hit(&mgr);
+            mgr.scan_pending();
+            mgr.finalize_turn(CHILD, turn, completed("finished"), |_, _| Vec::new())
+                .unwrap();
+            assert_eq!(w.pending(&mgr).len(), 1);
+            if reopen {
+                // Keep the unclaimed proof at the FIFO tail through hydration.
+                mgr.finalize_turn(CHIEF, stamp(1, busy), completed(""), |_, _| Vec::new())
+                    .unwrap();
+                w.close(mgr);
+                mgr = w.boot();
+                parent = attach(&mgr, CHIEF);
+            }
+            publish_binding(&mgr.comms, &w.room, CHILD, "notes");
+            if !reopen {
+                mgr.finalize_turn(CHIEF, stamp(1, busy), completed(""), |_, _| Vec::new())
+                    .unwrap();
+            }
+            for expected in ["scout/status", "scout/notes"] {
+                let key = queued_key(&mgr, &mut parent);
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(claim.prompt.contains(expected), "{}", claim.prompt);
+                mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| Vec::new())
+                    .unwrap();
+            }
+            assert!(w.pending(&mgr).is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn failed_watch_pin_rolls_back_release_and_leaves_tail_coalescible() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _child = attach(&mgr, CHILD);
+        let turn = begin_child(&mgr, &w.room);
+        wildcard(&mgr, &w.room);
+        w.hit(&mgr);
+        let db = w.db();
+        db.execute_batch("CREATE TRIGGER reject_pin BEFORE UPDATE OF payload ON coordination BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(mgr
+            .finalize_turn(CHILD, turn, completed("finished"), |_, _| Vec::new())
+            .is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT in_flight_turn_seq FROM sessions WHERE id=?1",
+                [CHILD],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            turn.seq
+        );
+        db.execute_batch("DROP TRIGGER reject_pin").unwrap();
+        publish_binding(&mgr.comms, &w.room, CHILD, "notes");
+        assert!(matches!(
+            w.pending(&mgr).as_slice(),
+            [(_, Coordination::Watch { count: 2, .. })]
+        ));
+        mgr.finalize_turn(CHILD, turn, completed("finished"), |_, _| Vec::new())
+            .unwrap();
+        assert!(w
+            .pending(&mgr)
+            .iter()
+            .any(|(_, n)| matches!(n, Coordination::ChildEnded { .. })));
+        w.close(mgr);
+    }
+
+    #[test]
+    fn retirement_tracks_staged_tails_and_fifo_across_decimal_boundary() {
+        for reopen in [false, true] {
+            for (prior, watches, expected) in [
+                (false, 1, vec![(10, 2)]),
+                (true, 1, vec![(10, 3)]),
+                (false, 2, vec![(9, 1), (9, 1), (10, 1), (10, 1)]),
+            ] {
+                let w = World::new(false, false);
+                let mut mgr = w.boot();
+                let mut parent = attach(&mgr, CHIEF);
+                for _ in 0..7 {
+                    publish_binding(&mgr.comms, &w.room, CHILD, "first");
+                }
+                if prior {
+                    wildcard(&mgr, &w.room);
+                }
+                publish_binding(&mgr.comms, &w.room, CHILD, "second");
+                if !prior {
+                    for _ in 0..watches {
+                        wildcard(&mgr, &w.room);
+                    }
+                }
+                mgr.scan_pending();
+                mgr.comms.retire_room_bindings(&w.room, CHILD);
+                if reopen {
+                    w.close(mgr);
+                    mgr = w.boot();
+                    parent = attach(&mgr, CHIEF);
+                }
+                let stored = stored(&mgr, &w.room);
+                let orders: std::collections::BTreeSet<_> =
+                    stored.pending.iter().map(|(_, p)| p.order).collect();
+                assert_eq!(orders.len(), expected.len());
+                for (rev, count) in expected {
+                    let key = queued_key(&mgr, &mut parent);
+                    let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                    assert!(
+                        claim.prompt.contains(&format!("#orchard r{rev} ·")),
+                        "{}",
+                        claim.prompt
+                    );
+                    if count > 1 {
+                        assert!(claim.prompt.contains(&format!("({count} matches)")));
+                    }
+                    mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| Vec::new())
+                        .unwrap();
+                }
+                assert!(w.pending(&mgr).is_empty());
+                w.close(mgr);
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_watch_delete_rolls_back_unwatch_and_secondary_room_leave() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let hub = &mgr.comms;
+        let cwd = w.fixture.dir.path();
+        let other = hub
+            .open_channel(
+                "cli",
+                cwd,
+                OpenChannelOpts {
+                    name: Some("grove".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        hub.join_channel(CHIEF, cwd, &other).unwrap();
+        wildcard(&mgr, &other);
+        let db = w.db();
+        db.execute_batch("CREATE TRIGGER reject_watch BEFORE DELETE ON room_env_watches BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(hub.room_env_unwatch(CHIEF, Some(&other), "*").is_err());
+        assert!(hub.leave_channel(CHIEF, &other).is_err());
+        assert!(hub.authorized_members(&other, &[CHIEF]));
+        let snapshot = stored(&mgr, &other);
+        assert!(snapshot.row.members.contains(CHIEF));
+        assert_eq!(snapshot.watches.len(), 1);
+        db.execute_batch("DROP TRIGGER reject_watch").unwrap();
+        hub.leave_channel(CHIEF, &other).unwrap();
+        w.close(mgr);
+        let mgr = w.boot();
+        publish_binding(&mgr.comms, &other, "cli", "notes");
+        assert!(stored(&mgr, &other).watches.is_empty());
+        assert!(mgr.comms.pending_notices().is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn deleting_four_blocked_starters_releases_the_waiting_fifth() {
+        let w = World::new(false, false);
+        let db = w.db();
+        let cwd = w.fixture.dir.path();
+        db.execute("INSERT INTO channels(id,kind,name,created_at,updated_at) VALUES ('ch-2','room','grove',1,1)", []).unwrap();
+        for n in 1..=4 {
+            db.execute("INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at) VALUES (?1,'ch-2','agy',?2,'peer',?1,'hibernated',1,1)", (format!("guide{n}"),cwd.to_str().unwrap())).unwrap();
+        }
+        fs::write(
+            &w.fixture.script,
+            format!("while [ ! -f release ]; do sleep 0.02; done\n{HANDSHAKE}{REPLY}"),
+        )
+        .unwrap();
+        let mgr = w.boot();
+        for n in 1..=4 {
+            mgr.comms
+                .stage_prompt(&format!("guide{n}"), Some("ch-2"), "blocked".into())
+                .unwrap();
+        }
+        mgr.comms
+            .stage_prompt(CHIEF, Some(&w.room), "waiting".into())
+            .unwrap();
+        mgr.scan_pending();
+        let at = mgr
+            .comms
+            .archive_channel(None, "ch-2", true)
+            .unwrap()
+            .archived_at
+            .unwrap();
+        // Consume the last hint with a zero-capacity scan. No other work
+        // arrives to prod the router after the deletion.
+        timeout(
+            Duration::from_secs(1),
+            mgr.comms.coordination_ready.notified(),
+        )
+        .await
+        .unwrap();
+        mgr.scan_pending();
+        for n in 1..=4 {
+            assert_eq!(
+                mgr.session_history(&format!("guide{n}")).unwrap().0.status,
+                SessionStatus::Starting
+            );
+        }
+        assert_eq!(
+            mgr.session_history(CHIEF).unwrap().0.status,
+            SessionStatus::Hibernated
+        );
+        let mut events = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.delete_channel(&previews::local_kea_id(), "ch-2", "grove", at)
+            .unwrap();
+        wait_for_status(&mut events, CHIEF, SessionStatus::Starting).await;
+        fs::write(cwd.join("release"), "go").unwrap();
+        wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        assert_eq!(mgr.session_history(CHIEF).unwrap().1[0].text, "waiting");
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn unexpected_starting_supervisor_drop_notifies_scanner() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _inbox = attach(&mgr, CHIEF);
+        mgr.set_status(CHIEF, SessionStatus::Starting, None);
+        let writer = mgr
+            .pool
+            .writer(CHIEF, w.fixture.dir.path(), false, &mut Default::default())
+            .unwrap();
+        drop(RuntimeExit {
+            sessions: mgr.clone(),
+            id: CHIEF.into(),
+            generation: 1,
+            _writer: writer,
+        });
+        timeout(
+            Duration::from_secs(1),
+            mgr.comms.coordination_ready.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mgr.session_history(CHIEF).unwrap().0.status,
+            SessionStatus::Error
+        );
         w.close(mgr);
     }
 }

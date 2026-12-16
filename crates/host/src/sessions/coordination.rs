@@ -506,7 +506,7 @@ impl SessionManager {
         } else {
             post(&text, Recipients(Some(&inner)))
         };
-        let handoff = self.parent_handoff(&inner, id, stamp, &posted, &text, error.as_deref());
+        let handoff = self.handoff_candidate(&inner, id, stamp, &posted, &text, error.as_deref());
         let assistant = (!text.is_empty()).then(|| SessionTurn {
             seq: entry.next_turn_seq + 1,
             role: "assistant".into(),
@@ -543,9 +543,7 @@ impl SessionManager {
             Ok(())
         };
         match handoff {
-            Some((room, parent, notice)) => {
-                self.comms.commit_handoff(&room, &parent, notice, commit)?
-            }
+            Some(candidate) => self.comms.commit_handoff(candidate, commit)?,
             None => commit(None)?,
         }
         let entry = inner.sessions.get_mut(id).unwrap();
@@ -651,6 +649,7 @@ impl SessionManager {
                         change,
                         note,
                         count,
+                        ..
                     } => {
                         let detail = change.diff.as_deref().unwrap_or(&change.shape);
                         let note = note

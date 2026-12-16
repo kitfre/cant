@@ -6,7 +6,7 @@ pub mod catalog;
 pub mod codex_app;
 mod compute;
 mod coordination;
-use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey};
+use crate::comms::coordination::{ChildHandoff, Coordination, InterruptedChild, NoticeKey};
 use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent};
 mod documents;
 mod drain;
@@ -536,6 +536,7 @@ impl Drop for RuntimeExit {
                 entry.summary.status = SessionStatus::Error;
             }
             entry.summary.last_error = Some("Session supervisor exited unexpectedly".into());
+            self.sessions.comms.coordination_ready.notify_one();
         }
         self.sessions.pool.close_session(&self.id);
     }
@@ -1026,7 +1027,7 @@ impl SessionManager {
         self.comms.room_revision(channel_id)
     }
 
-    fn parent_handoff(
+    fn handoff_candidate(
         &self,
         inner: &SessionsInner,
         session_id: &str,
@@ -1034,7 +1035,7 @@ impl SessionManager {
         posted: &[DeliveryReport],
         assistant_text: &str,
         turn_error: Option<&str>,
-    ) -> Option<(String, String, Coordination)> {
+    ) -> Option<ChildHandoff> {
         if stamp.audience == TurnAudience::Direct {
             return None;
         }
@@ -1047,13 +1048,6 @@ impl SessionManager {
             .as_deref()?;
         let (peer_handle, parent) = self.parent_steward(inner, session_id, channel_id)?;
         let errored = turn_error.is_some();
-        let (after_rev, proof) = self.comms.status_revisions(
-            channel_id,
-            session_id,
-            &peer_handle,
-            &parent.parent_session_id,
-        );
-        let watched = after_rev.is_some_and(|rev| rev > room_rev_before && proof == Some(rev));
         let mentioned = stamp.audience == TurnAudience::Room
             && parent
                 .parent_handle
@@ -1070,18 +1064,8 @@ impl SessionManager {
                         )
                     )
             });
-        let reason = if errored {
-            "error"
-        } else if watched {
-            "watch proof"
-        } else if mentioned {
-            "mention admitted"
-        } else {
-            "no matching notification"
-        };
-        let suppress = !errored && (watched || mentioned);
-        tracing::debug!(child = session_id, parent = %parent.parent_session_id, ?room_rev_before, ?after_rev, ?proof, suppress, reason, "parent handoff");
-        if suppress {
+        if mentioned && !errored {
+            tracing::debug!(child = session_id, parent = %parent.parent_session_id, reason = "mention admitted", "parent handoff suppressed");
             return None;
         }
         let raw_excerpt = redact(turn_error.unwrap_or(assistant_text).to_owned());
@@ -1090,14 +1074,16 @@ impl SessionManager {
             200,
             if errored { "turn failed" } else { "(no reply)" },
         );
-        let notice = Coordination::ChildEnded {
+        Some(ChildHandoff {
+            room: channel_id.into(),
+            parent: parent.parent_session_id,
+            before: room_rev_before,
             child_id: session_id.into(),
             turn_seq: stamp.seq,
             handle: peer_handle,
             failed: errored,
             excerpt,
-        };
-        Some((channel_id.into(), parent.parent_session_id, notice))
+        })
     }
 
     pub(crate) fn pool(&self) -> &Arc<PoolRuntime> {
@@ -2735,6 +2721,9 @@ impl SessionManager {
         self.reply_routes.forget(session_id);
         let entry = inner.sessions.get_mut(session_id)?;
         let stop = entry.runtime.live.take().map(|live| live.stop);
+        if entry.summary.status == SessionStatus::Starting {
+            self.comms.coordination_ready.notify_one();
+        }
         self.pool.close_session(session_id);
         entry.runtime.generation = entry.runtime.generation.saturating_add(1);
         entry.imported_through = None;
@@ -2963,12 +2952,12 @@ impl SessionManager {
         };
 
         self.finish_removal(entry);
-        self.comms.coordination_ready.notify_one();
         Ok(())
     }
 
     fn take_session(&self, inner: &mut SessionsInner, session_id: &str) -> Option<SessionEntry> {
         let entry = inner.sessions.remove(session_id)?;
+        self.comms.coordination_ready.notify_one();
         inner.order.retain(|id| id != session_id);
         inner.previews.remove_session(session_id);
         self.reply_routes.forget(session_id);

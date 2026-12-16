@@ -1317,7 +1317,10 @@ impl CommsHub {
         };
         let now = now_ms();
         if let Some(store) = &self.store {
-            let mut ops = vec![StoreOp::ForgetNotices(session_id.into())];
+            let mut ops = vec![StoreOp::RevokePeer {
+                session_id: session_id.into(),
+                public_only: matches!(exit, PeerExit::Transient),
+            }];
             for ch in inner.channels.values().filter(|ch| affected(ch)) {
                 if ch.members.contains(session_id)
                     || ch.read_cursors.contains_key(session_id)
@@ -1329,17 +1332,6 @@ impl CommsHub {
                     row.notified_cursors.remove(session_id);
                     row.updated_at = now;
                     ops.push(StoreOp::UpsertChannel(row));
-                }
-                for w in ch
-                    .env
-                    .list_watches()
-                    .into_iter()
-                    .filter(|w| w.watcher_session_id == session_id)
-                {
-                    ops.push(StoreOp::DeleteRoomWatch {
-                        channel_id: ch.id.clone(),
-                        watch_id: w.id,
-                    });
                 }
             }
             if let PeerExit::Managed(ref action) = exit {
@@ -3265,6 +3257,8 @@ impl CommsHub {
         };
         let mut ops = Vec::new();
         let mut pending = HashMap::<NoticeKey, Pending>::new();
+        let mut tails = HashMap::<String, NoticeKey>::new();
+        let mut last_order = inner.last_order;
         let mut events = Vec::new();
         for change in changes {
             let channel_id = ch.id.clone();
@@ -3298,25 +3292,39 @@ impl CommsHub {
                             cause: hit.watch_id.clone(),
                         }));
                     }
-                    let mut notice = Coordination::Watch {
+                    // Later changes in a retirement batch see the staged tail,
+                    // including its updated count, before consulting the inbox.
+                    let recipient = &hit.watcher_session_id;
+                    let tail = tails
+                        .get(recipient)
+                        .map(|k| (k, &pending[k]))
+                        .or_else(|| inner.pending_tail(recipient));
+                    let previous = tail.and_then(|(key, p)| match &p.notice {
+                        Coordination::Watch {
+                            watch_id,
+                            count,
+                            handoff: false,
+                            ..
+                        } if key.room.as_deref() == Some(room) && *watch_id == hit.watch_id => {
+                            Some((key.clone(), p.order, *count))
+                        }
+                        _ => None,
+                    });
+                    let notice = Coordination::Watch {
                         watch_id: hit.watch_id.clone(),
                         change: Box::new(change.clone()),
                         note: hit.note.clone(),
-                        count: 1,
+                        count: previous.as_ref().map_or(1, |(_, _, n)| n.saturating_add(1)),
+                        handoff: false,
                     };
-                    let (key, order) = if let Some((key, order, previous)) =
-                        inner.watch_tail(room, &hit.watcher_session_id, &hit.watch_id)
-                    {
-                        if let Coordination::Watch { count, .. } = &mut notice {
-                            *count = previous.saturating_add(1);
+                    let (key, order) = match previous {
+                        Some((key, order, _)) => (key, order),
+                        None => {
+                            last_order += 1;
+                            (notice.key(Some(room), recipient), last_order)
                         }
-                        (key, order)
-                    } else {
-                        (
-                            notice.key(Some(room), &hit.watcher_session_id),
-                            inner.last_order + 1,
-                        )
                     };
+                    tails.insert(recipient.clone(), key.clone());
                     pending.insert(key, Pending::new(notice, order));
                 }
                 events.push((
@@ -3340,7 +3348,7 @@ impl CommsHub {
         ch.claimed_watches
             .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
         if !pending.is_empty() {
-            inner.last_order += 1;
+            inner.last_order = last_order;
             ch.pending.extend(pending);
             self.coordination_ready.notify_one();
         }

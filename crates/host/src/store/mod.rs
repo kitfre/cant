@@ -144,7 +144,10 @@ pub enum StoreOp {
     UnmountPrelude(String),
     Atomic(Vec<StoreOp>),
     LeaveRoom(ChannelRow, String),
-    ForgetNotices(String),
+    RevokePeer {
+        session_id: String,
+        public_only: bool,
+    },
     FenceRecovery(String, Vec<InterruptedChild>),
     PutNotice(NoticeKey, Box<Pending>),
     DisarmWatch(NoticeKey),
@@ -855,24 +858,24 @@ fn require_one(rows: usize, operation: &str) -> Result<(), String> {
     }
 }
 
-// A trigger can silently ignore a delete; never acknowledge revocation with
-// an executable notice still present on disk.
-fn revoke_notices(conn: &Connection, sid: &str, room: Option<&str>) -> Result<(), String> {
-    let scope = "(recipient=?1 OR child_id=?1) AND (?2 IS NULL OR channel_id=?2)";
-    conn.execute(
-        &format!("DELETE FROM coordination WHERE {scope}"),
-        params![sid, room],
-    )
-    .map_err(|e| e.to_string())?;
+// A scoped delete can legitimately affect zero rows. Verify its postcondition
+// before committing so a trigger cannot silently ignore even one revocation.
+fn revoke_all(
+    conn: &Connection,
+    scope: &'static str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<(), String> {
+    conn.execute(&format!("DELETE FROM {scope}"), args)
+        .map_err(|e| e.to_string())?;
     let remaining: bool = conn
         .query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM coordination WHERE {scope})"),
-            params![sid, room],
+            &format!("SELECT EXISTS(SELECT 1 FROM {scope})"),
+            args,
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
     if remaining {
-        return Err("Notice revocation rejected".into());
+        return Err("Revocation rejected".into());
     }
     Ok(())
 }
@@ -908,12 +911,6 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 params![sid, row.id],
             )
             .map_err(|e| e.to_string())?;
-            conn.execute(
-                "DELETE FROM room_env_watches WHERE watcher_session_id=?2 AND
-                (channel_id=?1 OR EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND channel_id=?1))",
-                params![row.id, sid],
-            )
-            .map_err(|e| e.to_string())?;
             let home: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND channel_id=?2)",
@@ -921,11 +918,30 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
-            revoke_notices(conn, sid, (!home).then_some(row.id.as_str()))?;
+            let room = (!home).then_some(row.id.as_str());
+            revoke_all(
+                conn,
+                "room_env_watches WHERE watcher_session_id=?1 AND (?2 IS NULL OR channel_id=?2)",
+                params![sid, room],
+            )?;
+            revoke_all(conn, "coordination WHERE (recipient=?1 OR child_id=?1) AND (?2 IS NULL OR channel_id=?2)", params![sid, room])?;
         }
-        StoreOp::ForgetNotices(sid) => {
-            gc::prune_recovery_child(conn, sid, None)?;
-            revoke_notices(conn, sid, None)?;
+        StoreOp::RevokePeer {
+            session_id,
+            public_only,
+        } => {
+            gc::prune_recovery_child(conn, session_id, None)?;
+            revoke_all(
+                conn,
+                "room_env_watches WHERE watcher_session_id=?1 AND
+                (NOT ?2 OR channel_id IN (SELECT id FROM channels WHERE private=0))",
+                params![session_id, public_only],
+            )?;
+            revoke_all(
+                conn,
+                "coordination WHERE recipient=?1 OR child_id=?1",
+                params![session_id],
+            )?;
         }
         StoreOp::Atomic(ops) => {
             for op in ops {
@@ -1052,30 +1068,27 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
             require_one(n, "upsert channel")?;
             if row.closed {
-                conn.execute(
-                    "DELETE FROM room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)",
-                    params![row.id],
-                ).map_err(|e| e.to_string())?;
-                conn.execute(
-                    "DELETE FROM coordination WHERE channel_id=?1
+                revoke_all(conn, "room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)", params![row.id])?;
+                revoke_all(
+                    conn,
+                    "coordination WHERE channel_id=?1
                      OR recipient IN (SELECT id FROM sessions WHERE channel_id=?1)",
                     params![row.id],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
             if matches!(op, StoreOp::PrivatizeChannel(_)) {
-                conn.execute(
-                    "DELETE FROM room_env_watches WHERE channel_id = ?1
+                revoke_all(
+                    conn,
+                    "room_env_watches WHERE channel_id = ?1
                      AND watcher_session_id NOT IN (SELECT value FROM json_each(?2))",
                     params![row.id, members_json],
-                )
-                .map_err(|e| format!("revoke non-member watches for {}: {e}", row.id))?;
-                conn.execute(
-                    "DELETE FROM coordination WHERE channel_id=?1
+                )?;
+                revoke_all(
+                    conn,
+                    "coordination WHERE channel_id=?1
                      AND recipient NOT IN (SELECT value FROM json_each(?2))",
                     params![row.id, members_json],
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
             }
         }
         StoreOp::SetWorkbenchSkills {
@@ -1248,11 +1261,13 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             channel_id,
             watch_id,
         } => {
-            conn.execute(
-                "DELETE FROM room_env_watches WHERE channel_id = ?1 AND watch_id = ?2",
-                params![channel_id, watch_id],
-            )
-            .map_err(|e| e.to_string())?;
+            let n = conn
+                .execute(
+                    "DELETE FROM room_env_watches WHERE channel_id = ?1 AND watch_id = ?2",
+                    params![channel_id, watch_id],
+                )
+                .map_err(|e| e.to_string())?;
+            require_one(n, "delete room watch")?;
         }
         StoreOp::UpsertSession(row) => {
             let available_models_json: Option<String> = if row.summary.available_models.is_empty() {
