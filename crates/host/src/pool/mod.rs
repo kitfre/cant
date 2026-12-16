@@ -54,12 +54,24 @@ enum ExternalReturn {
     Compensate,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckoutHead {
+    /// An external path is claimed but Git has not yet verified HEAD.
+    Unknown,
+    #[default]
+    Detached,
+    Branch {
+        name: String,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Anchor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     returning: Option<ExternalReturn>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_mode: CheckoutHead,
     pub identity: SlotIdentity,
     pub base_ref: String,
     pub base_rev: Revision,
@@ -121,7 +133,7 @@ pub struct Base {
 
 pub struct Provisioned {
     pub path: PathBuf,
-    pub branch: Option<String>,
+    pub head_mode: CheckoutHead,
     /// Captured at exclusive directory reservation and checked after registration.
     pub identity: SlotIdentity,
     pub observed: Observed,

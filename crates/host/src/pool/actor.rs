@@ -291,7 +291,14 @@ impl SlotRecord {
         Ok(())
     }
 
+    fn returning(&self) -> bool {
+        self.anchor.as_ref().is_some_and(|a| a.returning.is_some())
+    }
+
     fn mark_returning(&mut self, kind: ExternalReturn) -> Result<()> {
+        if self.returning() {
+            return Err(PoolError::RecoveryRequired);
+        }
         self.anchor
             .as_mut()
             .ok_or(PoolError::RecoveryRequired)?
@@ -397,6 +404,7 @@ impl Actor {
                         continue;
                     }
                     if slot.state == SlotState::Idle
+                        || slot.returning()
                         || slot.verify(&root, &repo, backend.as_ref()).is_err()
                     {
                         // The pool may have removed or reassigned a tree before a
@@ -826,7 +834,9 @@ impl Actor {
                 (Action::Reset(id, _), Some(ext)) => {
                     ext.discard_cmd.is_none()
                         && self.slots.iter().any(|s| {
-                            &s.id == id && s.verify(&root, &repo, backend.as_ref()).is_ok()
+                            &s.id == id
+                                && !s.returning()
+                                && s.verify(&root, &repo, backend.as_ref()).is_ok()
                         })
                 }
                 _ => false,
@@ -1209,14 +1219,21 @@ impl Journal {
             self.slot.dirty(DirtyReason::WriterUnverified);
             return Err(PoolError::RecoveryRequired);
         }
+        // A hook may already have transferred the checkout in place. Even an
+        // identical directory and registration cannot prove we still own it.
+        if repo.config.external_git.is_some()
+            && matches!(action, Action::Reset(..))
+            && (self.slot.anchor.is_none() || self.slot.returning())
+        {
+            self.slot.clear_external(repo);
+            return Ok(None);
+        }
         if self.slot.anchor.is_some() && self.slot.verify(root, repo, backend).is_err() {
             // Only a confirmed reset may forget a missing checkout or an
             // unverified acquisition/return. Never run a hook on a replacement.
             if matches!(action, Action::Reset(..))
                 && repo.config.external_git.is_some()
-                && (vcs::absent(&self.slot.path)
-                    || self.slot.observed.is_none()
-                    || vcs::anchor(&self.slot)?.returning.is_some())
+                && (vcs::absent(&self.slot.path) || self.slot.observed.is_none())
             {
                 self.slot.clear_external(repo);
                 return Ok(None);
@@ -1226,13 +1243,6 @@ impl Journal {
         }
         if matches!(action, Action::Release(_, _, WriterStatus::Unverified)) {
             self.slot.dirty(DirtyReason::WriterUnverified);
-            return Ok(None);
-        }
-        if repo.config.external_git.is_some()
-            && self.slot.anchor.is_none()
-            && matches!(action, Action::Reset(..))
-        {
-            self.slot.clear_external(repo);
             return Ok(None);
         }
         // A confirmed discard of unprovable lineage uses the same in-place
@@ -1270,6 +1280,26 @@ impl Journal {
             }
         }
         if let Some(ext) = &repo.config.external_git {
+            if matches!(action, Action::Acquire(_)) {
+                let base = base.as_ref().ok_or(PoolError::RecoveryRequired)?;
+                let (path, identity) = external::acquire(repo, ext, &self.slot.id, base).await?;
+                let (last_owner, task) = self.slot.owner_task();
+                self.slot.path = path;
+                self.slot.anchor = Some(Anchor {
+                    identity,
+                    head_mode: CheckoutHead::Unknown,
+                    base_ref: base.name.clone(),
+                    returning: None,
+                    base_rev: base.rev.clone(),
+                    expected_head: base.rev.clone(),
+                    cursor: String::new(),
+                    last_owner,
+                    task,
+                    bound_session: false,
+                });
+                self.store.pool_cas(&mut self.slot, None).await?;
+            }
+            self.resolve_external_head(repo).await?;
             if matches!(action, Action::Reset(..) | Action::Discard(_)) && ext.discard_cmd.is_some()
             {
                 if matches!(action, Action::Discard(_)) && base.is_none() {
@@ -1284,25 +1314,6 @@ impl Journal {
                     .return_external(repo, backend, &self.store, ExternalReturn::Discard)
                     .await?;
                 return Ok(None);
-            }
-            if matches!(action, Action::Acquire(_)) {
-                let base = base.as_ref().ok_or(PoolError::RecoveryRequired)?;
-                let (path, identity) = external::acquire(repo, ext, &self.slot.id, base).await?;
-                let (last_owner, task) = self.slot.owner_task();
-                self.slot.path = path;
-                self.slot.anchor = Some(Anchor {
-                    identity,
-                    branch: None,
-                    base_ref: base.name.clone(),
-                    returning: None,
-                    base_rev: base.rev.clone(),
-                    expected_head: base.rev.clone(),
-                    cursor: String::new(),
-                    last_owner,
-                    task,
-                    bound_session: false,
-                });
-                self.store.pool_cas(&mut self.slot, None).await?;
             }
         }
         if let Some(base) = base {
@@ -1364,7 +1375,7 @@ impl Journal {
             let (last_owner, task) = self.slot.owner_task();
             self.slot.anchor = Some(Anchor {
                 bound_session: grant.as_ref().is_some_and(|g| g.binding.is_some()),
-                branch: provisioned.branch,
+                head_mode: provisioned.head_mode,
                 returning: None,
                 identity: provisioned.identity,
                 base_ref: base.name,

@@ -381,6 +381,30 @@ impl Repository {
     }
 }
 
+impl Journal {
+    /// The initial claim may survive a crash before HEAD discovery. Use the
+    /// same verified probe on acquire and confirmed reset, before either hook
+    /// or built-in cleanup can depend on the checkout mode.
+    pub(super) async fn resolve_external_head(&mut self, repo: &Repository) -> Result<()> {
+        let a = anchor(&self.slot)?;
+        if a.head_mode != CheckoutHead::Unknown {
+            return Ok(());
+        }
+        repo.validate().await?;
+        repo.registration(&self.slot)?;
+        git::validate_worktree(&self.slot.path).await?;
+        let mode = git::head_mode(&self.slot.path).await?;
+        ensure(!matches!(&mode, CheckoutHead::Branch { name } if name == &a.base_ref))?;
+        repo.registration(&self.slot)?;
+        self.slot
+            .anchor
+            .as_mut()
+            .ok_or(PoolError::Unsafe)?
+            .head_mode = mode;
+        self.store.pool_cas(&mut self.slot, None).await
+    }
+}
+
 #[async_trait::async_trait]
 impl PoolBackend for VcsBackend {
     async fn identify(&self, source: &Path) -> Result<(RepoId, Vcs)> {
@@ -481,14 +505,6 @@ impl PoolBackend for VcsBackend {
             let held = overlay::Reservation::open_existing(&slot.path)?;
             ensure(held.identity == anchor(slot)?.identity)?;
             git::validate_worktree(&slot.path).await?;
-            if !reset {
-                // A later base, inventory or cleanliness check can reject the
-                // checkout. Compensation and reset still need its actual mode.
-                let branch = git::acquired_branch(&slot.path, base).await?;
-                j.slot.anchor.as_mut().ok_or(PoolError::Unsafe)?.branch = branch;
-                j.store.pool_cas(&mut j.slot, None).await?;
-            }
-            let slot = j.slot();
             ensure(repo.target(&base.name).await? == base.rev)?;
             overlay::incoming(repo, &base.rev, true).await?;
             if reset {
@@ -500,7 +516,7 @@ impl PoolBackend for VcsBackend {
             return Ok(Provisioned {
                 identity: held.identity,
                 path: slot.path.clone(),
-                branch: anchor(slot)?.branch.clone(),
+                head_mode: anchor(slot)?.head_mode.clone(),
                 observed,
                 overlay_manifest: BTreeMap::new(),
                 env,
@@ -539,7 +555,7 @@ impl PoolBackend for VcsBackend {
         Ok(Provisioned {
             identity,
             path: slot.path.clone(),
-            branch: None,
+            head_mode: CheckoutHead::Detached,
             observed,
             overlay_manifest: prepared.overlay_manifest,
             env,

@@ -1876,10 +1876,7 @@ async fn external_git_return_failures_preserve_claim_for_confirmed_reset() {
         } else {
             "release"
         };
-        assert_eq!(
-            get(&root, "log"),
-            format!("acquire\n{hook}\nacquire\n{hook}\n")
-        );
+        assert_eq!(get(&root, "log"), format!("acquire\n{hook}\nacquire\n"));
     }
 }
 
@@ -2083,12 +2080,7 @@ fn external_git_no_receipt_retracts_durably_before_the_return_hook() {
     }
 }
 
-#[tokio::test]
-async fn external_git_failed_placeholder_cas_keeps_the_cross_lane_claim() {
-    let (f, root) = two_external_lanes(false);
-    let pool = start(&f).await;
-    let g = grant(&pool).await.unwrap();
-    // The hook succeeds, but its durable owner cannot commit the placeholder.
+fn reject_placeholder(f: &Fixture) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER reject_placeholder BEFORE UPDATE ON pool_slots
@@ -2097,6 +2089,16 @@ async fn external_git_failed_placeholder_cas_keeps_the_cross_lane_claim() {
         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
     )
     .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn external_git_failed_placeholder_cas_keeps_the_cross_lane_claim() {
+    let (f, root) = two_external_lanes(false);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    // The hook succeeds, but its durable owner cannot commit the placeholder.
+    reject_placeholder(&f);
     assert_eq!(
         release(&pool, &g).await,
         Err(PoolError::PersistenceUnavailable)
@@ -2120,7 +2122,7 @@ async fn external_git_failed_placeholder_cas_keeps_the_cross_lane_claim() {
 }
 
 #[tokio::test]
-async fn external_git_rejected_branch_acquisition_preserves_mode_for_reset() {
+async fn external_git_rejected_branch_preserves_mode_but_never_retries_compensation() {
     let (f, _, root) = external_pool("dirty-branch", false);
     let pool = start(&f).await;
     // The hook refuses to return dirty work; the branch must survive both failures.
@@ -2128,15 +2130,20 @@ async fn external_git_rejected_branch_acquisition_preserves_mode_for_reset() {
     let s = f.record();
     assert_eq!(dirty_reason(&s.state), DirtyReason::Incomplete);
     let a = s.anchor.unwrap();
-    assert_eq!(a.branch.as_deref(), Some("work/custom-branch"));
+    assert_eq!(
+        a.head_mode,
+        CheckoutHead::Branch {
+            name: "work/custom-branch".into()
+        }
+    );
     assert!(a.returning == Some(ExternalReturn::Compensate));
     assert_eq!(get(&root, "log"), "acquire\nrelease\n");
     pool.shutdown().await.unwrap();
-    cmd(&s.path, "git restore base");
     let pool = start(&f).await;
     let idle = pool.reset(s.id, s.version, true).await.unwrap();
     assert_eq!(idle.state, SlotState::Idle);
-    assert_eq!(get(&root, "log"), "acquire\nrelease\nrelease\n");
+    assert_eq!(get(&s.path, "base"), "edited\n");
+    assert_eq!(get(&root, "log"), "acquire\nrelease\n");
 }
 
 #[tokio::test]
@@ -2243,4 +2250,103 @@ async fn external_git_return_hooks_receive_the_verified_custom_branch() {
         SlotState::Idle
     );
     assert_eq!(get(&root, "log"), "acquire\nrelease\nacquire\ndiscard\n");
+}
+
+#[tokio::test]
+async fn external_git_reset_resolves_unknown_head_from_first_claim_cas() {
+    for discard in [false, true] {
+        let (f, _, root) = external_pool("dirty-branch", discard);
+        let pool = start(&f).await;
+        // Stop all writes after the first anchored CAS. No actor cleanup or
+        // compensation can advance the durable record beyond that boundary.
+        let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stop_after_claim BEFORE UPDATE ON pool_slots
+            WHEN json_extract(OLD.record_json, '$.anchor.head_mode.kind') = 'unknown'
+            BEGIN SELECT RAISE(ABORT, 'stop after claim'); END;",
+        )
+        .unwrap();
+        assert!(matches!(
+            grant(&pool).await,
+            Err(PoolError::PersistenceUnavailable)
+        ));
+        assert_eq!(
+            pool.shutdown().await,
+            Err(PoolError::PersistenceUnavailable)
+        );
+        let slot = f.record();
+        let a = slot.anchor.unwrap();
+        assert_eq!(a.head_mode, CheckoutHead::Unknown);
+        assert!(a.returning.is_none());
+        assert_eq!(slot.pending.unwrap().kind, Operation::Acquire);
+        assert_eq!(get(&root, "log"), "acquire\n");
+        db.execute_batch("DROP TRIGGER stop_after_claim;
+            CREATE TRIGGER require_verified_mode BEFORE UPDATE ON pool_slots
+            WHEN json_extract(NEW.record_json, '$.anchor.returning') IS NOT NULL
+              AND json_extract(OLD.record_json, '$.anchor.head_mode.name') IS NOT 'work/custom-branch'
+            BEGIN SELECT RAISE(ABORT, 'branch not durable before handoff'); END;").unwrap();
+        let pool = start(&f).await;
+        let idle = pool.reset(slot.id, slot.version, true).await.unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        // Both hooks check the custom branch in argv and the environment.
+        if discard {
+            assert_eq!(get(&root, "log"), "acquire\ndiscard\n");
+            assert!(!slot.path.exists());
+        } else {
+            assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+            assert_eq!(
+                cmd(&slot.path, "git branch --show-current"),
+                "work/custom-branch"
+            );
+            assert!(cmd(&slot.path, "git status --porcelain").is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_git_reset_after_failed_cas_never_touches_in_place_reassignment() {
+    for discard in [false, true] {
+        let (f, _, root) = external_pool("detached", discard);
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let db = reject_placeholder(&f);
+        assert_eq!(
+            release(&pool, &g).await,
+            Err(PoolError::PersistenceUnavailable)
+        );
+        assert_eq!(
+            pool.shutdown().await,
+            Err(PoolError::PersistenceUnavailable)
+        );
+        db.execute_batch("DROP TRIGGER reject_placeholder").unwrap();
+        let slot = f.record();
+        let a = slot.anchor.unwrap();
+        assert!(a.returning == Some(ExternalReturn::Release));
+        let registration = get(&g.path, ".git");
+        cmd(&g.path, "git switch -c work/reassigned");
+        put(&g.path, "base", "new assignment");
+        cmd(&g.path, "git commit -am reassigned");
+        let head = cmd(&g.path, "git rev-parse HEAD");
+        put(&g.path, "base", "pending edits");
+        put(&g.path, "local-draft", "untracked");
+        assert!(SlotIdentity::capture(&g.path).unwrap() == a.identity);
+        let pool = start(&f).await;
+        assert_eq!(
+            pool.reset(slot.id, slot.version, true).await.unwrap().state,
+            SlotState::Idle
+        );
+        assert!(f.record().anchor.is_none());
+        assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+        assert_eq!(get(&g.path, ".git"), registration);
+        assert_eq!(cmd(&g.path, "git branch --show-current"), "work/reassigned");
+        assert_eq!(cmd(&g.path, "git rev-parse HEAD"), head);
+        assert_eq!(get(&g.path, "base"), "pending edits");
+        assert_eq!(get(&g.path, "local-draft"), "untracked");
+        // The new owner finishes separately and offers the same tree again.
+        cmd(&g.path, "git stash push -u");
+        cmd(&g.path, "git switch --detach trunk");
+        let next = grant(&pool).await.unwrap();
+        assert_eq!(next.path, g.path);
+        release(&pool, &next).await.unwrap();
+    }
 }

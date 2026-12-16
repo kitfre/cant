@@ -141,7 +141,12 @@ pub(super) async fn release(repo: &Repository, slot: &SlotRecord, discard: bool)
         id: &slot.id,
         base_ref: &a.base_ref,
         base_rev: &a.base_rev,
-        branch: a.branch.as_deref(),
+        branch: match &a.head_mode {
+            CheckoutHead::Branch { name } => Some(name),
+            CheckoutHead::Detached => None,
+            CheckoutHead::Unknown if a.returning == Some(ExternalReturn::Compensate) => None,
+            CheckoutHead::Unknown => return Err(PoolError::Unsafe),
+        },
         path: Some(&slot.path),
     };
     let argv = if discard {

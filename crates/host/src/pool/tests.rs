@@ -117,7 +117,7 @@ impl PoolBackend for Fake {
             .insert(j.slot().id.clone(), observed.clone());
         Ok(Provisioned {
             path: j.slot().path.clone(),
-            branch: None,
+            head_mode: CheckoutHead::Detached,
             identity,
             observed,
             overlay_manifest: BTreeMap::new(),

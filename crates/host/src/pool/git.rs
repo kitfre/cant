@@ -238,20 +238,12 @@ pub(super) async fn target(p: &Path, name: &str) -> Result<Revision> {
 async fn head(p: &Path) -> Result<Revision> {
     revision(git(p, &["rev-parse", "--verify", "HEAD"]).await?.trim())
 }
-async fn detached(p: &Path) -> Result<()> {
-    ensure(
-        run(p, Vcs::Git, &["symbolic-ref", "-q", "HEAD"])
-            .await?
-            .code
-            == 1,
-    )
-}
 async fn checkout(s: &SlotRecord, to: &Revision, held: &overlay::Reservation) -> Result<()> {
     let p = &s.path;
-    let branch = anchor(s)?.branch.as_deref();
-    check_head_mode(p, branch).await?;
+    let mode = &anchor(s)?.head_mode;
+    check_head_mode(p, mode).await?;
     if head(p).await? != *to {
-        if let Some(name) = branch {
+        if let CheckoutHead::Branch { name } = mode {
             check_ref_paths(p, &format!("refs/heads/{name}"))?;
             held.run(
                 p,
@@ -271,27 +263,24 @@ async fn checkout(s: &SlotRecord, to: &Revision, held: &overlay::Reservation) ->
     Ok(())
 }
 
-pub(super) async fn acquired_branch(p: &Path, base: &Base) -> Result<Option<String>> {
+pub(super) async fn head_mode(p: &Path) -> Result<CheckoutHead> {
     let output = run(p, Vcs::Git, &["symbolic-ref", "-q", "HEAD"]).await?;
     if output.code == 1 {
-        return Ok(None);
+        return Ok(CheckoutHead::Detached);
     }
     let name = output.success()?;
     let name = name
         .strip_suffix('\n')
         .and_then(|s| s.strip_prefix("refs/heads/"))
         .ok_or(PoolError::Unsafe)?;
-    ensure(crate::config::valid_base_ref(name) && name != base.name)?;
-    Ok(Some(name.to_owned()))
+    ensure(crate::config::valid_base_ref(name))?;
+    Ok(CheckoutHead::Branch {
+        name: name.to_owned(),
+    })
 }
 
-async fn check_head_mode(p: &Path, expected_branch: Option<&str>) -> Result<()> {
-    match expected_branch {
-        None => detached(p).await,
-        Some(branch) => ensure(
-            git(p, &["symbolic-ref", "-q", "HEAD"]).await? == format!("refs/heads/{branch}\n"),
-        ),
-    }
+async fn check_head_mode(p: &Path, expected: &CheckoutHead) -> Result<()> {
+    ensure(&head_mode(p).await? == expected)
 }
 pub(super) async fn provision(
     repo: &Repository,
@@ -450,19 +439,24 @@ pub(super) async fn inspect(
     let p = &s.path;
     let h = head(p).await?;
     let external = repo.config.external_git.is_some();
-    let branch = s.anchor.as_ref().and_then(|a| a.branch.as_deref());
-    ensure(branch.is_none_or(|b| external && b != name && crate::config::valid_base_ref(b)))?;
-    check_head_mode(p, branch).await?;
+    let expected = s
+        .anchor
+        .as_ref()
+        .map_or(&CheckoutHead::Detached, |a| &a.head_mode);
+    check_head_mode(p, expected).await?;
+    let mode = match expected {
+        CheckoutHead::Detached => "detached".to_owned(),
+        CheckoutHead::Branch { name: branch } if external && branch != name => {
+            format!("branch refs/heads/{branch}")
+        }
+        _ => return Err(PoolError::Unsafe),
+    };
     let t = repo.target(name).await?;
     let trees = git(&repo.source, &["worktree", "list", "--porcelain", "-z"]).await?;
     let path = format!("worktree {}", p.display());
     let mut records = trees
         .split("\0\0")
         .filter_map(|r| r.strip_prefix(&path)?.strip_prefix('\0'));
-    let mode = branch.map_or_else(
-        || "detached".into(),
-        |name| format!("branch refs/heads/{name}"),
-    );
     let prefix = format!("HEAD {}\0{mode}", h.0);
     let lock = records
         .next()
@@ -683,7 +677,7 @@ async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
 
 pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Result<String> {
     let p = &s.path;
-    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
+    check_head_mode(p, &anchor(s)?.head_mode).await?;
     let current = head(p).await?;
     let seed = format!(
         "{}:{}",
@@ -700,7 +694,7 @@ pub(super) async fn reset(
     held: &overlay::Reservation,
 ) -> Result<()> {
     let p = &s.path;
-    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
+    check_head_mode(p, &anchor(s)?.head_mode).await?;
     let current = head(p).await?;
     // Ignore the old lineage, not admin-file safety, index flags, or the
     // inventory. A restore must never touch tracked target/ or overlay files.
@@ -747,7 +741,7 @@ pub(super) async fn prepare_discard_hook(s: &SlotRecord) -> Result<()> {
 pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {
     let obs = previous(s)?;
     let p = &s.path;
-    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
+    check_head_mode(p, &anchor(s)?.head_mode).await?;
     ensure(head(p).await? == obs.head)?;
     // Restore can itself change .gitignore. The old HEAD must protect all
     // overlays, and no newly unignored path is authorized for removal.
@@ -770,7 +764,7 @@ async fn restore(
     held: &overlay::Reservation,
 ) -> Result<()> {
     let p = &s.path;
-    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
+    check_head_mode(p, &anchor(s)?.head_mode).await?;
     // An empty tree with only untracked files has no restore pathspec.
     if status(p, repo.config.external_git.is_some())
         .await?
@@ -799,7 +793,7 @@ async fn restore(
         .await?;
     }
     repo.registration(s)?;
-    check_head_mode(p, anchor(s)?.branch.as_deref()).await?;
+    check_head_mode(p, &anchor(s)?.head_mode).await?;
     ensure(removals(repo, p).await? == allowed)?;
     for files in allowed.chunks(64) {
         let mut clean = vec!["--literal-pathspecs", "clean", "-n", "-e", "/target/", "--"];
