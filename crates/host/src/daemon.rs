@@ -259,6 +259,17 @@ pub async fn run_daemon_with_guard(
     guard: DaemonSocketGuard,
     manager: Arc<ReplManager>,
 ) -> Result<(), String> {
+    run_with_relaunch(guard, manager, |socket| async move {
+        ensure_daemon_ready(&socket).await
+    })
+    .await
+}
+
+pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(), String>>>(
+    guard: DaemonSocketGuard,
+    manager: Arc<ReplManager>,
+    relaunch: impl FnOnce(PathBuf) -> F,
+) -> Result<(), String> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -296,10 +307,10 @@ pub async fn run_daemon_with_guard(
     }
     let stopping = manager.sessions().wait_stopping();
     tokio::pin!(stopping);
-    loop {
+    let restart = loop {
         tokio::select! {
             biased;
-            _ = &mut stopping => break,
+            restart = &mut stopping => break restart,
             _ = interrupt.recv() => manager.sessions().shutdown_signal(),
             _ = terminate.recv() => manager.sessions().shutdown_signal(),
             accept_res = guard.listener().accept() => {
@@ -317,11 +328,15 @@ pub async fn run_daemon_with_guard(
                 }
             }
         }
-    }
+    };
 
     shutdown.cancel();
     manager.shutdown().await;
+    let socket = guard.socket_path.clone();
     guard.cleanup()?;
+    if restart {
+        relaunch(socket).await?;
+    }
     Ok(())
 }
 
@@ -429,6 +444,13 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             _ => CasExpectation::Any,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
+        // An idle Steward can also schedule a restart directly or via REPL.
+        // Acquire before dispatch so the shutdown barrier covers its reply.
+        let _response_guard = matches!(
+            &req,
+            DaemonRequest::RequestDaemonRestart { .. } | DaemonRequest::Repl { .. }
+        )
+        .then(|| manager.sessions().response_guard());
         let mut ack = None;
         let mut reply_socket = None;
         let resp = match req {
@@ -1309,6 +1331,39 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
+            DaemonRequest::RequestDaemonRestart {
+                session_id,
+                reason,
+                drain_timeout_secs,
+            } => {
+                match manager.sessions().request_restart(
+                    &session_id,
+                    reason.as_deref(),
+                    drain_timeout_secs,
+                ) {
+                    Ok((already_scheduled, active_turns)) => DaemonResponse::RestartScheduled {
+                        already_scheduled,
+                        active_turns,
+                    },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::ClientSignal {
+                session_id,
+                target,
+                kind,
+                reason,
+            } => {
+                match manager.sessions().client_signal(
+                    &session_id,
+                    &target,
+                    &kind,
+                    reason.as_deref(),
+                ) {
+                    Ok(()) => DaemonResponse::ClientSignaled { target, kind },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
             DaemonRequest::Shutdown | DaemonRequest::DrainShutdown { .. } => {
                 let duration = match req {
                     DaemonRequest::DrainShutdown { drain_ms } => Some(drain_ms),
@@ -2058,6 +2113,10 @@ pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
 /// Stop the current listener, then require a working RPC on the new listener.
 pub async fn restart_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
     stop_daemon(path, mode).await?;
+    ensure_daemon_ready(path).await
+}
+
+async fn ensure_daemon_ready(path: &Path) -> Result<(), String> {
     match tokio::time::timeout(
         Duration::from_secs(5),
         send_daemon_request(path, &DaemonRequest::Ping),
@@ -2271,13 +2330,23 @@ unsafe fn close_inherited_fds_on_exec(max_fd: libc::c_int) {
     }
 }
 
+// Linux appends this marker to /proc/self/exe after an atomic binary replacement.
+fn strip_deleted_exe_path(path: &Path) -> &Path {
+    use std::os::unix::ffi::OsStrExt;
+    match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(bytes) if !path.exists() => Path::new(std::ffi::OsStr::from_bytes(bytes)),
+        _ => path,
+    }
+}
+
 pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> {
     if let Ok(stream) = UnixStream::connect(socket_path).await {
         return Ok(stream);
     }
     let abs_socket = absolutize_path(socket_path)?;
     let exe = std::env::current_exe().map_err(|e| format!("Failed resolving current exe: {e}"))?;
-    let mut cmd = std::process::Command::new(&exe);
+    let exe = strip_deleted_exe_path(&exe);
+    let mut cmd = std::process::Command::new(exe);
     cmd.args(["daemon", "--socket"])
         .arg(&abs_socket)
         .stdin(Stdio::null())
@@ -2286,7 +2355,7 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
     strip_ephemeral_daemon_env(&mut cmd);
     absolutize_env_path(&mut cmd, "CANT_CONFIG");
     absolutize_env_path(&mut cmd, "CANT_DATA_DIR");
-    absolutize_env_path(&mut cmd, "CANT_SOCKET");
+    cmd.env("CANT_SOCKET", &abs_socket);
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     #[cfg(unix)]
     {
@@ -2326,6 +2395,17 @@ mod tests {
     use crate::language::StubLang;
     use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
     use tokio::time::timeout;
+
+    #[test]
+    fn resolves_replaced_binary_without_changing_an_existing_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("demo");
+        let marked = dir.path().join("demo (deleted)");
+        assert_eq!(strip_deleted_exe_path(&marked), binary);
+        assert_eq!(strip_deleted_exe_path(&binary), binary);
+        std::fs::write(&marked, "").unwrap();
+        assert_eq!(strip_deleted_exe_path(&marked), marked);
+    }
 
     fn test_manager() -> Arc<ReplManager> {
         Arc::new(ReplManager::for_test())
@@ -2447,6 +2527,7 @@ mod tests {
                     | DaemonEvent::SessionPermissionRequested { .. }
                     | DaemonEvent::SessionPermissionResolved { .. }
                     | DaemonEvent::WorkspacePoolUpdated { .. }
+                    | DaemonEvent::ClientSignal { .. }
                     | DaemonEvent::SessionTurnCompleted { .. } => {}
                 }
             }

@@ -253,6 +253,123 @@ fn next_permission(events: &mut BufReader<UnixStream>) -> Value {
 }
 
 #[test]
+fn steward_controls_via_steel_and_rpc_restart_only_the_test_daemon() {
+    let dir = TestDir::new("steward-controls");
+    let (socket, room, peer, first, mut events) = blocked_turn(&dir);
+    let rpc = |m| exchange(&socket, m).0;
+    let old_pid = request(&socket, "ping").0["pid"].clone();
+    let signal = |id: &str| json!({"type":"client_signal", "session_id":id, "target":"web", "kind":"refresh"});
+    let restart = |id: &str| json!({"type":"request_daemon_restart", "session_id":id});
+    for id in [peer.as_str().unwrap(), "unknown"] {
+        for message in [signal(id), restart(id)] {
+            let reply = rpc(message);
+            assert_eq!(reply["type"], "error", "{reply}");
+            assert!(reply["message"].as_str().unwrap().contains("Steward"));
+        }
+    }
+    let started = rpc(json!({"type":"session_start", "driver":"pi", "cwd":dir.0,
+        "handle":"lead", "channel":room, "role":"steward"}));
+    let sid = started["session"]["id"].as_str().unwrap();
+    assert_eq!(
+        rpc(json!({"type":"session_prompt", "session_id":sid, "prompt":"Update"}))["type"],
+        "ok"
+    );
+    let lead = next_permission(&mut events);
+    let steel = |code| eval_for(&socket, sid, code);
+    for (code, expected) in [
+        (
+            r#"(capabilities/list #:namespace "client")"#,
+            "client/signal",
+        ),
+        (
+            r#"(capabilities/search "restart" #:namespace "daemon")"#,
+            "daemon/restart",
+        ),
+        ("(capabilities/describe 'daemon/restart)", "#:drain-timeout"),
+    ] {
+        let reply = steel(code);
+        assert!(
+            reply["text"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+    }
+    assert_eval(
+        steel(
+            r#"(equal? (get (client/signal "web" "refresh" #:reason "  assets\n updated ") 'target) "web")"#,
+        ),
+        1,
+        "#t",
+    );
+    loop {
+        let event = read_frame(&mut events);
+        if event["event"] == "client_signal" {
+            assert_eq!(
+                event,
+                json!({"type":"event", "event":"client_signal", "target":"web", "kind":"refresh",
+                "from_session_id":sid, "from_handle":"lead", "channel_id":room, "reason":"assets updated"})
+            );
+            break;
+        }
+    }
+    assert_eq!(rpc(signal(sid))["type"], "client_signaled");
+    assert_eval(
+        steel(
+            r#"(not (get (daemon/restart #:reason "update" #:drain-timeout 30) 'alreadyScheduled))"#,
+        ),
+        1,
+        "#t",
+    );
+    assert_eq!(
+        rpc(restart(sid)),
+        json!({"type":"restart_scheduled", "active_turns":2, "already_scheduled":true})
+    );
+    let allow = |id| {
+        assert_eq!(
+            rpc(
+                json!({"type":"session_permission_respond", "session_id":peer, "request_id":id, "option_id":"allow"})
+            )["type"],
+            "ok"
+        )
+    };
+    assert_eq!(
+        rpc(
+            json!({"type":"session_permission_respond", "session_id":sid, "request_id":lead, "option_id":"allow"})
+        )["type"],
+        "ok"
+    );
+    allow(first);
+    allow(next_permission(&mut events));
+    while events.read_line(&mut String::new()).unwrap() != 0 {}
+    // The old listener can still accept connections during shutdown. Wait for
+    // a reply from the replacement without using the auto-starting CLI.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let pong: Value = loop {
+        if let Ok(mut stream) = UnixStream::connect(&socket) {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut line = String::new();
+            if stream.write_all(b"{\"type\":\"ping\"}\n").is_ok()
+                && BufReader::new(stream)
+                    .read_line(&mut line)
+                    .is_ok_and(|n| n > 0)
+            {
+                break serde_json::from_str(&line).unwrap();
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(pong["type"], "pong");
+    assert_ne!(pong["pid"], old_pid);
+    assert_eq!(
+        rpc(json!({"type":"session_history", "session_id":peer}))["turns"][3]["text"],
+        "Completed"
+    );
+    cli(&socket, "shutdown");
+}
+
+#[test]
 fn drain_keeps_permissions_and_accepted_queue_live_but_rejects_fresh_work() {
     let dir = TestDir::new("drain");
     let (socket, room, sid, first, mut events) = blocked_turn(&dir);

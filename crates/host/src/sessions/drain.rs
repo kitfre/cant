@@ -15,19 +15,37 @@ use tokio_util::task::{task_tracker::TaskTrackerToken, TaskTracker};
 pub(crate) enum Phase {
     #[default]
     Running,
-    Draining(Instant),
-    Stopping,
+    AfterTurn {
+        ticket: u64,
+        timeout: Duration,
+    },
+    Draining {
+        deadline: Instant,
+        restart: bool,
+    },
+    Stopping {
+        restart: bool,
+    },
 }
 
 impl Phase {
+    // Explicit operator shutdown takes precedence over a self-restart.
+    fn cancel_restart(&mut self) {
+        match self {
+            Self::AfterTurn { .. } => *self = Self::Running,
+            Self::Draining { restart, .. } => *restart = false,
+            _ => (),
+        }
+    }
+
     pub(super) fn running(&self) -> bool {
-        matches!(self, Self::Running)
+        matches!(self, Self::Running | Self::AfterTurn { .. })
     }
     pub(super) fn can_continue(&self) -> bool {
         match self {
-            Self::Running => true,
-            Self::Draining(deadline) => Instant::now() < *deadline,
-            Self::Stopping => false,
+            Self::Running | Self::AfterTurn { .. } => true,
+            Self::Draining { deadline, .. } => Instant::now() < *deadline,
+            Self::Stopping { .. } => false,
         }
     }
 }
@@ -214,10 +232,12 @@ impl SessionManager {
     }
 
     fn stop_locked(&self, phase: &mut Phase) {
-        if matches!(phase, Phase::Stopping) {
+        if matches!(phase, Phase::Stopping { .. }) {
             return;
         }
-        *phase = Phase::Stopping;
+        *phase = Phase::Stopping {
+            restart: matches!(phase, Phase::Draining { restart: true, .. }),
+        };
         self.shutting_down.store(true, Ordering::SeqCst);
         // Messages parked behind an interrupted recovery writer were never
         // authorized turns. Do not turn them into claims to drain them.
@@ -244,21 +264,68 @@ impl SessionManager {
         self.drain.changed.notify_one();
     }
 
+    pub(crate) fn response_guard(&self) -> TaskTrackerToken {
+        self.drain.acks.token()
+    }
+
+    pub(crate) fn request_restart(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+        drain_timeout_secs: Option<u64>,
+    ) -> Result<(bool, usize), String> {
+        let mut phase = self.gate();
+        self.steward(id)?;
+        let work = self.drain.work.lock().unwrap();
+        let active_turns = work.values().filter(|w| w.seq.is_some()).count();
+        match *phase {
+            Phase::AfterTurn { .. } | Phase::Draining { restart: true, .. } => {
+                return Ok((true, active_turns))
+            }
+            Phase::Running => (),
+            _ => return Err("Daemon already shutting down".into()),
+        }
+        // Pin this exact turn, not the session: a queued follow-up must not
+        // renew the deadline. Ticket drop follows final reply persistence.
+        let timeout = Duration::from_secs(drain_timeout_secs.unwrap_or(30).clamp(1, 120));
+        *phase = match work
+            .iter()
+            .find(|(_, w)| w.session == id && w.seq.is_some())
+        {
+            Some((&ticket, _)) => Phase::AfterTurn { ticket, timeout },
+            None => Phase::Draining {
+                deadline: Instant::now() + timeout,
+                restart: true,
+            },
+        };
+        drop(work);
+        drop(phase);
+        self.drain.changed.notify_one();
+        if let Some(reason) = control_reason(reason) {
+            eprintln!("[cantd] Steward scheduled restart: {reason}");
+        }
+        Ok((false, active_turns))
+    }
+
     pub(crate) fn request_shutdown(
         &self,
         drain_ms: Option<u64>,
     ) -> Result<(DaemonResponse, TaskTrackerToken), String> {
         let mut phase = self.gate();
+        if drain_ms.is_some_and(|ms| !(1..=3_600_000).contains(&ms)) {
+            return Err("drain_ms must be in 1..=3600000".into());
+        }
+        phase.cancel_restart();
         let response = if let Some(ms) = drain_ms {
-            if !(1..=3_600_000).contains(&ms) {
-                return Err("drain_ms must be in 1..=3600000".into());
-            }
             if phase.running() {
-                *phase = Phase::Draining(Instant::now() + Duration::from_millis(ms));
+                *phase = Phase::Draining {
+                    deadline: Instant::now() + Duration::from_millis(ms),
+                    restart: false,
+                };
                 self.drain.changed.notify_one();
             }
             let remaining = match *phase {
-                Phase::Draining(deadline) => deadline
+                Phase::Draining { deadline, .. } => deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64,
                 _ => 0,
@@ -273,26 +340,40 @@ impl SessionManager {
 
     pub(crate) fn shutdown_signal(&self) {
         let mut phase = self.gate();
+        phase.cancel_restart();
         if phase.running() {
-            *phase = Phase::Draining(Instant::now() + Duration::from_secs(30));
+            *phase = Phase::Draining {
+                deadline: Instant::now() + Duration::from_secs(30),
+                restart: false,
+            };
             self.drain.changed.notify_one();
         } else {
             self.stop_locked(&mut phase);
         }
     }
 
-    pub(crate) async fn wait_stopping(&self) {
-        loop {
+    pub(crate) async fn wait_stopping(&self) -> bool {
+        let restart = loop {
             let deadline = {
                 let mut phase = self.gate();
                 match *phase {
                     Phase::Running => None,
-                    Phase::Stopping => break,
-                    Phase::Draining(deadline) => {
+                    Phase::Stopping { restart } => break restart,
+                    Phase::AfterTurn { ticket, timeout } => {
+                        if !self.drain.work.lock().unwrap().contains_key(&ticket) {
+                            *phase = Phase::Draining {
+                                deadline: Instant::now() + timeout,
+                                restart: true,
+                            };
+                            continue;
+                        }
+                        None
+                    }
+                    Phase::Draining { deadline, restart } => {
                         if Instant::now() >= deadline || self.drain.work.lock().unwrap().is_empty()
                         {
                             self.stop_locked(&mut phase);
-                            break;
+                            break restart;
                         }
                         Some(deadline)
                     }
@@ -305,9 +386,10 @@ impl SessionManager {
                     let _ = tokio::time::timeout_at(at, changed).await;
                 }
             }
-        }
+        };
         self.drain.acks.close();
         let _ = timeout(Duration::from_millis(250), self.drain.acks.wait()).await;
+        restart
     }
 
     pub fn shutdown_all(&self) {

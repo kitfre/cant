@@ -1,4 +1,4 @@
-//! Steel capabilities for `sessions/*`.
+//! Steel capabilities for `sessions/*` and Steward controls.
 
 use super::{RemovalCaller, SessionAdmission, StartSessionOpts};
 use crate::capability::{
@@ -230,7 +230,85 @@ impl Capability for SessionsRemove {
     }
 }
 
+struct DaemonRestart(CapabilityMeta);
+
+#[async_trait]
+impl Capability for DaemonRestart {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.0
+    }
+
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Args {
+            reason: Option<String>,
+            drain_timeout: Option<u64>,
+        }
+        let args: Args = serde_json::from_value(args)
+            .map_err(|e| CapabilityError::invalid_args("daemon/restart", e.to_string()))?;
+        let (already_scheduled, active_turns) = ctx
+            .sessions
+            .request_restart(&ctx.session_id, args.reason.as_deref(), args.drain_timeout)
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({"alreadyScheduled":already_scheduled,"activeTurns":active_turns}))
+    }
+}
+
+struct ClientSignal(CapabilityMeta);
+
+#[async_trait]
+impl Capability for ClientSignal {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.0
+    }
+
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            target: String,
+            kind: String,
+            reason: Option<String>,
+        }
+        let args: Args = serde_json::from_value(args)
+            .map_err(|e| CapabilityError::invalid_args("client/signal", e.to_string()))?;
+        ctx.sessions
+            .client_signal(
+                &ctx.session_id,
+                &args.target,
+                &args.kind,
+                args.reason.as_deref(),
+            )
+            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        Ok(json!({"target":args.target,"kind":args.kind}))
+    }
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
+    catalog.register(Arc::new(DaemonRestart(CapabilityMeta {
+        tool_name: "__cant_daemon_restart".into(),
+        api_path: vec!["daemon".into(), "restart".into()],
+        description: "Steward only. Schedule a daemon restart after this turn; drain admitted work for up to 30 seconds by default (clamped to 1–120). Returns alreadyScheduled and activeTurns immediately.".into(),
+        params_schema: json!({"type":"object", "additionalProperties":false, "properties":{
+            "reason":{"type":"string"}, "drainTimeout":{"type":"integer", "minimum":0}
+        }}),
+        result_schema: json!({"type":"object"}),
+        argument_mode: ArgumentMode::Single,
+        language_hints: steel_hints(&[], &[]),
+    })));
+    catalog.register(Arc::new(ClientSignal(CapabilityMeta {
+        tool_name: "__cant_client_signal".into(),
+        api_path: vec!["client".into(), "signal".into()],
+        description: "Steward only. Broadcast a best-effort signal to connected clients. Target and kind are lowercase slugs (1–32 characters); clients decide whether to act.".into(),
+        params_schema: json!({"type":"object", "additionalProperties":false, "required":["target","kind"], "properties":{
+            "target":{"type":"string"}, "kind":{"type":"string"}, "reason":{"type":"string"}
+        }}),
+        result_schema: json!({"type":"object"}),
+        argument_mode: ArgumentMode::Single,
+        language_hints: steel_hints(&["target", "kind"], &[]),
+    })));
+
     catalog.register(Arc::new(SessionsStart {
         meta: CapabilityMeta {
             tool_name: "__cant_sessions_start".into(),

@@ -1218,6 +1218,20 @@ pub enum DaemonRequest {
         call_id: String,
         chunk: String,
     },
+    RequestDaemonRestart {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain_timeout_secs: Option<u64>,
+    },
+    ClientSignal {
+        session_id: String,
+        target: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     DrainShutdown {
         drain_ms: u64,
     },
@@ -1285,6 +1299,16 @@ pub struct CompletionNotice {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    ClientSignal {
+        target: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<String>,
+        from_session_id: String,
+        from_handle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     WorkspacePoolUpdated {
         snapshot: crate::pool::PoolSnapshot,
     },
@@ -1419,6 +1443,14 @@ pub struct DrainSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    RestartScheduled {
+        already_scheduled: bool,
+        active_turns: usize,
+    },
+    ClientSignaled {
+        target: String,
+        kind: String,
+    },
     PreludeMounted {
         name: String,
         sha256: String,
@@ -1607,6 +1639,30 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn steward_controls_round_trip_with_and_without_optional_fields() {
+        use super::{DaemonRequest, DaemonResponse};
+        use serde_json::json;
+        for wire in [
+            json!({"type":"request_daemon_restart","session_id":"s"}),
+            json!({"type":"request_daemon_restart","session_id":"s","reason":"update","drain_timeout_secs":8}),
+            json!({"type":"client_signal","session_id":"s","target":"web","kind":"refresh"}),
+            json!({"type":"client_signal","session_id":"s","target":"web","kind":"refresh","reason":"update"}),
+        ] {
+            let parsed: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+        for wire in [
+            json!({"type":"restart_scheduled","already_scheduled":false,"active_turns":2}),
+            json!({"type":"client_signaled","target":"web","kind":"refresh"}),
+            json!({"type":"event","event":"client_signal","target":"web","kind":"refresh","from_session_id":"s","from_handle":"lead"}),
+            json!({"type":"event","event":"client_signal","target":"web","kind":"refresh","from_session_id":"s","from_handle":"lead","channel_id":"ch-1","reason":"update"}),
+        ] {
+            let parsed: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+    }
 
     #[test]
     fn channel_update_distinguishes_absent_null_and_named_groups() {

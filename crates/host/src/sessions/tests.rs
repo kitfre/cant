@@ -117,6 +117,111 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
 }
 
 #[tokio::test]
+async fn steward_restart_protects_the_requesting_ticket_then_bounds_peer_drain() {
+    use crate::daemon::{run_with_relaunch, DaemonSocketGuard};
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}read -r command || exit 0"));
+    let path = fixture.dir.path().join("demo.sock");
+    let guard = DaemonSocketGuard::bind(&path).await.unwrap();
+    let manager = Arc::new(crate::repl::ReplManager::with_launch(
+        Arc::new(StubLang),
+        Arc::new(CapabilityCatalog::new()),
+        Arc::new(crate::adapter::AdapterHub::new()),
+        Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+        Arc::new(StateStore::in_memory()),
+        InteractiveLaunchConfig {
+            agy: fixture.launch_config(),
+            ..Default::default()
+        },
+    ));
+    let mgr = manager.sessions();
+    let mut events = mgr.subscribe_events();
+    let sid = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            role: AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+    let caller = mgr.drain.ticket(&sid, DrainPhase::Running);
+    caller.set(DrainPhase::Running, Some(1));
+    let peer = mgr.drain.ticket("peer", DrainPhase::Running);
+    peer.set(DrainPhase::Running, Some(2));
+    let (fired, mut received) = oneshot::channel();
+    let server = tokio::spawn(run_with_relaunch(
+        guard,
+        manager.clone(),
+        move |socket| async move {
+            assert!(!socket.exists());
+            fired.send(socket).unwrap();
+            Ok(())
+        },
+    ));
+    assert_eq!(
+        mgr.request_restart(&sid, None, Some(0)).unwrap(),
+        (false, 2)
+    );
+    assert_eq!(
+        mgr.request_restart(&sid, None, Some(120)).unwrap(),
+        (true, 2)
+    );
+    assert!(timeout(Duration::from_millis(1100), &mut received)
+        .await
+        .is_err());
+    assert!(mgr.admit().is_ok());
+    caller.set(DrainPhase::Finalizing, Some(1));
+    drop(caller);
+    timeout(Duration::from_secs(1), async {
+        while mgr.admit().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.request_restart(&sid, None, Some(120)).unwrap(),
+        (true, 1)
+    );
+    assert!(timeout(Duration::from_millis(100), &mut received)
+        .await
+        .is_err());
+    assert_eq!(
+        timeout(Duration::from_secs(4), received)
+            .await
+            .unwrap()
+            .unwrap(),
+        path
+    );
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn client_signal_validates_both_slugs_and_bounds_unicode_reasons() {
+    let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}read -r command || exit 0"));
+    let ctx = session_context(&fixture);
+    let room = public_room(&ctx, "garden");
+    let sid = room_agent(&ctx, &room, "lead", AgentRole::Steward).await;
+    let mgr = &ctx.sessions;
+    let mut events = mgr.subscribe_events();
+    for bad in ["", "A", "-", "a b", "café", "a/b", &"x".repeat(33)] {
+        assert!(mgr.client_signal(&sid, bad, "update", None).is_err());
+        assert!(mgr.client_signal(&sid, "web", bad, None).is_err());
+    }
+    let reason = format!("\x1b \n{}", "雪".repeat(241));
+    mgr.client_signal(&sid, &"x".repeat(32), "update-v2", Some(&reason))
+        .unwrap();
+    assert!(
+        matches!(events.try_recv().unwrap(), (_, DaemonEvent::ClientSignal {reason:Some(text),..}) if text == "雪".repeat(240))
+    );
+    assert!(events.try_recv().is_err());
+    mgr.shutdown_all();
+    mgr.finish_shutdown().await;
+}
+
+#[tokio::test]
 async fn drain_reaps_nonpooled_eof_leader_without_leaving_a_writer() {
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}

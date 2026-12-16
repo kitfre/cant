@@ -1196,6 +1196,50 @@ impl SessionManager {
         &self.pool
     }
 
+    fn steward(&self, id: &str) -> Result<SessionSummary, String> {
+        self.live_summary(id)
+            .map(|(summary, _)| summary)
+            .filter(|s| s.role == AgentRole::Steward)
+            .ok_or_else(|| "Requires a live Steward session".into())
+    }
+
+    pub(crate) fn client_signal(
+        &self,
+        id: &str,
+        target: &str,
+        kind: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let steward = self.steward(id)?;
+        for (field, value) in [("target", target), ("kind", kind)] {
+            if value.len() > 32
+                || !value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                || !value.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+            {
+                return Err(format!(
+                    "{field} must be a lowercase slug (1..=32 characters)"
+                ));
+            }
+        }
+        self.emit(
+            id,
+            DaemonEvent::ClientSignal {
+                target: target.into(),
+                kind: kind.into(),
+                channel_id: steward.channel_id,
+                from_session_id: id.into(),
+                from_handle: steward.handle.unwrap_or_else(|| id.into()),
+                reason: control_reason(reason),
+            },
+        );
+        Ok(())
+    }
+
     pub(crate) fn live_summary(&self, id: &str) -> Option<(SessionSummary, u64)> {
         let inner = self.inner.lock().unwrap();
         inner
@@ -3397,6 +3441,16 @@ impl SessionManager {
             });
         }
     }
+}
+
+fn control_reason(reason: Option<&str>) -> Option<String> {
+    let text: String = reason?
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(240)
+        .collect();
+    (!text.is_empty()).then(|| text.trim_end().to_owned())
 }
 
 fn compact_single_line_excerpt(raw: &str, max_chars: usize, fallback: &str) -> String {

@@ -75,6 +75,19 @@ Direct threads (`#:to`) are member-only within Cant: nonmembers cannot list, rea
 
 `(channels/send ...)` returns per-recipient delivery statuses (`pushed`, `woken`, `queued`) so you immediately know whether the peer received it live or if it is queued for their next turn.
 
+## Steward controls
+
+Only live Steward sessions can use these controls. Reasons are optional and reduced to one line of at most 240 characters.
+
+```scheme
+(client/signal "web" "refresh" #:reason "New assets installed")
+(daemon/restart #:reason "New binary installed" #:drain-timeout 30)
+```
+
+`client/signal` broadcasts immediately; the target and kind are required lowercase slugs (1–32 characters). A result confirms the request, not delivery or client action. The signal is not replayed after a restart.
+
+`daemon/restart` returns `alreadyScheduled` and `activeTurns` immediately. Finish your turn rather than waiting for the restart. After this turn, Cant stops admitting work, drains accepted work for up to `#:drain-timeout` seconds (default 30, clamped to 1–120), then starts the installed binary on the same socket. As with `cant restart`, turns still running at the deadline can be interrupted. Repeating the request does not extend the deadline.
+
 ## Updating a Room
 
 The room's steward must still be a member to update it. A local operator with access can also change settings. Use the stable ID or current alias. The result is the updated channel summary, and a failed update changes nothing.
