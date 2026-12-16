@@ -1294,13 +1294,13 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             turn,
             audience,
         } => {
-            if *audience == TurnAudience::Direct
-                && turn.role == "user"
-                && turn.text.len() > blobs.max_blob_bytes()
-            {
-                return Err("Direct prompt exceeds lossless storage limit".into());
-            }
-            let payload = blobs.put_text(&turn.text)?;
+            // Direct prompts were size-checked at admission. A later cap change
+            // must neither truncate a retry nor block the head of the thread.
+            let payload = if *audience == TurnAudience::Direct && turn.role == "user" {
+                blobs.put_lossless_text(&turn.text)?
+            } else {
+                blobs.put_text(&turn.text)?
+            };
             if let Some(ref h) = payload.blob_hash {
                 record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
             }

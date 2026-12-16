@@ -5871,6 +5871,67 @@ done
     }
 
     #[tokio::test]
+    async fn direct_retry_stays_parked_across_launch_crash_and_failed_init_or_claim() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        post(&mgr, CHILD, "private question").unwrap();
+        let key = queued_key(&mgr, &mut attach(&mgr, CHILD));
+        mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        w.close(mgr);
+
+        // No yield on this single-threaded runtime: launch persisted Starting,
+        // but the supervisor hasn't initialized or claimed the replacement yet.
+        let mgr = w.boot();
+        mgr.wake_session(CHILD, true).unwrap();
+        w.close(mgr);
+        let row: (String, Option<u64>, Option<u64>) = w
+            .db()
+            .query_row(
+                "SELECT status,in_flight_turn_seq,interrupted_turn_seq FROM sessions WHERE id=?1",
+                [CHILD],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("starting".into(), None, Some(1)));
+
+        for fail_init in [true, false] {
+            let mgr = w.boot();
+            let mut events = mgr.subscribe_events();
+            if fail_init {
+                fs::write(&w.fixture.script, "exit 1").unwrap();
+            } else {
+                fs::write(&w.fixture.script, format!("{HANDSHAKE}{REPLY}")).unwrap();
+                w.db().execute_batch("CREATE TRIGGER reject_claim BEFORE UPDATE OF in_flight_turn_seq ON sessions
+                    WHEN NEW.in_flight_turn_seq IS NOT NULL BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+            }
+            mgr.wake_session(CHILD, true).unwrap();
+            let summary = wait_for_status(&mut events, CHILD, SessionStatus::Interrupted).await;
+            assert_eq!(summary.interrupted_turn_seq, Some(1));
+            assert_eq!(
+                summary
+                    .last_error
+                    .unwrap()
+                    .contains("Could not claim session turn"),
+                !fail_init
+            );
+            assert!(matches!(
+                mgr.inner.lock().unwrap().sessions[CHILD].runtime.turn,
+                TurnState::Interrupted {
+                    seq: 1,
+                    audience: TurnAudience::Direct
+                }
+            ));
+            w.close(mgr);
+        }
+        let mgr = w.boot();
+        let (summary, turns) = mgr.session_history(CHILD).unwrap();
+        assert_eq!(summary.interrupted_turn_seq, Some(1));
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].text.ends_with("private question"));
+        w.close(mgr);
+    }
+
+    #[tokio::test]
     async fn interrupted_direct_retry_keeps_the_thread_private_after_reopen() {
         let w = World::new(false, false);
         let mgr = w.boot();
@@ -6144,6 +6205,45 @@ done
         w.close(mgr);
     }
 
+    #[tokio::test]
+    async fn smaller_blob_cap_preserves_direct_head_retry_and_follow_up() {
+        let mut w = World::new(false, false);
+        w.cfg.inline_threshold_bytes = 1024;
+        w.cfg.max_blob_bytes = 8192;
+        let mgr = w.boot();
+        let body = "orchard ".repeat(750);
+        let dm = post(&mgr, CHIEF, &body).unwrap().channel_id;
+        w.close(mgr);
+
+        w.cfg.max_blob_bytes = 4096;
+        let mgr = w.boot();
+        assert!(post(&mgr, &dm, &body).is_err());
+        post(&mgr, &dm, "follow up").unwrap();
+        let key = queued_key(&mgr, &mut attach(&mgr, CHIEF));
+        let head = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(head.prompt.ends_with(&body));
+        w.close(mgr);
+
+        let mgr = w.boot();
+        let mut events = mgr.subscribe_events();
+        mgr.wake_session(CHIEF, true).unwrap();
+        for _ in 0..2 {
+            let running = wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+            assert_eq!(running.interrupted_turn_seq, None);
+            wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+        }
+        w.close(mgr);
+        let mgr = w.boot();
+        let turns = mgr.session_history(CHIEF).unwrap().1;
+        assert_eq!(turns[0].text, head.prompt);
+        assert_eq!(turns[1].text, head.prompt);
+        assert!(turns[3].text.ends_with("follow up"));
+        let thread = stored(&mgr, &dm);
+        assert!(thread.pending.is_empty());
+        assert_eq!(thread.row.notified_cursors[CHIEF], 2);
+        w.close(mgr);
+    }
+
     #[test]
     fn direct_inbox_rejects_lossy_posts_and_never_claims_a_blob_preview() {
         let mut w = World::new(false, false);
@@ -6348,6 +6448,106 @@ done
         mgr.reset_session(CHIEF).unwrap();
         check(mgr.clone(), dm).await;
         w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn addressed_wake_promotes_older_recovery_holds_before_the_new_post() {
+        let capacity = SESSION_INBOX_CAPACITY as u64;
+        for count in [1, capacity + 1] {
+            let w = World::new(true, true);
+            let mgr = w.boot();
+            let mut events = mgr.subscribe_events();
+            let key = w.stage_recovery(&mgr);
+            mgr.wake_session_locked(&mgr.gate(), CHIEF, WakeIntent::Recovery(&key))
+                .unwrap();
+            for n in 1..=count {
+                post(&mgr, &w.room, &format!("@chief held {n}")).unwrap();
+            }
+            wait_for_status(&mut events, CHIEF, SessionStatus::Interrupted).await;
+            assert!(!stored(&mgr, &w.room)
+                .row
+                .notified_cursors
+                .contains_key(CHIEF));
+            // Without the background scanner, only the addressed wake can promote holds.
+            let sent = post(&mgr, &w.room, "@chief fresh").unwrap();
+            let receipt = sent.deliveries.iter().find(|r| r.peer == CHIEF).unwrap();
+            let expected = if count == 1 {
+                TurnDisposition::Enqueued
+            } else {
+                TurnDisposition::Deferred {
+                    reason: DeferReason::Backpressure,
+                    persisted: false,
+                }
+            };
+            assert_eq!(receipt.delivery, DeliveryOutcome::Managed(expected));
+            assert_eq!(
+                stored(&mgr, &w.room).row.notified_cursors[CHIEF],
+                (count + 1).min(capacity)
+            );
+            for _ in 0..=count {
+                wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+                mgr.scan_pending();
+                wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            }
+            let turns = mgr.session_history(CHIEF).unwrap().1;
+            let mut prompts = turns
+                .iter()
+                .filter(|t| t.role == "user" && t.text.contains("@chief "));
+            for n in 1..=count {
+                assert!(prompts
+                    .next()
+                    .unwrap()
+                    .text
+                    .ends_with(&format!("@chief held {n}")));
+            }
+            assert!(prompts.next().unwrap().text.ends_with("@chief fresh"));
+            assert!(prompts.next().is_none());
+            assert_eq!(stored(&mgr, &w.room).row.notified_cursors[CHIEF], count + 1);
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn resetting_discarded_holds_persists_only_the_read_floor() {
+        for whole_room in [false, true] {
+            let w = World::new(true, false);
+            let mgr = w.boot();
+            mgr.inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get_mut(CHIEF)
+                .unwrap()
+                .runtime
+                .hold_through = 1;
+            post(&mgr, &w.room, "@chief wait").unwrap();
+            assert_eq!(
+                mgr.inner.lock().unwrap().sessions[CHIEF].runtime.held.len(),
+                1
+            );
+            if whole_room {
+                mgr.comms
+                    .reset_channel(
+                        "cli",
+                        &w.room,
+                        &[],
+                        &[CHIEF.into()],
+                        SessionStatus::Hibernated,
+                    )
+                    .unwrap();
+            } else {
+                mgr.reset_session(CHIEF).unwrap();
+                let inner = mgr.inner.lock().unwrap();
+                assert_eq!(inner.sessions[CHIEF].runtime.routed_through, 1);
+                assert!(inner.sessions[CHIEF].runtime.held.is_empty());
+            }
+            w.close(mgr);
+            let mgr = w.boot();
+            let row = stored(&mgr, &w.room).row;
+            assert_eq!(row.read_cursors[CHIEF], 1);
+            assert!(!row.notified_cursors.contains_key(CHIEF));
+            w.close(mgr);
+        }
     }
 
     #[test]

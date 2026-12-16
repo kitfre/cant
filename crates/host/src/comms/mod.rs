@@ -1032,16 +1032,14 @@ impl CommsHub {
         Ok(())
     }
 
-    /// Advance a single session's read/notified cursors to the latest message so
-    /// waking after a context reset will not replay older room chat.
-    pub(crate) fn advance_session_cursor(&self, channel_id: &str, session_id: &str) {
+    /// Reset establishes a replay floor, not admission of any discarded prompts.
+    pub(crate) fn advance_session_read_cursor(&self, channel_id: &str, session_id: &str) {
         let mut inner = self.inner.lock().unwrap();
         let Some(ch) = inner.channels.get_mut(channel_id) else {
             return;
         };
         let floor = ch.next_seq;
         ch.read_cursors.insert(session_id.to_owned(), floor);
-        ch.notified_cursors.insert(session_id.to_owned(), floor);
         if let Some(ref store) = self.store {
             store.send(StoreOp::UpsertChannel(ch.to_row()));
         }
@@ -1073,15 +1071,14 @@ impl CommsHub {
             next_members.remove(sid);
         }
         let mut next_read = HashMap::new();
-        let mut next_notified = HashMap::new();
-        for member in &next_members {
+        let mut next_notified = room.notified_cursors.clone();
+        for member in next_members.iter().chain(reset_session_ids) {
             next_read.insert(member.clone(), floor);
-            next_notified.insert(member.clone(), floor);
+            if !inner.managed.contains_key(member) {
+                next_notified.insert(member.clone(), floor);
+            }
         }
-        for sid in reset_session_ids {
-            next_read.insert(sid.clone(), floor);
-            next_notified.insert(sid.clone(), floor);
-        }
+        next_notified.retain(|id, _| next_read.contains_key(id));
         let mut row = room.to_row();
         row.members = next_members.clone();
         row.read_cursors = next_read.clone();

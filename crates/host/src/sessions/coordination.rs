@@ -52,8 +52,9 @@ impl SessionRuntime {
 
 impl SessionEntry {
     pub(super) fn restore_parked(&mut self) -> bool {
-        let TurnState::RecoveryOnly { parked, .. } = self.runtime.turn else {
-            return false;
+        let parked = match self.runtime.turn {
+            TurnState::RecoveryOnly { parked, .. } | TurnState::RetryStarting(parked) => parked,
+            _ => return false,
         };
         self.runtime.turn = TurnState::Interrupted {
             seq: parked.seq,
@@ -200,6 +201,26 @@ impl SessionManager {
             .is_some_and(|e| e.runtime.recovering())
     }
 
+    // Both the scanner and fresh addressed wakes promote under the admission gate.
+    // Holds have no ticket or notification cursor until the bounded inbox accepts them.
+    pub(super) fn promote_held(&self, sid: &str, room: &str, runtime: &mut SessionRuntime) {
+        let live = runtime.live.as_ref().unwrap();
+        while !runtime.held.is_empty() {
+            let Ok(permit) = live.cmd_tx.try_reserve() else {
+                break;
+            };
+            let command = runtime.held.pop_front().unwrap();
+            let source = match &command {
+                SessionCommand::Prompt { source_seq, .. } => *source_seq,
+                _ => None,
+            };
+            permit.send(self.admitted(sid, command));
+            if let Some(seq) = source {
+                self.comms.mark_room_admitted(room, sid, seq);
+            }
+        }
+    }
+
     // Called from a blocking task, never the channel broadcast reader. Reservations
     // belong to LiveSession, so a dead writer cannot strand a pending key.
     pub(super) fn scan_pending(self: &Arc<Self>) {
@@ -221,21 +242,7 @@ impl SessionManager {
                     entry.runtime.held.clear();
                     continue;
                 };
-                let live = entry.runtime.live.as_ref().unwrap();
-                while !entry.runtime.held.is_empty() {
-                    let Ok(permit) = live.cmd_tx.try_reserve() else {
-                        break;
-                    };
-                    let command = entry.runtime.held.pop_front().unwrap();
-                    let source = match &command {
-                        SessionCommand::Prompt { source_seq, .. } => *source_seq,
-                        _ => None,
-                    };
-                    permit.send(self.admitted(sid, command));
-                    if let Some(seq) = source {
-                        self.comms.mark_room_admitted(room, sid, seq);
-                    }
-                }
+                self.promote_held(sid, room, &mut entry.runtime);
             }
         }
         for (key, wake) in self.comms.ready_notices() {
@@ -318,7 +325,10 @@ impl SessionManager {
         let Some(entry) = inner.sessions.get_mut(id).filter(|e| {
             e.runtime.active()
                 && e.runtime.generation == generation
-                && matches!(e.runtime.turn, TurnState::Idle)
+                && matches!(
+                    e.runtime.turn,
+                    TurnState::Idle | TurnState::RetryStarting(_)
+                )
         }) else {
             return Ok(None);
         };
@@ -330,6 +340,7 @@ impl SessionManager {
             timestamp_ms: now_ms(),
         };
         self.commit_claim(id, &turn, audience, None, None)?;
+        entry.summary.interrupted_turn_seq = None;
         self.publish_claim(entry, turn);
         Ok(Some(seq))
     }

@@ -224,6 +224,7 @@ pub enum DeferReason {
     AwaitingAdmission,
     Recovering,
     InterruptedHold,
+    Backpressure,
     AutoPaused,
 }
 

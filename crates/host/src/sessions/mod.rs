@@ -52,6 +52,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const SESSION_INBOX_CAPACITY: usize = 64;
 const MAX_SESSION_TURNS: usize = 500;
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +192,8 @@ enum TurnState {
     #[default]
     Idle,
     InFlight(u64),
+    // A queued retry is not a durable replacement until its turn claim commits.
+    RetryStarting(InterruptedTurn),
     RecoveryOnly {
         parked: InterruptedTurn,
         phase: RecoveryPhase,
@@ -227,23 +230,25 @@ struct Inbox {
 impl SessionRuntime {
     fn attach(&mut self, retry: Option<Admitted>) -> Inbox {
         self.auto_paused = false;
-        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (cmd_tx, cmd_rx) = mpsc::channel(SESSION_INBOX_CAPACITY);
         let (perm_reply_tx, perm_reply_rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let stop = CancellationToken::new();
         let mut queued = HashSet::new();
-        if let Some(Admitted {
-            command: SessionCommand::Coordinate(key),
-            ..
-        }) = &retry
-        {
+        let first = retry.as_ref().map(|cmd| &cmd.command);
+        if let Some(SessionCommand::Coordinate(key)) = first {
             queued.insert(key.clone());
-            if let TurnState::Interrupted { seq, audience } = self.turn {
-                self.turn = TurnState::RecoveryOnly {
-                    parked: InterruptedTurn { seq, audience },
+        }
+        if let TurnState::Interrupted { seq, audience } = self.turn {
+            let parked = InterruptedTurn { seq, audience };
+            self.turn = match first {
+                Some(SessionCommand::Coordinate(_)) => TurnState::RecoveryOnly {
+                    parked,
                     phase: RecoveryPhase::Starting,
-                };
-            }
+                },
+                Some(SessionCommand::Prompt { .. }) => TurnState::RetryStarting(parked),
+                _ => TurnState::Idle,
+            };
         }
         if let Some(command) = retry {
             cmd_tx.try_send(command).expect("empty inbox");
@@ -259,9 +264,6 @@ impl SessionRuntime {
             cancel_tx,
             stop: stop.clone(),
         });
-        if matches!(self.turn, TurnState::Interrupted { .. }) {
-            self.turn = TurnState::Idle;
-        }
         Inbox {
             overflow_ready,
             cmd_rx,
@@ -399,7 +401,8 @@ impl SessionEntry {
             ),
             TurnState::Idle => (None, None),
             TurnState::InFlight(seq) => (Some(seq), None),
-            TurnState::Interrupted { seq, .. } => (None, Some(seq)),
+            TurnState::Interrupted { seq, .. }
+            | TurnState::RetryStarting(InterruptedTurn { seq, .. }) => (None, Some(seq)),
         };
         SessionRow {
             summary: self.summary.clone(),
@@ -859,6 +862,11 @@ impl SessionManager {
         let mut members = inner.sessions.values().filter(|e| bound(e));
         let single = members.clone().take(2).count() <= 1;
         let any = members.any(mentioned);
+        let held_prompt = || SessionCommand::Prompt {
+            source_seq: Some(msg.seq),
+            prompt: format!("[{}]: {}", msg.from_handle, msg.body),
+            audience,
+        };
         let mut targets = Vec::new();
         for entry in inner.sessions.values_mut().filter(|e| bound(e)) {
             let sid = &entry.summary.id;
@@ -920,11 +928,7 @@ impl SessionManager {
                 continue;
             }
             if hold {
-                entry.runtime.held.push_back(SessionCommand::Prompt {
-                    source_seq: Some(msg.seq),
-                    prompt: format!("[{}]: {}", msg.from_handle, msg.body),
-                    audience,
-                });
+                entry.runtime.held.push_back(held_prompt());
                 report(
                     sid,
                     TurnDisposition::Deferred {
@@ -987,8 +991,7 @@ impl SessionManager {
                 );
                 continue;
             }
-            let live = entry.runtime.live.as_mut().unwrap();
-            if live.cmd_tx.is_closed() {
+            if entry.runtime.live.as_ref().unwrap().cmd_tx.is_closed() {
                 report(
                     &sid,
                     TurnDisposition::Failed {
@@ -997,6 +1000,20 @@ impl SessionManager {
                 );
                 continue;
             }
+            self.promote_held(&sid, room, &mut entry.runtime);
+            if !entry.runtime.held.is_empty() {
+                // Overflow owns admission tickets, so it must not bypass older holds.
+                entry.runtime.held.push_back(held_prompt());
+                report(
+                    &sid,
+                    TurnDisposition::Deferred {
+                        reason: DeferReason::Backpressure,
+                        persisted: false,
+                    },
+                );
+                continue;
+            }
+            let live = entry.runtime.live.as_mut().unwrap();
             let prompt = match self.comms.take_env_delta_for_channel(&sid, room) {
                 Some(delta) => format!("{delta}\n\n[{}]: {}", msg.from_handle, msg.body),
                 None => format!("[{}]: {}", msg.from_handle, msg.body),
@@ -1875,7 +1892,7 @@ impl SessionManager {
             } else {
                 self.drain.ticket(&session_id, DrainPhase::Initializing)
             };
-            if !entry.runtime.recovering() {
+            if matches!(entry.runtime.turn, TurnState::Idle) {
                 entry.summary.interrupted_turn_seq = None;
             }
             entry.persist(self.store.as_deref());
@@ -3022,7 +3039,7 @@ impl SessionManager {
         self.remove_pi_transcript(session_id);
         if let Some(ref ch_id) = channel_id {
             self.comms.detach_peer(session_id);
-            self.comms.advance_session_cursor(ch_id, session_id);
+            self.comms.advance_session_read_cursor(ch_id, session_id);
         }
         self.emit_resolved(session_id, resolved_perms);
         self.emit(

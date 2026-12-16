@@ -47,26 +47,24 @@ impl BlobStore {
     /// Store text either inline (if `<= inline_threshold` or in-memory) or as a deduplicated
     /// `zstd` blob under `blobs/<2-hex>/<blake3>.zst` with an inline head/tail preview.
     pub fn put_text(&self, text: &str) -> Result<StoredPayload, String> {
-        let bounded = middle_truncate_utf8(text, self.max_blob_bytes);
-        let raw_bytes = bounded.len();
-        let Some(_) = self.blobs_dir else {
+        if text.len() > self.max_blob_bytes {
+            return self.put_lossless_text(&middle_truncate_utf8(text, self.max_blob_bytes));
+        }
+        self.put_lossless_text(text)
+    }
+
+    pub(super) fn put_lossless_text(&self, text: &str) -> Result<StoredPayload, String> {
+        let raw_bytes = text.len();
+        if self.blobs_dir.is_none() || raw_bytes <= self.inline_threshold {
             return Ok(StoredPayload {
-                inline_text: bounded,
-                blob_hash: None,
-                raw_bytes,
-                compressed_bytes: 0,
-            });
-        };
-        if raw_bytes <= self.inline_threshold {
-            return Ok(StoredPayload {
-                inline_text: bounded,
+                inline_text: text.to_owned(),
                 blob_hash: None,
                 raw_bytes,
                 compressed_bytes: 0,
             });
         }
 
-        let hash = blake3::hash(bounded.as_bytes()).to_hex().to_string();
+        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         let path = self
             .blob_path(&hash)
             .ok_or_else(|| "invalid blob hash".to_string())?;
@@ -74,7 +72,7 @@ impl BlobStore {
         let compressed_bytes = if let Ok(meta) = fs::metadata(&path) {
             meta.len() as usize
         } else {
-            let compressed = zstd::bulk::compress(bounded.as_bytes(), ZSTD_LEVEL)
+            let compressed = zstd::bulk::compress(text.as_bytes(), ZSTD_LEVEL)
                 .map_err(|e| format!("zstd compress failed: {e}"))?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -97,7 +95,7 @@ impl BlobStore {
         };
 
         Ok(StoredPayload {
-            inline_text: head_tail_preview(&bounded, PREVIEW_HALF_BYTES),
+            inline_text: head_tail_preview(text, PREVIEW_HALF_BYTES),
             blob_hash: Some(hash),
             raw_bytes,
             compressed_bytes,
