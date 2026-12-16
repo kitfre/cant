@@ -4,7 +4,7 @@ Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**
 
 ## Configure the daemon
 
-Use operator-owned JSON (`~/.config/cant/config.json` or `$CANT_CONFIG`) and persistent storage. Never load pool configuration or hooks from a repository. Restart the daemon after changing it. With no configured repositories Cant creates no pool.
+Cant uses `$CANT_CONFIG` first, then `$XDG_CONFIG_HOME/cant/config.json`, then `~/.config/cant/config.json`, skipping unset or blank variables. Use operator-owned JSON and persistent storage. Never load pool configuration or hooks from a repository. Restart the daemon after changing it. With no configured repositories Cant creates no pool.
 
 ```json
 {
@@ -65,10 +65,12 @@ To reuse fixed worktree paths for build and language-server caches, set `externa
 Cant runs each argv array **without a shell**. All hooks accept `{repo}`, `{baseRef}`, `{baseRev}`, `{branch}` and `{slotId}`. `releaseCmd` and `discardCmd` also accept `{slotPath}`.
 
 - **`acquireCmd`** (required): check out `{baseRev}` with detached `HEAD` or on a local non-base branch. `{branch}` is Cant’s suggested `cant/slot-<8-hex>` name. Print only the absolute path on stdout, either as one trimmed line or as a single-line JSON object like `{"path":"/workspace/demo-pool/slot-1"}`.
-- **`releaseCmd`** (required): return a clean tree after clean release, successful land, clean discard or retraction of an undelivered lease. For both return hooks, `{branch}` is the checked-out branch or, if detached, the slot branch name.
-- **`discardCmd`** (optional): reset, clean and return dirty or abandoned worktrees on confirmed discard or operator reset. If omitted, Cant runs `git restore`, a bounded `git clean` and a reset to base on the verified tree before calling `releaseCmd`.
+- **`releaseCmd`** (required): return a clean tree after release, successful land, built-in discard or retraction of an undelivered lease. Cant also tries `releaseCmd` as best-effort compensation if it claims a path but rejects the acquisition. The tree may be dirty or unregistered.
+- **`discardCmd`** (optional): handle confirmed discard or operator reset. `{baseRef}` and `{baseRev}` come from the slot’s recorded anchor. The hook may return or remove the worktree rather than reset it in place. Without this hook, Cant runs `git restore`, a bounded `git clean` and a reset to the current reviewed base on the verified tree before calling `releaseCmd`.
 
-`timeoutSecs` defaults to 120 (1–600). Cant runs hooks in a sanitized environment with minimal `CANT_POOL_*` variables and bounded stdout/stderr capture. On timeout or cancellation it kills and reaps the process group.
+For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked-out branch. Cant uses the suggested `cant/slot-<8-hex>` name for detached checkouts or compensation before branch verification completes.
+
+`timeoutSecs` defaults to 120 (1–600). Cant runs hooks in a sanitized environment with minimal `CANT_POOL_*` variables and bounded stdout/stderr capture. On timeout, Cant signals the process group and waits for its direct child. If the caller cancels an acquisition, Cant lets the in-flight hook finish, then compensates for any undelivered lease.
 
 Native Git `inspect`, the Slots view and safe fast-forward `land` also work with sparse checkouts and checked-out slot branches. For a PR instead of local land, push the branch from the slot, verify the remote tip, then release, review and call `workspaces/discard` with `confirm: true` to return the worktree.
 
@@ -109,9 +111,11 @@ In jj, you can rewrite your own private linear stack (including `squash`, `split
 
 ### Recovering an unsafe or missing slot
 
-Preserve any work you need, then run `cant pool refresh "$slot"` or `(workspaces/refresh slot)`. Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
+For `dirty (incomplete)` or `dirty (writer_unverified)`, `refresh` returns `RecoveryRequired`. Go straight to operator review. An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.
 
-Confirmed discard accepts ready work, edits and conflicts. It can also reset a registered `unsafe` or `missing` slot to `idle` on the repository's current base when Cant can independently verify the checkout and its contents. This does not authorize landing unverified history. A missing ref is **not** a missing or replaced checkout directory; Cant refuses to reset an unverified directory.
+For other released slots, preserve any work you need, then run `cant pool refresh "$slot"` or `(workspaces/refresh slot)`. Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
+
+Confirmed discard accepts ready work, edits and conflicts. It can also return a registered `unsafe` or `missing` slot to `idle` when Cant can independently verify the checkout and its contents. Built-in recovery resets to the repository’s current reviewed base; an external `discardCmd` handles the return itself. This does not authorize landing unverified history. A missing ref is **not** a missing or replaced checkout directory; Cant refuses to reset an unverified directory.
 
 Use the **new** version, `--confirm`, and the bound `--session-id` or external `--lease-id-stdin` (Steel: `#:expected-version`, `#:confirm #t`, and exactly one of `#:session-id` or `#:lease-id`). If the checkout or reset base changed since review, inspect again before confirming.
 
@@ -124,6 +128,8 @@ cant pool reset "$slot" --version "$version" --confirm
 ```
 
 Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Steel and MCP expose no reset operation; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots, including those with a missing lease ref. Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
+
+For external pools, if a return has started (`returning`) or the worktree is missing, confirmed `reset` reconciles only Cant’s journal and the slot’s shared Git pin. It neither modifies the path nor replays hooks: the pool may already have reassigned the worktree in place.
 
 For native pools, reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
 

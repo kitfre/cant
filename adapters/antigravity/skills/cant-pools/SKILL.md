@@ -9,7 +9,7 @@ Use `workspaces/*` for exclusive checkouts of trusted repositories. A slot share
 
 ## Configure the pool
 
-Use `~/.config/cant/config.json` or `$CANT_CONFIG`, never a repository file. Configure offline, validate, then restart the daemon to apply changes:
+Cant uses `$CANT_CONFIG` first, then `$XDG_CONFIG_HOME/cant/config.json`, then `~/.config/cant/config.json`, skipping unset or blank variables. Never use a repository file. Configure offline, validate, then restart the daemon to apply changes:
 
 ```sh
 cant pool set --pool-dir /workspace/cache/pool --slots 5 --sccache auto
@@ -43,7 +43,11 @@ Use argv arrays, not shell strings. Hooks accept `{repo}`, `{slotId}`, `{baseRef
 
 `acquireCmd` must print just one absolute path or a single JSON line like `{"path":"/workspace/demo-pool/slot-1"}`. Return a clean linked worktree of the same repo at `{baseRev}`, detached or on a local non-base branch. It must be owned by the current user, unleased and strictly inside an existing symlink-free `allowedRoot` separate from the source, `poolDir` and `dataDir`.
 
-`releaseCmd` returns a clean tree for reuse. Optional `discardCmd` cleans and returns abandoned work; without it Cant resets the verified tree before calling `releaseCmd`. `timeoutSecs` defaults to 120 (1–600). The lease and review steps below apply to both native and external pools.
+`releaseCmd` normally returns a clean tree. Cant also tries it as best-effort compensation if it claims a path but rejects the acquisition, even for a dirty or unregistered tree. Optional `discardCmd` returns or removes abandoned worktrees; without it Cant resets the verified tree before calling `releaseCmd`.
+
+For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked-out branch. Cant uses the suggested `cant/slot-<8-hex>` name for detached checkouts or compensation before branch verification completes.
+
+`timeoutSecs` defaults to 120 (1–600). The lease and review steps below apply to both native and external pools.
 
 ## Choose one owner
 
@@ -70,10 +74,13 @@ Only external operators can set `#:ttl-ms` or renew with `(workspaces/renew slot
 
 ## Recover a slot
 
-Preserve needed work. Run `(workspaces/refresh slot)` or `cant pool refresh "$slot"`, then review the new state and version. Refresh does not reset the checkout.
+Preserve needed work and check the slot state:
 
-- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced **directory** needs manual recovery.
-- `dirty (incomplete)`: check the destination of an interrupted land before doing anything destructive. Refresh does not replay an operation.
-- `dirty (writer_unverified)`: stop and verify all writers, including external processes. Neither expiry nor refresh proves they stopped.
+- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Run `(workspaces/refresh slot)` or `cant pool refresh "$slot"` to inspect without resetting, then review the new state and version. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced native checkout directory needs manual recovery.
+- `dirty (incomplete)` or `dirty (writer_unverified)`: `refresh` returns `RecoveryRequired`. Go straight to operator review for confirmed `reset`. Check the destination of an interrupted land and verify all writers have stopped, including external processes. Expiry alone is not proof.
+
+An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.
 
 For a released, non-busy `dirty` slot that cannot be discarded normally, an operator can review `cant pool status --json` and run `cant pool reset "$slot" --version "$version" --confirm` **only** after all writers stop and loss of the slot’s work is approved. Reset needs no lease and does not undo a land. If verification fails, preserve the tree for manual recovery; never retry blindly.
+
+For external pools, if a return has started (`returning`) or the worktree is missing, confirmed `reset` reconciles only Cant’s journal and the slot’s shared Git pin. It neither modifies the path nor replays hooks: the pool may already have reassigned the worktree in place.
