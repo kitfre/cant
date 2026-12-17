@@ -1644,7 +1644,14 @@ impl CommsHub {
             );
             ch.set_initial_group(inner, group);
             ch.workspaces = mounts;
-            ch.prompts = opts.prompts.and_then(RoomPrompts::normalized);
+            let explicit_prompts = opts.prompts.and_then(RoomPrompts::normalized);
+            ch.prompts = if kind == ChannelKind::Room {
+                explicit_prompts.or_else(|| {
+                    inner.inherited_prompts(caller_id, ch.group.as_deref(), ch.visibility)
+                })
+            } else {
+                explicit_prompts
+            };
             PostTarget::New(Box::new(ch))
         };
         let (channel_id, message, deliveries) = if let Some(body) = opts.message {

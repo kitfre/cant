@@ -142,7 +142,10 @@ impl CommsHub {
         )?;
         room.set_initial_group(&inner, group);
         room.workspaces = mounts;
-        room.prompts = opts.prompts.normalized();
+        room.prompts = opts
+            .prompts
+            .normalized()
+            .or_else(|| inner.inherited_prompts(owner_id, room.group.as_deref(), room.visibility));
         let now = now_ms();
         let previous = inner.peers.get(owner_id).cloned();
         ensure_peer_locked(&mut inner, owner_id, cwd, infer_harness(owner_id), now);

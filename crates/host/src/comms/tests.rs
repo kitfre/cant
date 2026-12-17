@@ -2590,3 +2590,873 @@ fn watches_reject_direct_archived_and_closed_sources() {
     hub.close_channel("sender", &room, None).unwrap();
     reject(&room);
 }
+
+fn sample_prompts(tag: &str) -> RoomPrompts {
+    RoomPrompts {
+        common: Some(format!("{tag} common")),
+        steward: Some(format!("{tag} steward")),
+        peer: Some(format!("{tag} peer")),
+    }
+}
+
+#[test]
+fn new_rooms_inherit_prompts_from_group_hub_or_bound_room() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let orchard_prompts = sample_prompts("orchard");
+    let harbor_prompts = sample_prompts("harbor");
+    let explicit_prompts = sample_prompts("explicit");
+
+    // Hub in group "orchard" with prompts.
+    let orchard_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("orchard-hub".into()),
+                group: Some("orchard".into()),
+                prompts: Some(orchard_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(orchard_hub.hub);
+    assert_eq!(orchard_hub.prompts.as_ref(), Some(&orchard_prompts));
+
+    // Caller bound to an active room in group "harbor" with different prompts.
+    let harbor_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("harbor-hub".into()),
+                group: Some("harbor".into()),
+                prompts: Some(harbor_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.bind_new_session(
+        "steward-harbor",
+        cwd,
+        HarnessKind::Pi,
+        Some("steward"),
+        &harbor_hub.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("steward-harbor", Some(&harbor_hub.id));
+
+    // Priority (a) beats (b): opening a room in "orchard" (even with surrounding whitespace)
+    // inherits orchard's Hub prompts, not the caller's harbor prompts.
+    let in_orchard = hub
+        .open_channel(
+            "steward-harbor",
+            cwd,
+            OpenChannelOpts {
+                name: Some("pruning".into()),
+                group: Some("  orchard  ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(in_orchard.group.as_deref(), Some("orchard"));
+    assert_eq!(in_orchard.prompts.as_ref(), Some(&orchard_prompts));
+
+    // Private room in "orchard" with empty/whitespace-only explicit prompts also inherits Hub prompts.
+    let private_in_orchard = hub
+        .create_private_room(
+            "steward-harbor",
+            "steward",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("private-orchard".into()),
+                group: Some("orchard".into()),
+                prompts: RoomPrompts {
+                    common: Some("   ".into()),
+                    steward: None,
+                    peer: None,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(private_in_orchard.prompts.as_ref(), Some(&orchard_prompts));
+
+    // Explicit prompts always take precedence on public and private rooms.
+    let explicit_pub = hub
+        .open_channel(
+            "steward-harbor",
+            cwd,
+            OpenChannelOpts {
+                name: Some("explicit-pub".into()),
+                group: Some("orchard".into()),
+                prompts: Some(explicit_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(explicit_pub.prompts.as_ref(), Some(&explicit_prompts));
+
+    let explicit_priv = hub
+        .create_private_room(
+            "steward-harbor",
+            "steward",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("explicit-priv".into()),
+                group: Some("orchard".into()),
+                prompts: explicit_prompts.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(explicit_priv.prompts.as_ref(), Some(&explicit_prompts));
+
+    // Whitespace-only opts.prompts on a public room normalizes to None and falls back to inheritance.
+    let blank_explicit = hub
+        .open_channel(
+            "steward-harbor",
+            cwd,
+            OpenChannelOpts {
+                name: Some("blank-explicit".into()),
+                group: Some("orchard".into()),
+                prompts: Some(RoomPrompts {
+                    common: Some(" \t\n ".into()),
+                    steward: Some(String::new()),
+                    peer: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(blank_explicit.prompts.as_ref(), Some(&orchard_prompts));
+
+    // Priority (b) for ungrouped room: managed caller inherits from its bound room.
+    let ungrouped_pub = hub
+        .open_channel(
+            "steward-harbor",
+            cwd,
+            OpenChannelOpts {
+                name: Some("scratch-pub".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(ungrouped_pub.prompts.as_ref(), Some(&harbor_prompts));
+
+    let ungrouped_priv = hub
+        .create_private_room(
+            "steward-harbor",
+            "steward",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("scratch-priv".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ungrouped_priv.prompts.as_ref(), Some(&harbor_prompts));
+
+    // Priority (a) -> (b) fallback within the same group when the group's Hub has no prompts.
+    let quiet_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("meadow-hub".into()),
+                group: Some("meadow".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(quiet_hub.hub && quiet_hub.prompts.is_none());
+
+    let meadow_prompts = sample_prompts("meadow-spoke");
+    let meadow_spoke = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("meadow-spoke".into()),
+                group: Some("meadow".into()),
+                prompts: Some(meadow_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(!meadow_spoke.hub);
+    hub.bind_new_session(
+        "peer-meadow",
+        cwd,
+        HarnessKind::Pi,
+        Some("botanist"),
+        &meadow_spoke.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("peer-meadow", Some(&meadow_spoke.id));
+
+    let meadow_child = hub
+        .open_channel(
+            "peer-meadow",
+            cwd,
+            OpenChannelOpts {
+                name: Some("meadow-child".into()),
+                group: Some("meadow".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(meadow_child.prompts.as_ref(), Some(&meadow_prompts));
+
+    // Unmanaged peer (not registered via register_managed) does NOT inherit via rule (b).
+    let unmanaged_ungrouped = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("unmanaged-room".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(unmanaged_ungrouped.prompts, None);
+}
+
+#[test]
+fn prompt_inheritance_blocks_direct_existing_inactive_private_and_cross_group() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let alpha_prompts = sample_prompts("alpha");
+    let existing_prompts = sample_prompts("existing");
+
+    // Set up Group A Hub with prompts and a managed caller bound to it.
+    let alpha_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("alpha-hub".into()),
+                group: Some("alpha".into()),
+                prompts: Some(alpha_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.bind_new_session(
+        "agent-alpha",
+        cwd,
+        HarnessKind::Pi,
+        Some("alpha-agent"),
+        &alpha_hub.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("agent-alpha", Some(&alpha_hub.id));
+    hub.peer_me("other-peer", cwd);
+
+    // 1. Direct channels never inherit prompts.
+    let direct = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                to: Some("other-peer".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(direct.kind, ChannelKind::Direct);
+    assert_eq!(direct.prompts, None);
+
+    // 2. Existing rooms are never mutated or clobbered on open/join.
+    let bare_existing = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("bare-existing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(bare_existing.prompts, None);
+
+    let joined_bare = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                name: Some("bare-existing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(joined_bare.id, bare_existing.id);
+    assert_eq!(joined_bare.prompts, None);
+
+    let custom_existing = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("custom-existing".into()),
+                prompts: Some(existing_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let joined_custom = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                name: Some("custom-existing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(joined_custom.id, custom_existing.id);
+    assert_eq!(joined_custom.prompts.as_ref(), Some(&existing_prompts));
+
+    // 3. No cross-group leakage: caller bound to Group A opening a room in Group B (no Hub)
+    // must NOT inherit Group A's prompts.
+    let beta_room = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                name: Some("beta-room".into()),
+                group: Some("beta".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(beta_room.prompts, None);
+
+    let beta_private = hub
+        .create_private_room(
+            "agent-alpha",
+            "alpha-agent",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("beta-private".into()),
+                group: Some("beta".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(beta_private.prompts, None);
+
+    // Case-sensitive normalized group mismatch ("Alpha" != "alpha") must NOT inherit
+    // from either the "alpha" Hub or a caller bound to "alpha".
+    let alpha_case_mismatch = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                name: Some("alpha-case-mismatch".into()),
+                group: Some("Alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(alpha_case_mismatch.group.as_deref(), Some("Alpha"));
+    assert_eq!(alpha_case_mismatch.prompts, None);
+
+    // Caller bound to an ungrouped room opening a room in Group C (no Hub) must NOT inherit.
+    let ungrouped_home = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("solo-home".into()),
+                prompts: Some(sample_prompts("solo")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.bind_new_session(
+        "agent-solo",
+        cwd,
+        HarnessKind::Pi,
+        Some("solo"),
+        &ungrouped_home.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("agent-solo", Some(&ungrouped_home.id));
+
+    let gamma_room = hub
+        .open_channel(
+            "agent-solo",
+            cwd,
+            OpenChannelOpts {
+                name: Some("gamma-room".into()),
+                group: Some("gamma".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(gamma_room.prompts, None);
+
+    // 4. Archived and closed Hub/caller rooms are ignored as prompt sources.
+    hub.archive_channel(None, &alpha_hub.id, true).unwrap();
+    let after_archive_group = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("alpha-after-archive".into()),
+                group: Some("alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(after_archive_group.prompts, None);
+
+    let after_archive_caller = hub
+        .open_channel(
+            "agent-alpha",
+            cwd,
+            OpenChannelOpts {
+                name: Some("caller-after-archive".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(after_archive_caller.prompts, None);
+
+    // Close the ungrouped home room -> caller bound to it must no longer inherit.
+    hub.close_channel("operator", &ungrouped_home.id, None)
+        .unwrap();
+    let after_close_caller = hub
+        .open_channel(
+            "agent-solo",
+            cwd,
+            OpenChannelOpts {
+                name: Some("caller-after-close".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(after_close_caller.prompts, None);
+
+    // Closed Hub room in group "delta" is ignored.
+    let delta_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("delta-hub".into()),
+                group: Some("delta".into()),
+                prompts: Some(sample_prompts("delta")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.close_channel("operator", &delta_hub.id, None).unwrap();
+    let after_close_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("delta-next".into()),
+                group: Some("delta".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(after_close_hub.prompts, None);
+
+    // 5. Stopped managed session (revoked membership, still in managed registry) does not inherit.
+    let live_home = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("live-home".into()),
+                prompts: Some(sample_prompts("live")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.bind_new_session(
+        "stopped-agent",
+        cwd,
+        HarnessKind::Pi,
+        Some("worker"),
+        &live_home.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("stopped-agent", Some(&live_home.id));
+    hub.revoke_managed("stopped-agent", ManagedExit::Stop)
+        .unwrap();
+    let from_stopped = hub
+        .open_channel(
+            "stopped-agent",
+            cwd,
+            OpenChannelOpts {
+                name: Some("from-stopped".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(from_stopped.prompts, None);
+
+    // 6. Private source prompts must never declassify into public rooms, and remain
+    // restricted to authorized members for Private -> Private inheritance.
+    let secret_prompts = sample_prompts("vault");
+    let private_hub = hub
+        .create_private_room(
+            "vault-owner",
+            "owner",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("vault-hub".into()),
+                group: Some("vault".into()),
+                prompts: secret_prompts.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(private_hub.hub);
+
+    // (a) Private Hub -> Public blocked for both outsiders and members.
+    let outsider_pub = hub
+        .open_channel(
+            "outsider",
+            cwd,
+            OpenChannelOpts {
+                name: Some("vault-outsider-pub".into()),
+                group: Some("vault".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(outsider_pub.prompts, None);
+
+    let member_pub = hub
+        .open_channel(
+            "vault-owner",
+            cwd,
+            OpenChannelOpts {
+                name: Some("vault-member-pub".into()),
+                group: Some("vault".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(member_pub.prompts, None);
+
+    // (b) Private Hub -> Private allowed for member, blocked for outsider.
+    let outsider_priv = hub
+        .create_private_room(
+            "outsider",
+            "outsider",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("vault-outsider-priv".into()),
+                group: Some("vault".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outsider_priv.prompts, None);
+
+    let member_priv = hub
+        .create_private_room(
+            "vault-owner",
+            "owner",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("vault-member-priv".into()),
+                group: Some("vault".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(member_priv.prompts.as_ref(), Some(&secret_prompts));
+
+    // (c) Managed session bound to a Private room: Public creation blocked, Private allowed.
+    let private_home_prompts = sample_prompts("private-home");
+    let private_home = hub
+        .create_private_room(
+            "home-owner",
+            "owner",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("private-home".into()),
+                prompts: private_home_prompts.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.bind_new_session(
+        "private-steward",
+        cwd,
+        HarnessKind::Pi,
+        Some("steward"),
+        &private_home.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("private-steward", Some(&private_home.id));
+
+    let declassified_pub = hub
+        .open_channel(
+            "private-steward",
+            cwd,
+            OpenChannelOpts {
+                name: Some("private-steward-pub".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert_eq!(declassified_pub.prompts, None);
+
+    let inherited_priv = hub
+        .create_private_room(
+            "private-steward",
+            "steward",
+            cwd,
+            PrivateRoomOpts {
+                name: Some("private-steward-priv".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(inherited_priv.prompts.as_ref(), Some(&private_home_prompts));
+}
+
+#[tokio::test]
+async fn channels_open_capability_inherits_prompts_without_accepting_agent_prompts() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let hub_prompts = sample_prompts("hub-cap");
+
+    let group_hub = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("cap-hub".into()),
+                group: Some("studio".into()),
+                prompts: Some(hub_prompts.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.bind_new_session(
+        "steward-cap",
+        cwd,
+        HarnessKind::Pi,
+        Some("steward"),
+        &group_hub.id,
+        SessionAdmission::LocalAdmin,
+    )
+    .unwrap();
+    hub.register_managed("steward-cap", Some(&group_hub.id));
+
+    let ctx = test_ctx(Arc::clone(&hub), "steward-cap", "/workspace/demo");
+    let open = ctx
+        .catalog
+        .get_by_api_path(&["channels".into(), "open".into()])
+        .expect("channels/open registered");
+
+    // Verify channels/open schema stays injection-safe (no prompts parameter).
+    let props = open.meta().params_schema["properties"].as_object().unwrap();
+    assert!(!props.contains_key("prompts"));
+    assert_eq!(open.meta().params_schema["additionalProperties"], false);
+
+    // Public room created with join=false inherits group Hub prompts; any extra prompts field is ignored.
+    let created = open
+        .call(
+            &ctx,
+            json!({
+                "name": "topic-one",
+                "group": "studio",
+                "join": false,
+                "prompts": { "common": "injected", "steward": "injected" }
+            }),
+        )
+        .await
+        .unwrap();
+    let topic_id = created["channel"]["id"].as_str().unwrap();
+    let topic = hub.channel_summary(Some("steward-cap"), topic_id).unwrap();
+    assert_eq!(topic.prompts.as_ref(), Some(&hub_prompts));
+
+    // Private ungrouped room created via channels/open inherits from caller's bound room.
+    let priv_created = open
+        .call(
+            &ctx,
+            json!({
+                "name": "private-scratch",
+                "visibility": "private",
+                "prompts": { "common": "injected" }
+            }),
+        )
+        .await
+        .unwrap();
+    let priv_id = priv_created["channel"]["id"].as_str().unwrap();
+    let priv_room = hub.channel_summary(Some("steward-cap"), priv_id).unwrap();
+    assert_eq!(priv_room.visibility, ChannelVisibility::Private);
+    assert_eq!(priv_room.prompts.as_ref(), Some(&hub_prompts));
+
+    // Opening an existing room with prompts=None via channels/open does not mutate its prompts.
+    let bare = hub
+        .open_channel(
+            "operator",
+            cwd,
+            OpenChannelOpts {
+                name: Some("preexisting-bare".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let joined = open
+        .call(&ctx, json!({ "name": "preexisting-bare" }))
+        .await
+        .unwrap();
+    assert_eq!(joined["channel"]["id"], bare.id);
+    assert_eq!(
+        hub.channel_summary(Some("steward-cap"), &bare.id)
+            .unwrap()
+            .prompts,
+        None
+    );
+}
+
+#[test]
+fn inherited_prompts_persist_across_store_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let expected = sample_prompts("persisted");
+
+    let (pub_id, pub_msg_id, priv_id) = {
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let hub = CommsHub::with_store(Arc::clone(&store));
+        let group_hub = hub
+            .open_channel(
+                "operator",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("persist-hub".into()),
+                    group: Some("persist-group".into()),
+                    prompts: Some(expected.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        hub.bind_new_session(
+            "steward-persist",
+            dir.path(),
+            HarnessKind::Pi,
+            Some("steward"),
+            &group_hub.id,
+            SessionAdmission::LocalAdmin,
+        )
+        .unwrap();
+        hub.register_managed("steward-persist", Some(&group_hub.id));
+
+        // 1. New public room inheriting from group Hub (no initial message).
+        let pub_room = hub
+            .open_channel(
+                "steward-persist",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("persist-topic".into()),
+                    group: Some("persist-group".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        assert_eq!(pub_room.prompts.as_ref(), Some(&expected));
+
+        // 2. New public room inheriting from group Hub with initial message (post_locked path).
+        let pub_with_msg = hub
+            .open_channel(
+                "steward-persist",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("persist-topic-msg".into()),
+                    group: Some("persist-group".into()),
+                    message: Some("kickoff".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        assert_eq!(pub_with_msg.prompts.as_ref(), Some(&expected));
+
+        // 3. New private room inheriting from managed caller's bound room.
+        let priv_room = hub
+            .create_private_room(
+                "steward-persist",
+                "steward",
+                dir.path(),
+                PrivateRoomOpts {
+                    name: Some("persist-private".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(priv_room.prompts.as_ref(), Some(&expected));
+
+        store.flush();
+        store.shutdown();
+        (pub_room.id, pub_with_msg.id, priv_room.id)
+    };
+
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = CommsHub::with_store(Arc::clone(&store));
+    for id in [&pub_id, &pub_msg_id, &priv_id] {
+        let reloaded = hub.channel_summary(Some("steward-persist"), id).unwrap();
+        assert_eq!(
+            reloaded.prompts.as_ref(),
+            Some(&expected),
+            "reloaded room {id} should preserve inherited prompts"
+        );
+    }
+    store.shutdown();
+}

@@ -42,6 +42,49 @@ impl CommsInner {
             .find(|ch| ch.hub && ch.group.as_deref() == Some(group))
     }
 
+    /// Resolve inherited prompts for a newly created room when explicit prompts are absent:
+    /// 1. The target group's active (open, unarchived, accessible) Hub room.
+    /// 2. The caller's active bound room (for managed sessions), if the new room is
+    ///    ungrouped or belongs to the same normalized group.
+    ///
+    /// Never declassify prompts from a private source room into a public room.
+    pub(super) fn inherited_prompts(
+        &self,
+        caller_id: &str,
+        group: Option<&str>,
+        target_visibility: ChannelVisibility,
+    ) -> Option<RoomPrompts> {
+        let visibility_ok = |source: &ChannelRecord| {
+            source.visibility == ChannelVisibility::Public
+                || target_visibility == ChannelVisibility::Private
+        };
+        if let Some(hub_prompts) = group
+            .and_then(|g| {
+                self.channels.values().find(|ch| {
+                    ch.hub
+                        && ch.group.as_deref() == Some(g)
+                        && ch.is_open_room()
+                        && ch.archived_at.is_none()
+                })
+            })
+            .filter(|ch| visibility_ok(ch) && ch.can_access(Some(caller_id)))
+            .and_then(|ch| ch.prompts.clone().and_then(RoomPrompts::normalized))
+        {
+            return Some(hub_prompts);
+        }
+        let home_id = self.managed.get(caller_id)?.as_deref()?;
+        let home = self.channels.get(home_id)?;
+        if !visibility_ok(home) || !home.active_member(caller_id) {
+            return None;
+        }
+        if let Some(target_group) = group {
+            if home.group.as_deref() != Some(target_group) {
+                return None;
+            }
+        }
+        home.prompts.clone().and_then(RoomPrompts::normalized)
+    }
+
     /// SQLite enforces uniqueness after each statement, not just at commit.
     /// Release the destination, move the edited room, then fill its old seat.
     fn plan_change(
