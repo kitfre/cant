@@ -187,13 +187,13 @@ pub(super) async fn run_as(
     execute(cwd, vcs, args, author, None).await
 }
 
-async fn execute(
+fn build_command(
     cwd: &Path,
     vcs: Vcs,
     args: &[&str],
     author: Option<&author::Author>,
     held: Option<&overlay::Reservation>,
-) -> Result<Output> {
+) -> Result<Command> {
     let path = env::var_os("PATH").ok_or(PoolError::Unsupported)?;
     let bin = |name| executable(&path, name).ok_or(PoolError::Unsupported);
     let git = bin("git")?;
@@ -254,7 +254,67 @@ async fn execute(
     } else {
         cmd.current_dir(cwd);
     }
-    bounded(cmd.args(args), Duration::from_secs(60), (8 << 20) - 1).await
+    cmd.args(args);
+    Ok(cmd)
+}
+
+async fn execute(
+    cwd: &Path,
+    vcs: Vcs,
+    args: &[&str],
+    author: Option<&author::Author>,
+    held: Option<&overlay::Reservation>,
+) -> Result<Output> {
+    let mut cmd = build_command(cwd, vcs, args, author, held)?;
+    bounded(&mut cmd, Duration::from_secs(60), (8 << 20) - 1).await
+}
+
+/// Stream a Git command's stdout through `check` in constant memory so large
+/// monorepo indexes never exceed the buffered stdout cap.
+pub(super) async fn stream_git_stdout(
+    cwd: &Path,
+    args: &[&str],
+    mut check: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut cmd = build_command(
+        cwd,
+        Vcs::Git,
+        args,
+        Some(author::operator(Vcs::Git).await),
+        None,
+    )?;
+    let mut child = safe(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn(),
+    )?;
+    let mut stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut group = Group(Some(child));
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let scan = async {
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = safe(stdout.read(&mut buf).await)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                check(&buf[..n])?;
+            }
+        };
+        let ((), _err) = tokio::try_join!(scan, drain(stderr, (8 << 20) - 1))?;
+        let status = safe(group.0.as_mut().unwrap().wait().await)?;
+        group.0 = None;
+        ensure(status.code() == Some(0))
+    })
+    .await;
+    if let Some(mut child) = group.terminate() {
+        safe(child.wait().await)?;
+    }
+    safe(result)?
 }
 
 // process_group(0) sets setpgid(0, 0) in the child before exec.

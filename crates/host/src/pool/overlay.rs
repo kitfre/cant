@@ -407,6 +407,25 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 pub(super) async fn incoming(repo: &Repository, rev: &Revision, source: bool) -> Result<()> {
+    if repo.config.external_git.is_some() {
+        ensure(repo.config.overlay.is_empty())?;
+        let git_dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
+        let modules = git::git(
+            &repo.source,
+            &[
+                &git_dir,
+                "ls-tree",
+                "-z",
+                "--name-only",
+                &rev.0,
+                "--",
+                ".gitmodules",
+            ],
+        )
+        .await?;
+        ensure(modules.is_empty())?;
+        return Ok(());
+    }
     let rules = tree(repo, rev).await?.rules;
     if repo.config.overlay.is_empty() {
         return Ok(());
@@ -672,7 +691,126 @@ fn walk(
     }
     Ok(())
 }
+fn parse_porcelain_v2_paths(status: &str) -> Result<Paths> {
+    let mut paths = Paths::new();
+    let mut items = status.split_terminator('\0');
+    while let Some(entry) = items.next() {
+        let path = if let Some(rest) = entry.strip_prefix("1 ") {
+            rest.splitn(8, ' ').nth(7).ok_or(PoolError::Unsafe)?
+        } else if let Some(rest) = entry.strip_prefix("2 ") {
+            let dst = rest.splitn(9, ' ').nth(8).ok_or(PoolError::Unsafe)?;
+            let orig = items.next().ok_or(PoolError::Unsafe)?;
+            paths.insert(PathBuf::from(orig));
+            dst
+        } else if let Some(rest) = entry.strip_prefix("u ") {
+            rest.splitn(10, ' ').nth(9).ok_or(PoolError::Unsafe)?
+        } else if let Some(rest) = entry.strip_prefix("? ") {
+            rest
+        } else {
+            return Err(PoolError::Unsafe);
+        };
+        paths.insert(PathBuf::from(path));
+    }
+    Ok(paths)
+}
+
+fn hash_external_path(dest: &File, path: &Path, h: &mut blake3::Hasher) -> Result<()> {
+    ensure(string(path)?.split('/').all(|n| {
+        !matches!(n, "" | "." | ".." | ".git" | ".jj" | ".gitmodules") && !n.contains('\\')
+    }))?;
+    hash_field(h, path.as_os_str().as_encoded_bytes());
+    let mut dir = safe(dest.try_clone())?;
+    let mut comps = path.components().peekable();
+    while let Some(comp) = comps.next() {
+        let Component::Normal(name) = comp else {
+            return Err(PoolError::Unsafe);
+        };
+        if comps.peek().is_some() {
+            match at::openat(
+                &dir,
+                name,
+                OFlags::DIRECTORY
+                    | OFlags::RDONLY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(fd) => dir = fd.into(),
+                Err(rustix::io::Errno::NOENT) => {
+                    h.update(&[0]);
+                    return Ok(());
+                }
+                Err(_) => return Err(PoolError::Unsafe),
+            }
+            continue;
+        }
+        let st = match at::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => {
+                h.update(&[0]);
+                return Ok(());
+            }
+            Err(_) => return Err(PoolError::Unsafe),
+        };
+        match at::FileType::from_raw_mode(st.st_mode) {
+            at::FileType::Symlink => {
+                h.update(&[1]);
+                h.update(&u32::from(st.st_mode).to_le_bytes());
+                let target = safe(at::readlinkat(&dir, name, Vec::new()))?;
+                hash_field(h, target.as_bytes());
+            }
+            at::FileType::RegularFile => {
+                let mut f = open(&dir, Path::new(name), OFlags::RDONLY)?;
+                let m = safe(f.metadata())?;
+                ensure(m.is_file())?;
+                h.update(&[2]);
+                h.update(&m.mode().to_le_bytes());
+                h.update(&m.len().to_le_bytes());
+                safe(std::io::copy(&mut f, h))?;
+            }
+            _ => return Err(PoolError::Unsafe),
+        }
+    }
+    Ok(())
+}
+
+// External pools forbid overlays/siblings and may wrap large monorepos with
+// tracked symlinks. Fingerprint HEAD, the Git status/reflog seed, and the exact
+// on-disk state of every dirty or untracked path without walking the full tree.
+pub(super) async fn external_inventory(
+    repo: &Repository,
+    s: &SlotRecord,
+    head: &Revision,
+    status: &str,
+    seed: &str,
+) -> Result<String> {
+    ensure(
+        repo.config.external_git.is_some()
+            && repo.config.overlay.is_empty()
+            && s.overlay_manifest.is_empty(),
+    )?;
+    let paths = parse_porcelain_v2_paths(status)?;
+    let slot = s.path.clone();
+    let mut h = blake3::Hasher::new();
+    hash_field(&mut h, head.0.as_bytes());
+    hash_field(&mut h, seed.as_bytes());
+    blocking(move || {
+        let dest = root(&slot)?;
+        for path in paths {
+            hash_external_path(&dest, &path, &mut h)?;
+        }
+        Ok(h.finalize().to_hex().to_string())
+    })
+    .await
+}
+
 pub(super) async fn inspect(repo: &Repository, s: &SlotRecord, obs: &mut Observed) -> Result<()> {
+    if repo.config.external_git.is_some() {
+        obs.fingerprint =
+            external_inventory(repo, s, &obs.head, &obs.fingerprint, &obs.fingerprint).await?;
+        return Ok(());
+    }
     let mode = if obs.dirty.is_none() {
         Inventory::Clean
     } else {

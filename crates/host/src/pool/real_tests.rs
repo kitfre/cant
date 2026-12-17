@@ -2632,3 +2632,62 @@ async fn external_git_config_validation_fails_closed_on_unsafe_surfaces() {
         Err(PoolError::Unsafe)
     );
 }
+
+#[tokio::test]
+async fn external_git_handles_tracked_symlinks_fences_dirty_edits_and_rejects_assume_unchanged() {
+    let (f, repo, _root) = external_pool("branch", false);
+    symlink("base", repo.join("base-link")).unwrap();
+    cmd(&repo, "git add base-link");
+    cmd(&repo, "git commit -m tracked-symlink");
+
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "edited");
+    put(&g.path, "extra", "v1");
+    let s = release(&pool, &g).await.unwrap();
+    assert_eq!(dirty_reason(&s.state), DirtyReason::Edits);
+
+    // Post-release edits to dirty files must invalidate the discard fingerprint.
+    put(&g.path, "extra", "v2");
+    assert_eq!(
+        pool.discard(fence(&g, s.version), true).await,
+        Err(PoolError::Changed)
+    );
+    let updated = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(
+        pool.discard(fence(&g, updated.version), true)
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+
+    // Clean commit + land succeeds with tracked symlinks intact.
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "landed\n");
+    cmd(&g.path, "git commit -am landed");
+    let s = release(&pool, &g).await.unwrap();
+    let idle = pool.land(fence(&g, s.version), ready(&s)).await.unwrap();
+    assert_eq!(idle.state, SlotState::Idle);
+    assert_eq!(get(&repo, "base"), "landed\n");
+
+    // Streamed `ls-files -v -z` still rejects `assume-unchanged` index entries.
+    let g = grant(&pool).await.unwrap();
+    cmd(&g.path, "git update-index --assume-unchanged base");
+    assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+    assert_eq!(
+        dirty_reason(&pool.snapshot().repos[0].slots[0].state),
+        DirtyReason::Unsafe
+    );
+    cmd(&g.path, "git update-index --no-assume-unchanged base");
+    assert_eq!(
+        pool.refresh(g.slot_id.clone()).await.unwrap().state,
+        SlotState::Idle
+    );
+
+    // Tracked `.gitmodules` still fails closed before acquire.
+    put(&repo, ".gitmodules", "[submodule \"demo\"]\n\tpath = sub\n");
+    cmd(&repo, "git add .gitmodules");
+    cmd(&repo, "git commit -m gitmodules");
+    assert_eq!(grant(&pool).await, Err(PoolError::Unsafe));
+}

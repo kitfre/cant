@@ -529,6 +529,39 @@ pub(super) async fn provision(
     }
     reservation.verify(&s.path)
 }
+async fn check_index_flags(p: &Path, external: bool) -> Result<()> {
+    // Expect `<tag> <path>\0` records where tag is H, M, or (for external
+    // sparse checkouts) S. Stream stdout so monorepo indexes never buffer.
+    let mut state = 0u8;
+    stream_git_stdout(p, &["ls-files", "-v", "-z"], |chunk| {
+        for &b in chunk {
+            state = match state {
+                0 => {
+                    ensure(matches!(b, b'H' | b'M') || (external && b == b'S'))?;
+                    1
+                }
+                1 => {
+                    ensure(b == b' ')?;
+                    2
+                }
+                2 => {
+                    ensure(b != 0)?;
+                    3
+                }
+                _ => {
+                    if b == 0 {
+                        0
+                    } else {
+                        3
+                    }
+                }
+            };
+        }
+        Ok(())
+    })
+    .await?;
+    ensure(state == 0)
+}
 async fn status(p: &Path, external: bool) -> Result<String> {
     let dir = admin(p)?;
     for name in [
@@ -545,12 +578,7 @@ async fn status(p: &Path, external: bool) -> Result<String> {
         ensure(absent(&dir.join(name)))?;
     }
     ensure(external || absent(&dir.join("info/sparse-checkout")))?;
-    let flags = git(p, &["ls-files", "-v", "-z"]).await?;
-    ensure(
-        flags.split_terminator('\0').all(|f| {
-            f.starts_with("H ") || f.starts_with("M ") || (external && f.starts_with("S "))
-        }),
-    )?;
+    check_index_flags(p, external).await?;
     git(
         p,
         &[
@@ -899,12 +927,13 @@ pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Re
     let p = &s.path;
     check_head_mode(p, &anchor(s)?.head_mode).await?;
     let current = head(p).await?;
-    let seed = format!(
-        "{}:{}",
-        reflog(s, &current, true)?,
-        status(p, repo.config.external_git.is_some()).await?
-    );
-    overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, &seed).await
+    let st = status(p, repo.config.external_git.is_some()).await?;
+    let seed = format!("{}:{st}", reflog(s, &current, true)?);
+    if repo.config.external_git.is_some() {
+        overlay::external_inventory(repo, s, &current, &st, &seed).await
+    } else {
+        overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, &seed).await
+    }
 }
 
 pub(super) async fn reset(
@@ -920,7 +949,12 @@ pub(super) async fn reset(
     // inventory. A restore must never touch tracked target/ or overlay files.
     reflog(s, &current, true)?;
     overlay::incoming(repo, &current, false).await?;
-    overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, "").await?;
+    if repo.config.external_git.is_some() {
+        let st = status(p, true).await?;
+        overlay::external_inventory(repo, s, &current, &st, "").await?;
+    } else {
+        overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, "").await?;
+    }
     let allowed = removals(repo, p).await?;
     let pinned = discard_pin(s, &current).await?;
     repo.registration(s)?;
@@ -1020,8 +1054,20 @@ async fn restore(
         // A staged deletion can leave a HEAD file on disk as untracked.
         // Restore re-tracks it. Only the remaining exact set may be cleaned.
         if !allowed.is_empty() {
-            let tree = git(p, &["ls-tree", "-rz", "--name-only", "HEAD"]).await?;
-            let tracked: std::collections::BTreeSet<_> = tree.split_terminator('\0').collect();
+            let mut tracked = std::collections::BTreeSet::new();
+            for files in allowed.chunks(64) {
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-rz",
+                    "--name-only",
+                    "HEAD",
+                    "--",
+                ];
+                args.extend(files.iter().map(String::as_str));
+                let tree = git(p, &args).await?;
+                tracked.extend(tree.split_terminator('\0').map(str::to_owned));
+            }
             allowed.retain(|path| !tracked.contains(path.as_str()));
         }
         held.run(
