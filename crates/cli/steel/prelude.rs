@@ -6,7 +6,8 @@ use cant_lang_steel::{
     bindings::{BindingMode, SteelBinding},
     catalog,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 use steel::{gc::Gc, rvals::Result as SteelResult, steel_vm::engine::Engine, SteelVal};
 
 fn key(value: &SteelVal) -> SteelResult<SteelVal> {
@@ -70,6 +71,56 @@ fn install_constructors(engine: &mut Engine) -> SteelResult<()> {
     }
     Ok(())
 }
+const MAX_HINT_KEYS: usize = 12;
+const MAX_HINT_KEY_BYTES: usize = 64;
+
+fn format_key_name(value: &SteelVal) -> String {
+    match value {
+        SteelVal::StringV(s) | SteelVal::SymbolV(s) => s.as_str().to_owned(),
+        other => json::inspect(other),
+    }
+}
+
+fn truncate_hint_key(key: &str) -> String {
+    if key.len() <= MAX_HINT_KEY_BYTES {
+        return key.to_owned();
+    }
+    let mut end = MAX_HINT_KEY_BYTES.saturating_sub(3);
+    while end > 0 && !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &key[..end])
+}
+
+pub(crate) fn format_missing_field(
+    key: &SteelVal,
+    keys: impl IntoIterator<Item = String>,
+) -> String {
+    let mut sorted: Vec<String> = keys.into_iter().collect();
+    sorted.sort();
+    let missing = json::inspect(key);
+    if sorted.is_empty() {
+        return format!("missing record field {missing} (record is empty)");
+    }
+    let shown: Vec<String> = sorted
+        .iter()
+        .take(MAX_HINT_KEYS)
+        .map(|k| truncate_hint_key(k))
+        .collect();
+    if sorted.len() > MAX_HINT_KEYS {
+        format!(
+            "missing record field {missing} (available keys: {}, +{} more)",
+            shown.join(", "),
+            sorted.len() - MAX_HINT_KEYS
+        )
+    } else {
+        format!(
+            "missing record field {missing} (available keys: {})",
+            shown.join(", ")
+        )
+    }
+}
+
 fn get(args: &[SteelVal]) -> SteelResult<SteelVal> {
     if !(2..=3).contains(&args.len()) {
         return Err(json::arity_error("get", "2 or 3", args.len()));
@@ -82,7 +133,137 @@ fn get(args: &[SteelVal]) -> SteelResult<SteelVal> {
         .get(&key)
         .or_else(|| args.get(2))
         .cloned()
-        .ok_or_else(|| json::error(format!("missing record field {}", json::inspect(&key))))
+        .ok_or_else(|| {
+            json::error(format_missing_field(
+                &key,
+                record.keys().map(format_key_name),
+            ))
+        })
+}
+
+fn has_key(args: &[SteelVal]) -> SteelResult<SteelVal> {
+    if args.len() != 2 {
+        return Err(json::arity_error("has?", "2", args.len()));
+    }
+    let SteelVal::HashMapV(record) = &args[0] else {
+        return Err(json::type_error("has?", "a record (hash)", &args[0]));
+    };
+    let key = key(&args[1])?;
+    Ok(SteelVal::BoolV(record.contains_key(&key)))
+}
+
+fn record_keys(args: &[SteelVal]) -> SteelResult<SteelVal> {
+    if args.len() != 1 {
+        return Err(json::arity_error("keys", "1", args.len()));
+    }
+    let SteelVal::HashMapV(record) = &args[0] else {
+        return Err(json::type_error("keys", "a record (hash)", &args[0]));
+    };
+    let mut entries: Vec<(String, SteelVal)> = record
+        .keys()
+        .map(|k| (format_key_name(k), k.clone()))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(SteelVal::ListV(
+        entries.into_iter().map(|(_, k)| k).collect(),
+    ))
+}
+
+pub(crate) fn builtin_doc(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "get" => "(get record key [default]) — Look up a string or symbol key in a hash record. Returns optional default when absent; otherwise errors with available keys.",
+        "has?" => "(has? record key) — Return #t if hash record contains string or symbol key, #f otherwise (distinguishes absent keys from #f and json-null).",
+        "keys" => "(keys record) — Return a sorted list of keys in a hash record.",
+        "bound?" => "(bound? name) — Return #t if symbol or string name is currently bound as a global or in-scope macro, #f otherwise.",
+        "object" => "(object k1 v1 k2 v2 ...) — Build a hash record from alternating string or symbol keys and values; errors on duplicate keys.",
+        "obj" => "(obj (key value) ...) — Macro constructing a hash record with literal unquoted keys, e.g. (obj (a 1) (b 2)).",
+        "let-fields" => "(let-fields ([field ...] record-expr) body ...) — Macro binding fields from a hash record via (get record 'field).",
+        "value->string" => "(value->string value) — Render any Steel value into a bounded readable string safely (handles cycles and special values).",
+        "json-null" => "json-null — Sentinel value representing JSON null (distinct from #f and void).",
+        "input" => "(input key) — Read a literal string from the current evaluation's inputs map by string or symbol key.",
+        "inputs" => "inputs — Hash map of the current evaluation's literal inputs (prefer (input 'key)).",
+        "code-mode-interface-version" => "code-mode-interface-version — Integer version of the Cant Steel runner interface.",
+        "replace-text" => "(replace-text old new) — Construct a files/edit replacement object {oldText, newText}.",
+        "insert-before" => "(insert-before anchor text) — Construct a files/edit replacement inserting text immediately before anchor.",
+        "insert-after" => "(insert-after anchor text) — Construct a files/edit replacement inserting text immediately after anchor.",
+        "replace-between" => "(replace-between left right text) — Construct a files/edit replacement replacing text between left and right delimiters.",
+        "json-parse" => "(json-parse text) — Parse a JSON string into Steel hashes, lists, numbers, booleans, strings, or json-null.",
+        "json/stringify" => "(json/stringify value [#:pretty #t]) — Serialize a Steel value to JSON text.",
+        "jsonl/parse" => "(jsonl/parse text) — Parse newline-delimited JSON text into a list of values, ignoring blank lines.",
+        "csv/parse" => "(csv/parse text [#:delimiter \",\"] [#:headers #t]) — Parse CSV text into a list of hash records (string fields) or lists when #:headers #f.",
+        "csv/write" => "(csv/write rows [columns]) — Format a list of hash records as CSV text with optional explicit column order.",
+        "template" => "(template text record) — Substitute {{key}} placeholders in text from a hash record.",
+        "shape" => "(shape value) — Summarize a value's type, size, sample items, and record fields without dumping full contents.",
+        "table" => "(table rows [#:columns '(col ...)] [#:limit 20] [#:max-width 40]) — Format a list of hash records as a compact aligned table.",
+        "page" => "(page xs [#:offset 0] [#:limit 20]) — Slice a list or vector for pagination.",
+        "lines" => "(lines text [#:start 1] [#:count 40]) — Extract 1-based line ranges from a string.",
+        "sample" => "(sample xs n) — Pick n evenly spaced elements from a list or vector, including endpoints.",
+        "result" => "(result id) — Retrieve a retained immutable evaluation result by submission ID.",
+        "last-result" => "(last-result) — Retrieve the most recent retained evaluation result.",
+        "results" => "(results) — List metadata (id, type, bytes) for retained evaluation results in this workspace.",
+        "parallel-calls" => "(parallel-calls [#:limit n] expr ...) — Run independent capability calls concurrently and return their results as a list.",
+        "error-info" => "(error-info err) — Extract structured error metadata {kind, name, message, ...} from a caught error object.",
+        "print" => "(print value ...) — Emit bounded REPL-formatted values to console output.",
+        "inspect" => "(inspect value ...) — Emit compact inspected representations of values to console output.",
+        "console-log" => "(console-log value ...) — Emit JSON-serialized values to console output.",
+        "tool-call" => "(tool-call tool-name args) — Invoke a capability by internal tool name with a JSON args record.",
+        "tool-raw" => "(tool-raw tool-name args) — Invoke a raw host tool by name with a JSON args record.",
+        "scripts/file" => "(scripts/file path) — Construct a file-backed script descriptor {kind: \"file\", path} for scripts/run or system/script-step.",
+        "scripts/inline" => "(scripts/inline interpreter content [#:interpreter-args args] [#:filename-extension ext]) — Construct an inline script descriptor for scripts/run or system/script-step.",
+        "system/exec-step" => "(system/exec-step command [args] [#:cwd dir] [#:env map]) — Construct an exec pipeline step for system/pipeline.",
+        "system/script-step" => "(system/script-step script [args] [#:cwd dir] [#:env map]) — Construct a script pipeline step for system/pipeline.",
+        "workspace/save" => "(workspace/save path value) — Write value as a create-only JSON snapshot file via files/write.",
+        "workspace/load" => "(workspace/load path) — Read and parse a complete JSON snapshot file via files/read.",
+        "room/def" => "(room/def name expr [doc]) or (room/def (name arg ...) body ...) — Define a local binding/function and publish it to your namespace in Room Env.",
+        "room/share" => "(room/share name expr [doc]) or (room/share (name arg ...) body ...) — Define a local binding/function and publish it as a shared room/<name> binding in Room Env.",
+        "room/use" => "(room/use 'ns/name) — Load a Room Env binding by symbol or string; evaluates published functions into a callable procedure.",
+        "room/import" => "(room/import src-channel key [target]) — Copy a Room Env value or function from another channel into the current room as shared room/<target>.",
+        "steward/digest!" => "(steward/digest! digest) — Publish the shared room/digest (Room Living Brief) in Room Env.",
+        "steward/notes!" => "(steward/notes! notes) — Publish the shared room/notes (Staged Room Notes) in Room Env.",
+        "peer/status!" => "(peer/status! status-obj) — Publish your peer workstream status to <handle>/status in Room Env.",
+        "steward/task!" => "(steward/task! task-id spec) — Publish a shared room/task-<id> task spec in Room Env.",
+        "steward/watch-done!" => "(steward/watch-done! key [note]) — Register a one-shot Room Env watch firing when key's status field equals \"done\".",
+        "steward/watch-peer!" => "(steward/watch-peer! key [note]) — Register a one-shot Room Env watch firing when key's status field enters done/blocked/proposal/question.",
+        _ => return None,
+    })
+}
+
+pub(crate) fn install_macro_bound_hook(engine: &mut Engine, macros: Arc<Mutex<HashSet<String>>>) {
+    let func = SteelVal::anonymous_boxed_function(Arc::new(move |args: &[SteelVal]| {
+        let [arg] = args else {
+            return Err(json::arity_error("#%private/macro-bound?", "1", args.len()));
+        };
+        let name = match arg {
+            SteelVal::StringV(s) | SteelVal::SymbolV(s) => s.as_str(),
+            _ => return Err(json::type_error("bound?", "a symbol or string", arg)),
+        };
+        let guard = macros
+            .lock()
+            .map_err(|_| json::error("Macro index lock failed"))?;
+        Ok(SteelVal::BoolV(guard.contains(name)))
+    }));
+    if engine.global_exists("#%private/macro-bound?") {
+        engine.update_value("#%private/macro-bound?", func);
+    } else {
+        engine.register_value("#%private/macro-bound?", func);
+    }
+}
+
+pub(crate) fn sync_macro_set(
+    engine: &Engine,
+    macros: &Arc<Mutex<HashSet<String>>>,
+) -> SteelResult<()> {
+    let mut guard = macros
+        .lock()
+        .map_err(|_| json::error("Macro index lock failed"))?;
+    guard.clear();
+    guard.extend(
+        engine
+            .in_scope_macros()
+            .keys()
+            .map(|name| name.resolve().to_string()),
+    );
+    Ok(())
 }
 fn value_to_string(args: &[SteelVal]) -> SteelResult<SteelVal> {
     let [value] = args else {
@@ -99,10 +280,28 @@ const SOURCE: &str = r#"
     ((_ (key value) ...)
      (#%private/object-fields (#%private/object 'key value) ...))))
 
+;;@doc
+;; (input key) — Read a literal string from the current evaluation's inputs map by string or symbol key.
 (define (input key) (get inputs key))
+;;@doc
+;; (bound? name) — Return #t if symbol or string name is currently bound as a global or in-scope macro, #f otherwise.
+(define (bound? name)
+  (let ([s (cond [(symbol? name) name]
+                 [(string? name) (string->symbol name)]
+                 [else (error "bound? expects a symbol or string")])])
+    (or (#%private/macro-bound? (symbol->string s))
+        (with-handler (lambda (_) #f) (begin (eval s) #t)))))
+;;@doc
+;; (replace-text old new) — Construct a files/edit replacement object {oldText, newText}.
 (define (replace-text old new) (object "oldText" old "newText" new))
+;;@doc
+;; (insert-before anchor text) — Construct a files/edit replacement inserting text immediately before anchor.
 (define (insert-before anchor text) (replace-text anchor (string-append text anchor)))
+;;@doc
+;; (insert-after anchor text) — Construct a files/edit replacement inserting text immediately after anchor.
 (define (insert-after anchor text) (replace-text anchor (string-append anchor text)))
+;;@doc
+;; (replace-between left right text) — Construct a files/edit replacement replacing text between left and right delimiters.
 (define (replace-between left right text)
   (object "startText" left "endText" right "newText" text))
 
@@ -249,18 +448,23 @@ const SOURCE: &str = r#"
 "#;
 
 pub fn install(engine: &mut Engine) -> SteelResult<()> {
+    let macros = Arc::new(Mutex::new(HashSet::new()));
     engine.register_value("json-null", json::null());
     engine.register_value("object", SteelVal::FuncV(object));
     engine.register_value("#%private/object", SteelVal::FuncV(object));
     engine.register_value("#%private/object-fields", SteelVal::FuncV(object_fields));
+    install_macro_bound_hook(engine, macros.clone());
     install_constructors(engine)?;
     engine.register_value("get", SteelVal::FuncV(get));
+    engine.register_value("has?", SteelVal::FuncV(has_key));
+    engine.register_value("keys", SteelVal::FuncV(record_keys));
     // Steel's general printer can call custom printers; this boundary cannot.
     engine.register_value("value->string", SteelVal::FuncV(value_to_string));
     // A separate compilation gets its own SourceId without shifting user lines.
     // The with_path API canonicalizes a real file in Steel 0.8.3, so do not use it.
     engine.compile_and_run_raw_program(SOURCE)?;
-    data::install(engine)
+    data::install(engine)?;
+    sync_macro_set(engine, &macros)
 }
 
 #[cfg(test)]
@@ -471,5 +675,89 @@ END_TEXT))"#
                 }
             ])
         );
+    }
+
+    #[test]
+    fn get_missing_field_error_includes_bounded_available_keys_without_values() {
+        let empty_err = engine()
+            .compile_and_run_raw_program("(get (obj) 'missing)")
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains(r#"missing record field "missing" (record is empty)"#));
+
+        let small_err = engine()
+            .compile_and_run_raw_program(
+                r#"(get (obj (name "secret-val") (fromHandle "demo") (lastError "boom")) 'lastErr)"#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            small_err.contains(
+                r#"missing record field "lastErr" (available keys: fromHandle, lastError, name)"#
+            ),
+            "unexpected error: {small_err}"
+        );
+        assert!(!small_err.contains("secret-val"));
+
+        let many_keys_expr = (0..15)
+            .map(|i| format!("(k{i:02} {i})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let many_err = engine()
+            .compile_and_run_raw_program(format!("(get (obj {many_keys_expr}) 'nope)"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            many_err.contains(
+                r#"missing record field "nope" (available keys: k00, k01, k02, k03, k04, k05, k06, k07, k08, k09, k10, k11, +3 more)"#
+            ),
+            "unexpected error: {many_err}"
+        );
+    }
+
+    #[test]
+    fn introspection_helpers_has_keys_and_bound() {
+        assert_eq!(
+            eval(
+                r#"(let ([rec (obj (z 1) (a #f) (m json-null))])
+                     (list (has? rec 'a)
+                           (has? rec "m")
+                           (has? rec 'missing)
+                           (keys rec)
+                           (keys (obj))
+                           (bound? 'get)
+                           (bound? "has?")
+                           (bound? 'obj)
+                           (bound? 'room/def)
+                           (bound? 'definitely-not-bound-123)
+                           (bound? "definitely-not-bound-123")))"#
+            ),
+            serde_json::json!([
+                true,
+                true,
+                false,
+                ["a", "m", "z"],
+                [],
+                true,
+                true,
+                true,
+                true,
+                false,
+                false
+            ])
+        );
+        for source in [
+            "(has? '(1 2) 'a)",
+            "(has? (obj) 42)",
+            "(has? (obj))",
+            "(keys '(1 2))",
+            "(keys)",
+            "(bound? 42)",
+        ] {
+            assert!(
+                engine().compile_and_run_raw_program(source).is_err(),
+                "{source}"
+            );
+        }
     }
 }

@@ -179,6 +179,10 @@ impl Capability for CapabilitiesDescribe {
                         map.insert("parameters".into(), m.params_schema.clone());
                         map.insert("resultSchema".into(), m.result_schema.clone());
                         map.insert(
+                            "resultShape".into(),
+                            Value::String(crate::capability::format_result_shape(&m.result_schema)),
+                        );
+                        map.insert(
                             "signature".into(),
                             Value::String(ctx.language.signature(&metas, m)),
                         );
@@ -206,6 +210,42 @@ impl Capability for CapabilitiesDescribe {
     }
 }
 
+fn capability_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "apiPath", "binding", "language", "argumentMode", "toolName", "description"],
+        "properties": {
+            "name": { "type": "string" },
+            "apiPath": { "type": "string" },
+            "binding": { "type": "string" },
+            "language": { "type": "string" },
+            "argumentMode": { "type": "string", "enum": ["single", "spread"] },
+            "toolName": { "type": "string" },
+            "description": { "type": "string" }
+        }
+    })
+}
+
+fn capability_detail_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["name", "apiPath", "binding", "language", "argumentMode", "toolName", "description", "parameters", "resultSchema", "resultShape", "signature"],
+        "properties": {
+            "name": { "type": "string" },
+            "apiPath": { "type": "string" },
+            "binding": { "type": "string" },
+            "language": { "type": "string" },
+            "argumentMode": { "type": "string", "enum": ["single", "spread"] },
+            "toolName": { "type": "string" },
+            "description": { "type": "string" },
+            "parameters": { "type": "object" },
+            "resultSchema": { "type": "object" },
+            "resultShape": { "type": "string" },
+            "signature": { "type": "string" }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(CapabilitiesList {
         meta: CapabilityMeta {
@@ -219,7 +259,10 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "namespace": { "type": "string", "description": "Optional API namespace prefix, e.g. files or system." }
                 }
             }),
-            result_schema: json!({ "type": "array" }),
+            result_schema: json!({
+                "type": "array",
+                "items": capability_summary_schema()
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -242,7 +285,30 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "offset": { "type": "integer", "minimum": 0 }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["items", "total", "hasMore", "nextOffset"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["apiPath", "binding", "signature", "description", "descriptionTruncated", "signatureTruncated"],
+                            "properties": {
+                                "apiPath": { "type": "string" },
+                                "binding": { "type": "string" },
+                                "signature": { "type": "string" },
+                                "description": { "type": "string" },
+                                "descriptionTruncated": { "type": "boolean" },
+                                "signatureTruncated": { "type": "boolean" }
+                            }
+                        }
+                    },
+                    "total": { "type": "integer" },
+                    "hasMore": { "type": "boolean" },
+                    "nextOffset": { "type": ["integer", "null"] }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: search_hints,
         },
@@ -254,7 +320,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_capabilities_describe".into(),
             api_path: vec!["capabilities".into(), "describe".into()],
-            description: "Describe one or more callable capabilities with full descriptions and JSON schemas.".into(),
+            description: "Describe one or more callable capabilities with full descriptions, parameter/result JSON schemas, and compact resultShape.".into(),
             params_schema: json!({
                 "anyOf": [
                     {
@@ -271,7 +337,13 @@ pub fn register(catalog: &CapabilityCatalog) {
                     }
                 ]
             }),
-            result_schema: json!({}),
+            result_schema: json!({
+                "oneOf": [
+                    capability_detail_schema(),
+                    { "type": "null" },
+                    { "type": "array", "items": { "oneOf": [capability_detail_schema(), { "type": "null" }] } }
+                ]
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: desc_hints,
         },

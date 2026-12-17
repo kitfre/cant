@@ -1535,6 +1535,57 @@ async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
     assert_eq!(del_res["op"], "removed");
     let snap = hub.room_env_snapshot(Some("s-rev"), "#env-demo").unwrap();
     assert_eq!(snap.bindings.len(), 1);
+
+    // room/get #:default returns fallback for absent keys (including null/false),
+    // returns live value when present, and still errors on invalid keys or unknown channels.
+    assert_eq!(
+        get_cap
+            .call(&rev_ctx, json!({ "key": "scout/status", "default": false }))
+            .await
+            .unwrap(),
+        json!(false)
+    );
+    assert_eq!(
+        get_cap
+            .call(&rev_ctx, json!({ "key": "scout/status", "default": null }))
+            .await
+            .unwrap(),
+        json!(null)
+    );
+    assert_eq!(
+        get_cap
+            .call(
+                &rev_ctx,
+                json!({ "key": "room/verify", "default": "unused" })
+            )
+            .await
+            .unwrap()["remaining"],
+        json!(0)
+    );
+    assert!(
+        get_cap
+            .call(&rev_ctx, json!({ "key": "scout/status" }))
+            .await
+            .is_err(),
+        "missing key without default must still error"
+    );
+    assert!(
+        get_cap
+            .call(&rev_ctx, json!({ "key": "", "default": null }))
+            .await
+            .is_err(),
+        "invalid empty key must error even with default"
+    );
+    assert!(
+        get_cap
+            .call(
+                &rev_ctx,
+                json!({ "key": "scout/status", "channel": "#no-such-room", "default": null })
+            )
+            .await
+            .is_err(),
+        "unknown channel must error even with default"
+    );
 }
 
 #[test]

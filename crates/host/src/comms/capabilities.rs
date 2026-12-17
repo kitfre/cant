@@ -497,6 +497,126 @@ impl Capability for ChannelsClose {
     }
 }
 
+pub(crate) fn peer_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "handle", "cwd", "harness", "reachability", "lastSeenMs", "stale"],
+        "properties": {
+            "id": { "type": "string" },
+            "handle": { "type": "string" },
+            "cwd": { "type": "string" },
+            "harness": { "type": "string", "enum": ["pi", "antigravity", "codex", "cli", "worker", "unknown"] },
+            "topic": { "type": "string" },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "parent": { "type": "string" },
+            "reachability": { "type": "string", "enum": ["push", "listening", "active", "idle"] },
+            "lastSeenMs": { "type": "integer" },
+            "stale": { "type": "boolean" }
+        }
+    })
+}
+
+fn channel_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "kind", "visibility", "lastActivityMs", "closed", "members", "memberIds", "messageCount", "unread", "workspacesRev", "hub", "pinned"],
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string", "enum": ["direct", "room"] },
+            "visibility": { "type": "string", "enum": ["public", "private"] },
+            "lastActivityMs": { "type": "integer" },
+            "name": { "type": "string" },
+            "topic": { "type": "string" },
+            "closed": { "type": "boolean" },
+            "summary": { "type": "string" },
+            "members": { "type": "array", "items": { "type": "string" } },
+            "memberIds": { "type": "array", "items": { "type": "string" } },
+            "messageCount": { "type": "integer" },
+            "unread": { "type": "integer" },
+            "workspaces": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "label": { "type": "string" },
+                        "addedBy": { "type": "string" }
+                    }
+                }
+            },
+            "workspacesRev": { "type": "integer" },
+            "group": { "type": "string" },
+            "hub": { "type": "boolean" },
+            "prompts": {
+                "type": "object",
+                "properties": {
+                    "common": { "type": "string" },
+                    "steward": { "type": "string" },
+                    "peer": { "type": "string" }
+                }
+            },
+            "pinned": { "type": "boolean" },
+            "archivedAt": { "type": "integer" }
+        }
+    })
+}
+
+fn channel_message_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["seq", "channelId", "from", "fromHandle", "body", "timestampMs"],
+        "properties": {
+            "seq": { "type": "integer" },
+            "channelId": { "type": "string" },
+            "from": { "type": "string" },
+            "fromHandle": { "type": "string" },
+            "body": { "type": "string" },
+            "timestampMs": { "type": "integer" },
+            "origin": {
+                "type": "object",
+                "required": ["channelId", "isHub"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "channelName": { "type": "string" },
+                    "isHub": { "type": "boolean" }
+                }
+            },
+            "history": {
+                "type": "object",
+                "required": ["importId", "role", "timestampKnown"],
+                "properties": {
+                    "importId": { "type": "string" },
+                    "role": { "type": "string", "enum": ["user", "assistant"] },
+                    "timestampKnown": { "type": "boolean" }
+                }
+            },
+            "replyPosition": {
+                "type": "object",
+                "required": ["afterSeq", "ordinal"],
+                "properties": {
+                    "afterSeq": { "type": "integer" },
+                    "ordinal": { "type": "integer" }
+                }
+            }
+        }
+    })
+}
+
+fn delivery_report_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["peer", "handle", "transport", "delivery", "status"],
+        "properties": {
+            "peer": { "type": "string" },
+            "handle": { "type": "string" },
+            "transport": { "type": "string", "enum": ["push", "listening", "active", "idle"] },
+            "delivery": { "type": "object" },
+            "status": { "type": "string", "enum": ["pushed", "woken", "queued", "persisted", "enqueued", "notAddressed", "deferred", "failed"] }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(PeersList {
         meta: CapabilityMeta {
@@ -512,7 +632,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "all": { "type": "boolean", "description": "Include stale idle peers (default: false)." }
                 }
             }),
-            result_schema: json!({ "type": "array" }),
+            result_schema: json!({ "type": "array", "items": peer_summary_schema() }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -529,7 +649,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "additionalProperties": false,
                 "properties": {}
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: peer_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -549,7 +669,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "tags": { "type": "array", "items": { "type": "string" } }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: peer_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -575,7 +695,15 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "message": { "type": "string", "description": "Optional initial message to send immediately." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channel"],
+                "properties": {
+                    "channel": channel_summary_schema(),
+                    "message": channel_message_schema(),
+                    "deliveries": { "type": "array", "items": delivery_report_schema() }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -600,7 +728,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "hub": { "type": "boolean", "description": "Promote this active grouped room or transfer hub status to the oldest other active room." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },
@@ -618,7 +746,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "all": { "type": "boolean", "description": "Include closed channels and all direct channels (default: false)." }
                 }
             }),
-            result_schema: json!({ "type": "array" }),
+            result_schema: json!({ "type": "array", "items": channel_summary_schema() }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -637,7 +765,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },
@@ -656,7 +784,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },
@@ -676,7 +804,15 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "body": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "message", "deliveries"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "message": channel_message_schema(),
+                    "deliveries": { "type": "array", "items": delivery_report_schema() }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel", "body"]),
         },
@@ -697,7 +833,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channel", "messages"],
+                "properties": {
+                    "channel": channel_summary_schema(),
+                    "messages": { "type": "array", "items": channel_message_schema() }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },
@@ -716,7 +859,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "timeout": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["timedOut", "messages"],
+                "properties": {
+                    "timedOut": { "type": "boolean" },
+                    "messages": { "type": "array", "items": channel_message_schema() }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },
@@ -735,7 +885,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "required": ["channel"],
                     "properties": { "channel": { "type": "string" } }
                 }),
-                result_schema: json!({ "type": "object" }),
+                result_schema: channel_summary_schema(),
                 argument_mode: ArgumentMode::Single,
                 language_hints: steel_pos(&["channel"]),
             },
@@ -756,7 +906,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "expectedRev": { "type": "integer", "minimum": 0 }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel", "workspaces"]),
         },
@@ -777,7 +927,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "label": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel", "path"]),
         },
@@ -799,7 +949,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "path": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel", "path"]),
         },
@@ -820,7 +970,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "summary": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: channel_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["channel"]),
         },

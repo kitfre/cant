@@ -342,3 +342,87 @@ pub fn merge_visible_metas(
     }
     metas
 }
+
+/// Render a compact, human- and agent-readable return-shape summary directly
+/// from a capability's JSON `result_schema`, e.g.
+/// `"{bindings: [{doc, key, kind, ownerHandle, rev, shape, updatedMs}], channelId, rev}"`
+/// or `"[{apiPath, argumentMode, binding, description, language, name, toolName}]"`.
+pub fn format_result_shape(schema: &Value) -> String {
+    format_shape_inner(schema, 0)
+}
+
+fn format_shape_inner(schema: &Value, depth: usize) -> String {
+    let Some(obj) = schema.as_object() else {
+        return "any".into();
+    };
+    if obj.is_empty() {
+        return "any".into();
+    }
+    if let Some(variants) = obj.get("oneOf").and_then(Value::as_array) {
+        let parts: Vec<String> = variants
+            .iter()
+            .map(|v| format_shape_inner(v, depth))
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(" | ");
+        }
+    }
+    if let Some(types) = obj.get("type").and_then(Value::as_array) {
+        let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            return names.join(" | ");
+        }
+    }
+    match obj.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                if !props.is_empty() {
+                    if depth >= 2 {
+                        return "object".into();
+                    }
+                    let required: Option<HashSet<&str>> = obj
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+                    let fields: Vec<String> = props
+                        .iter()
+                        .map(|(k, v)| {
+                            let opt = required
+                                .as_ref()
+                                .is_some_and(|req| !req.contains(k.as_str()));
+                            let key_label = if opt { format!("{k}?") } else { k.clone() };
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("array") => {
+                                    format!("{key_label}: {}", format_shape_inner(v, depth + 1))
+                                }
+                                Some("object") if v.get("properties").is_some() && depth == 0 => {
+                                    format!("{key_label}: {}", format_shape_inner(v, depth + 1))
+                                }
+                                _ => key_label,
+                            }
+                        })
+                        .collect();
+                    return format!("{{{}}}", fields.join(", "));
+                }
+            }
+            if let Some(additional) = obj.get("additionalProperties") {
+                if additional == &Value::Bool(true) {
+                    return "object<string, any>".into();
+                }
+                if additional.is_object() {
+                    return format!(
+                        "object<string, {}>",
+                        format_shape_inner(additional, depth + 1)
+                    );
+                }
+            }
+            "object".into()
+        }
+        Some("array") => match obj.get("items") {
+            Some(items) => format!("[{}]", format_shape_inner(items, depth)),
+            None => "[any]".into(),
+        },
+        Some(other) => other.into(),
+        None => "any".into(),
+    }
+}

@@ -982,7 +982,21 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 2000 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["text", "complete", "coverageComplete", "startLine", "endLine", "totalLines", "totalBytes", "sha256"],
+            "properties": {
+                "text": { "type": "string" },
+                "complete": { "type": "boolean" },
+                "coverageComplete": { "type": "boolean" },
+                "startLine": { "type": "integer" },
+                "endLine": { "type": "integer" },
+                "totalLines": { "type": "integer" },
+                "totalBytes": { "type": "integer" },
+                "sha256": { "type": "string" },
+                "nextOffset": { "type": "integer" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path"]),
     })));
@@ -999,7 +1013,24 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 16 }
             }
         }),
-        result_schema: json!({ "type": "array" }),
+        result_schema: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["path", "text", "complete", "coverageComplete", "startLine", "endLine", "totalLines", "totalBytes", "sha256"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "text": { "type": "string" },
+                    "complete": { "type": "boolean" },
+                    "coverageComplete": { "type": "boolean" },
+                    "startLine": { "type": "integer" },
+                    "endLine": { "type": "integer" },
+                    "totalLines": { "type": "integer" },
+                    "totalBytes": { "type": "integer" },
+                    "sha256": { "type": "string" }
+                }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["paths"]),
     })));
@@ -1023,7 +1054,28 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10000 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["matches", "limitReached"],
+            "properties": {
+                "matches": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "line", "column", "text"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "line": { "type": "integer" },
+                            "column": { "type": "integer" },
+                            "text": { "type": "string" },
+                            "before": { "type": "array", "items": { "type": "string" } },
+                            "after": { "type": "array", "items": { "type": "string" } }
+                        }
+                    }
+                },
+                "limitReached": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["pattern"]),
     })));
@@ -1046,7 +1098,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "pathFormat": { "type": "string", "enum": ["relative", "full"] }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["paths", "limitReached"],
+            "properties": {
+                "paths": { "type": "array", "items": { "type": "string" } },
+                "limitReached": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["pattern"]),
     })));
@@ -1069,7 +1128,17 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "pathFormat": { "type": "string", "enum": ["relative", "full"] }
             }
         }),
-        result_schema: json!({ "type": "array" }),
+        result_schema: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["pattern", "paths"],
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } }
+                }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["patterns"]),
     })));
@@ -1092,7 +1161,26 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "respectGitignore": { "type": "boolean" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["entries", "limitReached"],
+            "properties": {
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "name", "type", "size"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "name": { "type": "string" },
+                            "type": { "type": "string", "enum": ["file", "directory", "symlink", "other"] },
+                            "size": { "type": ["integer", "null"] }
+                        }
+                    }
+                },
+                "limitReached": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path"]),
     })));
@@ -1110,7 +1198,16 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "content": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["path", "created", "bytes", "sha256"],
+            "properties": {
+                "path": { "type": "string" },
+                "created": { "type": "boolean" },
+                "bytes": { "type": "integer" },
+                "sha256": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path", "content"]),
     })));
@@ -1144,7 +1241,17 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "expectedSha256": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["path", "edited", "replacements", "bytes", "sha256"],
+            "properties": {
+                "path": { "type": "string" },
+                "edited": { "type": "boolean" },
+                "replacements": { "type": "integer" },
+                "bytes": { "type": "integer" },
+                "sha256": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path", "edits"]),
     })));
@@ -1163,7 +1270,16 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "expectedSha256": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["path", "replaced", "bytes", "sha256"],
+            "properties": {
+                "path": { "type": "string" },
+                "replaced": { "type": "boolean" },
+                "bytes": { "type": "integer" },
+                "sha256": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["path", "content"]),
     })));

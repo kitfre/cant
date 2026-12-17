@@ -578,6 +578,23 @@ impl Capability for JobsCancel {
     }
 }
 
+fn steel_job_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "kind", "name", "status", "elapsedMs", "startedAtMs", "finishedAtMs", "summary"],
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string", "enum": ["script", "delegate"] },
+            "name": { "type": "string" },
+            "status": { "type": "string", "enum": ["queued", "running", "completed", "succeeded", "failed", "cancelled"] },
+            "elapsedMs": { "type": "integer" },
+            "startedAtMs": { "type": ["integer", "null"] },
+            "finishedAtMs": { "type": ["integer", "null"] },
+            "summary": { "type": "string" }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(JobsList(CapabilityMeta {
         tool_name: "__cant_jobs_list".into(),
@@ -594,7 +611,19 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["jobs", "total", "activeCount", "offset", "limit", "returned", "hasMore"],
+            "properties": {
+                "jobs": { "type": "array", "items": steel_job_schema() },
+                "total": { "type": "integer" },
+                "activeCount": { "type": "integer" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" },
+                "returned": { "type": "integer" },
+                "hasMore": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&[], &[("activeOnly", "active-only")]),
     })));
@@ -612,7 +641,21 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "maxBytes": { "type": "integer", "minimum": 256, "maximum": MAX_OUTPUT_REPLY_BYTES }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "kind", "name", "status", "elapsedMs", "startedAtMs", "finishedAtMs", "summary", "output"],
+            "properties": {
+                "id": { "type": "string" },
+                "kind": { "type": "string", "enum": ["script", "delegate"] },
+                "name": { "type": "string" },
+                "status": { "type": "string", "enum": ["queued", "running", "completed", "succeeded", "failed", "cancelled"] },
+                "elapsedMs": { "type": "integer" },
+                "startedAtMs": { "type": ["integer", "null"] },
+                "finishedAtMs": { "type": ["integer", "null"] },
+                "summary": { "type": "string" },
+                "output": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&["id"], &[("maxBytes", "max-bytes")]),
     })));
@@ -629,7 +672,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "id": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "cancelled"],
+            "properties": {
+                "id": { "type": "string" },
+                "cancelled": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&["id"], &[]),
     })));

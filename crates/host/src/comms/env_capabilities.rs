@@ -1,6 +1,6 @@
 //! Steel capabilities for shared room environments (`room/*`).
 
-use super::env::{CasExpectation, RoomSetOpts, RoomWatchFilter};
+use super::env::{CasExpectation, RoomGetOutcome, RoomSetOpts, RoomWatchFilter};
 use super::CommsHub;
 use crate::capability::{
     opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
@@ -164,12 +164,23 @@ impl Capability for RoomGet {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let key = req_str(&args, "key", "room/get")?;
         let meta_only = args.get("meta").and_then(Value::as_bool).unwrap_or(false);
+        let default_value = args.as_object().and_then(|m| m.get("default")).cloned();
         let channel = resolve_channel(ctx, &args);
 
-        let (_channel_id, binding) = ctx
+        let (_channel_id, outcome) = ctx
             .comms
             .room_env_get(&ctx.session_id, channel.as_deref(), key)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
+
+        let binding = match outcome {
+            RoomGetOutcome::Found(binding) => binding,
+            RoomGetOutcome::Missing(msg) => {
+                if let Some(default) = default_value {
+                    return Ok(default);
+                }
+                return Err(CapabilityError::exec("RoomEnvError", msg));
+            }
+        };
 
         if meta_only {
             return serde_json::to_value(&binding)
@@ -477,6 +488,21 @@ impl Capability for RoomWatches {
     }
 }
 
+fn room_mutation_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["channelId", "key", "rev", "shape", "op", "diff"],
+        "properties": {
+            "channelId": { "type": "string" },
+            "key": { "type": "string" },
+            "rev": { "type": "integer" },
+            "shape": { "type": "string" },
+            "op": { "type": "string", "enum": ["added", "updated", "removed"] },
+            "diff": { "type": ["string", "null"] }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(RoomSet {
         meta: CapabilityMeta {
@@ -496,7 +522,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string", "description": "Optional channel ID or #room name; defaults to your active room." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: room_mutation_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["name", "value"]),
         },
@@ -521,7 +547,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: room_mutation_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["name", "source"]),
         },
@@ -538,6 +564,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string", "description": "Qualified 'ns/name' or bare 'name' (checks your namespace, then 'room/')." },
+                    "default": { "description": "Optional fallback value returned when the binding does not exist (instead of erroring)." },
                     "meta": { "type": "boolean", "description": "Return full binding metadata envelope instead of raw value." },
                     "channel": { "type": "string" }
                 }
@@ -561,7 +588,30 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "rev", "bindings"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "rev": { "type": "integer" },
+                    "bindings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["key", "kind", "ownerHandle", "shape", "doc", "rev", "updatedMs"],
+                            "properties": {
+                                "key": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["value", "fn"] },
+                                "ownerHandle": { "type": "string" },
+                                "shape": { "type": "string" },
+                                "doc": { "type": ["string", "null"] },
+                                "rev": { "type": "integer" },
+                                "updatedMs": { "type": "integer" }
+                            }
+                        }
+                    }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -576,7 +626,20 @@ pub fn register(catalog: &CapabilityCatalog) {
             "additionalProperties": false,
             "properties": { "channel": { "type": "string" } }
         }),
-        result_schema: json!({ "type": "array", "items": { "type": "object" } }),
+        result_schema: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["id", "title", "revision", "author", "restored_from"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "revision": { "type": "integer" },
+                    "author": { "type": ["string", "null"] },
+                    "restored_from": { "type": ["integer", "null"] }
+                }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: Map::new(),
     })));
@@ -614,7 +677,16 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "key", "rev", "op"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "key": { "type": "string" },
+                    "rev": { "type": "integer" },
+                    "op": { "type": "string", "enum": ["added", "updated", "removed"] }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["key"]),
         },
@@ -634,7 +706,32 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "rev", "changes"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "rev": { "type": "integer" },
+                    "changes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["rev", "key", "op", "byHandle", "bySessionId", "shape", "timestampMs"],
+                            "properties": {
+                                "rev": { "type": "integer" },
+                                "key": { "type": "string" },
+                                "op": { "type": "string", "enum": ["added", "updated", "removed"] },
+                                "byHandle": { "type": "string" },
+                                "bySessionId": { "type": "string" },
+                                "shape": { "type": "string" },
+                                "diff": { "type": "string" },
+                                "doc": { "type": "string" },
+                                "timestampMs": { "type": "integer" }
+                            }
+                        }
+                    }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },
@@ -659,7 +756,18 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "watchId", "pattern", "filter", "once", "note"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "watchId": { "type": "string" },
+                    "pattern": { "type": "string" },
+                    "filter": { "type": "string" },
+                    "once": { "type": "boolean" },
+                    "note": { "type": ["string", "null"] }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["key"]),
         },
@@ -679,7 +787,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "removed"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "removed": { "type": "integer" }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_pos(&["id"]),
         },
@@ -697,7 +812,28 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["channelId", "watches"],
+                "properties": {
+                    "channelId": { "type": "string" },
+                    "watches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["watchId", "watcher", "pattern", "filter", "once", "note"],
+                            "properties": {
+                                "watchId": { "type": "string" },
+                                "watcher": { "type": "string" },
+                                "pattern": { "type": "string" },
+                                "filter": { "type": "string" },
+                                "once": { "type": "boolean" },
+                                "note": { "type": ["string", "null"] }
+                            }
+                        }
+                    }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: Map::new(),
         },

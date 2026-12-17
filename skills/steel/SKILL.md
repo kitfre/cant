@@ -48,8 +48,9 @@ Prefer a small Steel pipeline over a script for routine analysis. `->>` threads 
 
 ## Quick Rules
 
-- Prefer discovered slash/kebab-case procedures: `(files/read "README.md" #:limit 80)`. Use `(capabilities/describe 'files/read)` when unsure.
+- Prefer discovered slash/kebab-case procedures: `(files/read "README.md" #:limit 80)`. Use `(capabilities/describe 'files/read)` (or `op=describe`) to check exact `resultShape` and schemas.
 - Prefer pure descriptor constructors (`scripts/inline`, `scripts/file`, `system/exec-step`, `system/script-step`, `replace-text`) over manually spelling JSON tags.
+- Use `(get rec 'k default)` for optional fields, `(has? rec 'k)` / `(keys rec)` to inspect hashes, and `(bound? 'sym)` to check whether a symbol or macro is defined.
 - Ordinary calls and `map`/`apply` are sequential; use `(parallel-calls #:limit 4 ...)` for concurrent independent capability calls.
-- Pass long or syntax-sensitive text through `inputs`, accessed with `(input 'key)`.
+- Put multi-line text, edits, prompts, or regexes in `inputs` instead of escaping strings—e.g. `inputs: {"old": "...", "new": "..."}` with `(files/edit "f.rs" (list (replace-text (input 'old) (input 'new))))` or `(sessions/prompt id (input 'prompt))`.
 - Keep intermediates in `let` and return compact summaries; define reusable bindings with `define`.

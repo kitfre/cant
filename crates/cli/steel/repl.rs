@@ -7,7 +7,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io,
     sync::{Arc, Mutex},
@@ -36,6 +36,7 @@ struct Workspace {
     installed: crate::Installed,
     engine: Engine,
     inputs: CurrentInputs,
+    macros: Arc<Mutex<HashSet<String>>>,
     results: results::Results,
     baseline: BTreeMap<String, SteelVal>,
     baseline_slots: BTreeMap<String, usize>,
@@ -65,18 +66,22 @@ impl Workspace {
             let (SteelVal::StringV(key) | SteelVal::SymbolV(key)) = key else {
                 return Err(json::type_error("input key", "a string or symbol", key));
             };
-            current
+            let guard = current
                 .lock()
-                .map_err(|_| json::error("Current input lock failed"))?
+                .map_err(|_| json::error("Current input lock failed"))?;
+            guard
                 .get(key.as_str())
                 .map(|v| SteelVal::StringV(v.clone().into()))
                 .ok_or_else(|| {
-                    json::error(format!(
-                        "missing record field {}",
-                        json::inspect(&SteelVal::StringV(key.clone()))
+                    json::error(crate::prelude::format_missing_field(
+                        &SteelVal::StringV(key.clone()),
+                        guard.keys().cloned(),
                     ))
                 })
         });
+        let macros: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        crate::prelude::install_macro_bound_hook(&mut engine, macros.clone());
+        crate::prelude::sync_macro_set(&engine, &macros)?;
         let results = results::Results::install(&mut engine);
         explore::install(&mut engine);
         let baseline_slots = engine
@@ -108,6 +113,7 @@ impl Workspace {
             installed,
             engine,
             inputs: slot,
+            macros,
             results,
             baseline,
             baseline_slots,
@@ -188,6 +194,7 @@ impl Workspace {
                         self.baseline_slots.insert("inputs".into(), slot);
                     }
                 }
+                crate::prelude::sync_macro_set(&self.engine, &self.macros)?;
                 let values = self.engine.compile_and_run_raw_program(source.to_owned())?;
                 let value = values.last().unwrap_or(&SteelVal::Void);
                 let mut reply = self.eval_result(value);
@@ -293,6 +300,16 @@ impl Workspace {
                     .as_ref()
                     .and_then(|v| self.documentation(name, v))
                     .unwrap_or(Value::Null)
+            } else if result["origin"] == "builtin" {
+                crate::prelude::builtin_doc(name)
+                    .map(|text| {
+                        json!({
+                            "text": bounded(text, MAX_TEXT),
+                            "truncated": text.len() > MAX_TEXT,
+                            "provenance": "builtin-prelude"
+                        })
+                    })
+                    .unwrap_or(Value::Null)
             } else {
                 Value::Null
             };
@@ -345,8 +362,45 @@ impl Workspace {
         }
         // Host Engine lookup reads the closure doc table without executing Scheme.
         // Module lookup comes first to avoid Steel's order-sensitive early-return gap.
-        self.engine.get_doc_for_identifier(name).map(|text|
-            json!({"text":bounded(&text, MAX_TEXT),"truncated":text.len()>MAX_TEXT,"provenance":"runtime-binding"}))
+        if let Some(text) = self.engine.get_doc_for_identifier(name) {
+            return Some(json!({
+                "text": bounded(&text, MAX_TEXT),
+                "truncated": text.len() > MAX_TEXT,
+                "provenance": "runtime-binding"
+            }));
+        }
+        if self.runtime_origin(name, Some(value)).0 == "builtin" {
+            if let Some(text) = crate::prelude::builtin_doc(name) {
+                return Some(json!({
+                    "text": bounded(text, MAX_TEXT),
+                    "truncated": text.len() > MAX_TEXT,
+                    "provenance": "builtin-prelude"
+                }));
+            }
+        }
+        let is_callable = matches!(
+            value,
+            SteelVal::Closure(_)
+                | SteelVal::BoxedFunction(_)
+                | SteelVal::FuncV(_)
+                | SteelVal::MutFunc(_)
+                | SteelVal::BuiltIn(_)
+        );
+        if is_callable {
+            for (builtin_name, baseline_value) in &self.baseline {
+                if same_identity(value, baseline_value) {
+                    if let Some(text) = crate::prelude::builtin_doc(builtin_name) {
+                        return Some(json!({
+                            "text": bounded(text, MAX_TEXT),
+                            "truncated": text.len() > MAX_TEXT,
+                            "provenance": "builtin-prelude",
+                            "definitionName": builtin_name,
+                        }));
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn metadata(&self, request: &ReplRequest) -> SteelResult<Value> {
@@ -410,6 +464,9 @@ impl Workspace {
                 };
                 let found = if let Some(signature) = item.get("signature") {
                     matches(signature) || matches(&item["documentation"]["text"])
+                } else if item["kind"] == "macro" && item["origin"] == "builtin" {
+                    crate::prelude::builtin_doc(&name)
+                        .is_some_and(|text| text.to_lowercase().contains(&query))
                 } else {
                     self.engine
                         .extract_value(&name)

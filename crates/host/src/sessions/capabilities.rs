@@ -315,6 +315,79 @@ impl Capability for ClientSignal {
     }
 }
 
+fn session_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "driver", "cwd", "role", "status"],
+        "properties": {
+            "id": { "type": "string" },
+            "driver": { "type": "string" },
+            "cwd": { "type": "string" },
+            "model": { "type": "string" },
+            "availableModels": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["id", "label"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "label": { "type": "string" },
+                        "description": { "type": "string" }
+                    }
+                }
+            },
+            "channelId": { "type": "string" },
+            "handle": { "type": "string" },
+            "parentSessionId": { "type": "string" },
+            "role": { "type": "string", "enum": ["peer", "steward"] },
+            "status": { "type": "string", "enum": ["starting", "idle", "running", "waiting_permission", "hibernated", "interrupted", "stopped", "error"] },
+            "lastError": { "type": "string" },
+            "resumeMode": { "type": "string", "enum": ["native", "context_replay"] },
+            "interruptedTurnSeq": { "type": "integer" },
+            "lastTurnMetrics": {
+                "type": "object",
+                "required": ["turnSeq", "toolCalls", "toolExecMs", "turnTotalMs"],
+                "properties": {
+                    "turnSeq": { "type": "integer" },
+                    "initMs": { "type": "integer" },
+                    "ttftMs": { "type": "integer" },
+                    "firstTextMs": { "type": "integer" },
+                    "toolCalls": { "type": "integer" },
+                    "toolExecMs": { "type": "integer" },
+                    "turnTotalMs": { "type": "integer" }
+                }
+            }
+        }
+    })
+}
+
+fn permission_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["requestId", "sessionId", "title", "options"],
+        "properties": {
+            "requestId": { "type": "string" },
+            "requestedAtMs": { "type": "integer" },
+            "sessionId": { "type": "string" },
+            "handle": { "type": "string" },
+            "title": { "type": "string" },
+            "detail": { "type": "string" },
+            "options": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["optionId", "label"],
+                    "properties": {
+                        "optionId": { "type": "string" },
+                        "label": { "type": "string" },
+                        "kind": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(DaemonRestart(CapabilityMeta {
         tool_name: "__cant_daemon_restart".into(),
@@ -323,7 +396,14 @@ pub fn register(catalog: &CapabilityCatalog) {
         params_schema: json!({"type":"object", "additionalProperties":false, "properties":{
             "reason":{"type":"string"}, "drainTimeout":{"type":"integer", "minimum":0}
         }}),
-        result_schema: json!({"type":"object"}),
+        result_schema: json!({
+            "type": "object",
+            "required": ["alreadyScheduled", "activeTurns"],
+            "properties": {
+                "alreadyScheduled": { "type": "boolean" },
+                "activeTurns": { "type": "integer" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&[], &[]),
     })));
@@ -334,7 +414,14 @@ pub fn register(catalog: &CapabilityCatalog) {
         params_schema: json!({"type":"object", "additionalProperties":false, "required":["target","kind"], "properties":{
             "target":{"type":"string"}, "kind":{"type":"string"}, "reason":{"type":"string"}
         }}),
-        result_schema: json!({"type":"object"}),
+        result_schema: json!({
+            "type": "object",
+            "required": ["target", "kind"],
+            "properties": {
+                "target": { "type": "string" },
+                "kind": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&["target", "kind"], &[]),
     })));
@@ -359,7 +446,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "role": { "type": "string", "description": "Optional role ('peer' or 'steward')." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: session_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["driver", "cwd"], &[("systemPrompt", "system-prompt")]),
         },
@@ -376,7 +463,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "additionalProperties": false,
                 "properties": {}
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["sessions", "pendingPermissions"],
+                "properties": {
+                    "sessions": { "type": "array", "items": session_summary_schema() },
+                    "pendingPermissions": { "type": "array", "items": permission_request_schema() }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&[], &[]),
         },
@@ -396,7 +490,9 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string", "description": "Optional session ID to rename; defaults to caller's own session." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "oneOf": [session_summary_schema(), crate::comms::capabilities::peer_summary_schema()]
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["handle"], &[("sessionId", "session-id")]),
         },
@@ -416,7 +512,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "prompt": { "type": "string", "description": "Prompt text to queue on the target session." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["queued", "sessionId"],
+                "properties": {
+                    "queued": { "type": "boolean" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId", "prompt"], &[("sessionId", "session-id")]),
         },
@@ -436,7 +539,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "retry": { "type": "boolean", "description": "Retry the interrupted turn instead of resuming idle (default false)." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: session_summary_schema(),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
         },
@@ -455,7 +558,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string", "description": "Session ID to stop." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["stopped", "sessionId"],
+                "properties": {
+                    "stopped": { "type": "boolean" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
         },
@@ -476,7 +586,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "model": { "type": "string", "description": "Target model identifier." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["session", "mode"],
+                "properties": {
+                    "session": session_summary_schema(),
+                    "mode": { "type": "string", "enum": ["in_place", "resumed", "deferred_on_wake", "handoff"] }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId", "model"], &[("sessionId", "session-id")]),
         },
@@ -496,7 +613,14 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string", "description": "Session ID to remove." }
                 }
             }),
-            result_schema: json!({ "type": "object" }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["removed", "sessionId"],
+                "properties": {
+                    "removed": { "type": "boolean" },
+                    "sessionId": { "type": "string" }
+                }
+            }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
         },

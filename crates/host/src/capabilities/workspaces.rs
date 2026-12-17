@@ -403,12 +403,17 @@ pub fn register(catalog: &CapabilityCatalog) {
         .filter(|(k, _)| properties.contains_key(*k))
         .map(|(k, v)| (k.into(), json!(v)))
         .collect();
+        let result_schema = match op {
+            "list" => pool_snapshot_schema(),
+            "acquire" => lease_grant_schema(),
+            _ => slot_summary_schema(),
+        };
         let meta = CapabilityMeta {
             tool_name: format!("__cant_workspaces_{op}"),
             api_path: vec!["workspaces".into(), op.into()],
             description: desc.into(),
             params_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
-            result_schema: json!({"type":"object"}),
+            result_schema,
             argument_mode: ArgumentMode::Single,
             language_hints: Map::from_iter([(
                 "steel".into(),
@@ -417,4 +422,75 @@ pub fn register(catalog: &CapabilityCatalog) {
         };
         catalog.register(Arc::new(WorkspaceOp(meta)));
     }
+}
+
+fn slot_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "path", "version", "state", "baseRev", "headRev", "ahead", "observedAtMs", "busy", "sccache"],
+        "properties": {
+            "id": { "type": "string" },
+            "path": { "type": "string" },
+            "version": { "type": "integer" },
+            "state": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["idle", "leased", "ready_to_land", "dirty"] }
+                }
+            },
+            "baseRev": { "type": ["string", "null"] },
+            "headRev": { "type": ["string", "null"] },
+            "headSubject": { "type": "string" },
+            "headLabel": { "type": "string" },
+            "ahead": { "type": ["integer", "null"] },
+            "observedAtMs": { "type": ["integer", "null"] },
+            "busy": { "type": "boolean" },
+            "sccache": { "type": "string", "enum": ["active", "off", "unavailable"] }
+        }
+    })
+}
+
+fn pool_snapshot_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["epoch", "rev", "repos"],
+        "properties": {
+            "epoch": { "type": "string" },
+            "rev": { "type": "integer" },
+            "repos": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["id", "repo", "vcs", "limit", "baseRef", "sccache", "overlay", "runCmd", "slots"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "repo": { "type": "string" },
+                        "vcs": { "type": "string", "enum": ["jj", "git"] },
+                        "limit": { "type": "integer" },
+                        "baseRef": { "type": ["string", "null"] },
+                        "sccache": { "type": ["string", "null"] },
+                        "overlay": { "type": "array", "items": { "type": "string" } },
+                        "runCmd": { "type": ["array", "null"], "items": { "type": "string" } },
+                        "slots": { "type": "array", "items": slot_summary_schema() }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn lease_grant_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["slotId", "path", "baseRev", "leaseId", "env", "expiresAtMs"],
+        "properties": {
+            "slotId": { "type": "string" },
+            "path": { "type": "string" },
+            "baseRev": { "type": "string" },
+            "leaseId": { "type": "string" },
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+            "expiresAtMs": { "type": ["integer", "null"] }
+        }
+    })
 }

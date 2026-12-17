@@ -866,3 +866,109 @@ fn exploration_is_bounded_composable_and_deterministic() {
         assert!(eval(&mut w, source).is_err(), "{source}");
     }
 }
+
+#[test]
+fn prelude_docs_cover_all_cant_builtins_and_respect_shadowing() {
+    let mut w = fixture();
+    // Every Cant-installed helper & macro (not pure Steel kernel) must have non-null docs.
+    let bare = crate::test_engine();
+    let kernel_globals: std::collections::HashSet<String> = bare
+        .globals()
+        .iter()
+        .map(|s| s.resolve().to_string())
+        .collect();
+    let kernel_macros: std::collections::HashSet<String> = bare
+        .in_scope_macros()
+        .keys()
+        .map(|s| s.resolve().to_string())
+        .collect();
+
+    let names: Vec<String> = w
+        .baseline_slots
+        .keys()
+        .chain(w.baseline_macros.keys())
+        .cloned()
+        .collect();
+    for name in &names {
+        if name.starts_with('#')
+            || name.starts_with("tools.")
+            || name.ends_with("__doc__")
+            || name == "fixture/echo"
+            || kernel_globals.contains(name)
+            || kernel_macros.contains(name)
+        {
+            continue;
+        }
+        let desc = submit(&mut w, json!({"op":"describe","name":name}), "", json!({})).unwrap();
+        assert!(
+            desc["documentation"]["text"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "missing op=describe documentation for Cant prelude binding/macro `{name}`: {desc}"
+        );
+    }
+
+    // `get` docs mention optional default and track aliases / shadowing cleanly.
+    let get_doc = submit(&mut w, json!({"op":"describe","name":"get"}), "", json!({})).unwrap();
+    let get_text = get_doc["documentation"]["text"].as_str().unwrap();
+    assert!(get_text.contains("[default]"), "get doc: {get_text}");
+
+    eval(&mut w, "(define saved-get get)").unwrap();
+    eval(&mut w, "(define get (lambda (a b) b))").unwrap();
+    let alias = submit(
+        &mut w,
+        json!({"op":"describe","name":"saved-get"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert!(alias["documentation"]["text"]
+        .as_str()
+        .is_some_and(|t| t.contains("[default]")));
+    let shadowed = submit(&mut w, json!({"op":"describe","name":"get"}), "", json!({})).unwrap();
+    assert!(shadowed["documentation"].is_null());
+
+    // Macro docs are searchable and clear on shadow.
+    let search = submit(
+        &mut w,
+        json!({"op":"search","query":"Room Living Brief"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert!(search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["name"] == "steward/digest!"));
+
+    eval(&mut w, "(define-syntax obj (syntax-rules () ((_ x) x)))").unwrap();
+    let shadowed_macro =
+        submit(&mut w, json!({"op":"describe","name":"obj"}), "", json!({})).unwrap();
+    assert!(shadowed_macro["documentation"].is_null());
+}
+
+#[test]
+fn repl_bound_tracks_user_macros_and_input_hints_available_keys() {
+    let mut w = fixture();
+    eval(
+        &mut w,
+        "(define-syntax my-helper (syntax-rules () ((_ x) x)))",
+    )
+    .unwrap();
+    let check = eval(&mut w, "(list (bound? 'my-helper) (bound? 'no-such-thing))").unwrap();
+    assert_eq!(check["preview"], "(#t #f)");
+
+    let err = submit(
+        &mut w,
+        json!({"op":"eval"}),
+        "(input 'typo)",
+        json!({"alpha": "1", "beta": "2"}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(r#"missing record field "typo" (available keys: alpha, beta)"#),
+        "unexpected input error: {err}"
+    );
+}

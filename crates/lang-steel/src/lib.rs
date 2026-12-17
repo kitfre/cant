@@ -170,7 +170,19 @@ impl GuestLanguage for SteelLanguage {
             format!(" Examples: {}.", examples.join(", "))
         };
 
-        let mut constructors = vec!["`(obj (k v) ...)`", "`(get rec 'k)`"];
+        let mut constructors = vec![
+            "`(obj (k v) ...)`",
+            "`(get rec 'k [default])`",
+            "`(has? rec 'k)`",
+            "`(keys rec)`",
+            "`(bound? 'sym)`",
+        ];
+        let inputs_hint = match (has_path(&["files", "edit"]), has_path(&["sessions", "prompt"])) {
+            (true, true) => "Put multi-line text, regexes, edits, or prompts in `inputs` instead of escaping strings, e.g. `(files/edit \"f.rs\" (list (replace-text (input 'old) (input 'new))))` or `(sessions/prompt id (input 'prompt))`.",
+            (true, false) => "Put multi-line text, regexes, or edits in `inputs` instead of escaping strings, e.g. `(files/edit \"f.rs\" (list (replace-text (input 'old) (input 'new))))`.",
+            (false, true) => "Put multi-line text, regexes, or prompts in `inputs` instead of escaping strings, e.g. `(sessions/prompt id (input 'prompt))`.",
+            (false, false) => "Put multi-line text, regexes, or scripts in `inputs` instead of escaping strings, accessed via `(input 'key)`.",
+        };
         if has_path(&["files", "edit"]) {
             constructors.push("`(replace-text old new)`");
             constructors.push("`(insert-before anchor text)`/`(insert-after anchor text)`");
@@ -211,7 +223,7 @@ impl GuestLanguage for SteelLanguage {
             Operations (`op`): `eval` (execute Scheme expressions in `code`, with optional literal string map `inputs` accessed via `(input 'key)`), `inspect`, `search`, `describe`, `history`, `reset`, `close`.\n\n\
             The last expression is your result. End with `(get reply 'stdout)` for command text. Use `print` for intermediates. Recent bounded immutable results: `(result 42)` by submission ID, `(last-result)`, `(results)` inventory. Prefer `define` for long-lived work. On truncation use `(shape rows)`, `(page rows #:offset 0 #:limit 20)`, `(sample rows 5)`, `(lines text #:start 1 #:count 40)` or `(table rows #:columns '(name score))`; preview limits differ from process capture.\n\n\
             {source_hint}Prefer native slash/kebab-case procedures with positional primary arguments and `#:kebab-case` keyword options.{examples_clause} Use `(parallel-calls #:limit 4 ...)` for concurrent independent calls.\n\n\
-            Use `op=describe` for pure Steel help (e.g. `name=group-by`). Work in Steel before scripting: `json-parse`, `jsonl/parse`, `csv/parse` (string fields), `json/stringify`, `template`, `(get-in row '(a b))`. Filter and group: `(->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length))`. Project with `pluck`, `sort-by`, `distinct-by`, `index-by` (key or function first); `(stats/describe (pluck 'score rows))`, `frequencies`, `median`, `(percentile xs 90)`. Use literal `inputs` for regex/scripts.\n\n\
+            Use `op=describe` for pure Steel help (e.g. `name=group-by` or `name=get`). Work in Steel before scripting: `json-parse`, `jsonl/parse`, `csv/parse` (string fields), `json/stringify`, `template`, `(get-in row '(a b))`. Filter and group: `(->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length))`. Project with `pluck`, `sort-by`, `distinct-by`, `index-by` (key or function first); `(stats/describe (pluck 'score rows))`, `frequencies`, `median`, `(percentile xs 90)`. {inputs_hint}\n\n\
             Constructors and forms: {}. Use `(let-fields ([text sha256] file) ...)`, `(split-many text sep)`, `map`/`filter`/`->`/`->>`.\n\n\
             Available capabilities:\n{}{mcp_section}",
             join_prose(&purposes),
@@ -228,7 +240,7 @@ impl GuestLanguage for SteelLanguage {
     }
 
     fn inputs_description(&self) -> &'static str {
-        "Eval-only literal string map; access inside Scheme with (input 'key)."
+        "Eval-only literal string map for multi-line text, prompts, edits, regexes, or scripts without escaping; access inside Scheme with (input 'key)."
     }
 
     fn format_metadata(&self, value: &Value) -> String {
@@ -253,24 +265,48 @@ impl GuestLanguage for SteelLanguage {
         let Some(meta) = metas.iter().find(|m| m.api_path == binding.path) else {
             return value;
         };
-        let (sig, description) = match binding.source_view().filter(|v| v.name() == name) {
-            Some(SourceView::Grep) => ("(grep pattern [path ...] [#:context n] [#:glob glob] [#:ignore-case bool] [#:literal bool] [#:limit n])".into(),
-                "Ripgrep search. Returns a list of {path, line, column, text, limitReached} hits with optional before/after lines. Use files/grep for the full envelope."),
-            Some(SourceView::Excerpt) => ("(excerpt path start end)".into(), "Read 1-based inclusive lines (up to 2000). Returns a files/read record with path and requestedEnd, displayed with line numbers."),
-            Some(SourceView::List) => (presentation::signature(Some(binding), meta).replacen("files/list", "ls", 1), "Compact directory listing. Returns {path, entries, limitReached} with files/list options."),
-            None => (presentation::signature(Some(binding), meta), meta.description.as_str()),
+        let (sig, description, result_shape, result_schema) = match binding
+            .source_view()
+            .filter(|v| v.name() == name)
+        {
+            Some(SourceView::Grep) => (
+                "(grep pattern [path ...] [#:context n] [#:glob glob] [#:ignore-case bool] [#:literal bool] [#:limit n])".into(),
+                "Ripgrep search. Returns a list of {path, line, column, text, limitReached} hits with optional before/after lines. Use files/grep for the full envelope.",
+                "[{after?, before?, column, limitReached, line, path, text}]".into(),
+                None,
+            ),
+            Some(SourceView::Excerpt) => (
+                "(excerpt path start end)".into(),
+                "Read 1-based inclusive lines (up to 2000). Returns a files/read record with path and requestedEnd, displayed with line numbers.",
+                "{complete, coverageComplete, endLine, nextOffset?, path, requestedEnd, sha256, startLine, text, totalBytes, totalLines}".into(),
+                None,
+            ),
+            Some(SourceView::List) => (
+                presentation::signature(Some(binding), meta).replacen("files/list", "ls", 1),
+                "Compact directory listing. Returns {path, entries, limitReached} with files/list options.",
+                "{entries: [{name, path, size, type}], limitReached, path}".into(),
+                None,
+            ),
+            None => (
+                presentation::signature(Some(binding), meta),
+                meta.description.as_str(),
+                cant_host::capability::format_result_shape(&meta.result_schema),
+                Some(meta.result_schema.clone()),
+            ),
         };
         if let Some(obj) = value.as_object_mut() {
-            obj.insert(
-                "capability".into(),
-                json!({
-                    "apiPath": meta.public_name(),
-                    "binding": name,
-                    "signature": sig,
-                    "description": description,
-                    "provenance": "capability-catalog",
-                }),
-            );
+            let mut cap = json!({
+                "apiPath": meta.public_name(),
+                "binding": name,
+                "signature": sig,
+                "description": description,
+                "resultShape": result_shape,
+                "provenance": "capability-catalog",
+            });
+            if let Some(schema) = result_schema {
+                cap["resultSchema"] = schema;
+            }
+            obj.insert("capability".into(), cap);
         }
         value
     }
@@ -484,5 +520,44 @@ mod tests {
         assert!(desc.contains(
             "MCP namespaces (discover via `(capabilities/search \"...\" #:namespace \"mcp\")`): mcp/agentic-review, mcp/slack."
         ));
+    }
+
+    #[test]
+    fn tool_description_documents_introspection_defaults_and_multiline_inputs() {
+        let lang = SteelLanguage::new();
+        let metas = vec![meta(&["files", "edit"]), meta(&["sessions", "prompt"])];
+        let desc = lang.tool_description(&metas);
+        assert!(desc.contains("`(get rec 'k [default])`"));
+        assert!(desc.contains("`(has? rec 'k)`"));
+        assert!(desc.contains("`(keys rec)`"));
+        assert!(desc.contains("`(bound? 'sym)`"));
+        assert!(desc.contains("(replace-text (input 'old) (input 'new))"));
+        assert!(desc.contains("(sessions/prompt id (input 'prompt))"));
+        assert!(lang.inputs_description().contains("multi-line"));
+    }
+
+    #[test]
+    fn post_describe_includes_result_shape_and_schema() {
+        let lang = SteelLanguage::new();
+        let mut cap = meta(&["room", "list"]);
+        cap.result_schema = json!({
+            "type": "object",
+            "required": ["channelId", "rev", "bindings"],
+            "properties": {
+                "channelId": { "type": "string" },
+                "rev": { "type": "integer" },
+                "bindings": { "type": "array", "items": { "type": "object", "properties": { "key": { "type": "string" } } } }
+            }
+        });
+        let described = lang.post_describe(
+            "room/list",
+            json!({"origin": "builtin", "kind": "binding", "initialized": true}),
+            &[cap],
+        );
+        assert_eq!(
+            described["capability"]["resultShape"],
+            "{bindings: [{key}], channelId, rev}"
+        );
+        assert_eq!(described["capability"]["resultSchema"]["type"], "object");
     }
 }
