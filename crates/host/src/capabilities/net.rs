@@ -594,7 +594,19 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "throwHttpErrors": { "type": "boolean" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["status", "statusText", "ok", "url", "headers", "redactedHeaders", "body"],
+            "properties": {
+                "status": { "type": "integer" },
+                "statusText": { "type": "string" },
+                "ok": { "type": "boolean" },
+                "url": { "type": "string" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                "redactedHeaders": { "type": "array", "items": { "type": "string" } },
+                "body": {}
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["url"]),
     })));
@@ -612,7 +624,18 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "maxResults": { "type": "integer", "minimum": 1, "maximum": 20 }
             }
         }),
-        result_schema: json!({ "type": "array" }),
+        result_schema: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title", "url", "snippet"],
+                "properties": {
+                    "title": { "type": "string" },
+                    "url": { "type": "string" },
+                    "snippet": { "type": "string" }
+                }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["query"]),
     })));
@@ -630,7 +653,28 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "cookie": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["url", "finalUrl", "title", "contentType", "contentLength", "extractor", "text", "truncation"],
+            "properties": {
+                "url": { "type": "string" },
+                "finalUrl": { "type": "string" },
+                "title": { "type": ["string", "null"] },
+                "contentType": { "type": "string" },
+                "contentLength": { "type": "integer" },
+                "extractor": { "type": "string", "enum": ["basic-html", "plain"] },
+                "text": { "type": "string" },
+                "truncation": {
+                    "type": "object",
+                    "required": ["truncated", "returnedBytes", "returnedLines"],
+                    "properties": {
+                        "truncated": { "type": "boolean" },
+                        "returnedBytes": { "type": "integer" },
+                        "returnedLines": { "type": "integer" }
+                    }
+                }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["url"]),
     })));

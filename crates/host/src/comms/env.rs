@@ -13,6 +13,19 @@ const MAX_CHANGELOG_LEN: usize = 128;
 const MAX_KEY_SEGMENT_LEN: usize = 64;
 const MAX_DELTA_LINES: usize = 12;
 
+/// Outcome of reading a valid room binding key, separating absent keys from
+/// invalid keys or channel/authorization errors.
+#[derive(Debug, Clone)]
+pub enum RoomGetOutcome {
+    Found(RoomBinding),
+    Missing(String),
+}
+
+enum KeyLookup {
+    Found(String),
+    NotFound(String),
+}
+
 /// Validated `namespace/name` key for a room environment binding.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RoomBindingKey {
@@ -599,8 +612,11 @@ impl RoomEnv {
         viewer_sid: &str,
         viewer_handle: &str,
         raw_key: &str,
-    ) -> Result<RoomBinding, String> {
-        let resolved_key = self.resolve_existing_key(viewer_handle, raw_key)?;
+    ) -> Result<RoomGetOutcome, String> {
+        let resolved_key = match self.lookup_key(viewer_handle, raw_key)? {
+            KeyLookup::Found(key) => key,
+            KeyLookup::NotFound(msg) => return Ok(RoomGetOutcome::Missing(msg)),
+        };
         let binding = self
             .bindings
             .get(&resolved_key)
@@ -617,7 +633,7 @@ impl RoomEnv {
                     warned_rev: binding.rev,
                 },
             );
-        Ok(binding)
+        Ok(RoomGetOutcome::Found(binding))
     }
 
     pub(super) fn delete(
@@ -866,7 +882,7 @@ impl RoomEnv {
         Some(lines.join("\n"))
     }
 
-    fn resolve_existing_key(&self, caller_handle: &str, raw_key: &str) -> Result<String, String> {
+    fn lookup_key(&self, caller_handle: &str, raw_key: &str) -> Result<KeyLookup, String> {
         let trimmed = raw_key.trim();
         if trimmed.is_empty() {
             return Err("Room binding key cannot be empty.".into());
@@ -874,18 +890,21 @@ impl RoomEnv {
         if trimmed.contains('/') {
             let parsed = RoomBindingKey::parse_qualified(trimmed)?;
             if self.bindings.contains_key(parsed.as_str()) {
-                return Ok(parsed.as_str().to_string());
+                return Ok(KeyLookup::Found(parsed.as_str().to_string()));
             }
-            return Err(format!("Unknown room binding '{}'.", parsed.as_str()));
+            return Ok(KeyLookup::NotFound(format!(
+                "Unknown room binding '{}'.",
+                parsed.as_str()
+            )));
         }
         validate_segment(trimmed, "binding name")?;
         let own = format!("{}/{trimmed}", sanitize_namespace(caller_handle));
         if self.bindings.contains_key(&own) {
-            return Ok(own);
+            return Ok(KeyLookup::Found(own));
         }
         let shared = format!("room/{trimmed}");
         if self.bindings.contains_key(&shared) {
-            return Ok(shared);
+            return Ok(KeyLookup::Found(shared));
         }
         let suffix = format!("/{trimmed}");
         let matches: Vec<&str> = self
@@ -895,12 +914,21 @@ impl RoomEnv {
             .map(String::as_str)
             .collect();
         if !matches.is_empty() {
-            return Err(format!(
+            return Ok(KeyLookup::NotFound(format!(
                 "Unknown binding '{trimmed}' in your namespace or 'room/'. Did you mean: {}?",
                 matches.join(", ")
-            ));
+            )));
         }
-        Err(format!("Unknown room binding '{trimmed}'."))
+        Ok(KeyLookup::NotFound(format!(
+            "Unknown room binding '{trimmed}'."
+        )))
+    }
+
+    fn resolve_existing_key(&self, caller_handle: &str, raw_key: &str) -> Result<String, String> {
+        match self.lookup_key(caller_handle, raw_key)? {
+            KeyLookup::Found(key) => Ok(key),
+            KeyLookup::NotFound(msg) => Err(msg),
+        }
     }
 
     fn push_change(&mut self, change: RoomEnvChange) {
@@ -1299,11 +1327,15 @@ mod tests {
         assert!(err.contains("Cannot write to 'dev/sites'"));
 
         // Bare read falls back to room/scope
-        let got = env.get("s-cli", "cli", "scope").unwrap();
+        let RoomGetOutcome::Found(got) = env.get("s-cli", "cli", "scope").unwrap() else {
+            panic!("expected room/scope to be found");
+        };
         assert_eq!(got.key, "room/scope");
 
         // Bare read for someone else's personal binding gives helpful hint
-        let hint = env.get("s-cli", "cli", "sites").unwrap_err();
+        let RoomGetOutcome::Missing(hint) = env.get("s-cli", "cli", "sites").unwrap() else {
+            panic!("expected missing outcome with hint");
+        };
         assert!(hint.contains("dev/sites"));
     }
 

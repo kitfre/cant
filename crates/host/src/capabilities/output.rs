@@ -168,7 +168,30 @@ impl Capability for ReadOutput {
     }
 }
 
+pub(crate) fn artifact_meta_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "bytes", "retainedBytes", "truncated"],
+        "properties": {
+            "id": { "type": "string" },
+            "bytes": { "type": "integer" },
+            "retainedBytes": { "type": "integer" },
+            "truncated": { "type": "boolean" }
+        }
+    })
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
+    let artifact = artifact_meta_schema();
+    let line_item = json!({
+        "type": "object",
+        "required": ["line", "text", "truncated"],
+        "properties": {
+            "line": { "type": "integer" },
+            "text": { "type": "string" },
+            "truncated": { "type": "boolean" }
+        }
+    });
     for (read, name, description) in [
         (Read::Tail, "tail", "Read the bounded text tail of a captured stdoutArtifact or stderrArtifact by id (default 8192 bytes)."),
         (Read::Lines, "lines", "Read numbered lines of a captured artifact by id. Offset is a 1-based line in retained output; continue at nextOffset."),
@@ -176,8 +199,17 @@ pub fn register(catalog: &CapabilityCatalog) {
     ] {
         let mut required = vec!["id"];
         let mut properties = json!({"id": {"type": "string"}});
-        if matches!(read, Read::Tail) {
+        let result_schema = if matches!(read, Read::Tail) {
             properties["maxBytes"] = json!({"type": "integer", "minimum": 1, "maximum": MAX_PAGE_BYTES});
+            json!({
+                "type": "object",
+                "required": ["artifact", "text", "truncated"],
+                "properties": {
+                    "artifact": artifact,
+                    "text": { "type": "string" },
+                    "truncated": { "type": "boolean" }
+                }
+            })
         } else {
             properties["offset"] = json!({"type": "integer", "minimum": 1});
             properties["limit"] = json!({"type": "integer", "minimum": 1, "maximum": MAX_LINES});
@@ -185,7 +217,17 @@ pub fn register(catalog: &CapabilityCatalog) {
                 required.push("literal");
                 properties["literal"] = json!({"type": "string", "minLength": 1});
             }
-        }
+            json!({
+                "type": "object",
+                "required": ["artifact", "lines", "nextOffset", "truncated"],
+                "properties": {
+                    "artifact": artifact,
+                    "lines": { "type": "array", "items": line_item },
+                    "nextOffset": { "type": ["integer", "null"] },
+                    "truncated": { "type": "boolean" }
+                }
+            })
+        };
         catalog.register(Arc::new(ReadOutput(CapabilityMeta {
             tool_name: format!("__cant_output_{name}"),
             api_path: vec!["output".into(), name.into()],
@@ -194,7 +236,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "type": "object", "additionalProperties": false,
                 "required": required, "properties": properties,
             }),
-            result_schema: json!({"type": "object"}),
+            result_schema,
             argument_mode: ArgumentMode::Single,
             language_hints: Map::from_iter([("steel".into(), json!({ "positional": required }))]),
         }, read)));

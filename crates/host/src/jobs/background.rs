@@ -651,7 +651,16 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "notify": { "type": "string", "enum": ["active", "passive", "off"] }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "status", "pid", "notify"],
+            "properties": {
+                "id": { "type": "string" },
+                "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+                "pid": { "type": ["integer", "null"] },
+                "notify": { "type": "string", "enum": ["active", "passive", "off"] }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["script", "args"]),
     })));
@@ -669,7 +678,19 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "filter": { "type": "string" }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "status", "settled", "exitCode", "text", "truncated", "droppedChars"],
+            "properties": {
+                "id": { "type": "string" },
+                "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+                "settled": { "type": "boolean" },
+                "exitCode": { "type": ["integer", "null"] },
+                "text": { "type": "string" },
+                "truncated": { "type": "boolean" },
+                "droppedChars": { "type": "integer" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["id"]),
     })));
@@ -685,7 +706,20 @@ pub fn register(catalog: &CapabilityCatalog) {
             "required": ["id"],
             "properties": { "id": { "type": "string" } }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "script", "status", "settled", "exitCode", "signal", "durationMs", "unreadBytes"],
+            "properties": {
+                "id": { "type": "string" },
+                "script": { "type": "string" },
+                "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+                "settled": { "type": "boolean" },
+                "exitCode": { "type": ["integer", "null"] },
+                "signal": { "type": ["integer", "null"] },
+                "durationMs": { "type": "integer" },
+                "unreadBytes": { "type": "integer" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["id"]),
     })));
@@ -702,7 +736,30 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["items", "total", "hasMore", "nextOffset"],
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "script", "status", "settled", "exitCode", "durationMs"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "script": { "type": "string" },
+                            "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+                            "settled": { "type": "boolean" },
+                            "exitCode": { "type": ["integer", "null"] },
+                            "durationMs": { "type": "integer" }
+                        }
+                    }
+                },
+                "total": { "type": "integer" },
+                "hasMore": { "type": "boolean" },
+                "nextOffset": { "type": ["integer", "null"] }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: Map::new(),
     })));
@@ -718,7 +775,15 @@ pub fn register(catalog: &CapabilityCatalog) {
             "required": ["id"],
             "properties": { "id": { "type": "string" } }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "status", "settled"],
+            "properties": {
+                "id": { "type": "string" },
+                "status": { "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"] },
+                "settled": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["id"]),
     })));

@@ -36,8 +36,9 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 
 ;; Read a value (checks <your-handle>/<name> first, then room/<name>)
 (room/get "room/scope")
-(room/get "scope")          ;; resolves room/scope if no personal scope exists
-(room/get "scope" #:meta #t) ;; full metadata envelope including rev & owner
+(room/get "scope")                      ;; resolves room/scope if no personal scope exists
+(room/get "peer/status" #:default #f)   ;; return #f (or json-null / any JSON value) if absent
+(room/get "scope" #:meta #t)            ;; full metadata envelope including rev & owner
 
 ;; Compile and call a shared function (or fetch a value) with read-set tracking
 ((room/use 'room/verify) #:crate "daemon")

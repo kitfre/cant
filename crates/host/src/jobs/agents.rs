@@ -534,12 +534,39 @@ pub fn register(catalog: &CapabilityCatalog) {
             schema["properties"]["notify"] = json!({ "type": "string", "enum": ["active", "passive", "off"] });
             schema["properties"]["timeoutSec"] = json!({ "type": "integer", "minimum": 0 });
         }
+        let result_schema = match mode {
+            Mode::Start => json!({
+                "type": "object",
+                "required": ["id", "name", "status", "notify"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "status": { "type": "string", "enum": ["queued"] },
+                    "notify": { "type": "string", "enum": ["active", "passive", "off"] },
+                    "channelId": { "type": "string" },
+                    "peer": { "type": "string" },
+                    "channels": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            Mode::Run => json!({
+                "type": "object",
+                "required": ["data", "usage", "text", "textTruncated"],
+                "properties": {
+                    "data": {},
+                    "dataOversize": { "type": "boolean" },
+                    "usage": {},
+                    "usageOversize": { "type": "boolean" },
+                    "text": { "type": "string" },
+                    "textTruncated": { "type": "boolean" }
+                }
+            }),
+        };
         catalog.register(Arc::new(Agents(CapabilityMeta {
             tool_name: format!("__cant_agents_{method}"),
             api_path: vec!["agents".into(), method.into()],
             description: description.into(),
             params_schema: schema,
-            result_schema: json!({ "type": "object" }),
+            result_schema,
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["task"], &[("timeoutSec", "timeout-seconds")]),
         }, mode)));
@@ -556,7 +583,25 @@ pub fn register(catalog: &CapabilityCatalog) {
             "required": ["id"],
             "properties": { "id": { "type": "string" } }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["id", "name", "status", "durationMs"],
+            "properties": {
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "nameTruncated": { "type": "boolean" },
+                "status": { "type": "string", "enum": ["queued", "running", "completed", "failed", "cancelled"] },
+                "durationMs": { "type": "integer" },
+                "data": {},
+                "dataOversize": { "type": "boolean" },
+                "usage": {},
+                "usageOversize": { "type": "boolean" },
+                "text": { "type": "string" },
+                "textTruncated": { "type": "boolean" },
+                "error": { "type": "string" },
+                "errorTruncated": { "type": "boolean" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_hints(&["id"], &[]),
     })));

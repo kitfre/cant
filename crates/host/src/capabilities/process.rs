@@ -656,7 +656,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: exec_result_schema(),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["command", "args"]),
     })));
@@ -677,7 +677,35 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["ok", "timedOut", "durationMs", "stdout", "stdoutBytes", "stdoutTruncated", "steps"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "timedOut": { "type": "boolean" },
+                "durationMs": { "type": "integer" },
+                "stdout": { "type": "string" },
+                "stdoutBytes": { "type": "integer" },
+                "stdoutTruncated": { "type": "boolean" },
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["index", "command", "ok", "exitCode", "stderr", "stderrBytes", "stderrTruncated"],
+                        "properties": {
+                            "index": { "type": "integer" },
+                            "command": { "type": "string" },
+                            "ok": { "type": "boolean" },
+                            "exitCode": { "type": ["integer", "null"] },
+                            "stderr": { "type": "string" },
+                            "stderrBytes": { "type": "integer" },
+                            "stderrTruncated": { "type": "boolean" }
+                        }
+                    }
+                },
+                "stdoutFile": { "type": "string" }
+            }
+        }),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["steps"]),
     })));
@@ -701,10 +729,35 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 262144 }
             }
         }),
-        result_schema: json!({ "type": "object" }),
+        result_schema: exec_result_schema(),
         argument_mode: ArgumentMode::Single,
         language_hints: steel_pos(&["script", "args"]),
     })));
+}
+
+fn exec_result_schema() -> Value {
+    let artifact = super::output::artifact_meta_schema();
+    json!({
+        "type": "object",
+        "required": ["ok", "exitCode", "signal", "timedOut", "durationMs", "stdout", "stderr", "stdoutBytes", "stderrBytes", "stdoutTruncated", "stderrTruncated"],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "exitCode": { "type": ["integer", "null"] },
+            "signal": { "type": ["integer", "null"] },
+            "timedOut": { "type": "boolean" },
+            "durationMs": { "type": "integer" },
+            "stdout": { "type": "string" },
+            "stderr": { "type": "string" },
+            "stdoutBytes": { "type": "integer" },
+            "stderrBytes": { "type": "integer" },
+            "stdoutTruncated": { "type": "boolean" },
+            "stderrTruncated": { "type": "boolean" },
+            "stdoutArtifact": artifact,
+            "stderrArtifact": artifact,
+            "stdoutFile": { "type": "string" },
+            "stderrFile": { "type": "string" }
+        }
+    })
 }
 
 #[cfg(test)]

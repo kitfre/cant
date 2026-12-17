@@ -78,7 +78,18 @@ pub fn register(catalog: &CapabilityCatalog) {
             api_path: vec!["workspace".into(), name.into()],
             description: description.into(),
             params_schema: json!({"type":"object", "additionalProperties":false, "properties":properties, "required":fields}),
-            result_schema: if matches!(op, Op::Unpin) {json!({"type":"boolean"})} else {json!({"type":"object"})},
+            result_schema: match op {
+                Op::Pin => json!({
+                    "type": "object",
+                    "required": ["count", "bytes"],
+                    "properties": {
+                        "count": { "type": "integer" },
+                        "bytes": { "type": "integer" }
+                    }
+                }),
+                Op::Unpin => json!({ "type": "boolean" }),
+                Op::List => json!({ "type": "object", "additionalProperties": true }),
+            },
             argument_mode: ArgumentMode::Single,
             language_hints: Map::from_iter([("steel".into(), json!({"positional":fields}))]),
         })));
