@@ -2492,3 +2492,143 @@ async fn external_git_source_reconciliation_refuses_symbolic_or_changed_pins() {
     assert_eq!(get(&root, "log"), "acquire\n");
     assert_eq!(dirty_reason(&f.record().state), DirtyReason::Incomplete);
 }
+
+#[tokio::test]
+async fn external_git_accepts_shallow_includes_and_tool_config_while_native_stays_strict() {
+    let (f, repo, root) = external_pool("branch", false);
+    // Make a real shallow boundary so `.git/shallow` matches a shallow clone.
+    let head = cmd(&repo, "git rev-parse HEAD");
+    put(&repo, ".git/shallow", &format!("{head}\n"));
+    put(
+        &repo,
+        ".git-shared-config",
+        concat!(
+            "[core]\n\tfsmonitor = true\n",
+            "[feature]\n\tmanyFiles = true\n",
+            "[fetch]\n\tprune = true\n",
+            "[index]\n\tthreads = true\n",
+            "[merge \"ours\"]\n\tdriver = true\n",
+        ),
+    );
+    cmd(&repo, "git add .git-shared-config");
+    cmd(&repo, "git commit -m shared-config");
+    for setting in [
+        "include.path ../.git-shared-config",
+        "maintenance.auto false",
+        "maintenance.strategy geometric",
+        "status.showUntrackedFiles no",
+        "remote.origin.gh-resolved base",
+        "branch.trunk.vscode-merge-base origin/trunk",
+        "gh-stack.remote origin",
+        "acme.version v1.0.0",
+        "monorepo.maintenance-set true",
+    ] {
+        cmd(&repo, &format!("git config {setting}"));
+    }
+    assert!(VcsBackend.identify_external(&repo).await.is_ok());
+    assert_eq!(VcsBackend.identify(&repo).await, Err(PoolError::Unsafe));
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+    assert_eq!(get(&root, "log"), "acquire\nrelease\n");
+}
+
+#[tokio::test]
+async fn external_git_config_validation_fails_closed_on_unsafe_surfaces() {
+    for (key, value) in [
+        ("core.sshCommand", "false"),
+        ("alias.status", "!false"),
+        ("filter.demo.clean", "false"),
+        ("diff.external", "false"),
+        ("credential.helper", "store"),
+        ("hook.pre-commit.command", "false"),
+        ("merge.ours.driver", "sh -c true"),
+        ("merge.custom.driver", "true"),
+        ("acme.command", "false"),
+    ] {
+        let (_f, repo) = init("git");
+        let out = Command::new("git")
+            .args(["config", key, value])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{key}={value}");
+        assert_eq!(
+            VcsBackend.identify_external(&repo).await,
+            Err(PoolError::Unsafe),
+            "expected {key}={value} to be rejected"
+        );
+    }
+
+    // Conditional includes, missing/symlinked/unsafe/cyclic includes, and
+    // worktree-scoped includes all fail closed.
+    let (_f, repo) = init("git");
+    put(&repo, ".git-shared-config", "[fetch]\n\tprune = true\n");
+    cmd(
+        &repo,
+        "git config includeIf.gitdir:/.path ../.git-shared-config",
+    );
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    let (_f, repo) = init("git");
+    cmd(&repo, "git config include.path ../.missing-config");
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    let (_f, repo) = init("git");
+    put(&repo, ".git-shared-config", "[fetch]\n\tprune = true\n");
+    symlink(".git-shared-config", repo.join(".git-link-config")).unwrap();
+    cmd(&repo, "git config include.path ../.git-link-config");
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    let (_f, repo) = init("git");
+    put(
+        &repo,
+        ".git-shared-config",
+        "[core]\n\tsshCommand = false\n",
+    );
+    cmd(&repo, "git config include.path ../.git-shared-config");
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    let (_f, repo) = init("git");
+    put(&repo, ".inc-a", "[include]\n\tpath = .inc-b\n");
+    put(&repo, ".inc-b", "[include]\n\tpath = .inc-a\n");
+    cmd(&repo, "git config include.path ../.inc-a");
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    let (_f, repo) = init("git");
+    put(&repo, ".git-shared-config", "[fetch]\n\tprune = true\n");
+    cmd(&repo, "git config extensions.worktreeConfig true");
+    cmd(
+        &repo,
+        "git config --worktree include.path ../.git-shared-config",
+    );
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+
+    // Symlinked `.git/shallow` fails closed even for external repositories.
+    let (_f, repo) = init("git");
+    let head = cmd(&repo, "git rev-parse HEAD");
+    put(&repo, ".shallow-target", &format!("{head}\n"));
+    symlink("../.shallow-target", repo.join(".git/shallow")).unwrap();
+    assert_eq!(
+        VcsBackend.identify_external(&repo).await,
+        Err(PoolError::Unsafe)
+    );
+}

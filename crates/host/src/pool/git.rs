@@ -30,6 +30,13 @@ pub(super) fn common(p: &Path) -> Result<PathBuf> {
     Ok(parent.parent().ok_or(PoolError::Unsafe)?.to_owned())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigScope {
+    NativeRepo,
+    ExternalRepo,
+    ExternalWorktree,
+}
+
 // Read through the Git config parser, explicitly *without* includes, from
 // outside the repository. Unknown execution/configuration surfaces fail closed.
 pub(super) async fn validate(dir: &Path) -> Result<()> {
@@ -45,9 +52,16 @@ pub(super) async fn validate_for(dir: &Path, external: bool) -> Result<()> {
         "objects/info/http-alternates",
         "info/grafts",
         "modules",
-        "shallow",
     ] {
         ensure(absent(&dir.join(name)))?;
+    }
+    let shallow = dir.join("shallow");
+    if external {
+        if !absent(&shallow) {
+            metadata_bytes(&shallow)?;
+        }
+    } else {
+        ensure(absent(&shallow))?;
     }
     for name in [
         "objects/info",
@@ -62,14 +76,16 @@ pub(super) async fn validate_for(dir: &Path, external: bool) -> Result<()> {
     ] {
         ensure(!dir.join(name).is_symlink())?;
     }
-    if external {
+    let scope = if external {
         validate_sparse(dir).await?;
+        ConfigScope::ExternalRepo
     } else {
         for name in ["config.worktree", "info/sparse-checkout"] {
             ensure(absent(&dir.join(name)))?;
         }
-    }
-    validate_config(&dir.join("config"), external).await
+        ConfigScope::NativeRepo
+    };
+    validate_config(&dir.join("config"), scope).await
 }
 
 pub(super) async fn validate_worktree(path: &Path) -> Result<()> {
@@ -79,7 +95,7 @@ pub(super) async fn validate_worktree(path: &Path) -> Result<()> {
 async fn validate_sparse(dir: &Path) -> Result<()> {
     let config = dir.join("config.worktree");
     if !absent(&config) {
-        validate_config(&config, true).await?;
+        validate_config(&config, ConfigScope::ExternalWorktree).await?;
     }
     let patterns = dir.join("info/sparse-checkout");
     ensure(!dir.join("info").is_symlink())?;
@@ -89,61 +105,265 @@ async fn validate_sparse(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn validate_config(cfg: &Path, external: bool) -> Result<()> {
-    metadata_bytes(cfg)?;
-    let entries = git(
-        Path::new("/"),
-        &[
-            "config",
-            "--file",
-            string(cfg)?,
-            "--no-includes",
-            "--list",
-            "-z",
-        ],
+fn resolve_include(cfg: &Path, raw: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    ensure(!raw.is_empty() && !raw.starts_with("~/") && !raw.contains(['\0', '\r', '\n']))?;
+    let path = Path::new(raw);
+    let mut out = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        cfg.parent().ok_or(PoolError::Unsafe)?.to_path_buf()
+    };
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Only allow leading `..` on the already-canonical base so a
+                // symlink component cannot make lexical and OS paths diverge.
+                ensure(!saw_normal && out.pop())?;
+            }
+            Component::Normal(part) => {
+                saw_normal = true;
+                out.push(part);
+            }
+            Component::Prefix(_) => return Err(PoolError::Unsafe),
+        }
+    }
+    ensure(out.is_absolute() && saw_normal)?;
+    Ok(out)
+}
+
+fn is_reserved_git_section(section: &str) -> bool {
+    matches!(
+        section,
+        "add"
+            | "advice"
+            | "alias"
+            | "am"
+            | "apply"
+            | "attr"
+            | "author"
+            | "bitmappseudomerge"
+            | "blame"
+            | "branch"
+            | "browser"
+            | "bundle"
+            | "checkout"
+            | "clean"
+            | "clone"
+            | "color"
+            | "column"
+            | "commit"
+            | "commitgraph"
+            | "committer"
+            | "completion"
+            | "core"
+            | "credential"
+            | "credentialcache"
+            | "credentialstore"
+            | "cvs"
+            | "diff"
+            | "difftool"
+            | "extensions"
+            | "fastimport"
+            | "feature"
+            | "fetch"
+            | "filter"
+            | "format"
+            | "fsck"
+            | "fsmonitor"
+            | "gc"
+            | "git-p4"
+            | "git-svn"
+            | "gitcvs"
+            | "gitk"
+            | "gitweb"
+            | "gpg"
+            | "grep"
+            | "gui"
+            | "guitool"
+            | "help"
+            | "hook"
+            | "http"
+            | "i18n"
+            | "imap"
+            | "include"
+            | "includeif"
+            | "index"
+            | "init"
+            | "instaweb"
+            | "interactive"
+            | "lfs"
+            | "log"
+            | "lsrefs"
+            | "mailinfo"
+            | "mailmap"
+            | "maintenance"
+            | "man"
+            | "merge"
+            | "mergetool"
+            | "notes"
+            | "p4"
+            | "pack"
+            | "pager"
+            | "pretty"
+            | "promisor"
+            | "protocol"
+            | "pull"
+            | "push"
+            | "rebase"
+            | "receive"
+            | "reftable"
+            | "remote"
+            | "remotes"
+            | "repack"
+            | "replay"
+            | "rerere"
+            | "revert"
+            | "safe"
+            | "scalar"
+            | "sendemail"
+            | "sequence"
+            | "showbranch"
+            | "sideband"
+            | "sparse"
+            | "splitindex"
+            | "ssh"
+            | "stash"
+            | "status"
+            | "submodule"
+            | "svn"
+            | "tag"
+            | "tar"
+            | "trace2"
+            | "trailer"
+            | "transfer"
+            | "uploadarchive"
+            | "uploadpack"
+            | "uploadpackfilter"
+            | "url"
+            | "user"
+            | "versionsort"
+            | "web"
+            | "worktree"
     )
-    .await?;
-    for entry in entries.split_terminator('\0') {
-        let k = entry.split('\n').next().unwrap_or("");
-        ensure(
-            matches!(
-                k,
-                "core.repositoryformatversion"
-                    | "core.filemode"
-                    | "core.bare"
-                    | "core.logallrefupdates"
-                    | "core.ignorecase"
-                    | "core.precomposeunicode"
-                    | "core.symlinks"
-                    | "core.hookspath"
-                    | "core.fsmonitor"
-                    | "user.name"
-                    | "user.email"
-                    | "user.signingkey"
-                    | "commit.gpgsign"
-                    | "extensions.objectformat"
-                    | "push.default"
-                    | "pull.rebase"
-                    | "pull.ff"
-            ) || (external
-                && matches!(
-                    k,
-                    "core.sparsecheckout"
-                        | "core.sparsecheckoutcone"
-                        | "extensions.worktreeconfig"
-                        | "index.sparse"
-                ))
-                || (k.starts_with("remote.")
-                    && matches!(
-                        k.rsplit('.').next(),
-                        Some("url" | "fetch" | "pushurl" | "push" | "tagopt")
-                    ))
-                || (k.starts_with("branch.")
-                    && matches!(
-                        k.rsplit('.').next(),
-                        Some("remote" | "merge" | "rebase" | "pushremote")
-                    )),
-        )?;
+}
+
+fn is_dangerous_var(var: &str) -> bool {
+    matches!(
+        var,
+        "cmd"
+            | "command"
+            | "driver"
+            | "clean"
+            | "smudge"
+            | "process"
+            | "textconv"
+            | "external"
+            | "helper"
+            | "program"
+            | "hook"
+            | "hookspath"
+            | "fsmonitor"
+            | "editor"
+            | "pager"
+            | "askpass"
+            | "sshcommand"
+            | "gitproxy"
+            | "uploadpack"
+            | "receivepack"
+    )
+}
+
+fn allowed_config_entry(scope: ConfigScope, k: &str, v: Option<&str>) -> bool {
+    let external = scope != ConfigScope::NativeRepo;
+    let Some((section, _)) = k.split_once('.') else {
+        return false;
+    };
+    let var = k.rsplit('.').next().unwrap_or("");
+    matches!(
+        k,
+        "core.repositoryformatversion"
+            | "core.filemode"
+            | "core.bare"
+            | "core.logallrefupdates"
+            | "core.ignorecase"
+            | "core.precomposeunicode"
+            | "core.symlinks"
+            | "core.hookspath"
+            | "core.fsmonitor"
+            | "user.name"
+            | "user.email"
+            | "user.signingkey"
+            | "commit.gpgsign"
+            | "extensions.objectformat"
+            | "push.default"
+            | "pull.rebase"
+            | "pull.ff"
+    ) || (external
+        && matches!(
+            k,
+            "core.sparsecheckout"
+                | "core.sparsecheckoutcone"
+                | "extensions.worktreeconfig"
+                | "feature.manyfiles"
+                | "fetch.prune"
+                | "index.sparse"
+                | "index.threads"
+                | "maintenance.auto"
+                | "maintenance.strategy"
+                | "status.showuntrackedfiles"
+        ))
+        || (scope == ConfigScope::ExternalRepo
+            && ((k == "merge.ours.driver" && v == Some("true")) || k == "merge.ours.name"))
+        || (section == "remote"
+            && (matches!(var, "url" | "fetch" | "pushurl" | "push" | "tagopt")
+                || (external && var == "gh-resolved")))
+        || (section == "branch"
+            && (matches!(var, "remote" | "merge" | "rebase" | "pushremote")
+                || (external && var == "vscode-merge-base")))
+        || (scope == ConfigScope::ExternalRepo
+            && !is_reserved_git_section(section)
+            && !is_dangerous_var(var))
+}
+
+async fn validate_config(cfg: &Path, scope: ConfigScope) -> Result<()> {
+    let mut pending = vec![(cfg.to_path_buf(), vec![cfg.to_path_buf()])];
+    let mut visited = 0usize;
+    while let Some((path, chain)) = pending.pop() {
+        visited += 1;
+        ensure(visited <= 16)?;
+        metadata_bytes(&path)?;
+        let entries = git(
+            Path::new("/"),
+            &[
+                "config",
+                "--file",
+                string(&path)?,
+                "--no-includes",
+                "--list",
+                "-z",
+            ],
+        )
+        .await?;
+        for entry in entries.split_terminator('\0') {
+            let (k, v) = match entry.split_once('\n') {
+                Some((k, v)) => (k, Some(v)),
+                None => (entry, None),
+            };
+            if scope == ConfigScope::ExternalRepo && k == "include.path" {
+                let raw = v.ok_or(PoolError::Unsafe)?;
+                let included = resolve_include(&path, raw)?;
+                ensure(chain.len() < 5 && !chain.contains(&included))?;
+                let mut next = chain.clone();
+                next.push(included.clone());
+                pending.push((included, next));
+                continue;
+            }
+            ensure(allowed_config_entry(scope, k, v))?;
+        }
     }
     Ok(())
 }
