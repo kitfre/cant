@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 17;
+pub const CURRENT_SCHEMA_VERSION: u32 = 18;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -464,6 +464,20 @@ CREATE UNIQUE INDEX idx_channels_one_active_hub_per_group ON channels(group_name
     WHERE group_name IS NOT NULL AND is_hub = 1 AND archived_at IS NULL AND closed = 0;
 "#;
 
+const MIGRATION_V18: &str = r#"
+CREATE TABLE skill_overrides (
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('room', 'workspace')),
+    scope_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope_kind, scope_key, name)
+);
+CREATE TRIGGER delete_room_skill_overrides AFTER DELETE ON channels BEGIN
+    DELETE FROM skill_overrides WHERE scope_kind = 'room' AND scope_key = old.id;
+END;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -678,6 +692,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v17", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v17 migration", e))?;
+    }
+    if version < 18 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v18 migration", e))?;
+        tx.execute_batch(MIGRATION_V18)
+            .map_err(|e| classify_migration_error("apply v18 migration", e))?;
+        tx.pragma_update(None, "user_version", 18u32)
+            .map_err(|e| classify_migration_error("set user_version v18", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v18 migration", e))?;
     }
     Ok(())
 }

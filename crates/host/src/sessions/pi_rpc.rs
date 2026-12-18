@@ -3,7 +3,7 @@
 use super::driver::{
     DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
 };
-use super::skills::WorkbenchSkills;
+use super::skills::SessionSkillLaunch;
 use crate::driver_io;
 use cant_protocol::daemon::{PermissionOption, PermissionRequest};
 use serde_json::{json, Value};
@@ -35,30 +35,47 @@ impl Default for PiLaunchConfig {
     }
 }
 
-fn stage_workbench_skills(
+fn stage_session_skills(
     cmd: &mut Command,
-    skills: &WorkbenchSkills,
+    skills: &SessionSkillLaunch,
 ) -> std::io::Result<Option<TempDir>> {
-    let mut skills = skills.iter().peekable();
-    if skills.peek().is_none() {
+    if !skills.suppress_pi_discovery && skills.pi_skills.is_empty() {
         return Ok(None);
     }
-
-    let root = tempfile::Builder::new()
-        .prefix("cant-pi-skills-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    let path = root
-        .path()
-        .to_str()
-        .ok_or_else(|| std::io::Error::other("pi skill directory must be UTF-8"))?;
-    for (name, markdown) in skills {
-        let dir = root.path().join(name);
-        fs::create_dir(&dir)?;
-        fs::write(dir.join("SKILL.md"), markdown)?;
+    if skills.suppress_pi_discovery {
+        cmd.arg("--no-skills");
     }
-    cmd.arg("--skill").arg(path);
-    Ok(Some(root))
+
+    let mut staged_root: Option<TempDir> = None;
+    if !skills.pi_skills.is_empty() {
+        let root = tempfile::Builder::new()
+            .prefix("cant-pi-skills-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = root
+            .path()
+            .to_str()
+            .ok_or_else(|| std::io::Error::other("pi skill directory must be UTF-8"))?;
+        for skill in skills
+            .pi_skills
+            .iter()
+            .take(super::skills::MAX_PI_STAGED_SKILLS)
+        {
+            let dir = root.path().join(&skill.name);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("SKILL.md"), &skill.markdown)?;
+        }
+        cmd.arg("--skill").arg(path);
+        staged_root = Some(root);
+    }
+
+    if skills.suppress_pi_discovery {
+        let remaining = super::skills::MAX_PI_STAGED_SKILLS.saturating_sub(skills.pi_skills.len());
+        for pkg_dir in skills.pi_package_dirs.iter().take(remaining) {
+            cmd.arg("--skill").arg(pkg_dir);
+        }
+    }
+    Ok(staged_root)
 }
 
 pub struct PiRpcProcess {
@@ -150,8 +167,8 @@ impl PiRpcProcess {
         {
             cmd.args(["--append-system-prompt", sp]);
         }
-        let skill_dir = stage_workbench_skills(&mut cmd, &env.workbench_skills)
-            .map_err(|e| format!("staging pi workbench skills: {e}"))?;
+        let skill_dir = stage_session_skills(&mut cmd, &env.session_skills)
+            .map_err(|e| format!("staging pi session skills: {e}"))?;
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -649,11 +666,79 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     #[test]
-    fn empty_workbench_skills_need_no_directory_or_arguments() {
+    fn unmanaged_empty_skills_need_no_directory_or_arguments() {
         let mut cmd = Command::new("pi");
-        let dir = stage_workbench_skills(&mut cmd, &WorkbenchSkills::default()).unwrap();
+        let dir = stage_session_skills(&mut cmd, &SessionSkillLaunch::default()).unwrap();
         assert!(dir.is_none());
         assert_eq!(cmd.as_std().get_args().len(), 0);
+    }
+
+    #[test]
+    fn pi_passes_no_skills_only_when_suppressing_and_stages_validated_snapshots() {
+        let mut cmd = Command::new("pi");
+        let pkg_dir = std::path::PathBuf::from("/workspace/demo/skills/steel");
+        let launch = SessionSkillLaunch {
+            suppress_pi_discovery: true,
+            pi_skills: vec![
+                super::super::skills::StagedSkill {
+                    name: "room-guide".into(),
+                    markdown: "---\nname: room-guide\ndescription: Room guide.\n---\nBody.\n"
+                        .into(),
+                },
+                super::super::skills::StagedSkill {
+                    name: "repo-guide".into(),
+                    markdown: "---\nname: repo-guide\ndescription: Repo guide.\n---\nBody.\n"
+                        .into(),
+                },
+            ],
+            pi_package_dirs: vec![pkg_dir.clone()],
+            ..Default::default()
+        };
+        let staged = stage_session_skills(&mut cmd, &launch).unwrap().unwrap();
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--no-skills".to_string(),
+                "--skill".to_string(),
+                staged.path().display().to_string(),
+                "--skill".to_string(),
+                pkg_dir.display().to_string(),
+            ]
+        );
+        assert!(staged.path().join("room-guide").join("SKILL.md").is_file());
+        assert!(staged.path().join("repo-guide").join("SKILL.md").is_file());
+
+        // When no Pi-native skill is suppressed, omit --no-skills and stage only explicit snapshots.
+        let mut cmd_keep = Command::new("pi");
+        let keep_launch = SessionSkillLaunch {
+            suppress_pi_discovery: false,
+            pi_skills: vec![super::super::skills::StagedSkill {
+                name: "room-guide".into(),
+                markdown: "---\nname: room-guide\ndescription: Room guide.\n---\nBody.\n".into(),
+            }],
+            pi_package_dirs: vec![pkg_dir],
+            ..Default::default()
+        };
+        let staged_keep = stage_session_skills(&mut cmd_keep, &keep_launch)
+            .unwrap()
+            .unwrap();
+        let keep_args: Vec<String> = cmd_keep
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            keep_args,
+            vec![
+                "--skill".to_string(),
+                staged_keep.path().display().to_string(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -667,17 +752,28 @@ mod tests {
                 "pi".into(),
             ],
         };
+        let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
+        let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
             slot_env: Default::default(),
             session_id: "demo".into(),
             room_channel: None,
             model: None,
             system_prompt: None,
-            workbench_skills: WorkbenchSkills::try_from(vec![
-                "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n".to_string(),
-                "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n".to_string(),
-            ])
-            .unwrap(),
+            session_skills: SessionSkillLaunch {
+                suppress_pi_discovery: false,
+                pi_skills: vec![
+                    super::super::skills::StagedSkill {
+                        name: "demo-guide".into(),
+                        markdown: guide_md.into(),
+                    },
+                    super::super::skills::StagedSkill {
+                        name: "demo-table".into(),
+                        markdown: table_md.into(),
+                    },
+                ],
+                ..Default::default()
+            },
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,
@@ -701,12 +797,14 @@ mod tests {
         let root = Path::new(&arg);
         assert!(root.is_absolute());
         assert_eq!(root.metadata().unwrap().permissions().mode() & 0o077, 0);
-        for (name, markdown) in env.workbench_skills.iter() {
-            assert_eq!(
-                fs::read_to_string(root.join(name).join("SKILL.md")).unwrap(),
-                markdown
-            );
-        }
+        assert_eq!(
+            fs::read_to_string(root.join("demo-guide").join("SKILL.md")).unwrap(),
+            guide_md
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("demo-table").join("SKILL.md")).unwrap(),
+            table_md
+        );
         pi.shutdown().await;
         assert!(!root.exists());
     }

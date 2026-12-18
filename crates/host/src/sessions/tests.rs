@@ -102,7 +102,7 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
             room_channel: None,
             model: None,
             system_prompt: None,
-            workbench_skills: Default::default(),
+            session_skills: Default::default(),
             pi_session_file: None,
             resume_handle: None,
             strict_native: false,

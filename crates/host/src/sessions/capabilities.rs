@@ -260,6 +260,60 @@ impl Capability for SessionsRemove {
     }
 }
 
+struct SkillsList {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SkillsList {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, _args: Value) -> Result<Value, CapabilityError> {
+        let skills = ctx
+            .sessions
+            .session_enabled_skills(&ctx.session_id, &ctx.cwd)
+            .map_err(|e| CapabilityError::exec("SkillError", e))?;
+        Ok(Value::Array(
+            skills
+                .into_iter()
+                .map(|skill| {
+                    json!({
+                        "name": skill.name,
+                        "description": skill.description,
+                        "origin": skill.origin.label(),
+                        "digest": skill.digest,
+                    })
+                })
+                .collect(),
+        ))
+    }
+}
+
+struct SkillsRead {
+    meta: CapabilityMeta,
+}
+#[async_trait]
+impl Capability for SkillsRead {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.meta
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let name = req_str(&args, "name", "skills/read")?;
+        let skill = ctx
+            .sessions
+            .read_session_skill(&ctx.session_id, &ctx.cwd, name)
+            .map_err(|e| CapabilityError::exec("SkillError", e))?;
+        Ok(json!({
+            "name": skill.name,
+            "description": skill.description,
+            "origin": skill.origin.label(),
+            "digest": skill.digest,
+            "path": skill.path,
+            "markdown": skill.markdown,
+        }))
+    }
+}
+
 struct DaemonRestart(CapabilityMeta);
 
 #[async_trait]
@@ -623,6 +677,64 @@ pub fn register(catalog: &CapabilityCatalog) {
             }),
             argument_mode: ArgumentMode::Single,
             language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+        },
+    }));
+
+    catalog.register(Arc::new(SkillsList {
+        meta: CapabilityMeta {
+            tool_name: "__cant_skills_list".into(),
+            api_path: vec!["skills".into(), "list".into()],
+            description: "List effective enabled skills authorized for the current session (name, description, origin, digest).".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            }),
+            result_schema: json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["name", "origin", "digest"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "description": { "type": ["string", "null"] },
+                        "origin": { "type": "string" },
+                        "digest": { "type": "string" }
+                    }
+                }
+            }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: Map::new(),
+        },
+    }));
+
+    catalog.register(Arc::new(SkillsRead {
+        meta: CapabilityMeta {
+            tool_name: "__cant_skills_read".into(),
+            api_path: vec!["skills".into(), "read".into()],
+            description: "Read the validated SKILL.md markdown body for an effective enabled skill authorized for the current session.".into(),
+            params_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Skill name from (skills/list)." }
+                }
+            }),
+            result_schema: json!({
+                "type": "object",
+                "required": ["name", "origin", "digest", "markdown"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "description": { "type": ["string", "null"] },
+                    "origin": { "type": "string" },
+                    "digest": { "type": "string" },
+                    "path": { "type": ["string", "null"] },
+                    "markdown": { "type": "string" }
+                }
+            }),
+            argument_mode: ArgumentMode::Single,
+            language_hints: steel_hints(&["name"], &[]),
         },
     }));
 }

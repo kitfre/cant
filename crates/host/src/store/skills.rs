@@ -1,17 +1,38 @@
-//! Explicitly installed skills are independent of workbench snapshots. Only the
-//! requested scopes are read; no skill bodies enter channel or session summaries.
+//! Explicitly installed skills and non-destructive overrides are independent of
+//! workbench snapshots. Only the requested scopes are read; no skill bodies enter
+//! channel or session summaries.
 use super::{mpsc, Connection, Sender, StateStore, StoreCmd};
 use crate::sessions::skills::{MAX_BYTES, MAX_SKILLS};
 use cant_protocol::daemon::SkillScope;
 use rusqlite::params;
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type Documents = (Vec<String>, Vec<String>);
+#[cfg(test)]
+pub(crate) type SkillOverrides = (BTreeMap<String, bool>, BTreeMap<String, bool>);
+#[cfg(not(test))]
+type SkillOverrides = (BTreeMap<String, bool>, BTreeMap<String, bool>);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SkillScopeSnapshot {
+    pub room_docs: Vec<String>,
+    pub workspace_docs: Vec<String>,
+    pub room_overrides: BTreeMap<String, bool>,
+    pub workspace_overrides: BTreeMap<String, bool>,
+}
+
 type Reply<T> = Sender<Result<T, String>>;
 
 pub(super) enum Command {
     Add(SkillScope, String, String, Reply<()>),
     Remove(SkillScope, String, Reply<()>),
+    #[cfg(test)]
     Load(Option<String>, Option<String>, Reply<Documents>),
+    SetEnabled(SkillScope, String, Option<bool>, Reply<()>),
+    #[cfg(test)]
+    LoadOverrides(Option<String>, Option<String>, Reply<SkillOverrides>),
+    Snapshot(Option<String>, Option<String>, Reply<SkillScopeSnapshot>),
 }
 
 impl StateStore {
@@ -36,6 +57,7 @@ impl StateStore {
         self.skill_command(|reply| Command::Remove(scope, name, reply))
     }
 
+    #[cfg(test)]
     pub(crate) fn scoped_skills(
         &self,
         room: Option<&str>,
@@ -46,6 +68,43 @@ impl StateStore {
         }
         self.skill_command(|reply| {
             Command::Load(room.map(str::to_owned), workspace.map(str::to_owned), reply)
+        })
+    }
+
+    pub(crate) fn set_skill_enabled(
+        &self,
+        scope: SkillScope,
+        name: String,
+        enabled: Option<bool>,
+    ) -> Result<(), String> {
+        self.skill_command(|reply| Command::SetEnabled(scope, name, enabled, reply))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_skill_overrides(
+        &self,
+        room: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<SkillOverrides, String> {
+        if room.is_none() && workspace.is_none() {
+            return Ok(SkillOverrides::default());
+        }
+        self.skill_command(|reply| {
+            Command::LoadOverrides(room.map(str::to_owned), workspace.map(str::to_owned), reply)
+        })
+    }
+
+    /// Atomically load both scoped skill documents and overrides in one serialized transaction.
+    pub(crate) fn skill_scope_snapshot(
+        &self,
+        room: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<SkillScopeSnapshot, String> {
+        if room.is_none() && workspace.is_none() {
+            return Ok(SkillScopeSnapshot::default());
+        }
+        self.skill_command(|reply| {
+            Command::Snapshot(room.map(str::to_owned), workspace.map(str::to_owned), reply)
         })
     }
 }
@@ -59,8 +118,23 @@ impl Command {
             Self::Remove(scope, name, reply) => {
                 let _ = reply.send(remove(conn, scope, &name));
             }
+            #[cfg(test)]
             Self::Load(room, workspace, reply) => {
                 let result = load(conn, room, workspace).map_err(|e| format!("load skills: {e}"));
+                let _ = reply.send(result);
+            }
+            Self::SetEnabled(scope, name, enabled, reply) => {
+                let _ = reply.send(set_enabled(conn, scope, &name, enabled));
+            }
+            #[cfg(test)]
+            Self::LoadOverrides(room, workspace, reply) => {
+                let result = load_overrides(conn, room, workspace)
+                    .map_err(|e| format!("load skill overrides: {e}"));
+                let _ = reply.send(result);
+            }
+            Self::Snapshot(room, workspace, reply) => {
+                let result = load_snapshot(conn, room, workspace)
+                    .map_err(|e| format!("load skill snapshot: {e}"));
                 let _ = reply.send(result);
             }
         }
@@ -140,6 +214,103 @@ fn load(
         }
     }
     Ok((rooms, workspaces))
+}
+
+fn override_key(scope: SkillScope) -> (&'static str, String) {
+    match scope {
+        SkillScope::Room(id) => ("room", id),
+        SkillScope::Workspace(path) => ("workspace", path),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn set_enabled(
+    conn: &Connection,
+    scope: SkillScope,
+    name: &str,
+    enabled: Option<bool>,
+) -> Result<(), String> {
+    let (scope_kind, scope_key) = override_key(scope);
+    match enabled {
+        Some(flag) => {
+            if scope_kind == "room" {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM channels WHERE id = ?1)",
+                        params![scope_key],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| format!("check room for skill override: {e}"))?;
+                if !exists {
+                    return Err(format!("Room '{scope_key}' not found"));
+                }
+            }
+            conn.execute(
+                "INSERT INTO skill_overrides(scope_kind, scope_key, name, enabled, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(scope_kind, scope_key, name)
+                 DO UPDATE SET enabled = excluded.enabled, updated_ms = excluded.updated_ms",
+                params![scope_kind, scope_key, name, i64::from(flag), now_ms()],
+            )
+            .map_err(|e| format!("set skill override: {e}"))?;
+        }
+        None => {
+            conn.execute(
+                "DELETE FROM skill_overrides WHERE scope_kind = ?1 AND scope_key = ?2 AND name = ?3",
+                params![scope_kind, scope_key, name],
+            )
+            .map_err(|e| format!("clear skill override: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn load_overrides(
+    conn: &Connection,
+    room: Option<String>,
+    workspace: Option<String>,
+) -> rusqlite::Result<SkillOverrides> {
+    let mut stmt = conn.prepare(
+        "SELECT scope_kind, name, enabled FROM skill_overrides
+         WHERE (scope_kind = 'room' AND scope_key = ?1)
+            OR (scope_kind = 'workspace' AND scope_key = ?2)
+         ORDER BY name",
+    )?;
+    let mut rows = stmt.query(params![room, workspace])?;
+    let (mut rooms, mut workspaces) = SkillOverrides::default();
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let enabled: i64 = row.get(2)?;
+        if kind == "room" {
+            rooms.insert(name, enabled != 0);
+        } else {
+            workspaces.insert(name, enabled != 0);
+        }
+    }
+    Ok((rooms, workspaces))
+}
+
+fn load_snapshot(
+    conn: &mut Connection,
+    room: Option<String>,
+    workspace: Option<String>,
+) -> rusqlite::Result<SkillScopeSnapshot> {
+    let tx = conn.transaction()?;
+    let (room_docs, workspace_docs) = load(&tx, room.clone(), workspace.clone())?;
+    let (room_overrides, workspace_overrides) = load_overrides(&tx, room, workspace)?;
+    Ok(SkillScopeSnapshot {
+        room_docs,
+        workspace_docs,
+        room_overrides,
+        workspace_overrides,
+    })
 }
 
 #[cfg(test)]
@@ -237,5 +408,78 @@ mod tests {
                 "z".into(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn skill_overrides_persist_clear_and_cascade_on_room_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let workspace = SkillScope::Workspace(PATH.into());
+        let id = {
+            let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+            let hub = CommsHub::with_store(store.clone());
+            let id = hub
+                .open_channel(
+                    "human",
+                    dir.path(),
+                    OpenChannelOpts {
+                        name: Some("demo".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .channel
+                .id;
+            let room = SkillScope::Room(id.clone());
+            store
+                .set_skill_enabled(room.clone(), "demo-guide".into(), Some(false))
+                .unwrap();
+            store
+                .set_skill_enabled(room.clone(), "local-only".into(), Some(true))
+                .unwrap();
+            store
+                .set_skill_enabled(workspace.clone(), "demo-guide".into(), Some(true))
+                .unwrap();
+            store
+                .set_skill_enabled(workspace.clone(), "shared-tool".into(), Some(false))
+                .unwrap();
+            // Update in place and verify idempotent clear.
+            store
+                .set_skill_enabled(room.clone(), "local-only".into(), Some(false))
+                .unwrap();
+            store
+                .set_skill_enabled(room, "nonexistent".into(), None)
+                .unwrap();
+            id
+        };
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let (room_ov, ws_ov) = store.load_skill_overrides(Some(&id), Some(PATH)).unwrap();
+        assert_eq!(room_ov.get("demo-guide"), Some(&false));
+        assert_eq!(room_ov.get("local-only"), Some(&false));
+        assert_eq!(ws_ov.get("demo-guide"), Some(&true));
+        assert_eq!(ws_ov.get("shared-tool"), Some(&false));
+
+        // Clear a single override back to default.
+        store
+            .set_skill_enabled(workspace.clone(), "shared-tool".into(), None)
+            .unwrap();
+        let (_, ws_ov) = store.load_skill_overrides(None, Some(PATH)).unwrap();
+        assert_eq!(ws_ov.get("shared-tool"), None);
+        assert_eq!(ws_ov.get("demo-guide"), Some(&true));
+
+        // Deleting the room cascades room overrides without touching workspace overrides.
+        store.delete_channel(&id).unwrap();
+        let (room_ov, ws_ov) = store.load_skill_overrides(Some(&id), Some(PATH)).unwrap();
+        assert!(room_ov.is_empty());
+        assert_eq!(ws_ov.get("demo-guide"), Some(&true));
+
+        // Setting an override on a missing room is rejected.
+        assert!(store
+            .set_skill_enabled(SkillScope::Room(id), "demo-guide".into(), Some(true))
+            .is_err());
     }
 }

@@ -206,23 +206,28 @@ A matching Steel runner adds new procedures without restarting the workspace. Re
 
 The first input schema and positional hints for a name are fixed for that workspace generation. Incompatible operations are withheld; use a new name for a changed contract. User bindings and macros win name conflicts. Each generation admits up to 64 distinct reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB per operation). Older runners only get the initial names. Changes to ordinary adapter catalogs can still restart a workspace; nothing is replayed.
 
-## Workbench skills
+## Skills catalog & cross-harness delivery
 
 A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.
 
-Use a two-field header (`---`, `name: demo-guide`, `description: Explain the example.`, `---` on separate lines) and a nonempty Markdown body. Names are lowercase ASCII slugs starting with a letter (64 bytes max). Use plain prose starting with a word for descriptions (1024 characters max); avoid YAML syntax. A snapshot is limited to 32 documents and 256 KiB in total.
+Workbench snapshots use a strict two-field header (`---`, `name: demo-guide`, `description: Explain the example.`, `---` on separate lines) and a nonempty Markdown body. Names are lowercase ASCII slugs starting with a letter (64 bytes max). A snapshot is limited to 32 documents and 256 KiB in total.
 
-Each new or resumed managed Pi process in the room gets its own private `--skill` directory for its lifetime. Already-running agents keep their snapshot. Other drivers are unchanged. With persistence enabled, documents are stored with the room in the local database, not sent in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
+Cant also performs bounded, read-only discovery across shared directories (`~/.agents/skills`, `<cwd>/.agents/skills`) and harness-local directories (`~/.gemini/skills`, `~/.pi/agent/skills`, `<cwd>/.pi/skills`, `~/.codex/skills`, `~/.claude/skills`), enforcing canonical root containment so symlinks cannot escape a skill root. Shared, workbench, room, and workspace skills default enabled; harness-local skills default disabled in the cross-harness union unless opted in (while a harness's own local directory continues to load natively on that harness unless explicitly disabled).
 
-The administrative `skills` RPC manages additional reviewed snapshots independently of `session_start`:
+The administrative `skills` RPC manages reviewed snapshots and non-destructive SQLite enable/disable overrides (`room > workspace > default`, never mutating files under `~` or workspaces):
 
 ```json
 {"type":"skills","session_id":"viewer","request":{"action":"list","scope":{"room":"ch-1"},"cwd":"/workspace/demo"}}
 ```
 
-`add` takes `markdown` instead of `cwd`; `remove` takes `name`. Room operations require membership by exact room ID. Use `{"workspace":"/workspace/demo"}` to target one canonical directory. Each scope has the same limits as the workbench snapshot. Adding identical bytes is idempotent; changing them requires explicit removal first.
+`add` takes `markdown` instead of `cwd`; `remove` takes `name`; `set_enabled` takes `name` and `enabled` (`true`, `false`, or `null` to clear). Room operations require membership by exact room ID. Use `{"workspace":"/workspace/demo"}` to target one canonical directory. Sessions running in pooled workspace slots resolve workspace overrides against their bound source repository while discovering repository `.agents/skills` from the active slot checkout.
 
-A room listing resolves the workbench, the room and the innermost mounted workspace containing `cwd`, just like a managed launch. A workspace listing returns that scope alone. `skill_catalog` entries contain names, BLAKE3 digests, sources and conflict flags, never document bodies. Duplicate contents share one entry. Conflicting documents under the same name are all withheld; the first turn reports the affected names. Independent harness skill directories are outside this resolution policy.
+`skill_catalog` entries contain names, 1-line descriptions, BLAKE3 digests, origins, sources, override flags, effective state, per-driver delivery modes (`pi`, `agy`, `codex`), and conflict flags — never document bodies. Identical contents merge into one entry; divergent documents under the same name are withheld and reported.
+
+Cross-harness delivery is honest about driver capabilities:
+- **Pi**: stages validated, normalized `SKILL.md` snapshots into a private `0700` `--skill` directory for the process lifetime, passing `--no-skills` when at least one Pi-native or package skill is disabled or conflicted, or as a fail-closed fallback if skill discovery errors or hits its scan limit (reserving slots for trusted local Pi package skills unless disabled/conflicted).
+- **Antigravity (`agy`) & Codex**: bridges non-native active skills via a bounded `[room skills]` launch index and marks disabled native skills via `[disabled room skills]`, reporting delivery modes from the final bounded launch plan.
+- **Steel REPL**: live managed sessions can inspect and read their authorized effective-enabled skills via read-only `(skills/list)` and `(skills/read "<name>")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
 
 ## Security & notes
 

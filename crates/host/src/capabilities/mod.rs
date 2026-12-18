@@ -123,5 +123,13 @@ mod tests {
         assert_eq!(by_name("workspace.unpin"), "boolean");
         assert_eq!(by_name("workspace.pins"), "object<string, any>");
         assert_eq!(by_name("room.get"), "any");
+        assert_eq!(
+            by_name("skills.list"),
+            "[{description?, digest, name, origin}]"
+        );
+        assert_eq!(
+            by_name("skills.read"),
+            "{description?, digest, markdown, name, origin, path?}"
+        );
     }
 }

@@ -480,6 +480,48 @@ impl PoolRuntime {
         self.state.lock().unwrap().bindings.contains_key(sid)
     }
 
+    /// Return the canonical source repository path for a session bound to a pooled slot.
+    pub(crate) fn bound_repo(&self, sid: &str) -> Option<PathBuf> {
+        let state = self.state.lock().unwrap();
+        let (slot_id, _) = state.bindings.get(sid)?;
+        let snapshot = state.manager.as_ref()?.snapshot();
+        snapshot
+            .repos
+            .iter()
+            .find(|repo| repo.slots.iter().any(|slot| slot.id == *slot_id))
+            .map(|repo| PathBuf::from(&repo.repo))
+    }
+
+    /// If `path` is inside an active/known pooled slot checkout, return that slot's source repo.
+    pub(crate) fn repo_for_slot_path(&self, path: &Path) -> Option<PathBuf> {
+        let target = resolved(path);
+        let state = self.state.lock().unwrap();
+        let snapshot = state.manager.as_ref()?.snapshot();
+        snapshot
+            .repos
+            .iter()
+            .find(|repo| {
+                repo.slots
+                    .iter()
+                    .any(|slot| target.starts_with(resolved(Path::new(&slot.path))))
+            })
+            .map(|repo| PathBuf::from(&repo.repo))
+    }
+
+    /// If `path` is inside a known pooled slot checkout, return that slot's canonical checkout root.
+    pub(crate) fn slot_root_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let target = resolved(path);
+        let state = self.state.lock().unwrap();
+        let snapshot = state.manager.as_ref()?.snapshot();
+        snapshot
+            .repos
+            .iter()
+            .flat_map(|repo| &repo.slots)
+            .map(|slot| resolved(Path::new(&slot.path)))
+            .filter(|slot_root| target.starts_with(slot_root))
+            .max_by_key(|slot_root| slot_root.as_os_str().len())
+    }
+
     fn begin_close(
         self: &Arc<Self>,
         lease: &Arc<Lease>,

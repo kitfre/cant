@@ -982,10 +982,14 @@ impl ReplManager {
         let reply = self.sessions.reply_routes.snapshot(&sid);
         let cwd_path = PathBuf::from(&key.cwd);
         let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
-        let _writer = self
-            .sessions
-            .pool()
-            .guard_repl(&key.session_id, Path::new(&key.cwd))?;
+        // Resolve a live managed Codex thread identity (`codex-<thread>`) to its active
+        // managed `sess_...` ID specifically for pool lease admission, keeping `key.session_id`
+        // unchanged so MCP workspace/job/statusline keying never drifts.
+        let pool_sid = self.sessions.resolve_live_codex_session(&key.session_id);
+        let _writer = self.sessions.pool().guard_repl(
+            pool_sid.as_deref().unwrap_or(&key.session_id),
+            Path::new(&key.cwd),
+        )?;
         let map_key = (key.session_id.clone(), key.cwd.clone());
         let incoming_env = key.env.clone();
         let disabled_namespaces = key.disabled_namespaces.clone();

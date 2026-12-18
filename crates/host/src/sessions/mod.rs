@@ -558,6 +558,7 @@ pub struct SessionManager {
     #[cfg(test)]
     pub(crate) panic_before_supervisor: AtomicBool,
     catalog: ModelCatalogCache,
+    skill_roots: std::sync::RwLock<skills::SkillDiscoveryRoots>,
     inner: Mutex<SessionsInner>,
 }
 
@@ -755,8 +756,24 @@ impl SessionManager {
             #[cfg(test)]
             panic_before_supervisor: AtomicBool::new(false),
             catalog: ModelCatalogCache::new(),
+            skill_roots: std::sync::RwLock::new(skills::SkillDiscoveryRoots::default_for_runtime()),
             inner: Mutex::new(sessions_inner),
         }
+    }
+
+    pub(super) fn skill_roots(&self) -> skills::SkillDiscoveryRoots {
+        self.skill_roots.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_skill_roots(self, roots: skills::SkillDiscoveryRoots) -> Self {
+        self.set_skill_roots(roots);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_skill_roots(&self, roots: skills::SkillDiscoveryRoots) {
+        *self.skill_roots.write().unwrap() = roots;
     }
 
     /// Return the channel bound to `session_id`, or inherited from its ancestor session
@@ -1670,8 +1687,9 @@ impl SessionManager {
                     .and_then(|pid| self.room_channel_for_session(pid))
                     .filter(|ch| !self.comms.is_private_room(ch))
             }),
-            workbench_skills: self.launch_skills(
+            session_skills: self.launch_skills(
                 &session_id,
+                driver,
                 channel,
                 &cwd_path,
                 registration.as_ref(),
@@ -1942,7 +1960,7 @@ impl SessionManager {
                 .is_some_and(|e| e.next_turn_seq == 0);
         let mut primer_sent = is_resume && init_outcome.resumed_natively && !needs_primer;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
-        let mut skill_notice = spawn_env.workbench_skills.notice.as_deref();
+        let mut skill_context = spawn_env.session_skills.format_prompt_context();
 
         loop {
             let Admitted {
@@ -2077,8 +2095,8 @@ impl SessionManager {
                         prompt.clone()
                     };
 
-                    let effective_prompt = match skill_notice.take() {
-                        Some(notice) => format!("[skill discovery] {notice}\n\n{effective_prompt}"),
+                    let effective_prompt = match skill_context.take() {
+                        Some(ctx) => format!("{ctx}\n\n{effective_prompt}"),
                         None => effective_prompt,
                     };
 
