@@ -379,6 +379,15 @@ impl SessionEntry {
             self.summary.available_models.clear();
             self.summary.resume_mode = None;
             self.resume_mode = None;
+            self.summary.context_usage = None;
+        }
+        if self
+            .summary
+            .model
+            .as_deref()
+            .is_none_or(|prev| !prev.eq_ignore_ascii_case(&model))
+        {
+            self.summary.context_usage = None;
         }
         self.runtime.auto_paused = false;
         self.summary.model = Some(model);
@@ -1115,6 +1124,10 @@ impl SessionManager {
         &self.pool
     }
 
+    pub(crate) fn store(&self) -> Option<&Arc<StateStore>> {
+        self.store.as_ref()
+    }
+
     fn steward(&self, id: &str) -> Result<SessionSummary, String> {
         self.live_summary(id)
             .map(|(summary, _)| summary)
@@ -1398,6 +1411,7 @@ impl SessionManager {
             resume_mode: None,
             interrupted_turn_seq: None,
             last_turn_metrics: None,
+            context_usage: None,
         };
 
         self.launch(
@@ -1901,6 +1915,10 @@ impl SessionManager {
         };
 
         // Record driver resume handle & resume mode.
+        let mut active_observed_model = init_outcome
+            .observed_model
+            .clone()
+            .or_else(|| init_outcome.model.clone());
         {
             let handle_json = init_outcome
                 .driver_handle
@@ -1917,6 +1935,45 @@ impl SessionManager {
             };
             let mut inner = mgr.inner.lock().unwrap();
             if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                let handle_rotated = handle_json.is_some()
+                    && entry.driver_handle_json.as_ref() != handle_json.as_ref();
+                let window_changed = init_outcome.observed_context_window.is_some_and(|w| {
+                    entry
+                        .summary
+                        .context_usage
+                        .as_ref()
+                        .is_some_and(|u| u.context_window.get() != w)
+                });
+                let saved_sample_model = entry
+                    .summary
+                    .context_usage
+                    .as_ref()
+                    .and_then(|u| u.model.as_deref());
+                let model_changed =
+                    init_outcome.model.as_deref().is_some_and(|m| {
+                        entry
+                            .summary
+                            .model
+                            .as_deref()
+                            .is_some_and(|prev| !prev.eq_ignore_ascii_case(m))
+                            || saved_sample_model
+                                .is_some_and(|prev| !observed_model_matches_configured(prev, m))
+                    }) || init_outcome.observed_model.as_deref().is_some_and(|obs| {
+                        entry
+                            .summary
+                            .model
+                            .as_deref()
+                            .is_some_and(|prev| !observed_model_matches_configured(prev, obs))
+                            || saved_sample_model
+                                .is_some_and(|prev| !observed_model_matches_configured(prev, obs))
+                    });
+                if !init_outcome.resumed_natively
+                    || handle_rotated
+                    || model_changed
+                    || window_changed
+                {
+                    entry.summary.context_usage = None;
+                }
                 if handle_json.is_some() {
                     entry.driver_handle_json = handle_json.clone();
                 }
@@ -2220,6 +2277,33 @@ impl SessionManager {
                                         request,
                                     );
                                 }
+                                SessionEvent::ContextUsage(mut usage) => {
+                                    if let Some(u) = usage.as_mut() {
+                                        if u.model.is_none() {
+                                            u.model = active_observed_model.clone();
+                                        }
+                                    }
+                                    let updated = {
+                                        let mut inner = mgr.inner.lock().unwrap();
+                                        inner
+                                            .sessions
+                                            .get_mut(&session_id)
+                                            .filter(|entry| {
+                                                entry.runtime.generation == runtime_gen
+                                                    && entry.summary.context_usage != usage
+                                            })
+                                            .map(|entry| {
+                                                entry.summary.context_usage = usage;
+                                                entry.summary.clone()
+                                            })
+                                    };
+                                    if let Some(session) = updated {
+                                        mgr.emit(
+                                            &session_id,
+                                            DaemonEvent::SessionUpdated { session },
+                                        );
+                                    }
+                                }
                                 SessionEvent::TurnComplete {
                                     assistant_text,
                                     stop_reason,
@@ -2302,6 +2386,14 @@ impl SessionManager {
                                             .send(Err(format!("Unknown session '{session_id}'.")));
                                         continue;
                                     };
+                                    let model_changed =
+                                        entry.summary.model.as_deref().is_none_or(|prev| {
+                                            !prev.eq_ignore_ascii_case(&outcome.model)
+                                        });
+                                    if model_changed {
+                                        entry.summary.context_usage = None;
+                                    }
+                                    active_observed_model = Some(outcome.model.clone());
                                     entry.summary.model = Some(outcome.model);
                                     if !outcome.available_models.is_empty() {
                                         entry.summary.available_models = outcome.available_models;
@@ -2967,6 +3059,7 @@ impl SessionManager {
         entry.summary.resume_mode = None;
         entry.summary.interrupted_turn_seq = None;
         entry.summary.last_turn_metrics = None;
+        entry.summary.context_usage = None;
         let resolved_perms: Vec<String> =
             entry.pending_permissions.drain().map(|(k, _)| k).collect();
         Some((stop, resolved_perms, entry.summary.clone()))
@@ -3704,6 +3797,25 @@ struct TurnTimingTracker {
     tool_span_started: Option<Instant>,
     tool_exec_ms: u64,
     next_anon_tool: u64,
+}
+
+fn observed_model_matches_configured(configured: &str, observed: &str) -> bool {
+    let cfg = configured.trim().split(':').next().unwrap_or("").trim();
+    let obs = observed.trim().split(':').next().unwrap_or("").trim();
+    if cfg.is_empty() || obs.is_empty() {
+        return true;
+    }
+    if cfg.eq_ignore_ascii_case(obs) {
+        return true;
+    }
+    match (cfg.split_once('/'), obs.split_once('/')) {
+        (Some((cp, cm)), Some((op, om))) => {
+            cp.eq_ignore_ascii_case(op) && cm.eq_ignore_ascii_case(om)
+        }
+        (None, Some((_, om))) => cfg.eq_ignore_ascii_case(om),
+        (Some((_, cm)), None) => cm.eq_ignore_ascii_case(obs),
+        (None, None) => false,
+    }
 }
 
 impl TurnTimingTracker {

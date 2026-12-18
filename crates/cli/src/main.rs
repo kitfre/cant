@@ -168,6 +168,12 @@ enum Commands {
     },
     /// Ping the daemon (auto-starts if not running)
     Ping,
+    /// Show daemon workspaces, lifetime usage, and durable REPL restart totals
+    Status {
+        /// Output raw JSON status snapshot
+        #[arg(long)]
+        json: bool,
+    },
     /// Gracefully shut down the daemon if running
     Shutdown(StopArgs),
     /// Restart the daemon (or start it if idle) and wait until ready
@@ -354,6 +360,57 @@ async fn main() {
             }
             Err(e) => Err(e),
         },
+        Commands::Status { json } => {
+            match send_daemon_request(&socket, &DaemonRequest::Status).await {
+                Ok(DaemonResponse::Status { status }) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+                    } else {
+                        let active = status.workspaces.iter().filter(|w| w.active).count();
+                        println!("cant daemon v{} (pid {})", status.version, status.pid);
+                        println!(
+                            "workspaces:    {} ({} active)",
+                            status.workspaces.len(),
+                            active
+                        );
+                        for ws in &status.workspaces {
+                            let state = if ws.active { "active" } else { "idle" };
+                            let usage = match ws.usage {
+                                Some(u) => format!(
+                                    "{}/{} evals, {}/{} source bytes",
+                                    u.evaluations, u.max_evaluations, u.source_bytes, u.max_sources
+                                ),
+                                None => "no evals yet".into(),
+                            };
+                            println!(
+                                "  {} · g{} · {} · {} · {}",
+                                ws.session_id, ws.generation, state, usage, ws.cwd
+                            );
+                        }
+                        let r = status.repl_restarts;
+                        let last = r
+                            .last_restart_at_ms
+                            .map(|ms| format!(", last_restart_at_ms={ms}"))
+                            .unwrap_or_default();
+                        println!(
+                            "repl restarts: {} (budget_evaluations={}, budget_sources={}, runtime_failure={}, catalog_changed={}, cancelled={}, reset={}{})",
+                            r.total,
+                            r.budget_evaluations,
+                            r.budget_sources,
+                            r.runtime_failure,
+                            r.catalog_changed,
+                            r.cancelled,
+                            r.reset,
+                            last
+                        );
+                    }
+                    Ok(())
+                }
+                Ok(DaemonResponse::Error { message }) => Err(message),
+                Ok(_) => Err("Unexpected daemon response.".into()),
+                Err(e) => Err(e),
+            }
+        }
         Commands::Peers { all } => {
             match send_daemon_request(&socket, &DaemonRequest::ListPeers { include_stale: all })
                 .await
@@ -529,15 +586,26 @@ async fn main() {
                             mb(status.driver_sessions_bytes),
                         );
                         println!(
-                                "entities:    {} channels ({} open, {} closed, {} pinned), {} messages, {} sessions, {} blobs",
-                                status.channel_count,
-                                status.open_channel_count,
-                                status.closed_channel_count,
-                                status.pinned_channel_count,
-                                status.message_count,
-                                status.session_count,
-                                status.blob_count,
-                            );
+                            "entities:    {} channels ({} open, {} closed, {} pinned), {} messages, {} sessions, {} blobs",
+                            status.channel_count,
+                            status.open_channel_count,
+                            status.closed_channel_count,
+                            status.pinned_channel_count,
+                            status.message_count,
+                            status.session_count,
+                            status.blob_count,
+                        );
+                        let r = status.repl_restarts;
+                        println!(
+                            "restarts:    {} total (budget_evaluations={}, budget_sources={}, runtime_failure={}, catalog_changed={}, cancelled={}, reset={})",
+                            r.total,
+                            r.budget_evaluations,
+                            r.budget_sources,
+                            r.runtime_failure,
+                            r.catalog_changed,
+                            r.cancelled,
+                            r.reset,
+                        );
                         Ok(())
                     }
                     Ok(DaemonResponse::Error { message }) => Err(message),
@@ -978,6 +1046,7 @@ mod tests {
             workspace_id: "ws-1".into(),
             generation: 1,
             active,
+            usage: None,
         }
     }
 

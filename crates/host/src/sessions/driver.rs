@@ -211,6 +211,11 @@ pub struct InitOutcome {
     pub driver_handle: Option<DriverSessionHandle>,
     pub resumed_natively: bool,
     pub model: Option<String>,
+    /// Effective model reported by the driver on attach, used to detect silent
+    /// fallback on native resume without rewriting user aliases in `summary.model`.
+    pub observed_model: Option<String>,
+    /// Effective context window reported by the driver on attach, if known.
+    pub observed_context_window: Option<u64>,
     pub available_models: Vec<ModelOption>,
 }
 
@@ -257,6 +262,7 @@ pub enum SessionEvent {
         rpc_id: Value,
         request: PermissionRequest,
     },
+    ContextUsage(Option<cant_protocol::daemon::ContextUsage>),
     TurnComplete {
         assistant_text: String,
         stop_reason: String,
@@ -486,6 +492,16 @@ pub(super) async fn shutdown_gracefully(
         }
     }
     String::new()
+}
+
+pub(super) fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+}
+
+pub(super) fn json_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
+    let map = obj.as_object()?;
+    keys.iter().find_map(|k| map.get(*k).and_then(json_u64))
 }
 
 pub(crate) fn enrich_error(err: String, stderr: &str) -> String {

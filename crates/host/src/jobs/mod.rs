@@ -378,6 +378,7 @@ mod unified_tests {
             file_coverage: Default::default(),
             outputs: Default::default(),
             pins: Default::default(),
+            workspace: Default::default(),
             sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
             comms,
         }

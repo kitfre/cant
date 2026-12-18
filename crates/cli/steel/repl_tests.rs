@@ -481,14 +481,45 @@ fn inventory_is_sorted_paginated_bounded_and_user_default() {
 }
 
 #[test]
-fn lifetime_budgets_are_fatal_not_scheme_errors() {
+fn lifetime_budgets_are_typed_fatal_errors_not_scheme_errors() {
+    assert_eq!((MAX_EVALUATIONS, MAX_SOURCES), (10_000, 1 << 30));
     let mut w = fixture();
     let request: ReplRequest = serde_json::from_value(json!({"op":"eval"})).unwrap();
+    let exhausted = |w: &mut Workspace| {
+        let error = w.execute(&request, "42", json!({})).unwrap_err();
+        *error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<BudgetExceeded>())
+            .expect("typed budget error")
+    };
     w.evaluations = MAX_EVALUATIONS;
-    assert!(w.execute(&request, "42", json!({})).is_err());
+    let evaluations = exhausted(&mut w);
+    assert_eq!(evaluations.kind, BudgetKind::Evaluations);
+    assert_eq!(evaluations.usage.evaluations, MAX_EVALUATIONS as u64);
+    assert_eq!(evaluations.usage.max_evaluations, MAX_EVALUATIONS as u64);
     w.evaluations = 0;
     w.submitted_bytes = MAX_SOURCES;
-    assert!(w.execute(&request, "42", json!({})).is_err());
+    let sources = exhausted(&mut w);
+    assert_eq!(sources.kind, BudgetKind::Sources);
+    assert_eq!(sources.usage.source_bytes, MAX_SOURCES as u64);
+    assert_eq!(sources.usage.max_sources, MAX_SOURCES as u64);
+}
+
+#[test]
+fn usage_counts_evaluations_and_the_larger_source_measure() {
+    let mut w = fixture();
+    let bootstrap = w.usage();
+    assert_eq!(bootstrap.evaluations, 0);
+    // Retained bootstrap sources already count before the first submission.
+    assert!(bootstrap.source_bytes > 0);
+    eval(&mut w, "(define x 1)").unwrap();
+    // Metadata never counts as an evaluation.
+    metadata(&mut w, "x");
+    assert!(eval(&mut w, "(car '())").is_err());
+    let usage = w.usage();
+    assert_eq!(usage.evaluations, 2);
+    assert!(usage.source_bytes >= bootstrap.source_bytes);
+    assert!(usage.source_bytes >= w.submitted_bytes as u64);
 }
 
 #[test]

@@ -479,6 +479,24 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 languages: vec![cant_protocol::daemon::STEEL.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
+            DaemonRequest::Status => {
+                let workspaces = manager.list_workspaces().await;
+                let st = Arc::clone(manager.store());
+                match tokio::task::spawn_blocking(move || st.restart_totals(None)).await {
+                    Ok(Ok(repl_restarts)) => DaemonResponse::Status {
+                        status: cant_protocol::daemon::DaemonStatusSnapshot {
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                            pid: std::process::id(),
+                            workspaces,
+                            repl_restarts,
+                        },
+                    },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("status task failed: {e}"),
+                    },
+                }
+            }
             DaemonRequest::Repl { key, request } => {
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
@@ -3953,6 +3971,7 @@ pub(crate) mod tests {
                     resume_mode: None,
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
+                    context_usage: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: None,
@@ -4144,5 +4163,48 @@ pub(crate) mod tests {
             }
         };
         rebound.cleanup().expect("cleanup rebound guard");
+    }
+
+    #[tokio::test]
+    async fn daemon_status_snapshot_reports_workspaces_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("status.sock");
+        let mgr = test_manager();
+        mgr.store().record_restart(crate::store::RestartEvent {
+            reason: cant_protocol::daemon::RestartReason::BudgetEvaluations,
+            session_id: "sess_demo".into(),
+            cwd: "/workspace/demo".into(),
+            evaluations: 10_000,
+            source_bytes: 4096,
+            timestamp_ms: 1_234,
+        });
+        let server = tokio::spawn({
+            let sock = sock.clone();
+            async move { run_daemon(&sock, mgr).await }
+        });
+        for _ in 0..50 {
+            if matches!(
+                send_daemon_request_if_running(&sock, &DaemonRequest::Ping).await,
+                Ok(Some(DaemonResponse::Pong { .. }))
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let resp = send_daemon_request(&sock, &DaemonRequest::Status)
+            .await
+            .expect("status request");
+        match resp {
+            DaemonResponse::Status { status } => {
+                assert_eq!(status.repl_restarts.budget_evaluations, 1);
+                assert_eq!(status.repl_restarts.total, 1);
+                assert_eq!(status.repl_restarts.last_restart_at_ms, Some(1_234));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
+        let _ = server.await;
     }
 }

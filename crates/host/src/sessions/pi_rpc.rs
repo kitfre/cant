@@ -1,18 +1,21 @@
 //! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
 
 use super::driver::{
-    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
+    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
+    ThoughtBurstTracker,
 };
 use super::skills::SessionSkillLaunch;
 use crate::driver_io;
-use cant_protocol::daemon::{PermissionOption, PermissionRequest};
+use cant_protocol::daemon::{
+    ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
+};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -87,6 +90,8 @@ pub struct PiRpcProcess {
     next_req_id: u64,
     session_file: Option<std::path::PathBuf>,
     resumed_existing_file: bool,
+    context_window: Option<u64>,
+    supports_session_stats: bool,
     // Pi reads skill bodies on demand and re-scans the directory on reload.
     _skill_dir: Option<TempDir>,
 }
@@ -192,6 +197,8 @@ impl PiRpcProcess {
             next_req_id: 1,
             session_file,
             resumed_existing_file,
+            context_window: None,
+            supports_session_stats: false,
             _skill_dir: skill_dir,
         })
     }
@@ -218,10 +225,10 @@ impl PiRpcProcess {
                 self.frame.clear();
                 continue;
             }
-            let msg: Value = serde_json::from_slice(slice)
-                .map_err(|e| format!("invalid pi RPC JSON record: {e}"))?;
+            let parsed = serde_json::from_slice(slice)
+                .map_err(|e| format!("invalid pi RPC JSON record: {e}"));
             self.frame.clear();
-            return Ok(msg);
+            return parsed;
         }
     }
 
@@ -255,12 +262,24 @@ impl PiRpcProcess {
                 {
                     return Err("Pi did not confirm the managed fork and its history".into());
                 }
+                self.context_window =
+                    json_u64_field(&msg["data"]["model"], &["contextWindow", "context_window"])
+                        .filter(|&w| w > 0);
+                let observed_model = extract_pi_observed_model(&msg["data"]["model"]);
+                self.supports_session_stats =
+                    msg["data"].get("model").is_some_and(Value::is_object)
+                        || msg["data"]
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
                 let reported_file = reported_file.or_else(|| self.session_file.clone());
                 let driver_handle =
                     reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
                 return Ok(InitOutcome {
                     driver_handle,
                     resumed_natively: self.resumed_existing_file,
+                    observed_model,
+                    observed_context_window: self.context_window,
                     ..Default::default()
                 });
             }
@@ -314,12 +333,16 @@ impl PiRpcProcess {
         }))
         .await?;
 
-        let mut assistant_text = String::new();
-        let mut fallback_text = String::new();
-        let mut turn_error: Option<String> = None;
-        let mut stop_reason = "end_turn".to_string();
-        let mut cancelled_sent = false;
-        let mut thoughts = ThoughtBurstTracker::new(turn_seq);
+        let mut state = PiTurnState {
+            assistant_text: String::new(),
+            fallback_text: String::new(),
+            turn_error: None,
+            stop_reason: "end_turn".to_string(),
+            cancelled_sent: false,
+            last_exact_tokens: None,
+            compacted: false,
+            thoughts: ThoughtBurstTracker::new(turn_seq),
+        };
 
         loop {
             tokio::select! {
@@ -332,8 +355,8 @@ impl PiRpcProcess {
                     self.send_extension_ui_reply(perm_rpc_id, option_id.as_deref()).await?;
                 }
                 Some(()) = cancel_rx.recv() => {
-                    if !cancelled_sent {
-                        cancelled_sent = true;
+                    if !state.cancelled_sent {
+                        state.cancelled_sent = true;
                         let abort_id = format!("abort-{}", self.next_req_id);
                         self.next_req_id += 1;
                         let _ = self.send(json!({"id": abort_id, "type": "abort"})).await;
@@ -345,7 +368,7 @@ impl PiRpcProcess {
                         Some("response") => {
                             if rec["id"].as_str() == Some(req_id.as_str()) {
                                 if rec["success"] == false {
-                                    if let Some(ev) = thoughts.finalize() {
+                                    if let Some(ev) = state.thoughts.finalize() {
                                         on_event(ev);
                                     }
                                     let err = rec["error"]
@@ -353,18 +376,18 @@ impl PiRpcProcess {
                                         .unwrap_or("pi prompt rejected")
                                         .to_string();
                                     on_event(SessionEvent::TurnComplete {
-                                        assistant_text,
+                                        assistant_text: state.assistant_text,
                                         stop_reason: "error".into(),
                                         error: Some(err),
                                     });
                                     return Ok(());
                                 }
                                 if rec["data"]["disposition"].as_str() == Some("handled") {
-                                    if let Some(ev) = thoughts.finalize() {
+                                    if let Some(ev) = state.thoughts.finalize() {
                                         on_event(ev);
                                     }
                                     on_event(SessionEvent::TurnComplete {
-                                        assistant_text,
+                                        assistant_text: state.assistant_text,
                                         stop_reason: "handled".into(),
                                         error: None,
                                     });
@@ -372,230 +395,432 @@ impl PiRpcProcess {
                                 }
                             }
                         }
-                        Some("message_update") => {
-                            let ev = &rec["assistantMessageEvent"];
-                            match ev["type"].as_str() {
-                                Some("thinking_delta") => {
-                                    if let Some(delta) = ev["delta"].as_str() {
-                                        if let Some(act) =
-                                            thoughts.push_delta(delta, Instant::now())
-                                        {
-                                            on_event(act);
-                                        }
-                                    }
-                                }
-                                Some("thinking_end") => {
-                                    let fallback = ev["content"]
-                                        .as_str()
-                                        .or_else(|| ev["thinking"].as_str());
-                                    if let Some(act) = thoughts.finalize_with_fallback(fallback) {
-                                        on_event(act);
-                                    }
-                                }
-                                Some("text_delta") => {
-                                    if let Some(delta) = ev["delta"].as_str() {
-                                        if !delta.is_empty() {
-                                            if let Some(act) = thoughts.finalize() {
-                                                on_event(act);
-                                            }
-                                            assistant_text.push_str(delta);
-                                            on_event(SessionEvent::Delta(delta.to_string()));
-                                        }
-                                    }
-                                }
-                                Some("text_start") | Some("toolcall_start") => {
-                                    if let Some(act) = thoughts.finalize() {
-                                        on_event(act);
-                                    }
-                                }
-                                Some("error") => {
-                                    if let Some(act) = thoughts.finalize() {
-                                        on_event(act);
-                                    }
-                                    if let Some(msg) = ev["error"]["errorMessage"]
-                                        .as_str()
-                                        .or_else(|| ev["reason"].as_str())
-                                    {
-                                        turn_error = Some(msg.to_string());
-                                        stop_reason = "error".into();
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some("message_end") => {
-                            if let Some(act) = thoughts.finalize() {
-                                on_event(act);
-                            }
-                            let msg = &rec["message"];
-                            if msg["role"] == "assistant" {
-                                if let Some(sr) = msg["stopReason"].as_str() {
-                                    stop_reason = sr.to_string();
-                                }
-                                if let Some(err) = msg["errorMessage"]
-                                    .as_str()
-                                    .filter(|s| !s.trim().is_empty())
-                                {
-                                    turn_error = Some(err.to_string());
-                                }
-                                if assistant_text.is_empty() {
-                                    if let Some(blocks) = msg["content"].as_array() {
-                                    let joined: String = blocks
-                                        .iter()
-                                        .filter(|b| b["type"] == "text")
-                                        .filter_map(|b| b["text"].as_str())
-                                        .collect();
-                                        if !joined.is_empty() {
-                                            fallback_text = joined;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Some("tool_execution_start") => {
-                            if let Some(act) = thoughts.finalize() {
-                                on_event(act);
-                            }
-                            let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
-                            let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
-                            let args = &rec["args"];
-                            let (code, language, summary) =
-                                summarize_pi_tool_start(&tool_name, args);
-                            on_event(SessionEvent::Activity {
-                                summary,
-                                active: true,
-                                call_id,
-                                tool_name: Some(tool_name),
-                                code,
-                                language,
-                                output: None,
-                            });
-                        }
-                        Some("tool_execution_end") => {
-                            let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
-                            let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
-                            let is_err = rec["isError"] == true;
-                            let summary = if is_err {
-                                format!("{tool_name} ✗")
-                            } else {
-                                format!("{tool_name} ✓")
-                            };
-                            let output = extract_pi_tool_result(&rec["result"]);
-                            on_event(SessionEvent::Activity {
-                                summary,
-                                active: false,
-                                call_id,
-                                tool_name: Some(tool_name),
-                                code: None,
-                                language: None,
-                                output,
-                            });
-                        }
-                        Some("extension_ui_request") => {
-                            let ui_id = rec["id"].as_str().unwrap_or_default().to_string();
-                            let method = rec["method"].as_str().unwrap_or_default();
-                            match method {
-                                "confirm" | "select" if !cancelled_sent => {
-                                    let title = rec["title"]
-                                        .as_str()
-                                        .unwrap_or("Pi confirmation")
-                                        .to_string();
-                                    let detail = rec["message"].as_str().map(ToString::to_string);
-                                    let options = if method == "confirm" {
-                                        vec![
-                                            PermissionOption {
-                                                option_id: "allow".into(),
-                                                label: "Confirm".into(),
-                                                kind: Some("allow_once".into()),
-                                            },
-                                            PermissionOption {
-                                                option_id: "deny".into(),
-                                                label: "Deny".into(),
-                                                kind: Some("reject_once".into()),
-                                            },
-                                        ]
-                                    } else {
-                                        let mut opts: Vec<PermissionOption> = rec["options"]
-                                            .as_array()
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .filter_map(|v| v.as_str())
-                                                    .map(|s| PermissionOption {
-                                                        option_id: s.to_string(),
-                                                        label: s.to_string(),
-                                                        kind: None,
-                                                    })
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                        opts.push(PermissionOption {
-                                            option_id: "__cancel__".into(),
-                                            label: "Cancel".into(),
-                                            kind: Some("reject_once".into()),
-                                        });
-                                        opts
-                                    };
-                                    on_event(SessionEvent::PermissionRequested {
-                                        rpc_id: json!({"id": ui_id, "method": method}),
-                                        request: PermissionRequest {
-                                            requested_at_ms: None,
-                                            request_id: format!(
-                                                "perm_{}",
-                                                &Uuid::new_v4().simple().to_string()[..12]
-                                            ),
-                                            session_id: session_id.to_string(),
-                                            handle: handle.map(ToString::to_string),
-                                            title,
-                                            detail,
-                                            options,
-                                        },
-                                    });
-                                }
-                                "confirm" | "select" | "input" | "editor" => {
-                                    let _ = self
-                                        .send(json!({
-                                            "type": "extension_ui_response",
-                                            "id": ui_id,
-                                            "cancelled": true,
-                                        }))
-                                        .await;
-                                }
-                                _ => {
-                                    // Fire-and-forget UI notifications (notify, setStatus, etc.)
-                                }
-                            }
-                        }
-                        Some("auto_retry_end") => {
-                            // Pi reports retry success for any non-error assistant stop,
-                            // including an abort. Only settle the turn at agent_settled.
-                            if rec["success"] == true && stop_reason != "aborted" {
-                                turn_error = None;
-                            } else if let Some(err) = rec["finalError"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                turn_error = Some(err.to_string());
-                            }
-                        }
                         Some("agent_settled") => {
-                            if let Some(act) = thoughts.finalize() {
+                            // Seal turn A's reply/error/activity before any post-settle stats
+                            // exchange so deferred extension-triggered runs cannot mutate or
+                            // stream into the already-settled turn.
+                            if let Some(act) = state.thoughts.finalize() {
                                 on_event(act);
                             }
-                            let final_text = if assistant_text.is_empty() {
-                                fallback_text
+                            let final_text = if state.assistant_text.is_empty() {
+                                state.fallback_text
                             } else {
-                                assistant_text
+                                state.assistant_text
                             };
+                            let final_stop_reason = state.stop_reason;
+                            let final_error = state.turn_error;
+                            if self.supports_session_stats {
+                                match self
+                                    .query_session_stats(
+                                        turn_seq,
+                                        state.last_exact_tokens,
+                                        state.compacted,
+                                        stop,
+                                    )
+                                    .await
+                                {
+                                    PiStatsContextOutcome::Usage(usage) => {
+                                        on_event(SessionEvent::ContextUsage(Some(usage)));
+                                    }
+                                    PiStatsContextOutcome::Clear => {
+                                        on_event(SessionEvent::ContextUsage(None));
+                                    }
+                                    PiStatsContextOutcome::Ignore => {}
+                                }
+                            }
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text: final_text,
-                                stop_reason,
-                                error: turn_error,
+                                stop_reason: final_stop_reason,
+                                error: final_error,
                             });
                             return Ok(());
                         }
-                        _ => {}
+                        _ => {
+                            self.dispatch_record(
+                                &rec,
+                                session_id,
+                                handle,
+                                turn_seq,
+                                &mut state,
+                                &mut on_event,
+                            )
+                            .await;
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    async fn dispatch_record<F>(
+        &mut self,
+        rec: &Value,
+        session_id: &str,
+        handle: Option<&str>,
+        turn_seq: u64,
+        state: &mut PiTurnState,
+        on_event: &mut F,
+    ) where
+        F: FnMut(SessionEvent),
+    {
+        match rec["type"].as_str() {
+            Some("message_update") => {
+                let ev = &rec["assistantMessageEvent"];
+                match ev["type"].as_str() {
+                    Some("thinking_delta") => {
+                        if let Some(delta) = ev["delta"].as_str() {
+                            if let Some(act) = state.thoughts.push_delta(delta, Instant::now()) {
+                                on_event(act);
+                            }
+                        }
+                    }
+                    Some("thinking_end") => {
+                        let fallback = ev["content"].as_str().or_else(|| ev["thinking"].as_str());
+                        if let Some(act) = state.thoughts.finalize_with_fallback(fallback) {
+                            on_event(act);
+                        }
+                    }
+                    Some("text_delta") => {
+                        if let Some(delta) = ev["delta"].as_str() {
+                            if !delta.is_empty() {
+                                if let Some(act) = state.thoughts.finalize() {
+                                    on_event(act);
+                                }
+                                state.assistant_text.push_str(delta);
+                                on_event(SessionEvent::Delta(delta.to_string()));
+                            }
+                        }
+                    }
+                    Some("text_start") | Some("toolcall_start") => {
+                        if let Some(act) = state.thoughts.finalize() {
+                            on_event(act);
+                        }
+                    }
+                    Some("error") => {
+                        if let Some(act) = state.thoughts.finalize() {
+                            on_event(act);
+                        }
+                        if let Some(msg) = ev["error"]["errorMessage"]
+                            .as_str()
+                            .or_else(|| ev["reason"].as_str())
+                        {
+                            state.turn_error = Some(msg.to_string());
+                            state.stop_reason = "error".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_end") => {
+                if let Some(act) = state.thoughts.finalize() {
+                    on_event(act);
+                }
+                let msg = &rec["message"];
+                if msg["role"] == "assistant" {
+                    if let Some(sr) = msg["stopReason"].as_str() {
+                        state.stop_reason = sr.to_string();
+                    }
+                    if let Some(err) = msg["errorMessage"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        state.turn_error = Some(err.to_string());
+                    }
+                    let is_failed_stop =
+                        matches!(msg["stopReason"].as_str(), Some("aborted" | "error"));
+                    if !is_failed_stop {
+                        if let (Some(tokens), Some(window)) = (
+                            parse_pi_message_usage_tokens(&msg["usage"]),
+                            self.context_window,
+                        ) {
+                            state.last_exact_tokens = Some(tokens);
+                            state.compacted = false;
+                            if let Some(usage) = ContextUsage::new(
+                                tokens,
+                                window,
+                                ContextUsageSource::Exact,
+                                crate::now_ms(),
+                                Some(turn_seq),
+                            ) {
+                                on_event(SessionEvent::ContextUsage(Some(usage)));
+                            }
+                        }
+                    }
+                    if state.assistant_text.is_empty() {
+                        if let Some(blocks) = msg["content"].as_array() {
+                            let joined: String = blocks
+                                .iter()
+                                .filter(|b| b["type"] == "text")
+                                .filter_map(|b| b["text"].as_str())
+                                .collect();
+                            if !joined.is_empty() {
+                                state.fallback_text = joined;
+                            }
+                        }
+                    }
+                }
+            }
+            Some("tool_execution_start") => {
+                if let Some(act) = state.thoughts.finalize() {
+                    on_event(act);
+                }
+                let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
+                let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
+                let args = &rec["args"];
+                let (code, language, summary) = summarize_pi_tool_start(&tool_name, args);
+                on_event(SessionEvent::Activity {
+                    summary,
+                    active: true,
+                    call_id,
+                    tool_name: Some(tool_name),
+                    code,
+                    language,
+                    output: None,
+                });
+            }
+            Some("tool_execution_end") => {
+                let tool_name = rec["toolName"].as_str().unwrap_or("tool").to_string();
+                let call_id = rec["toolCallId"].as_str().map(ToString::to_string);
+                let is_err = rec["isError"] == true;
+                let summary = if is_err {
+                    format!("{tool_name} ✗")
+                } else {
+                    format!("{tool_name} ✓")
+                };
+                let output = extract_pi_tool_result(&rec["result"]);
+                on_event(SessionEvent::Activity {
+                    summary,
+                    active: false,
+                    call_id,
+                    tool_name: Some(tool_name),
+                    code: None,
+                    language: None,
+                    output,
+                });
+            }
+            Some("extension_ui_request") => {
+                let ui_id = rec["id"].as_str().unwrap_or_default().to_string();
+                let method = rec["method"].as_str().unwrap_or_default();
+                match method {
+                    "confirm" | "select" if !state.cancelled_sent => {
+                        let title = rec["title"]
+                            .as_str()
+                            .unwrap_or("Pi confirmation")
+                            .to_string();
+                        let detail = rec["message"].as_str().map(ToString::to_string);
+                        let options = if method == "confirm" {
+                            vec![
+                                PermissionOption {
+                                    option_id: "allow".into(),
+                                    label: "Confirm".into(),
+                                    kind: Some("allow_once".into()),
+                                },
+                                PermissionOption {
+                                    option_id: "deny".into(),
+                                    label: "Deny".into(),
+                                    kind: Some("reject_once".into()),
+                                },
+                            ]
+                        } else {
+                            let mut opts: Vec<PermissionOption> = rec["options"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .map(|s| PermissionOption {
+                                            option_id: s.to_string(),
+                                            label: s.to_string(),
+                                            kind: None,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            opts.push(PermissionOption {
+                                option_id: "__cancel__".into(),
+                                label: "Cancel".into(),
+                                kind: Some("reject_once".into()),
+                            });
+                            opts
+                        };
+                        on_event(SessionEvent::PermissionRequested {
+                            rpc_id: json!({"id": ui_id, "method": method}),
+                            request: PermissionRequest {
+                                requested_at_ms: None,
+                                request_id: format!(
+                                    "perm_{}",
+                                    &Uuid::new_v4().simple().to_string()[..12]
+                                ),
+                                session_id: session_id.to_string(),
+                                handle: handle.map(ToString::to_string),
+                                title,
+                                detail,
+                                options,
+                            },
+                        });
+                    }
+                    "confirm" | "select" | "input" | "editor" => {
+                        let _ = self
+                            .send(json!({
+                                "type": "extension_ui_response",
+                                "id": ui_id,
+                                "cancelled": true,
+                            }))
+                            .await;
+                    }
+                    _ => {
+                        // Fire-and-forget UI notifications (notify, setStatus, etc.)
+                    }
+                }
+            }
+            Some("auto_retry_end") => {
+                // Pi reports retry success for any non-error assistant stop,
+                // including an abort. Only settle the turn at agent_settled.
+                if rec["success"] == true && state.stop_reason != "aborted" {
+                    state.turn_error = None;
+                } else if let Some(err) =
+                    rec["finalError"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    state.turn_error = Some(err.to_string());
+                }
+            }
+            Some("compaction_end") | Some("auto_compaction_end")
+                if is_successful_compaction(rec) =>
+            {
+                state.compacted = true;
+                state.last_exact_tokens = None;
+                on_event(SessionEvent::ContextUsage(None));
+            }
+            _ => {}
+        }
+    }
+
+    /// Write a message before `deadline`, honouring `stop`. If the write times out or
+    /// fails (potentially leaving a partially written JSONL line), drop `self.stdin` so
+    /// subsequent turns fail cleanly rather than corrupting the wire.
+    async fn send_before(
+        &mut self,
+        msg: Value,
+        deadline: tokio::time::Instant,
+        stop: &CancellationToken,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            res = tokio::time::timeout_at(deadline, self.send(msg)) => {
+                match res {
+                    Ok(Ok(())) => true,
+                    Ok(Err(_)) | Err(_) => {
+                        self.stdin = None;
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Best-effort post-settle `get_session_stats` query.
+    ///
+    /// Turn A is already sealed before this runs: deltas, messages, tool events, and
+    /// errors from any deferred run (`agent_start`) are ignored here and can never
+    /// mutate Turn A. One shared 500 ms deadline and `stop` token cover every read and
+    /// write (including answering late `extension_ui_request` frames with `cancelled: true`
+    /// so Pi callers are never left waiting). Malformed JSON lines are cleared and skipped.
+    async fn query_session_stats(
+        &mut self,
+        turn_seq: u64,
+        mut last_exact_tokens: Option<u64>,
+        mut compacted: bool,
+        stop: &CancellationToken,
+    ) -> PiStatsContextOutcome {
+        let stats_id = format!("stats-{}", self.next_req_id);
+        self.next_req_id += 1;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        if !self
+            .send_before(
+                json!({"id": stats_id, "type": "get_session_stats"}),
+                deadline,
+                stop,
+            )
+            .await
+        {
+            return PiStatsContextOutcome::Ignore;
+        }
+        let mut next_run_started = false;
+        let mut cleared_by_compaction = false;
+        let fallback = |cleared: bool| {
+            if cleared {
+                PiStatsContextOutcome::Clear
+            } else {
+                PiStatsContextOutcome::Ignore
+            }
+        };
+        loop {
+            let rec = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return fallback(cleared_by_compaction),
+                res = tokio::time::timeout_at(deadline, self.read_raw_record()) => {
+                    match res {
+                        Ok(Ok(rec)) => rec,
+                        // Malformed JSON line was already cleared from `self.frame`; keep reading.
+                        Ok(Err(err)) if err.starts_with("invalid pi RPC JSON record:") => continue,
+                        // Timeout (partial read preserved in `self.frame`) or EOF/IO failure.
+                        _ => return fallback(cleared_by_compaction),
+                    }
+                }
+            };
+            if rec["type"] == "response" && rec["id"].as_str() == Some(stats_id.as_str()) {
+                if rec["success"] != true {
+                    return fallback(cleared_by_compaction);
+                }
+                let parsed = parse_pi_session_stats_usage(
+                    &rec["data"],
+                    &mut self.context_window,
+                    last_exact_tokens,
+                    compacted,
+                    turn_seq,
+                );
+                return match parsed {
+                    PiStatsContextOutcome::Ignore if cleared_by_compaction => {
+                        PiStatsContextOutcome::Clear
+                    }
+                    other => other,
+                };
+            }
+            match rec["type"].as_str() {
+                Some("agent_start") => {
+                    // Deferred run B started after Turn A settled; stop attributing
+                    // any subsequent events to Turn A while still waiting for stats-A.
+                    next_run_started = true;
+                }
+                Some("extension_ui_request") => {
+                    let ui_id = rec["id"].as_str().unwrap_or_default().to_string();
+                    let method = rec["method"].as_str().unwrap_or_default();
+                    if matches!(method, "confirm" | "select" | "input" | "editor")
+                        && !self
+                            .send_before(
+                                json!({
+                                    "type": "extension_ui_response",
+                                    "id": ui_id,
+                                    "cancelled": true,
+                                }),
+                                deadline,
+                                stop,
+                            )
+                            .await
+                    {
+                        return fallback(cleared_by_compaction);
+                    }
+                }
+                Some("compaction_end") | Some("auto_compaction_end")
+                    if !next_run_started && is_successful_compaction(&rec) =>
+                {
+                    compacted = true;
+                    last_exact_tokens = None;
+                    cleared_by_compaction = true;
+                }
+                // Deliberately ignore post-settle message/delta/error/tool events so
+                // deferred runs never corrupt or stream into the sealed reply.
+                _ => {}
             }
         }
     }
@@ -608,6 +833,123 @@ impl PiRpcProcess {
             &mut self.stderr_task,
         )
         .await
+    }
+}
+
+fn extract_pi_observed_model(model: &Value) -> Option<String> {
+    let id = model["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let provider = model["provider"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(match provider {
+        Some(p) => format!("{p}/{id}"),
+        None => id.to_string(),
+    })
+}
+
+struct PiTurnState {
+    assistant_text: String,
+    fallback_text: String,
+    turn_error: Option<String>,
+    stop_reason: String,
+    cancelled_sent: bool,
+    last_exact_tokens: Option<u64>,
+    compacted: bool,
+    thoughts: ThoughtBurstTracker,
+}
+
+pub(super) fn is_successful_compaction(rec: &Value) -> bool {
+    if rec["aborted"].as_bool() == Some(true) {
+        return false;
+    }
+    if rec["errorMessage"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if rec.get("result").is_some_and(Value::is_null) {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PiStatsContextOutcome {
+    /// Authoritative context usage sample.
+    Usage(ContextUsage),
+    /// Authoritative unknown occupancy (e.g. post-compaction `contextUsage.tokens: null`).
+    Clear,
+    /// Missing/unusable stats payload; preserve prior sample.
+    Ignore,
+}
+
+/// Active context tokens from a single Pi assistant `message_end` usage block.
+/// Matches Pi's `calculateContextTokens`: `totalTokens || input + output + cacheRead + cacheWrite`.
+pub(super) fn parse_pi_message_usage_tokens(usage: &Value) -> Option<u64> {
+    if !usage.is_object() {
+        return None;
+    }
+    if let Some(total) = json_u64_field(usage, &["totalTokens", "total_tokens"]).filter(|&t| t > 0)
+    {
+        return Some(total);
+    }
+    let input = json_u64_field(usage, &["input", "inputTokens", "input_tokens"]).unwrap_or(0);
+    let output = json_u64_field(usage, &["output", "outputTokens", "output_tokens"]).unwrap_or(0);
+    let cache_read = json_u64_field(usage, &["cacheRead", "cache_read"]).unwrap_or(0);
+    let cache_write = json_u64_field(usage, &["cacheWrite", "cache_write"]).unwrap_or(0);
+    let sum = input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    (sum > 0).then_some(sum)
+}
+
+/// Parse Pi `get_session_stats` `data.contextUsage` (never cumulative `data.tokens`).
+pub(super) fn parse_pi_session_stats_usage(
+    data: &Value,
+    cached_window: &mut Option<u64>,
+    last_exact_tokens: Option<u64>,
+    compacted: bool,
+    turn_seq: u64,
+) -> PiStatsContextOutcome {
+    let Some(cu) = data
+        .get("contextUsage")
+        .or_else(|| data.get("context_usage"))
+        .filter(|v| v.is_object())
+    else {
+        return PiStatsContextOutcome::Ignore;
+    };
+    if let Some(window) =
+        json_u64_field(cu, &["contextWindow", "context_window"]).filter(|&w| w > 0)
+    {
+        *cached_window = Some(window);
+    }
+    // Authoritative null tokens (e.g. immediately after compaction) explicitly clears stale usage.
+    let explicit_null = ["tokens", "usedTokens", "used_tokens"]
+        .iter()
+        .any(|k| cu.get(*k).is_some_and(Value::is_null));
+    if explicit_null {
+        return PiStatsContextOutcome::Clear;
+    }
+    let Some(window) = *cached_window else {
+        return PiStatsContextOutcome::Ignore;
+    };
+    let Some(tokens) = json_u64_field(cu, &["tokens", "usedTokens", "used_tokens"]) else {
+        return PiStatsContextOutcome::Ignore;
+    };
+    let source = if !compacted && last_exact_tokens == Some(tokens) {
+        ContextUsageSource::Exact
+    } else {
+        ContextUsageSource::Estimated
+    };
+    match ContextUsage::new(tokens, window, source, crate::now_ms(), Some(turn_seq)) {
+        Some(usage) => PiStatsContextOutcome::Usage(usage),
+        None => PiStatsContextOutcome::Ignore,
     }
 }
 

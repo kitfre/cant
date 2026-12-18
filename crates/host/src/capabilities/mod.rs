@@ -124,6 +124,8 @@ mod tests {
         assert!(by_name("sessions.list").contains("pendingPermissions: [{"));
         assert_eq!(by_name("workspace.unpin"), "boolean");
         assert_eq!(by_name("workspace.pins"), "object<string, any>");
+        assert!(by_name("workspace.stats").contains("evaluations"));
+        assert!(by_name("workspace.stats").contains("restarts: {"));
         assert_eq!(by_name("room.get"), "any");
         assert_eq!(
             by_name("skills.list"),

@@ -4,8 +4,8 @@
 //! (Claude Code, Codex, etc.).
 
 pub use crate::pool::*;
-use crate::runner::ReplOrigin;
-pub use crate::runner::{MountedPrelude, PreludeExport};
+use crate::runner::{BudgetKind, ReplOrigin};
+pub use crate::runner::{MountedPrelude, PreludeExport, RunnerUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -724,6 +724,60 @@ pub struct SessionSummary {
     pub interrupted_turn_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_metrics: Option<TurnMetrics>,
+    /// Latest context-window occupancy of the current driver conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextUsageSource {
+    /// The harness reported the tokens occupying its active context window.
+    Exact,
+    /// The harness estimated occupancy (e.g. trailing messages since its last usage report).
+    Estimated,
+}
+
+/// Context-window occupancy as reported by a session's harness. The window is
+/// nonzero by construction, so the percentage is always finite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    pub context_window: std::num::NonZeroU64,
+    pub source: ContextUsageSource,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seq: Option<u64>,
+    /// Effective observed model that produced this sample (independent of any
+    /// configured user alias in `SessionSummary::model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl ContextUsage {
+    /// Construct a context usage sample, returning `None` if `context_window == 0`.
+    pub fn new(
+        used_tokens: u64,
+        context_window: u64,
+        source: ContextUsageSource,
+        updated_at_ms: u64,
+        turn_seq: Option<u64>,
+    ) -> Option<Self> {
+        Some(Self {
+            used_tokens,
+            context_window: std::num::NonZeroU64::new(context_window)?,
+            source,
+            updated_at_ms,
+            turn_seq,
+            model: None,
+        })
+    }
+
+    /// Share of the window in use. May exceed 100 when a harness overruns its window.
+    pub fn percent(&self) -> f64 {
+        self.used_tokens as f64 * 100.0 / self.context_window.get() as f64
+    }
 }
 
 /// Per-turn phase timing breakdown for interactive sessions (ms).
@@ -807,6 +861,8 @@ pub struct StorageStatusSummary {
     pub message_count: u64,
     pub session_count: u64,
     pub blob_count: u64,
+    #[serde(default)]
+    pub repl_restarts: ReplRestartTotals,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -982,6 +1038,7 @@ pub enum DaemonRequest {
         request: SkillRequest,
     },
     Ping,
+    Status,
     Repl {
         key: WorkspaceKey,
         request: ReplRequest,
@@ -1440,6 +1497,97 @@ pub struct WorkspaceSummary {
     pub workspace_id: String,
     pub generation: u64,
     pub active: bool,
+    /// Runner lifetime usage in this generation; absent until a submission completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<RunnerUsage>,
+}
+
+/// Why a persistent REPL workspace was discarded for a fresh generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartReason {
+    BudgetEvaluations,
+    BudgetSources,
+    RuntimeFailure,
+    CatalogChanged,
+    Cancelled,
+    Reset,
+}
+
+impl RestartReason {
+    pub const ALL: [Self; 6] = [
+        Self::BudgetEvaluations,
+        Self::BudgetSources,
+        Self::RuntimeFailure,
+        Self::CatalogChanged,
+        Self::Cancelled,
+        Self::Reset,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BudgetEvaluations => "budget_evaluations",
+            Self::BudgetSources => "budget_sources",
+            Self::RuntimeFailure => "runtime_failure",
+            Self::CatalogChanged => "catalog_changed",
+            Self::Cancelled => "cancelled",
+            Self::Reset => "reset",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == raw)
+    }
+}
+
+impl From<BudgetKind> for RestartReason {
+    fn from(kind: BudgetKind) -> Self {
+        match kind {
+            BudgetKind::Evaluations => Self::BudgetEvaluations,
+            BudgetKind::Sources => Self::BudgetSources,
+        }
+    }
+}
+
+/// Durable REPL workspace restart counts by reason.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplRestartTotals {
+    pub total: u64,
+    pub budget_evaluations: u64,
+    pub budget_sources: u64,
+    pub runtime_failure: u64,
+    pub catalog_changed: u64,
+    pub cancelled: u64,
+    pub reset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restart_at_ms: Option<u64>,
+}
+
+impl ReplRestartTotals {
+    pub fn add(&mut self, reason: RestartReason, count: u64, at_ms: u64) {
+        let slot = match reason {
+            RestartReason::BudgetEvaluations => &mut self.budget_evaluations,
+            RestartReason::BudgetSources => &mut self.budget_sources,
+            RestartReason::RuntimeFailure => &mut self.runtime_failure,
+            RestartReason::CatalogChanged => &mut self.catalog_changed,
+            RestartReason::Cancelled => &mut self.cancelled,
+            RestartReason::Reset => &mut self.reset,
+        };
+        *slot += count;
+        self.total += count;
+        self.last_restart_at_ms = self.last_restart_at_ms.max(Some(at_ms));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusSnapshot {
+    pub version: String,
+    pub pid: u32,
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(default)]
+    pub repl_restarts: ReplRestartTotals,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1663,6 +1811,9 @@ pub enum DaemonResponse {
         pid: u32,
         languages: Vec<String>,
         drivers: Vec<String>,
+    },
+    Status {
+        status: DaemonStatusSnapshot,
     },
     Repl(ReplToolResponse),
     Workspaces {

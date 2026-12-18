@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -478,6 +478,25 @@ CREATE TRIGGER delete_room_skill_overrides AFTER DELETE ON channels BEGIN
 END;
 "#;
 
+const MIGRATION_V19: &str = r#"
+ALTER TABLE sessions ADD COLUMN context_usage_json TEXT;
+CREATE TABLE repl_restarts (
+    id INTEGER PRIMARY KEY,
+    reason TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    evaluations INTEGER NOT NULL,
+    source_bytes INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_repl_restarts_session ON repl_restarts(session_id, reason);
+CREATE TABLE repl_restart_totals (
+    reason TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -703,6 +722,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v18", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v18 migration", e))?;
+    }
+    if version < 19 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v19 migration", e))?;
+        tx.execute_batch(MIGRATION_V19)
+            .map_err(|e| classify_migration_error("apply v19 migration", e))?;
+        tx.pragma_update(None, "user_version", 19u32)
+            .map_err(|e| classify_migration_error("set user_version v19", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v19 migration", e))?;
     }
     Ok(())
 }
@@ -1104,6 +1134,141 @@ mod tests {
             .unwrap();
         assert_eq!(room.messages[0].origin.as_ref(), Some(&origin));
         reopened.shutdown();
+    }
+
+    #[test]
+    fn restarts_v19_upgrades_v18_in_place_and_matches_a_fresh_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        let db = Connection::open(&path).unwrap();
+        create_v15(&db);
+        for migration in [MIGRATION_V16, MIGRATION_V17, MIGRATION_V18] {
+            db.execute_batch(migration).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO channels(id,kind,created_at,updated_at) VALUES ('ch-1','room',1,1);
+             INSERT INTO sessions(id,channel_id,driver,cwd,created_at,updated_at)
+                 VALUES ('guide','ch-1','pi','/workspace/demo',1,1);
+             INSERT INTO skill_overrides(scope_kind,scope_key,name,enabled,updated_ms)
+                 VALUES ('room','ch-1','demo',0,1);
+             PRAGMA user_version=18;",
+        )
+        .unwrap();
+        drop(db);
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        let store = StateStore::open(&cfg).unwrap().0;
+        store.record_restart(crate::store::RestartEvent {
+            reason: cant_protocol::daemon::RestartReason::BudgetSources,
+            session_id: "guide".into(),
+            cwd: "/workspace/demo".into(),
+            evaluations: 3,
+            source_bytes: 9,
+            timestamp_ms: 5,
+        });
+        let totals = store.restart_totals(Some("guide")).unwrap();
+        assert_eq!((totals.budget_sources, totals.total), (1, 1));
+        assert_eq!(store.storage_stats().unwrap().repl_restarts, totals);
+        // Verify context_usage_json persists across reopen and clears on reset_session.
+        let mut hydrated = store
+            .load_sessions_snapshot()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == "guide")
+            .unwrap();
+        assert_eq!(hydrated.row.summary.context_usage, None);
+        let usage = cant_protocol::daemon::ContextUsage::new(
+            42_000,
+            200_000,
+            cant_protocol::daemon::ContextUsageSource::Exact,
+            1_000,
+            Some(1),
+        )
+        .unwrap();
+        hydrated.row.summary.context_usage = Some(usage.clone());
+        store
+            .commit(StoreOp::UpsertSession(hydrated.row.clone()))
+            .unwrap();
+        store.shutdown();
+
+        let reopened = StateStore::open(&cfg).unwrap().0;
+        let loaded = reopened
+            .load_sessions_snapshot()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == "guide")
+            .unwrap();
+        assert_eq!(loaded.row.summary.context_usage, Some(usage));
+        reopened
+            .reset_session(
+                "guide",
+                cant_protocol::daemon::SessionStatus::Hibernated,
+                2_000,
+            )
+            .unwrap();
+        let after_reset = reopened
+            .load_sessions_snapshot()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == "guide")
+            .unwrap();
+        assert_eq!(after_reset.row.summary.context_usage, None);
+        reopened.shutdown();
+
+        let db = Connection::open(&path).unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap();
+        assert_eq!(count("PRAGMA user_version"), 19);
+        assert_eq!(count("SELECT count(*) FROM channels"), 1);
+        assert_eq!(count("SELECT count(*) FROM sessions WHERE id='guide'"), 1);
+        assert_eq!(count("SELECT count(*) FROM skill_overrides"), 1);
+        let sessions_cols = |db: &Connection| {
+            db.prepare("PRAGMA table_info(sessions)")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(sessions_cols(&db).iter().any(|c| c == "context_usage_json"));
+        assert_eq!(
+            sessions_cols(&db),
+            sessions_cols(&open_in_memory().unwrap())
+        );
+        let schema = |db: &Connection| {
+            db.prepare(
+                "SELECT type, name, sql FROM sqlite_master WHERE name LIKE '%repl_restart%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        let migrated = schema(&db);
+        assert_eq!(migrated.len(), 4, "{migrated:?}");
+        assert_eq!(migrated, schema(&open_in_memory().unwrap()));
+
+        db.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(db);
+        assert!(matches!(
+            StateStore::open(&cfg),
+            Err(DbOpenError::SchemaTooNew {
+                found: 20,
+                supported: 19
+            })
+        ));
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use crate::capability::{CallContext, CapabilityCatalog, CapabilityError};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
-    ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution, RunnerReplOp,
-    SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, RUNNER_PROTOCOL_VERSION,
+    BudgetExceeded, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution,
+    RunnerReplOp, RunnerUsage, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
+    RUNNER_PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -47,6 +48,11 @@ pub enum ExecutorError {
         message: String,
         console: Vec<ConsoleEntry>,
     },
+    /// The runner exhausted a lifetime cap and discarded its workspace.
+    Budget {
+        exceeded: BudgetExceeded,
+        console: Vec<ConsoleEntry>,
+    },
 }
 
 struct RunningChild {
@@ -54,6 +60,8 @@ struct RunningChild {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     identity: cant_protocol::runner::RunnerIdentity,
+    /// Last usage this process reported; a fresh process has reported none.
+    usage: Option<RunnerUsage>,
 }
 
 pub struct RunnerExecutor {
@@ -84,6 +92,10 @@ impl RunnerExecutor {
 
     pub fn is_alive(&self) -> bool {
         self.child.is_some()
+    }
+
+    pub fn usage(&self) -> Option<RunnerUsage> {
+        self.child.as_ref().and_then(|child| child.usage)
     }
 
     pub(crate) fn additive_bindings(&self) -> bool {
@@ -191,7 +203,7 @@ impl RunnerExecutor {
                     protocol_version,
                     runner,
                 } if protocol_version == RUNNER_PROTOCOL_VERSION => runner,
-                ChildMessage::Fatal { error } => {
+                ChildMessage::Fatal { error, .. } => {
                     process.terminate().await;
                     return Err(ExecutorError::Runtime {
                         name: error.name,
@@ -214,6 +226,7 @@ impl RunnerExecutor {
                 process,
                 stdin,
                 stdout: reader,
+                usage: None,
             });
         }
         Ok(self.child.as_mut().unwrap())
@@ -258,7 +271,10 @@ impl RunnerExecutor {
 
         let result =
             Self::run_frame(child, &run_id, &frame, ctx, RunBudget::new(guest, wall)).await;
-        if matches!(result, Err(ExecutorError::Runtime { .. })) {
+        if matches!(
+            result,
+            Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. })
+        ) {
             // The runner may have stopped consuming stdin. Never block trying to
             // send a shutdown frame after a timeout or protocol failure.
             if let Some(mut child) = self.child.take() {
@@ -390,7 +406,10 @@ impl RunnerExecutor {
                                 (result, pending)
                             }));
                         }
-                        ChildMessage::Complete { run_id: rid, ok, value, error } if rid == run_id && calls.is_empty() => {
+                        ChildMessage::Complete { run_id: rid, ok, value, error, usage } if rid == run_id && calls.is_empty() => {
+                            if usage.is_some() {
+                                child.usage = usage;
+                            }
                             if ok {
                                 return Ok(ExecutionOutput { value, console });
                             } else {
@@ -406,7 +425,10 @@ impl RunnerExecutor {
                                 });
                             }
                         }
-                        ChildMessage::Fatal { error } => {
+                        ChildMessage::Fatal { budget: Some(exceeded), .. } => {
+                            return Err(ExecutorError::Budget { exceeded, console });
+                        }
+                        ChildMessage::Fatal { error, budget: None } => {
                             return Err(ExecutorError::Runtime {
                                 name: error.name,
                                 message: error.message,

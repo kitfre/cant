@@ -114,6 +114,11 @@ fn agy_models_to_discovered(models: Vec<ModelOption>) -> Vec<DiscoveredModel> {
                 description: None,
             },
             ModelOption {
+                id: "gemini-helium".into(),
+                label: "Gemini Helium".into(),
+                description: None,
+            },
+            ModelOption {
                 id: "claude-opus-5-5".into(),
                 label: "Claude Opus 5.5".into(),
                 description: None,
@@ -427,7 +432,7 @@ pub(crate) fn validate_model_for_driver(
 
     if driver.eq_ignore_ascii_case("agy") {
         if live_agy_models.is_empty() {
-            // Do not reject against the hardcoded 5-item static fallback when no live agy session has reported models.
+            // Do not reject against the hardcoded static fallback when no live agy session has reported models.
             return ModelCheck::UnverifiedPassThrough(clean.to_string());
         }
         if let Some(opt) = live_agy_models
@@ -723,6 +728,45 @@ openai-codex     gpt-6.2-astra                          272K     128K     yes   
         assert_eq!(
             validate_model_for_driver("agy", "anything-new", &[], &catalog, false),
             ModelCheck::UnverifiedPassThrough("anything-new".into())
+        );
+    }
+
+    #[test]
+    fn agy_fallback_includes_gemini_helium_and_resolves_thought_levels() {
+        let fallback = agy_models_to_discovered(vec![]);
+        let helium = fallback
+            .iter()
+            .find(|m| m.support.raw_id == "gemini-helium")
+            .expect("gemini-helium in agy fallback catalog");
+        assert_eq!(helium.canonical_id, "gemini-helium");
+        assert_eq!(helium.label, "Gemini Helium");
+        assert_eq!(helium.support.driver, "agy");
+
+        let live_agy: Vec<ModelOption> = fallback
+            .iter()
+            .map(|m| ModelOption {
+                id: m.support.raw_id.clone(),
+                label: m.label.clone(),
+                description: m.description.clone(),
+            })
+            .collect();
+        let catalog = merge_catalog(fallback);
+
+        assert_eq!(
+            validate_model_for_driver("agy", "gemini-helium", &live_agy, &catalog, false),
+            ModelCheck::Resolved("gemini-helium".into())
+        );
+        assert_eq!(
+            validate_model_for_driver("agy", "gemini-helium-low", &live_agy, &catalog, false),
+            ModelCheck::Resolved("gemini-helium-low".into())
+        );
+        assert_eq!(
+            validate_model_for_driver("agy", "gemini-helium-medium", &live_agy, &catalog, false),
+            ModelCheck::Resolved("gemini-helium-medium".into())
+        );
+        assert_eq!(
+            validate_model_for_driver("agy", "Gemini Helium", &live_agy, &catalog, false),
+            ModelCheck::Resolved("gemini-helium".into())
         );
     }
 }

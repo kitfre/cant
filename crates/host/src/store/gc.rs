@@ -71,6 +71,8 @@ pub fn compute_stats(
         message_count: q("SELECT COUNT(*) FROM channel_messages")?,
         session_count: q("SELECT COUNT(*) FROM sessions")?,
         blob_count: q("SELECT COUNT(*) FROM blobs")?,
+        repl_restarts: super::restarts::totals(conn, None)
+            .map_err(|e| format!("restart totals: {e}"))?,
     })
 }
 
@@ -202,6 +204,7 @@ pub(super) fn reset_session_tx(
         "UPDATE sessions SET
             status = ?2,
             driver_handle_json = NULL,
+            context_usage_json = NULL,
             in_flight_turn_seq = NULL,
             interrupted_turn_seq = NULL,
             recovery_attempted_seq = NULL,

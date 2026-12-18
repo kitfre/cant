@@ -60,6 +60,7 @@ read -r done
         file_coverage: Default::default(),
         outputs: Default::default(),
         pins: Default::default(),
+        workspace: Default::default(),
         catalog,
         extra_capabilities: vec![],
         language: Arc::new(StubLang),

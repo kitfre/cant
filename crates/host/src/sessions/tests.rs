@@ -1546,6 +1546,7 @@ fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> C
         file_coverage: Arc::new(FileCoverageLedger::default()),
         outputs: Default::default(),
         pins: Default::default(),
+        workspace: Default::default(),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
         language: Arc::new(StubLang),
@@ -3480,6 +3481,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                     resume_mode: None,
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
+                    context_usage: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: handle_json,
@@ -3982,6 +3984,7 @@ exec sleep 30
                     resume_mode: None,
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
+                    context_usage: None,
                 },
                 daemon_epoch_id: Some("old-epoch".into()),
                 driver_handle_json: Some(handle_json.clone()),
@@ -4295,6 +4298,7 @@ exec sleep 30
         file_coverage: Arc::new(FileCoverageLedger::default()),
         outputs: Default::default(),
         pins: Default::default(),
+        workspace: Default::default(),
         catalog: Arc::clone(&catalog),
         extra_capabilities: Vec::new(),
         language: Arc::new(StubLang),
@@ -4441,6 +4445,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
                 resume_mode: None,
                 interrupted_turn_seq: Some(1),
                 last_turn_metrics: None,
+                context_usage: None,
             },
             daemon_epoch_id: Some("old-epoch".into()),
             driver_handle_json: None,
@@ -8531,6 +8536,7 @@ done
                 file_coverage: Default::default(),
                 outputs: Default::default(),
                 pins: Default::default(),
+                workspace: Default::default(),
                 catalog,
                 extra_capabilities: vec![],
                 language: Arc::new(StubLang),
@@ -8678,6 +8684,1227 @@ done
                 .collect();
             assert_eq!(user_turns, vec!["original task", "fresh scoped check"]);
             w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn context_usage_parsers_reject_zero_windows_and_ignore_cumulative_totals() {
+        use super::agy_acp::parse_acp_usage_update;
+        use super::codex_app::parse_codex_token_usage;
+        use super::pi_rpc::{
+            is_successful_compaction, parse_pi_message_usage_tokens, parse_pi_session_stats_usage,
+            PiStatsContextOutcome,
+        };
+        use cant_protocol::daemon::ContextUsageSource;
+
+        // Codex: cumulative total (420k) exceeds window (272k) while active last-turn context (95k) is < 50%.
+        let mut codex_win = None;
+        let codex_usage = parse_codex_token_usage(
+            &json!({
+                "threadId": "thr-1",
+                "turnId": "turn-3",
+                "tokenUsage": {
+                    "total": { "totalTokens": 420000, "inputTokens": 400000, "cachedInputTokens": 300000, "outputTokens": 20000 },
+                    "last": { "totalTokens": 95000, "inputTokens": 90000, "cachedInputTokens": 70000, "outputTokens": 5000 },
+                    "modelContextWindow": 272000
+                }
+            }),
+            &mut codex_win,
+            3,
+        )
+        .expect("codex active usage");
+        assert_eq!(codex_usage.used_tokens, 95_000);
+        assert_eq!(codex_usage.context_window.get(), 272_000);
+        assert_eq!(codex_usage.source, ContextUsageSource::Exact);
+        assert!(codex_usage.percent().is_finite() && codex_usage.percent() < 50.0);
+
+        // Codex: fallback when totalTokens omitted must NOT double-count cachedInputTokens.
+        let codex_fallback = parse_codex_token_usage(
+            &json!({
+                "tokenUsage": {
+                    "total": { "inputTokens": 500000, "outputTokens": 50000 },
+                    "last": { "inputTokens": 60000, "cachedInputTokens": 40000, "outputTokens": 2000 }
+                }
+            }),
+            &mut codex_win,
+            4,
+        )
+        .expect("codex cached window fallback");
+        assert_eq!(codex_fallback.used_tokens, 62_000);
+        assert_eq!(codex_fallback.context_window.get(), 272_000);
+
+        // Codex: zero / null window with no cache returns None cleanly (no NaN/inf).
+        let mut no_win = None;
+        assert!(parse_codex_token_usage(
+            &json!({"tokenUsage": {"last": {"totalTokens": 100}, "modelContextWindow": 0}}),
+            &mut no_win,
+            1,
+        )
+        .is_none());
+
+        // Agy ACP: size=0 or negative used never produces NaN/inf.
+        let mut agy_win = None;
+        assert!(
+            parse_acp_usage_update(&json!({"used": 1000, "size": 0}), &mut agy_win, 1).is_none()
+        );
+        assert!(
+            parse_acp_usage_update(&json!({"used": -5, "size": 200000}), &mut agy_win, 1).is_none()
+        );
+        let agy_usage =
+            parse_acp_usage_update(&json!({"used": 53000, "size": 200000}), &mut agy_win, 2)
+                .expect("agy usage_update");
+        assert_eq!(agy_usage.used_tokens, 53_000);
+        assert_eq!(agy_usage.context_window.get(), 200_000);
+        assert_eq!(agy_usage.source, ContextUsageSource::Exact);
+        // Cumulative billing fields (`totalTokens`, `inputTokens`, `outputTokens`) MUST NOT
+        // be interpreted as active occupancy even when a context window is cached.
+        assert!(parse_acp_usage_update(
+            &json!({"totalTokens": 500000, "inputTokens": 480000, "outputTokens": 20000}),
+            &mut agy_win,
+            3,
+        )
+        .is_none());
+
+        // Pi: post-compaction `tokens: null` yields Clear (authoritative invalidation);
+        // missing/zero window yields Ignore; cumulative `data.tokens` is ignored.
+        let mut pi_win = None;
+        assert_eq!(
+            parse_pi_session_stats_usage(
+                &json!({"tokens": {"total": 500000}, "contextUsage": {"tokens": null, "contextWindow": 200000}}),
+                &mut pi_win,
+                None,
+                true,
+                2,
+            ),
+            PiStatsContextOutcome::Clear
+        );
+        assert_eq!(
+            parse_pi_session_stats_usage(
+                &json!({"contextUsage": {"tokens": 5000, "contextWindow": 0}}),
+                &mut None,
+                None,
+                false,
+                2,
+            ),
+            PiStatsContextOutcome::Ignore
+        );
+        assert_eq!(
+            parse_pi_message_usage_tokens(
+                &json!({"input": 1000, "output": 200, "cacheRead": 4000, "cacheWrite": 300})
+            ),
+            Some(5_500)
+        );
+        assert!(is_successful_compaction(
+            &json!({"type": "compaction_end", "aborted": false, "result": {"summary": "ok"}})
+        ));
+        assert!(!is_successful_compaction(
+            &json!({"type": "compaction_end", "aborted": true})
+        ));
+        assert!(!is_successful_compaction(
+            &json!({"type": "compaction_end", "aborted": false, "errorMessage": "boom"})
+        ));
+        assert!(!is_successful_compaction(
+            &json!({"type": "compaction_end", "aborted": false, "result": null})
+        ));
+    }
+
+    #[tokio::test]
+    async fn agy_codex_pi_capture_live_context_usage_and_reset_clears_it() {
+        use super::codex_app::CodexLaunchConfig;
+        use super::pi_rpc::PiLaunchConfig;
+        use cant_protocol::daemon::ContextUsageSource;
+
+        // 1. Agy: usage_update populates SessionSummary + sessions/list, and reset_session clears it to None.
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+read -r p1
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-other","update":{{"sessionUpdate":"usage_update","used":99999,"size":100000}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":0,"size":0}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy ok"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+exec sleep 30
+"#
+        ));
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+        ));
+        let mut events = mgr.subscribe_events();
+        let agy_sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &agy_sess.id, SessionStatus::Idle).await;
+        mgr.prompt(&agy_sess.id, "hello".into()).await.unwrap();
+        wait_for_status(&mut events, &agy_sess.id, SessionStatus::Running).await;
+        let idle = wait_for_status(&mut events, &agy_sess.id, SessionStatus::Idle).await;
+        let usage = idle.context_usage.expect("agy context_usage populated");
+        assert_eq!(usage.used_tokens, 85_000);
+        assert_eq!(usage.context_window.get(), 100_000);
+        assert_eq!(usage.source, ContextUsageSource::Exact);
+        assert_eq!(usage.turn_seq, Some(1));
+        assert!((usage.percent() - 85.0).abs() < 1e-6);
+
+        // Visible through sessions/list snapshot.
+        let listed = mgr
+            .list_sessions()
+            .0
+            .into_iter()
+            .find(|s| s.id == agy_sess.id)
+            .expect("agy listed");
+        assert_eq!(listed.context_usage, Some(usage));
+
+        // Reset MUST clear context_usage to None (never carry 85% onto fresh handle).
+        let reset = mgr.reset_session(&agy_sess.id).unwrap();
+        assert_eq!(reset.context_usage, None);
+        mgr.shutdown_all();
+
+        // 2. Codex: multi-turn cumulative total > window while active last < 50%.
+        let codex_dir = tempfile::tempdir().unwrap();
+        let codex_script = r#"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thr
+echo '{"id":2,"result":{"thread":{"id":"thr-ctx-1"}}}'
+read -r turn1
+echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-ctx-1","turnId":"turn-1","tokenUsage":{"total":{"totalTokens":160000,"inputTokens":150000,"cachedInputTokens":100000,"outputTokens":10000},"last":{"totalTokens":60000,"inputTokens":55000,"cachedInputTokens":30000,"outputTokens":5000},"modelContextWindow":200000}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thr-ctx-1","turnId":"turn-1","delta":"t1"}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-ctx-1","turn":{"id":"turn-1","status":"completed"}}}'
+read -r turn2
+echo '{"id":4,"result":{"turn":{"id":"turn-2"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-ctx-1","turnId":"turn-2","tokenUsage":{"total":{"totalTokens":340000,"inputTokens":320000,"cachedInputTokens":250000,"outputTokens":20000},"last":{"totalTokens":80000,"inputTokens":74000,"cachedInputTokens":50000,"outputTokens":6000},"modelContextWindow":200000}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thr-ctx-1","turnId":"turn-2","delta":"t2"}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-ctx-1","turn":{"id":"turn-2","status":"completed"}}}'
+exec sleep 30
+"#;
+        let codex_mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                codex: CodexLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), codex_script.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut codex_ev = codex_mgr.subscribe_events();
+        let codex_sess = codex_mgr
+            .start_session(StartSessionOpts {
+                driver: "codex".into(),
+                cwd: codex_dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut codex_ev, &codex_sess.id, SessionStatus::Idle).await;
+        codex_mgr
+            .prompt(&codex_sess.id, "turn 1".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut codex_ev, &codex_sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut codex_ev, &codex_sess.id, SessionStatus::Idle).await;
+        codex_mgr
+            .prompt(&codex_sess.id, "turn 2".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut codex_ev, &codex_sess.id, SessionStatus::Running).await;
+        let codex_idle = wait_for_status(&mut codex_ev, &codex_sess.id, SessionStatus::Idle).await;
+        let cu = codex_idle.context_usage.expect("codex context_usage");
+        assert_eq!(cu.used_tokens, 80_000);
+        assert_eq!(cu.context_window.get(), 200_000);
+        assert_eq!(cu.turn_seq, Some(3));
+        assert!(cu.percent() < 50.0, "expected <50%, got {}", cu.percent());
+        codex_mgr.shutdown_all();
+
+        // 3. Pi: get_session_stats active contextUsage (ignoring cumulative tokens) + EOF shutdown race safety.
+        let pi_dir = tempfile::tempdir().unwrap();
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-s1","model":{"id":"m1","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"pi turn 1"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":30000,"output":2000,"cacheRead":18000,"cacheWrite":0,"totalTokens":50000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"tokens":{"total":350000},"contextUsage":{"tokens":50000,"contextWindow":200000,"percent":25.0}}}'
+read -r p2
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"pi turn 2"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":40000,"output":5000,"cacheRead":25000,"cacheWrite":0,"totalTokens":70000}}}'
+echo '{"type":"agent_settled"}'
+# Exit immediately before answering get_session_stats: turn 2 must STILL complete cleanly!
+exit 0
+"#;
+        let pi_mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), pi_script.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut pi_ev = pi_mgr.subscribe_events();
+        let pi_sess = pi_mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: pi_dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Idle).await;
+
+        pi_mgr.prompt(&pi_sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Running).await;
+        let pi_t1 = wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Idle).await;
+        let pi_cu1 = pi_t1.context_usage.expect("pi turn 1 context_usage");
+        assert_eq!(pi_cu1.used_tokens, 50_000);
+        assert_eq!(pi_cu1.context_window.get(), 200_000);
+        assert_eq!(pi_cu1.source, ContextUsageSource::Exact);
+        assert!(pi_cu1.percent() < 50.0);
+
+        // Turn 2: Pi exits right after agent_settled (EOF during get_session_stats).
+        // The completed turn must still commit cleanly with the 70k context usage from message_end.
+        pi_mgr.prompt(&pi_sess.id, "t2".into()).await.unwrap();
+        wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Running).await;
+        let pi_t2 = wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Idle).await;
+        let pi_cu2 = pi_t2.context_usage.expect("pi turn 2 context_usage");
+        assert_eq!(pi_cu2.used_tokens, 70_000);
+        assert_eq!(pi_cu2.context_window.get(), 200_000);
+        assert_eq!(pi_cu2.turn_seq, Some(3));
+        let (_, turns) = pi_mgr.session_history(&pi_sess.id).unwrap();
+        assert!(turns
+            .iter()
+            .any(|t| t.role == "assistant" && t.text == "pi turn 2"));
+        pi_mgr.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn pi_compaction_clears_usage_and_stats_handles_interleaved_ui_and_malformed_lines() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        // 1. Aborted compaction preserves 170k/200k; successful compaction_end + null tokens clears to None.
+        let dir1 = tempfile::tempdir().unwrap();
+        let script1 = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-cmp","model":{"id":"m1","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"before abort"}],"usage":{"totalTokens":170000}}}'
+echo '{"type":"compaction_end","reason":"threshold","aborted":true}'
+echo '{"type":"agent_settled"}'
+read -r stats1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":false,"error":"busy"}'
+read -r p2
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"after compact"}],"usage":{"totalTokens":170000}}}'
+echo '{"type":"compaction_end","reason":"threshold","aborted":false,"result":{"summary":"compacted"}}'
+echo '{"type":"agent_settled"}'
+read -r stats2
+echo '{"id":"stats-5","type":"response","command":"get_session_stats","success":true,"data":{"tokens":{"total":400000},"contextUsage":{"tokens":null,"contextWindow":200000,"percent":null}}}'
+exec sleep 30
+"#;
+        let mgr1 = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script1.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut ev1 = mgr1.subscribe_events();
+        let s1 = mgr1
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir1.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev1, &s1.id, SessionStatus::Idle).await;
+
+        // Turn 1: aborted compaction + failed get_session_stats preserves 170k/200k.
+        mgr1.prompt(&s1.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev1, &s1.id, SessionStatus::Running).await;
+        let idle1 = wait_for_status(&mut ev1, &s1.id, SessionStatus::Idle).await;
+        let cu1 = idle1
+            .context_usage
+            .expect("aborted compaction must preserve sample");
+        assert_eq!(cu1.used_tokens, 170_000);
+        assert_eq!(cu1.context_window.get(), 200_000);
+
+        // Turn 2: successful compaction_end + authoritative tokens:null clears context_usage to None.
+        mgr1.prompt(&s1.id, "t2".into()).await.unwrap();
+        wait_for_status(&mut ev1, &s1.id, SessionStatus::Running).await;
+        let idle2 = wait_for_status(&mut ev1, &s1.id, SessionStatus::Idle).await;
+        assert_eq!(
+            idle2.context_usage, None,
+            "successful compaction + null tokens must clear stale 85%"
+        );
+        mgr1.shutdown_all();
+
+        // 2. Interleaved extension_ui_request + malformed JSON line during query_session_stats + clean turn 2.
+        let dir2 = tempfile::tempdir().unwrap();
+        let ui_log = dir2.path().join("ui_reply.txt");
+        let script2 = format!(
+            r#"
+read -r init
+echo '{{"id":"init-1","type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi-int","model":{{"id":"m1","contextWindow":200000}}}}}}'
+read -r p1
+echo '{{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"turn1"}}}}'
+echo '{{"type":"agent_settled"}}'
+read -r stats1
+echo 'not valid json at all'
+echo '{{"type":"extension_ui_request","id":"ui-late-1","method":"input","title":"Late prompt"}}'
+read -r ui_reply
+printf '%s\n' "$ui_reply" > '{}'
+echo '{{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{{"contextUsage":{{"tokens":44000,"contextWindow":200000}}}}}}'
+read -r p2
+echo '{{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"turn2"}}}}'
+echo '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","usage":{{"totalTokens":66000}}}}}}'
+echo '{{"type":"agent_settled"}}'
+read -r stats2
+echo '{{"id":"stats-5","type":"response","command":"get_session_stats","success":true,"data":{{"contextUsage":{{"tokens":66000,"contextWindow":200000}}}}}}'
+exec sleep 30
+"#,
+            ui_log.display()
+        );
+        let mgr2 = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script2.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut ev2 = mgr2.subscribe_events();
+        let s2 = mgr2
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir2.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev2, &s2.id, SessionStatus::Idle).await;
+
+        mgr2.prompt(&s2.id, "one".into()).await.unwrap();
+        wait_for_status(&mut ev2, &s2.id, SessionStatus::Running).await;
+        let t1 = wait_for_status(&mut ev2, &s2.id, SessionStatus::Idle).await;
+        assert_eq!(t1.context_usage.expect("turn 1 stats").used_tokens, 44_000);
+        let reply_raw = std::fs::read_to_string(&ui_log).expect("ui_reply written");
+        let reply_json: Value = serde_json::from_str(reply_raw.trim()).unwrap();
+        assert_eq!(reply_json["type"], "extension_ui_response");
+        assert_eq!(reply_json["id"], "ui-late-1");
+        assert_eq!(reply_json["cancelled"], true);
+
+        // Turn 2 succeeds cleanly with no poisoned frame buffer.
+        mgr2.prompt(&s2.id, "two".into()).await.unwrap();
+        wait_for_status(&mut ev2, &s2.id, SessionStatus::Running).await;
+        let t2 = wait_for_status(&mut ev2, &s2.id, SessionStatus::Idle).await;
+        assert_eq!(t2.context_usage.expect("turn 2 stats").used_tokens, 66_000);
+        mgr2.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn acp_billing_totals_codex_old_turn_model_switch_and_native_restart_persistence() {
+        use super::codex_app::CodexLaunchConfig;
+        use cant_protocol::daemon::ModelSwitchMode;
+
+        // 1. ACP: cumulative prompt billing usage.totalTokens=500k MUST NOT yield 250%,
+        //    and confirmed same-driver in-place set_model MUST clear context_usage to None.
+        let acp_script = r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-1","configOptions":[{"id":"model","currentValue":"fixture-alpha","options":[{"value":"fixture-alpha","name":"Alpha"},{"value":"fixture-beta","name":"Beta"}]}]}}'
+read -r p1
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","used":30000,"size":200000}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"t1"}}}}'
+echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}'
+read -r p2
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"t2"}}}}'
+echo '{"jsonrpc":"2.0","id":11,"result":{"stopReason":"end_turn","usage":{"totalTokens":500000,"inputTokens":480000,"outputTokens":20000}}}'
+read -r set_model
+echo '{"jsonrpc":"2.0","id":12,"result":{"configOptions":[{"id":"model","currentValue":"fixture-beta","options":[{"value":"fixture-alpha","name":"Alpha"},{"value":"fixture-beta","name":"Beta"}]}]}}'
+exec sleep 30
+"#;
+        let acp_fixture = MockAcpFixture::new(acp_script);
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                agy: acp_fixture.launch_config(),
+                ..Default::default()
+            },
+        ));
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: acp_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        mgr.prompt(&sess.id, "one".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let t1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(t1.context_usage.expect("t1 usage").used_tokens, 30_000);
+
+        // Turn 2 has only cumulative billing totalTokens=500k and no usage_update -> stays at 30k/200k (15%).
+        mgr.prompt(&sess.id, "two".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let t2 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        let cu2 = t2.context_usage.expect("t2 preserves prior active sample");
+        assert_eq!(cu2.used_tokens, 30_000);
+        assert!((cu2.percent() - 15.0).abs() < 1e-6);
+
+        // Confirmed same-driver model switch clears context_usage to None until refreshed.
+        let (switched, mode) = mgr.set_model(&sess.id, "fixture-beta").await.unwrap();
+        assert_eq!(mode, ModelSwitchMode::InPlace);
+        assert_eq!(switched.context_usage, None);
+        mgr.shutdown_all();
+
+        // 2. Codex: delayed old-turn notification (turnId != active turn_id) is ignored
+        //    and does not overwrite used_tokens or cached modelContextWindow.
+        let codex_dir = tempfile::tempdir().unwrap();
+        let codex_script = r#"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r thr
+echo '{"id":2,"result":{"thread":{"id":"thr-delay-1"}}}'
+read -r turn1
+echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-delay-1","turnId":"turn-1","tokenUsage":{"total":{"totalTokens":60000},"last":{"totalTokens":60000},"modelContextWindow":200000}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-delay-1","turn":{"id":"turn-1","status":"completed"}}}'
+read -r turn2
+echo '{"id":4,"result":{"turn":{"id":"turn-2"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-delay-1","turnId":"turn-1","tokenUsage":{"total":{"totalTokens":199000},"last":{"totalTokens":199000},"modelContextWindow":500000}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-delay-1","turnId":"turn-2","tokenUsage":{"total":{"totalTokens":140000},"last":{"totalTokens":80000}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-delay-1","turn":{"id":"turn-2","status":"completed"}}}'
+exec sleep 30
+"#;
+        let codex_mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                codex: CodexLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), codex_script.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut codex_ev = codex_mgr.subscribe_events();
+        let cs = codex_mgr
+            .start_session(StartSessionOpts {
+                driver: "codex".into(),
+                cwd: codex_dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut codex_ev, &cs.id, SessionStatus::Idle).await;
+        codex_mgr.prompt(&cs.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut codex_ev, &cs.id, SessionStatus::Running).await;
+        wait_for_status(&mut codex_ev, &cs.id, SessionStatus::Idle).await;
+        codex_mgr.prompt(&cs.id, "t2".into()).await.unwrap();
+        wait_for_status(&mut codex_ev, &cs.id, SessionStatus::Running).await;
+        let c_t2 = wait_for_status(&mut codex_ev, &cs.id, SessionStatus::Idle).await;
+        let c_cu = c_t2.context_usage.expect("codex turn 2 usage");
+        assert_eq!(c_cu.used_tokens, 80_000);
+        // Must remain 200k (cached from turn-1), NOT 500k from the stale turn-1 event during turn-2!
+        assert_eq!(c_cu.context_window.get(), 200_000);
+        codex_mgr.shutdown_all();
+
+        // 3. Daemon restart + SQLite persistence: native resume keeps context_usage;
+        //    non-native fallback (ContextReplay) clears it to None.
+        let store_dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(store_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let native_script = r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r second_line
+case "$second_line" in
+  *session/load*)
+    echo '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"model","currentValue":"fixture-alpha"}]}}'
+    ;;
+  *)
+    echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-persist-1","configOptions":[{"id":"model","currentValue":"fixture-alpha"}]}}'
+    ;;
+esac
+read -r p1
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-persist-1","update":{"sessionUpdate":"usage_update","used":72000,"size":200000}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-persist-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"persisted"}}}}'
+echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}'
+exec sleep 30
+"#;
+        let native_fixture = MockAcpFixture::new(native_script);
+        let sid = {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: native_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            let s = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: native_fixture.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            mgr.prompt(&s.id, "persist me".into()).await.unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Running).await;
+            let done = wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            assert_eq!(
+                done.context_usage.expect("turn 1 usage").used_tokens,
+                72_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+            s.id
+        };
+
+        // Reopen daemon store -> hydrated hibernated session retains 72k/200k, and native resume preserves it.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: native_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let (hydrated, _) = mgr.session_history(&sid).unwrap();
+            assert_eq!(
+                hydrated.context_usage.expect("hydrated usage").used_tokens,
+                72_000
+            );
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&sid, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &sid, SessionStatus::Idle).await;
+            assert_eq!(
+                resumed
+                    .context_usage
+                    .expect("native resume retains usage")
+                    .used_tokens,
+                72_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Reopen with a non-loadable ACP fixture (forces ContextReplay fallback) -> clears context_usage to None.
+        let replay_fixture = MockAcpFixture::new(
+            r#"
+read -r init_line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r new_line
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-replay-2","configOptions":[{"id":"model","currentValue":"fixture-alpha"}]}}'
+exec sleep 30
+"#,
+        );
+        {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: replay_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&sid, false).await.unwrap();
+            let replayed = wait_for_status(&mut ev, &sid, SessionStatus::Idle).await;
+            assert_eq!(
+                replayed.context_usage, None,
+                "non-native ContextReplay fallback must clear stale usage"
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_post_settle_seals_reply_against_deferred_run_and_bounds_non_draining_writes() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        // 1. Sealed A -> agent_start -> delta/error B -> stats-A: only A is streamed/committed.
+        let dir1 = tempfile::tempdir().unwrap();
+        let script1 = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-seal","model":{"id":"m1","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Answer A"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Answer A"}],"usage":{"totalTokens":51000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats1
+echo '{"type":"agent_start"}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"LEAKED B"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"error","reason":"DEFERRED B ERROR"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"DEFERRED B ERROR","content":[{"type":"text","text":"LEAKED B"}]}}'
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":51000,"contextWindow":200000}}}'
+exec sleep 30
+"#;
+        let mgr1 = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script1.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut ev1 = mgr1.subscribe_events();
+        let s1 = mgr1
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir1.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev1, &s1.id, SessionStatus::Idle).await;
+
+        mgr1.prompt(&s1.id, "ask A".into()).await.unwrap();
+        let mut streamed = String::new();
+        let idle1 = timeout(Duration::from_secs(5), async {
+            let mut saw_running = false;
+            loop {
+                match ev1.recv().await {
+                    Ok((sid, DaemonEvent::SessionDelta { text, .. })) if sid == s1.id => {
+                        streamed.push_str(&text);
+                    }
+                    Ok((sid, DaemonEvent::SessionUpdated { session })) if sid == s1.id => {
+                        if session.status == SessionStatus::Running {
+                            saw_running = true;
+                        } else if saw_running && session.status == SessionStatus::Idle {
+                            return session;
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("turn A settles");
+
+        assert_eq!(
+            streamed, "Answer A",
+            "deferred run B must not stream into A"
+        );
+        assert_eq!(
+            idle1.last_error, None,
+            "deferred error B must not set A error"
+        );
+        assert_eq!(
+            idle1.context_usage.expect("stats-A captured").used_tokens,
+            51_000
+        );
+        let (_, turns1) = mgr1.session_history(&s1.id).unwrap();
+        let assistant_turns: Vec<&str> = turns1
+            .iter()
+            .filter(|t| t.role == "assistant")
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(assistant_turns, vec!["Answer A"]);
+        mgr1.shutdown_all();
+
+        // 2. Non-draining child flooding extension_ui_request fills stdin pipe; the single
+        //    500 ms deadline bounds writes & reads so TurnComplete always commits promptly.
+        let dir2 = tempfile::tempdir().unwrap();
+        let script2 = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-flood","model":{"id":"m1","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Bounded A"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Bounded A"}],"usage":{"totalTokens":60000}}}'
+echo '{"type":"agent_settled"}'
+# Stop reading stdin completely and flood 2000 UI requests (>200 KiB of replies > 64 KiB pipe).
+pad="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+i=0
+while [ "$i" -lt 2000 ]; do
+  printf '{"type":"extension_ui_request","id":"ui-%s-%s","method":"confirm","title":"Flood"}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+exec sleep 30
+"#;
+        let mgr2 = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script2.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut ev2 = mgr2.subscribe_events();
+        let s2 = mgr2
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir2.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev2, &s2.id, SessionStatus::Idle).await;
+
+        let started = std::time::Instant::now();
+        mgr2.prompt(&s2.id, "flood".into()).await.unwrap();
+        wait_for_status(&mut ev2, &s2.id, SessionStatus::Running).await;
+        let idle2 = wait_for_status(&mut ev2, &s2.id, SessionStatus::Idle).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "post-settle flood took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(idle2.last_error, None);
+        assert_eq!(
+            idle2
+                .context_usage
+                .expect("message_end usage preserved on write timeout")
+                .used_tokens,
+            60_000
+        );
+        let (_, turns2) = mgr2.session_history(&s2.id).unwrap();
+        assert!(turns2
+            .iter()
+            .any(|t| t.role == "assistant" && t.text == "Bounded A"));
+        mgr2.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn pi_and_codex_native_resume_checks_observed_model_and_window() {
+        use super::codex_app::CodexLaunchConfig;
+        use super::pi_rpc::PiLaunchConfig;
+
+        // 1. Pi native resume: same model/window retains usage & keeps user alias intact;
+        //    different window (even with default model=None) or fallback model clears usage.
+        let store_dir = tempfile::tempdir().unwrap();
+        let pi_cwd = tempfile::tempdir().unwrap();
+        let pi_file = pi_cwd.path().join("pi-session.jsonl");
+        std::fs::write(&pi_file, "{\"type\":\"session\"}\n").unwrap();
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(store_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let pi_script = |provider: &str, model_id: &str, window: u64| {
+            format!(
+                r#"
+read -r init
+echo '{{"id":"init-1","type":"response","command":"get_state","success":true,"data":{{"sessionFile":"{}","sessionId":"pi-res","model":{{"provider":"{}","id":"{}","contextWindow":{}}}}}}}'
+read -r p1
+echo '{{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+echo '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","content":[{{"type":"text","text":"ok"}}],"usage":{{"totalTokens":170000}}}}}}'
+echo '{{"type":"agent_settled"}}'
+read -r stats1
+echo '{{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{{"contextUsage":{{"tokens":170000,"contextWindow":{}}}}}}}'
+exec sleep 30
+"#,
+                pi_file.display(),
+                provider,
+                model_id,
+                window,
+                window
+            )
+        };
+        let (sid_aliased, sid_default) = {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    pi: PiLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec![
+                            "-c".into(),
+                            pi_script("anthropic", "claude-opus-5-5", 200_000).into(),
+                        ],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            let s_alias = mgr
+                .start_session(StartSessionOpts {
+                    driver: "pi".into(),
+                    cwd: pi_cwd.path().to_string_lossy().into_owned(),
+                    model: Some("anthropic/claude-opus-5-5:high".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s_alias.id, SessionStatus::Idle).await;
+            mgr.prompt(&s_alias.id, "t1".into()).await.unwrap();
+            wait_for_status(&mut ev, &s_alias.id, SessionStatus::Running).await;
+            let done_a = wait_for_status(&mut ev, &s_alias.id, SessionStatus::Idle).await;
+            assert_eq!(
+                done_a.context_usage.expect("alias usage").used_tokens,
+                170_000
+            );
+
+            let s_def = mgr
+                .start_session(StartSessionOpts {
+                    driver: "pi".into(),
+                    cwd: pi_cwd.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s_def.id, SessionStatus::Idle).await;
+            mgr.prompt(&s_def.id, "t1".into()).await.unwrap();
+            wait_for_status(&mut ev, &s_def.id, SessionStatus::Running).await;
+            let done_d = wait_for_status(&mut ev, &s_def.id, SessionStatus::Idle).await;
+            assert_eq!(
+                done_d.context_usage.expect("default usage").used_tokens,
+                170_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+            (s_alias.id, s_def.id)
+        };
+
+        // Same model + same 200k window -> retains 170k/200k AND keeps `:high` user alias intact.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    pi: PiLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec![
+                            "-c".into(),
+                            pi_script("anthropic", "claude-opus-5-5", 200_000).into(),
+                        ],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&sid_aliased, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &sid_aliased, SessionStatus::Idle).await;
+            assert_eq!(
+                resumed.model.as_deref(),
+                Some("anthropic/claude-opus-5-5:high"),
+                "must not rewrite user model alias"
+            );
+            assert_eq!(
+                resumed
+                    .context_usage
+                    .expect("same model/window retained")
+                    .used_tokens,
+                170_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Silent fallback on same Pi file to a 400k model -> clears BOTH configured-alias and default-model sessions.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    pi: PiLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec![
+                            "-c".into(),
+                            pi_script("openai", "gpt-fallback", 400_000).into(),
+                        ],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&sid_aliased, false).await.unwrap();
+            let r_alias = wait_for_status(&mut ev, &sid_aliased, SessionStatus::Idle).await;
+            assert_eq!(r_alias.context_usage, None);
+
+            mgr.wake_session(&sid_default, false).await.unwrap();
+            let r_def = wait_for_status(&mut ev, &sid_default, SessionStatus::Idle).await;
+            assert_eq!(
+                r_def.context_usage, None,
+                "400k window mismatch on default-model Pi resume must clear stale 200k usage"
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // 2. Codex native resume: same model retains usage; different observed model clears usage.
+        let codex_store_dir = tempfile::tempdir().unwrap();
+        let codex_cwd = tempfile::tempdir().unwrap();
+        let codex_cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(codex_store_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let codex_script = |reported_model: &str| {
+            format!(
+                r#"
+read -r init
+echo '{{"id":1,"result":{{}}}}'
+read -r initialized
+read -r req
+case "$req" in
+  *thread/resume*)
+    echo '{{"id":2,"result":{{"thread":{{"id":"thr-nat-1"}},"model":"{reported_model}"}}}}'
+    ;;
+  *)
+    echo '{{"id":2,"result":{{"thread":{{"id":"thr-nat-1"}},"model":"{reported_model}"}}}}'
+    ;;
+esac
+read -r turn1
+echo '{{"id":3,"result":{{"turn":{{"id":"turn-1"}}}}}}'
+echo '{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thr-nat-1","turnId":"turn-1","tokenUsage":{{"total":{{"totalTokens":80000}},"last":{{"totalTokens":80000}},"modelContextWindow":200000}}}}}}'
+echo '{{"method":"turn/completed","params":{{"threadId":"thr-nat-1","turn":{{"id":"turn-1","status":"completed"}}}}}}'
+exec sleep 30
+"#
+            )
+        };
+        let codex_sid = {
+            let store = Arc::new(crate::store::StateStore::open(&codex_cfg).unwrap().0);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-6.3-astra").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            let s = mgr
+                .start_session(StartSessionOpts {
+                    driver: "codex".into(),
+                    cwd: codex_cwd.path().to_string_lossy().into_owned(),
+                    model: Some("gpt-6.3-astra".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            mgr.prompt(&s.id, "t1".into()).await.unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Running).await;
+            let done = wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            assert_eq!(done.context_usage.expect("codex usage").used_tokens, 80_000);
+            mgr.shutdown_all();
+            store.shutdown();
+            s.id
+        };
+
+        // Same model on thread/resume -> retains 80k/200k.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&codex_cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-6.3-astra").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&codex_sid, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &codex_sid, SessionStatus::Idle).await;
+            assert_eq!(
+                resumed
+                    .context_usage
+                    .expect("codex same model retained")
+                    .used_tokens,
+                80_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Different model on thread/resume -> clears stale usage.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&codex_cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-5.4-mini").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&codex_sid, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &codex_sid, SessionStatus::Idle).await;
+            assert_eq!(
+                resumed.context_usage, None,
+                "different Codex model on thread/resume must clear stale usage"
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // 3. Default Codex (model: None, no modelContextWindow on thread/resume):
+        //    persisted observed model on ContextUsage retains A -> A and clears A -> B.
+        let def_codex_store_dir = tempfile::tempdir().unwrap();
+        let def_codex_cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(def_codex_store_dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let def_codex_sid = {
+            let store = Arc::new(crate::store::StateStore::open(&def_codex_cfg).unwrap().0);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-6.3-astra").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            let s = mgr
+                .start_session(StartSessionOpts {
+                    driver: "codex".into(),
+                    cwd: codex_cwd.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            mgr.prompt(&s.id, "t1".into()).await.unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Running).await;
+            let done = wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            assert_eq!(done.model, None, "default session keeps summary.model None");
+            let cu = done.context_usage.expect("default codex usage");
+            assert_eq!(cu.used_tokens, 80_000);
+            assert_eq!(cu.model.as_deref(), Some("gpt-6.3-astra"));
+            mgr.shutdown_all();
+            store.shutdown();
+            s.id
+        };
+
+        // Default Codex A -> A (no modelContextWindow on resume) retains 80k/200k.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&def_codex_cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-6.3-astra").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&def_codex_sid, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &def_codex_sid, SessionStatus::Idle).await;
+            assert_eq!(resumed.model, None);
+            assert_eq!(
+                resumed
+                    .context_usage
+                    .expect("default codex A->A retained")
+                    .used_tokens,
+                80_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Default Codex A -> B (no modelContextWindow on resume) clears stale usage.
+        {
+            let store = Arc::new(crate::store::StateStore::open(&def_codex_cfg).unwrap().0);
+            store.reconcile_previous_epoch().unwrap();
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    codex: CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: vec!["-c".into(), codex_script("gpt-5.4-mini").into()],
+                    },
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&def_codex_sid, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &def_codex_sid, SessionStatus::Idle).await;
+            assert_eq!(resumed.model, None);
+            assert_eq!(
+                resumed.context_usage, None,
+                "default codex A->B without modelContextWindow must clear stale usage"
+            );
+            mgr.shutdown_all();
+            store.shutdown();
         }
     }
 }

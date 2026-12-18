@@ -19,6 +19,7 @@ enum Op {
     Pin,
     Unpin,
     List,
+    Stats,
 }
 
 impl Pins {
@@ -62,8 +63,39 @@ impl Capability for WorkspaceOp {
         &self.1
     }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        ctx.pins.apply(self.0, args)
+        match self.0 {
+            Op::Stats => stats(ctx).await,
+            op => ctx.pins.apply(op, args),
+        }
     }
+}
+
+/// Usage is as of the last completed submission in this generation, so the
+/// submission asking does not count itself.
+async fn stats(ctx: &CallContext) -> Result<Value, CapabilityError> {
+    let summary = ctx.workspace.snapshot();
+    let restarts = match ctx.sessions.store() {
+        Some(store) => {
+            let store = Arc::clone(store);
+            let session_id = ctx.session_id.clone();
+            tokio::task::spawn_blocking(move || store.restart_totals(Some(&session_id)))
+                .await
+                .map_err(|e| {
+                    CapabilityError::exec("WorkspaceStatsError", format!("stats task failed: {e}"))
+                })?
+                .map_err(|e| CapabilityError::exec("WorkspaceStatsError", e))?
+        }
+        None => Default::default(),
+    };
+    let usage = summary.usage;
+    Ok(json!({
+        "generation": summary.generation,
+        "evaluations": usage.map_or(0, |u| u.evaluations),
+        "maxEvaluations": usage.map(|u| u.max_evaluations),
+        "sourceBytes": usage.map_or(0, |u| u.source_bytes),
+        "maxSources": usage.map(|u| u.max_sources),
+        "restarts": restarts,
+    }))
 }
 
 pub fn register(catalog: &CapabilityCatalog) {
@@ -71,6 +103,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         (Op::Pin, "pin", "Keep JSON data or literal helper source across runner failures (128 keys, 96 KiB total). Never replayed. Reset, close or daemon shutdown clears pins.", &["key", "value"][..]),
         (Op::Unpin, "unpin", "Remove a workspace pin; return whether it existed.", &["key"][..]),
         (Op::List, "pins", "Return the current workspace's pinned record. No code is executed.", &[][..]),
+        (Op::Stats, "stats", "Report this generation's runner lifetime usage against its caps (as of the last completed submission; caps are null before one completes) and this session's restarts from the retained 500-event window (see `cant status` for monotonic daemon-wide totals).", &[][..]),
     ] {
         let properties: Map<_,_> = fields.iter().map(|&k| (k.to_owned(), if k=="key" {json!({"type":"string"})} else {json!({})})).collect();
         catalog.register(Arc::new(WorkspaceOp(op, CapabilityMeta {
@@ -89,6 +122,35 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }),
                 Op::Unpin => json!({ "type": "boolean" }),
                 Op::List => json!({ "type": "object", "additionalProperties": true }),
+                Op::Stats => {
+                    let count = json!({ "type": "integer" });
+                    let cap = json!({ "type": ["integer", "null"] });
+                    json!({
+                        "type": "object",
+                        "required": ["generation", "evaluations", "maxEvaluations", "sourceBytes", "maxSources", "restarts"],
+                        "properties": {
+                            "generation": count,
+                            "evaluations": count,
+                            "maxEvaluations": cap,
+                            "sourceBytes": count,
+                            "maxSources": cap,
+                            "restarts": {
+                                "type": "object",
+                                "required": ["total", "budgetEvaluations", "budgetSources", "runtimeFailure", "catalogChanged", "cancelled", "reset"],
+                                "properties": {
+                                    "total": count,
+                                    "budgetEvaluations": count,
+                                    "budgetSources": count,
+                                    "runtimeFailure": count,
+                                    "catalogChanged": count,
+                                    "cancelled": count,
+                                    "reset": count,
+                                    "lastRestartAtMs": count
+                                }
+                            }
+                        }
+                    })
+                }
             },
             argument_mode: ArgumentMode::Single,
             language_hints: Map::from_iter([("steel".into(), json!({"positional":fields}))]),

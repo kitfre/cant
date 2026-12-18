@@ -1,10 +1,13 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
 use super::driver::{
-    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
+    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
+    ThoughtBurstTracker,
 };
 use crate::driver_io;
-use cant_protocol::daemon::{PermissionOption, PermissionRequest};
+use cant_protocol::daemon::{
+    ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
+};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -40,6 +43,7 @@ pub struct CodexAppProcess {
     frame: Vec<u8>,
     thread_id: Option<String>,
     next_rpc_id: u64,
+    last_context_window: Option<u64>,
 }
 
 impl Drop for CodexAppProcess {
@@ -98,6 +102,7 @@ impl CodexAppProcess {
             frame: Vec::new(),
             thread_id: None,
             next_rpc_id: 1,
+            last_context_window: None,
         })
     }
 
@@ -234,10 +239,17 @@ impl CodexAppProcess {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(thread_id.as_str())
                     .to_string();
+                let observed_model = extract_codex_model(&res);
+                let observed_context_window = extract_codex_context_window(&res);
+                if let Some(w) = observed_context_window {
+                    self.last_context_window = Some(w);
+                }
                 self.thread_id = Some(tid.clone());
                 return Ok(InitOutcome {
                     driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
                     resumed_natively: true,
+                    observed_model,
+                    observed_context_window,
                     ..Default::default()
                 });
             }
@@ -253,10 +265,17 @@ impl CodexAppProcess {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "codex thread/start: missing thread id".to_string())?
             .to_string();
+        let observed_model = extract_codex_model(&res);
+        let observed_context_window = extract_codex_context_window(&res);
+        if let Some(w) = observed_context_window {
+            self.last_context_window = Some(w);
+        }
         self.thread_id = Some(tid.clone());
         Ok(InitOutcome {
             driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
             resumed_natively: false,
+            observed_model,
+            observed_context_window,
             ..Default::default()
         })
     }
@@ -470,6 +489,25 @@ impl CodexAppProcess {
                             });
                             return Ok(());
                         }
+                        "thread/tokenUsage/updated" => {
+                            let matches_thread = params["threadId"]
+                                .as_str()
+                                .or_else(|| params["thread_id"].as_str())
+                                == Some(thread_id.as_str());
+                            let matches_turn = params["turnId"]
+                                .as_str()
+                                .or_else(|| params["turn_id"].as_str())
+                                == Some(turn_id.as_str());
+                            if matches_thread && matches_turn {
+                                if let Some(usage) = parse_codex_token_usage(
+                                    params,
+                                    &mut self.last_context_window,
+                                    turn_seq,
+                                ) {
+                                    on_event(SessionEvent::ContextUsage(Some(usage)));
+                                }
+                            }
+                        }
                         "turn/completed" => {
                             let turn = &params["turn"];
                             if params["threadId"].as_str() != Some(&thread_id)
@@ -533,6 +571,75 @@ impl CodexAppProcess {
         )
         .await
     }
+}
+
+fn extract_codex_model(res: &Value) -> Option<String> {
+    res["model"]
+        .as_str()
+        .or_else(|| res["thread"]["model"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_codex_context_window(res: &Value) -> Option<u64> {
+    json_u64_field(res, &["modelContextWindow", "model_context_window"])
+        .or_else(|| {
+            json_u64_field(
+                &res["thread"],
+                &["modelContextWindow", "model_context_window"],
+            )
+        })
+        .filter(|&w| w > 0)
+}
+
+/// Parse Codex `thread/tokenUsage/updated` notifications into active context-window occupancy.
+///
+/// Strictly reads `tokenUsage.last` (the most recent model turn's active context), never
+/// `tokenUsage.total` (cumulative across the entire thread). In Codex `TokenUsageBreakdown`,
+/// `inputTokens` already includes `cachedInputTokens`, and `totalTokens` equals the tokens
+/// occupying the context window (`TokenUsage::tokens_in_context_window`).
+pub(super) fn parse_codex_token_usage(
+    params: &Value,
+    cached_window: &mut Option<u64>,
+    turn_seq: u64,
+) -> Option<ContextUsage> {
+    let token_usage = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))?;
+    if !token_usage.is_object() {
+        return None;
+    }
+    if let Some(window) =
+        json_u64_field(token_usage, &["modelContextWindow", "model_context_window"])
+            .filter(|&w| w > 0)
+    {
+        *cached_window = Some(window);
+    }
+    let window = (*cached_window)?;
+    let last = token_usage
+        .get("last")
+        .or_else(|| token_usage.get("last_token_usage"))?;
+    if !last.is_object() {
+        return None;
+    }
+    let input = json_u64_field(last, &["inputTokens", "input_tokens"]);
+    let output = json_u64_field(last, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let total = json_u64_field(last, &["totalTokens", "total_tokens"]);
+    let used = match (total, input) {
+        (Some(t), _) if t > 0 => t,
+        (_, Some(i)) if i > 0 => i.saturating_add(output),
+        (Some(t), _) => t,
+        (None, Some(i)) => i.saturating_add(output),
+        (None, None) => return None,
+    };
+    ContextUsage::new(
+        used,
+        window,
+        ContextUsageSource::Exact,
+        crate::now_ms(),
+        Some(turn_seq),
+    )
 }
 
 fn parse_codex_approval(

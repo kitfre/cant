@@ -258,11 +258,62 @@ pub enum ChildMessage {
         value: Value,
         #[serde(default)]
         error: Option<SerializedError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<RunnerUsage>,
     },
     Fatal {
         error: SerializedError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<BudgetExceeded>,
     },
 }
+
+/// Lifetime consumption of one persistent runner workspace against its own caps.
+/// Runners report it after every completed submission; it resets with the workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerUsage {
+    pub evaluations: u64,
+    pub max_evaluations: u64,
+    pub source_bytes: u64,
+    pub max_sources: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetKind {
+    Evaluations,
+    Sources,
+}
+
+/// Typed fatal cause: the runner discarded its workspace after exhausting a lifetime cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetExceeded {
+    pub kind: BudgetKind,
+    #[serde(flatten)]
+    pub usage: RunnerUsage,
+}
+
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let RunnerUsage {
+            evaluations,
+            max_evaluations,
+            source_bytes,
+            max_sources,
+        } = self.usage;
+        let kind = match self.kind {
+            BudgetKind::Evaluations => "evaluation",
+            BudgetKind::Sources => "retained-source",
+        };
+        write!(
+            f,
+            "REPL {kind} lifetime budget exhausted ({evaluations}/{max_evaluations} evaluations, {source_bytes}/{max_sources} source bytes); workspace lost"
+        )
+    }
+}
+
+impl std::error::Error for BudgetExceeded {}
 
 pub fn encode_frame<T: Serialize>(msg: &T, max_bytes: usize) -> Result<String, String> {
     let mut encoded =
@@ -305,6 +356,42 @@ mod tests {
         let legacy = serde_json::json!({"op":"eval"});
         let op: RunnerReplOp = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(serde_json::to_value(op).unwrap(), legacy);
+
+        let usage = RunnerUsage {
+            evaluations: 3,
+            max_evaluations: 10,
+            source_bytes: 40,
+            max_sources: 100,
+        };
+        let fatal = ChildMessage::Fatal {
+            error: SerializedError {
+                name: "SteelRunnerError".into(),
+                message: "lost".into(),
+                stack: None,
+            },
+            budget: Some(BudgetExceeded {
+                kind: BudgetKind::Sources,
+                usage,
+            }),
+        };
+        let line = encode_frame(&fatal, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+        assert!(line.contains(r#""budget":{"kind":"sources","evaluations":3,"maxEvaluations":10,"sourceBytes":40,"maxSources":100}"#));
+        assert!(matches!(
+            serde_json::from_str(line.trim_end()).unwrap(),
+            ChildMessage::Fatal { budget: Some(BudgetExceeded { kind: BudgetKind::Sources, usage: u }), .. } if u == usage
+        ));
+        // Older runners omit both typed fields.
+        let legacy: ChildMessage = serde_json::from_str(
+            r#"{"type":"fatal","error":{"name":"SteelRunnerError","message":"lost"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(legacy, ChildMessage::Fatal { budget: None, .. }));
+        let complete: ChildMessage =
+            serde_json::from_str(r#"{"type":"complete","runId":"r1","ok":true}"#).unwrap();
+        assert!(matches!(
+            complete,
+            ChildMessage::Complete { usage: None, .. }
+        ));
 
         let ready_json = r#"{"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme"}}"#;
         let ready: ChildMessage = serde_json::from_str(ready_json).unwrap();

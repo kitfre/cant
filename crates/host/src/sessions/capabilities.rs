@@ -410,6 +410,18 @@ fn session_summary_schema() -> Value {
                     "toolExecMs": { "type": "integer" },
                     "turnTotalMs": { "type": "integer" }
                 }
+            },
+            "contextUsage": {
+                "type": "object",
+                "required": ["usedTokens", "contextWindow", "source", "updatedAtMs"],
+                "properties": {
+                    "usedTokens": { "type": "integer" },
+                    "contextWindow": { "type": "integer" },
+                    "source": { "type": "string", "enum": ["exact", "estimated"] },
+                    "updatedAtMs": { "type": "integer" },
+                    "turnSeq": { "type": "integer" },
+                    "model": { "type": "string" }
+                }
             }
         }
     })

@@ -275,14 +275,20 @@ fn main() {
         std::process::exit(1)
     };
     let result = std::panic::catch_unwind(|| repl::run(input, output));
-    let message = match result {
+    let (message, budget) = match result {
         Ok(Ok(())) => std::process::exit(0),
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => "Steel runner panicked".to_string(),
+        Ok(Err(error)) => {
+            let budget = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<cant_protocol::runner::BudgetExceeded>())
+                .copied();
+            (error.to_string(), budget)
+        }
+        Err(_) => ("Steel runner panicked".to_string(), None),
     };
     let _ = wire::write(
         &mut report,
-        &json!({"type":"fatal","error":{"name":"SteelRunnerError","message":message}}),
+        &json!({"type":"fatal","error":{"name":"SteelRunnerError","message":message},"budget":budget}),
     );
     std::process::exit(1);
 }

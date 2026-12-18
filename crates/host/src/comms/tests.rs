@@ -21,6 +21,7 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         file_coverage: Arc::new(FileCoverageLedger::default()),
         outputs: Default::default(),
         pins: Default::default(),
+        workspace: Default::default(),
         catalog,
         extra_capabilities: Vec::new(),
         language: Arc::new(StubLang),

@@ -5,6 +5,7 @@ use crate::{
     install, json, process_setup, register,
     wire::{self, Message, ReplOp, ReplOrigin, ReplRequest},
 };
+use cant_protocol::runner::{BudgetExceeded, BudgetKind, RunnerUsage};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -23,8 +24,12 @@ mod explore;
 pub(crate) mod mounts;
 mod results;
 
-const MAX_EVALUATIONS: usize = 1000;
-const MAX_SOURCES: usize = 8 * 1024 * 1024;
+// Lifetime caps for one persistent Steel runner process.
+// Note: `MAX_SOURCES` (1 GiB) bounds cumulative/retained source bytes independently of
+// the Linux sandbox `RLIMIT_AS` cap (512 MiB in `process_setup.rs`); live retained heap,
+// closures, or macros can exhaust address space first and report `runtime_failure`.
+const MAX_EVALUATIONS: usize = 10_000;
+const MAX_SOURCES: usize = 1024 * 1024 * 1024;
 const MAX_TEXT: usize = 8192;
 const MACRO_COVERAGE: &str =
     "syntax-rules only; executable macro registry is not exposed by Steel's public Engine API";
@@ -152,6 +157,25 @@ impl Workspace {
         Ok(())
     }
 
+    /// Both source measures count against one cap: retained engine sources include
+    /// bootstrap/compiler text, submitted bytes include sources that failed to compile.
+    fn usage(&self) -> RunnerUsage {
+        let sources = self.engine.report_engine_stats().sources_size;
+        RunnerUsage {
+            evaluations: self.evaluations as u64,
+            max_evaluations: MAX_EVALUATIONS as u64,
+            source_bytes: sources.max(self.submitted_bytes) as u64,
+            max_sources: MAX_SOURCES as u64,
+        }
+    }
+
+    fn exhausted(&self, kind: BudgetKind) -> io::Error {
+        io::Error::other(BudgetExceeded {
+            kind,
+            usage: self.usage(),
+        })
+    }
+
     fn execute(
         &mut self,
         request: &ReplRequest,
@@ -160,17 +184,14 @@ impl Workspace {
     ) -> io::Result<SteelResult<Value>> {
         // Include bootstrap/compiler sources, not just successful user submissions.
         if self.engine.report_engine_stats().sources_size > MAX_SOURCES {
-            return Err(io::Error::other(
-                "REPL retained-source lifetime budget exceeded; workspace lost",
-            ));
+            return Err(self.exhausted(BudgetKind::Sources));
         }
         if request.op == ReplOp::Eval {
-            if self.evaluations >= MAX_EVALUATIONS
-                || source.len() > MAX_SOURCES.saturating_sub(self.submitted_bytes)
-            {
-                return Err(io::Error::other(
-                    "REPL evaluation/source lifetime budget exceeded; workspace lost",
-                ));
+            if self.evaluations >= MAX_EVALUATIONS {
+                return Err(self.exhausted(BudgetKind::Evaluations));
+            }
+            if source.len() > MAX_SOURCES.saturating_sub(self.submitted_bytes) {
+                return Err(self.exhausted(BudgetKind::Sources));
             }
             self.evaluations += 1;
             self.submitted_bytes += source.len();
@@ -206,9 +227,7 @@ impl Workspace {
                 Ok(reply)
             })();
             if self.engine.report_engine_stats().sources_size > MAX_SOURCES {
-                return Err(io::Error::other(
-                    "REPL retained-source lifetime budget exceeded; workspace lost",
-                ));
+                return Err(self.exhausted(BudgetKind::Sources));
             }
             Ok(result)
         } else {
@@ -640,12 +659,15 @@ pub fn run(input: File, output: File) -> io::Result<()> {
         let mut bridge = bridge
             .lock()
             .map_err(|_| io::Error::other("Protocol lock failed"))?;
+        let usage = workspace.usage();
         let message = match result {
-            Ok(value) => json!({"type":"complete","runId":run_id,"ok":true,"value":value}),
+            Ok(value) => {
+                json!({"type":"complete","runId":run_id,"ok":true,"value":value,"usage":usage})
+            }
             Err(error) => {
                 let error =
                     crate::diagnostics::render(&workspace.engine, error, &bridge.host_errors);
-                json!({"type":"complete","runId":run_id,"ok":false,"error":error})
+                json!({"type":"complete","runId":run_id,"ok":false,"error":error,"usage":usage})
             }
         };
         wire::write(&mut bridge.output, &message)?;

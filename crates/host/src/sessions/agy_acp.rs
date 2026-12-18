@@ -1,11 +1,13 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
 use super::driver::{
-    DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome,
-    ThoughtBurstTracker,
+    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError,
+    SetModelOutcome, ThoughtBurstTracker,
 };
 use crate::driver_io;
-use cant_protocol::daemon::{ModelOption, PermissionOption, PermissionRequest};
+use cant_protocol::daemon::{
+    ContextUsage, ContextUsageSource, ModelOption, PermissionOption, PermissionRequest,
+};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::Path;
@@ -43,6 +45,7 @@ pub struct AgyInteractiveProcess {
     frame: Vec<u8>,
     acp_session_id: Option<String>,
     next_rpc_id: u64,
+    last_context_window: Option<u64>,
 }
 
 impl Drop for AgyInteractiveProcess {
@@ -101,6 +104,7 @@ impl AgyInteractiveProcess {
             frame: Vec::new(),
             acp_session_id: None,
             next_rpc_id: 10,
+            last_context_window: None,
         })
     }
 
@@ -367,6 +371,7 @@ impl AgyInteractiveProcess {
             resumed_natively,
             model: active_model,
             available_models,
+            ..Default::default()
         })
     }
 
@@ -394,6 +399,7 @@ impl AgyInteractiveProcess {
                 "agy ACP did not confirm model={model}"
             )));
         }
+        self.last_context_window = None;
         Ok(SetModelOutcome {
             model: model.to_string(),
             available_models: extract_available_models(&res),
@@ -562,6 +568,15 @@ impl AgyInteractiveProcess {
                                         output: None,
                                     });
                                 }
+                                Some("usage_update") => {
+                                    if let Some(usage) = parse_acp_usage_update(
+                                        update,
+                                        &mut self.last_context_window,
+                                        turn_seq,
+                                    ) {
+                                        on_event(AcpEvent::ContextUsage(Some(usage)));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -591,6 +606,16 @@ impl AgyInteractiveProcess {
                                     error: Some(format!("agy ACP session/prompt: {message} ({code})")),
                                 });
                             } else {
+                                // Only update occupancy if `result.usage` carries explicit
+                                // active-context fields (`used`/`size`), never cumulative
+                                // billing totals (`totalTokens`/`inputTokens`).
+                                if let Some(usage) = parse_acp_usage_update(
+                                    &msg["result"]["usage"],
+                                    &mut self.last_context_window,
+                                    turn_seq,
+                                ) {
+                                    on_event(AcpEvent::ContextUsage(Some(usage)));
+                                }
                                 let reason = msg["result"]["stopReason"]
                                     .as_str()
                                     .unwrap_or("end_turn")
@@ -628,6 +653,49 @@ impl AgyInteractiveProcess {
         )
         .await
     }
+}
+
+pub(super) fn parse_acp_usage_update(
+    update: &Value,
+    cached_window: &mut Option<u64>,
+    turn_seq: u64,
+) -> Option<ContextUsage> {
+    if !update.is_object() {
+        return None;
+    }
+    if let Some(size) = json_u64_field(
+        update,
+        &[
+            "size",
+            "contextWindow",
+            "context_window",
+            "limit",
+            "maxTokens",
+            "max_tokens",
+        ],
+    )
+    .filter(|&w| w > 0)
+    {
+        *cached_window = Some(size);
+    }
+    let window = (*cached_window)?;
+    let used = json_u64_field(
+        update,
+        &[
+            "used",
+            "usedTokens",
+            "used_tokens",
+            "contextUsed",
+            "context_used",
+        ],
+    )?;
+    ContextUsage::new(
+        used,
+        window,
+        ContextUsageSource::Exact,
+        crate::now_ms(),
+        Some(turn_seq),
+    )
 }
 
 fn has_config_key(config: &Value, key: &str) -> bool {

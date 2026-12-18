@@ -602,6 +602,7 @@ impl SessionManager {
         } else {
             SessionStatus::Error
         };
+        let context_usage = entry.summary.context_usage.clone();
         let commit = |notice: Option<StoreOp>| {
             if let Some(store) = &self.store {
                 let mut ops = vec![StoreOp::ReleaseTurnClaim {
@@ -610,6 +611,7 @@ impl SessionManager {
                     epoch: store.daemon_epoch_id().into(),
                     status,
                     error: error.clone(),
+                    context_usage,
                 }];
                 if let Some(turn) = &assistant {
                     ops.push(StoreOp::InsertTurn {

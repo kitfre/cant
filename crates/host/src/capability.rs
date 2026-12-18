@@ -205,6 +205,7 @@ pub struct CallContext {
     pub file_coverage: Arc<FileCoverageLedger>,
     pub outputs: Arc<OutputStore>,
     pub pins: Arc<crate::capabilities::workspace::Pins>,
+    pub workspace: Arc<crate::repl::WorkspaceMeta>,
     pub catalog: Arc<CapabilityCatalog>,
     pub extra_capabilities: Vec<Arc<dyn Capability>>,
     pub language: Arc<dyn crate::language::GuestLanguage>,

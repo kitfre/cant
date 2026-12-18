@@ -11,16 +11,17 @@ use crate::jobs::JobManager;
 use crate::language::GuestLanguage;
 use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::SessionManager;
-use crate::store::StateStore;
-use cant_protocol::daemon::{ReplRequest, ReplToolResponse, WorkspaceKey, WorkspaceSummary, STEEL};
+use crate::store::{RestartEvent, StateStore};
+use cant_protocol::daemon::{
+    ReplRequest, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary, STEEL,
+};
 use cant_protocol::runner::{
-    Bindings, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, MAX_INPUTS_BYTES,
-    MAX_SOURCE_BYTES,
+    Bindings, BudgetExceeded, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, RunnerUsage,
+    MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -41,12 +42,32 @@ struct Submission {
     duration_ms: u64,
 }
 
-struct WorkspaceMeta {
+#[derive(Debug, Clone, Copy)]
+struct WorkspaceLiveState {
+    generation: u64,
+    active: bool,
+    usage: Option<RunnerUsage>,
+}
+
+impl Default for WorkspaceLiveState {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            active: false,
+            usage: None,
+        }
+    }
+}
+
+/// Synchronized snapshot view of a workspace, shared with listings and capability calls.
+/// `generation`, `active`, and `usage` update under one short lock so concurrent readers
+/// never observe a new generation paired with the prior generation's usage.
+#[derive(Default)]
+pub struct WorkspaceMeta {
     session_id: String,
     cwd: String,
     workspace_id: String,
-    generation: AtomicU64,
-    active: AtomicBool,
+    state: std::sync::Mutex<WorkspaceLiveState>,
     replies: std::sync::Mutex<crate::sessions::reply_routes::Contracts>,
 }
 
@@ -56,25 +77,28 @@ impl WorkspaceMeta {
             session_id,
             cwd: cwd.to_string_lossy().into_owned(),
             workspace_id,
-            generation: AtomicU64::new(1),
-            active: AtomicBool::new(false),
+            state: Default::default(),
             replies: Default::default(),
         }
     }
 
-    fn set_state(&self, generation: u64, active: bool) {
-        self.generation.store(generation, Ordering::Release);
-        self.active.store(active, Ordering::Release);
+    fn set_state(&self, generation: u64, active: bool, usage: Option<RunnerUsage>) {
+        let mut state = self.state.lock().unwrap();
+        state.generation = generation;
+        state.active = active;
+        state.usage = usage;
     }
 
-    fn snapshot(&self) -> WorkspaceSummary {
+    pub(crate) fn snapshot(&self) -> WorkspaceSummary {
+        let state = *self.state.lock().unwrap();
         WorkspaceSummary {
             session_id: self.session_id.clone(),
             cwd: self.cwd.clone(),
             language: STEEL.into(),
             workspace_id: self.workspace_id.clone(),
-            generation: self.generation.load(Ordering::Acquire),
-            active: self.active.load(Ordering::Acquire),
+            generation: state.generation,
+            active: state.active,
+            usage: state.usage,
         }
     }
 }
@@ -102,6 +126,22 @@ enum WorkspaceLoss {
         error: String,
         console: Vec<ConsoleEntry>,
     },
+    BudgetExceeded {
+        submission_id: Option<u64>,
+        exceeded: BudgetExceeded,
+        console: Vec<ConsoleEntry>,
+    },
+}
+
+impl WorkspaceLoss {
+    fn reason(&self) -> RestartReason {
+        match self {
+            Self::Cancelled => RestartReason::Cancelled,
+            Self::CatalogChanged => RestartReason::CatalogChanged,
+            Self::RuntimeFailure { .. } => RestartReason::RuntimeFailure,
+            Self::BudgetExceeded { exceeded, .. } => exceeded.kind.into(),
+        }
+    }
 }
 
 struct ReplWorkspace {
@@ -117,6 +157,7 @@ struct ReplWorkspace {
     jobs: Arc<JobManager>,
     comms: Arc<CommsHub>,
     sessions: Arc<SessionManager>,
+    store: Arc<StateStore>,
     meta: Arc<WorkspaceMeta>,
     file_coverage: Arc<FileCoverageLedger>,
     outputs: Arc<crate::capabilities::output::OutputStore>,
@@ -124,6 +165,9 @@ struct ReplWorkspace {
     executor: Option<RunnerExecutor>,
     installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
+    /// Last runner-reported usage in this generation; it survives the runner's death
+    /// so a restart can record what was lost.
+    usage: Option<RunnerUsage>,
     next_submission: u64,
     history: VecDeque<Submission>,
     retained_bytes: usize,
@@ -159,6 +203,7 @@ impl ReplWorkspace {
             jobs: Arc::clone(&manager.jobs),
             comms: Arc::clone(&manager.comms),
             sessions: Arc::clone(&manager.sessions),
+            store: Arc::clone(&manager.store),
             meta,
             file_coverage: Arc::new(FileCoverageLedger::default()),
             outputs: Default::default(),
@@ -166,15 +211,32 @@ impl ReplWorkspace {
             executor: None,
             installed_catalog: None,
             generation: 1,
+            usage: None,
             next_submission: 0,
             history: VecDeque::new(),
             retained_bytes: 0,
         }
     }
 
-    fn sync_meta(&self) {
-        let active = self.executor.as_ref().is_some_and(|e| e.is_alive());
-        self.meta.set_state(self.generation, active);
+    fn sync_meta(&mut self) {
+        let executor = self.executor.as_ref();
+        let active = executor.is_some_and(|e| e.is_alive());
+        if let Some(usage) = executor.and_then(RunnerExecutor::usage) {
+            self.usage = Some(usage);
+        }
+        self.meta.set_state(self.generation, active, self.usage);
+    }
+
+    fn record_restart(&self, reason: RestartReason, usage: Option<RunnerUsage>) {
+        let usage = usage.unwrap_or_default();
+        self.store.record_restart(RestartEvent {
+            reason,
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            evaluations: usage.evaluations,
+            source_bytes: usage.source_bytes,
+            timestamp_ms: crate::now_ms(),
+        });
     }
 
     fn remember(&mut self, sub: Submission) {
@@ -203,6 +265,7 @@ impl ReplWorkspace {
         *self.meta.replies.lock().unwrap() = Default::default();
         self.outputs = Default::default();
         self.generation += 1;
+        self.usage = None;
         self.sync_meta();
         (from, self.generation)
     }
@@ -333,6 +396,9 @@ impl ReplWorkspace {
                 } else {
                     ("closed", "closed", "closed")
                 };
+                if matches!(request, ReplRequest::Reset) {
+                    self.record_restart(RestartReason::Reset, self.usage);
+                }
                 let (from, to) = self.clear_workspace().await;
                 let value = json!({"workspace":state});
                 let text = format!(
@@ -362,19 +428,29 @@ impl ReplWorkspace {
     }
 
     async fn lost(&mut self, loss: WorkspaceLoss) -> ReplToolResponse {
-        let (from, to) = self.drop_executor().await;
-        let reason = match loss {
-            WorkspaceLoss::Cancelled => "cancelled",
-            WorkspaceLoss::CatalogChanged => "catalog_changed",
-            WorkspaceLoss::RuntimeFailure { .. } => "runtime_failure",
+        let reason = loss.reason();
+        let usage = match &loss {
+            WorkspaceLoss::BudgetExceeded { exceeded, .. } => Some(exceeded.usage),
+            _ => self.usage,
         };
-        let message = format!("Workspace restarted: g{from} → g{to} ({reason}). Bindings, results and captured output were discarded. History and pins were retained. Nothing was replayed.");
-        let (text, submission_id) = match loss {
+        self.record_restart(reason, usage);
+        let (from, to) = self.drop_executor().await;
+        let message = format!("Workspace restarted: g{from} → g{to} ({}). Bindings, results and captured output were discarded. History and pins were retained. Nothing was replayed.", reason.as_str());
+        let failure = match loss {
             WorkspaceLoss::RuntimeFailure {
                 submission_id,
                 error,
                 console,
-            } => {
+            } => Some((submission_id, error, console)),
+            WorkspaceLoss::BudgetExceeded {
+                submission_id,
+                exceeded,
+                console,
+            } => Some((submission_id, exceeded.to_string(), console)),
+            WorkspaceLoss::Cancelled | WorkspaceLoss::CatalogChanged => None,
+        };
+        let (text, submission_id) = match failure {
+            Some((submission_id, error, console)) => {
                 let leading = [
                     self.header(submission_id, "lost"),
                     format!("{message} External effects may remain."),
@@ -385,7 +461,7 @@ impl ReplWorkspace {
                     submission_id,
                 )
             }
-            WorkspaceLoss::Cancelled | WorkspaceLoss::CatalogChanged => {
+            None => {
                 let text = format!(
                     "{}\n\n{message}\n\nThis request wasn't executed. Continue explicitly in the new workspace.",
                     self.header(None,"lost")
@@ -473,6 +549,7 @@ impl ReplWorkspace {
             file_coverage: Arc::clone(&self.file_coverage),
             outputs: Arc::clone(&self.outputs),
             pins: Arc::clone(&self.pins),
+            workspace: Arc::clone(&self.meta),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities,
             language: Arc::clone(&self.language),
@@ -611,7 +688,7 @@ impl ReplWorkspace {
             entry.status = match &exec_res {
                 Ok(_) => "ok",
                 Err(ExecutorError::Guest { .. }) => "error",
-                Err(ExecutorError::Runtime { .. }) => "lost",
+                Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. }) => "lost",
             };
         }
 
@@ -637,6 +714,14 @@ impl ReplWorkspace {
                 self.lost(WorkspaceLoss::RuntimeFailure {
                     submission_id,
                     error: format!("{name}: {message}"),
+                    console,
+                })
+                .await
+            }
+            Err(ExecutorError::Budget { exceeded, console }) => {
+                self.lost(WorkspaceLoss::BudgetExceeded {
+                    submission_id,
+                    exceeded,
                     console,
                 })
                 .await
@@ -1562,5 +1647,98 @@ mod tests {
         let guard = ws.lock().await;
         assert!(guard.installed_catalog.is_none());
         assert!(guard.executor.is_none());
+    }
+
+    #[tokio::test]
+    async fn budget_exceeded_resets_usage_and_increments_durable_restart_counters() {
+        let mut ws = fixture();
+        crate::capabilities::workspace::register(&ws.catalog);
+        ws.executor = Some(runner(
+            r#"
+            echo '{"type":"complete","runId":"r1","ok":true,"value":1,"usage":{"evaluations":5,"maxEvaluations":10000,"sourceBytes":256,"maxSources":1073741824}}'
+            read -r second || exit 1
+            echo '{"type":"fatal","error":{"name":"SteelRunnerError","message":"budget"},"budget":{"kind":"evaluations","evaluations":10000,"maxEvaluations":10000,"sourceBytes":512,"maxSources":1073741824}}'
+            "#,
+        ));
+
+        let ok = ws.run(eval("1")).await;
+        assert_eq!(ok.status, "ok", "{}", ok.text);
+        let snap1 = ws.meta.snapshot();
+        assert_eq!(snap1.generation, 1);
+        assert_eq!(
+            snap1.usage,
+            Some(RunnerUsage {
+                evaluations: 5,
+                max_evaluations: 10_000,
+                source_bytes: 256,
+                max_sources: 1024 * 1024 * 1024,
+            })
+        );
+
+        let lost = ws.run(eval("2")).await;
+        assert_eq!(lost.status, "lost", "{}", lost.text);
+        assert!(lost.text.contains("budget_evaluations"), "{}", lost.text);
+        assert_eq!(lost.generation, 2);
+
+        // After budget recycle, live workspace usage resets while durable counters persist.
+        let snap2 = ws.meta.snapshot();
+        assert_eq!(snap2.generation, 2);
+        assert_eq!(snap2.usage, None);
+        let totals = ws.store.restart_totals(Some(&ws.session_id)).unwrap();
+        assert_eq!(totals.budget_evaluations, 1);
+        assert_eq!(totals.budget_sources, 0);
+        assert_eq!(totals.total, 1);
+        assert!(totals.last_restart_at_ms.is_some());
+
+        // Second recycle via source budget + explicit Reset both accumulate monotonically.
+        ws.executor = Some(runner(
+            r#"
+            echo '{"type":"fatal","error":{"name":"SteelRunnerError","message":"src"},"budget":{"kind":"sources","evaluations":3,"maxEvaluations":10000,"sourceBytes":1073741824,"maxSources":1073741824}}'
+            "#,
+        ));
+        let lost2 = ws.run(eval("3")).await;
+        assert_eq!(lost2.status, "lost", "{}", lost2.text);
+        assert!(lost2.text.contains("budget_sources"), "{}", lost2.text);
+        let reset = ws.run(ReplRequest::Reset).await;
+        assert_eq!(reset.status, "ok", "{}", reset.text);
+
+        let totals = ws.store.restart_totals(Some(&ws.session_id)).unwrap();
+        assert_eq!(totals.budget_evaluations, 1);
+        assert_eq!(totals.budget_sources, 1);
+        assert_eq!(totals.reset, 1);
+        assert_eq!(totals.total, 3);
+
+        // Verify `(workspace/stats)` projects current generation/usage + durable session restarts.
+        let stats_cap = ws
+            .catalog
+            .get_by_api_path(&["workspace".into(), "stats".into()])
+            .expect("workspace/stats registered");
+        let ctx = CallContext {
+            cwd: ws.cwd.clone(),
+            session_id: ws.session_id.clone(),
+            worker_driver: ws.worker_driver.clone(),
+            disabled_namespaces: vec![],
+            env: BTreeMap::new(),
+            file_coverage: Arc::clone(&ws.file_coverage),
+            outputs: Arc::clone(&ws.outputs),
+            pins: Arc::clone(&ws.pins),
+            workspace: Arc::clone(&ws.meta),
+            catalog: Arc::clone(&ws.catalog),
+            extra_capabilities: vec![],
+            language: Arc::clone(&ws.language),
+            jobs: Arc::clone(&ws.jobs),
+            comms: Arc::clone(&ws.comms),
+            sessions: Arc::clone(&ws.sessions),
+        };
+        let stats = stats_cap.call(&ctx, json!({})).await.unwrap();
+        assert_eq!(stats["generation"], json!(4));
+        assert_eq!(stats["evaluations"], json!(0));
+        assert_eq!(stats["sourceBytes"], json!(0));
+        assert_eq!(stats["maxEvaluations"], Value::Null);
+        assert_eq!(stats["maxSources"], Value::Null);
+        assert_eq!(stats["restarts"]["budgetEvaluations"], json!(1));
+        assert_eq!(stats["restarts"]["budgetSources"], json!(1));
+        assert_eq!(stats["restarts"]["reset"], json!(1));
+        assert_eq!(stats["restarts"]["total"], json!(3));
     }
 }

@@ -117,13 +117,18 @@ fn no_flags_runs_a_persistent_workspace() {
     assert_eq!(reply["type"], "complete");
     assert_eq!(reply["ok"], false);
     runner.eval("2", "(+ repl_counter 1)");
+    let second = runner.receive();
+    assert_eq!(second["type"], "complete");
+    assert_eq!(second["runId"], "2");
+    assert_eq!(second["ok"], true);
     assert_eq!(
-        runner.receive(),
-        json!({
-            "type": "complete", "runId": "2", "ok": true,
-            "value": {"kind": "scheme", "preview": "42", "type": "number", "truncated": false}
-        })
+        second["value"],
+        json!({"kind": "scheme", "preview": "42", "type": "number", "truncated": false})
     );
+    assert_eq!(second["usage"]["evaluations"], 2);
+    assert_eq!(second["usage"]["maxEvaluations"], 10_000);
+    assert_eq!(second["usage"]["maxSources"], 1_u64 << 30);
+    assert!(second["usage"]["sourceBytes"].as_u64().unwrap_or(0) > 0);
     runner.send(json!({"type": "shutdown"}));
     runner.finish(true);
 }

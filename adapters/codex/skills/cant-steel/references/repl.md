@@ -73,6 +73,8 @@ Up to 16 successful non-void immutable data snapshots, 4 MiB total, FIFO. Values
 
 An evaluation error can leave partial state; inspect before retrying. Each submission has 120 s excluding outstanding host calls and a 62-minute absolute wall limit. The native runner also has a separate lifetime CPU limit. Prefer `background/start` for long jobs. On a runner crash or catalog change, bindings, results and output captures are lost. Bounded source history (100 submissions / 1 MiB) retains generation and status, not literal inputs or closure dependencies. Check `sourceTruncated` before using a history entry. Host effects are never rolled back or replayed.
 
+`(workspace/stats)` reports this generation's lifetime usage (`evaluations`/`maxEvaluations`, `sourceBytes`/`maxSources`, as of the last completed submission) and this session's restarts within the daemon's retained 500-event log (for monotonic daemon-wide totals across all sessions, see `cant status`). Exhausting either cap (10,000 evaluations or 1 GiB cumulative/retained source) restarts the workspace with reason `budget_evaluations` or `budget_sources`; on Linux, the runner also enforces a separate 512 MiB address-space limit (`RLIMIT_AS`), which live retained heap/closures can hit first as `runtime_failure`.
+
 ```scheme
 (workspace/pin "report" (obj (rows rows) (helperSource (input 'helper))))
 ;; After accidental runner loss, inspect before restoring selected data:

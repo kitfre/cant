@@ -8,11 +8,13 @@ pub mod blobs;
 mod documents;
 pub mod gc;
 mod pool;
+mod restarts;
 pub mod schema;
 mod skills;
 
 use self::blobs::BlobStore;
 use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
+pub(crate) use self::restarts::RestartEvent;
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
 use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey, Pending};
@@ -20,9 +22,9 @@ use crate::config::PersistenceConfig;
 use crate::now_ms;
 use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
-    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ModelOption,
-    ResumeMode, RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange, RoomPrompts,
-    SessionStatus, SessionSummary, SessionTurn,
+    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ContextUsage,
+    ModelOption, ResumeMode, RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange,
+    RoomPrompts, SessionStatus, SessionSummary, SessionTurn,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -220,6 +222,7 @@ pub enum StoreOp {
         epoch: String,
         status: SessionStatus,
         error: Option<String>,
+        context_usage: Option<ContextUsage>,
     },
     UpdateDriverHandle {
         session_id: String,
@@ -264,6 +267,7 @@ enum StoreCmd {
     },
     Document(documents::Command),
     Pool(pool::Command),
+    Restarts(restarts::Command),
     Skills(skills::Command),
     Write(Box<StoreOp>),
     Commit {
@@ -634,6 +638,10 @@ fn handle_control(
             false
         }
         StoreCmd::Document(command) => {
+            command.execute(conn);
+            false
+        }
+        StoreCmd::Restarts(command) => {
             command.execute(conn);
             false
         }
@@ -1285,13 +1293,19 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             } else {
                 serde_json::to_string(&row.summary.available_models).ok()
             };
+            let context_usage_json: Option<String> = row
+                .summary
+                .context_usage
+                .as_ref()
+                .and_then(|u| serde_json::to_string(u).ok());
             conn.execute(
                 "INSERT INTO sessions(
                     id, channel_id, parent_session_id, driver, cwd, model, available_models_json,
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
-                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+                    resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
+                    context_usage_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                  ON CONFLICT(id) DO UPDATE SET
                     channel_id=excluded.channel_id,
                     parent_session_id=excluded.parent_session_id,
@@ -1306,7 +1320,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     system_prompt=COALESCE(excluded.system_prompt, sessions.system_prompt),
                     last_error=excluded.last_error,
                     next_turn_seq=MAX(sessions.next_turn_seq, excluded.next_turn_seq),
-                    updated_at=excluded.updated_at",
+                    updated_at=excluded.updated_at,
+                    context_usage_json=excluded.context_usage_json",
                 params![
                     row.summary.id,
                     row.summary.channel_id,
@@ -1328,6 +1343,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.next_turn_seq as i64,
                     row.created_at as i64,
                     row.updated_at as i64,
+                    context_usage_json,
                 ],
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
@@ -1453,11 +1469,15 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             epoch,
             status,
             error,
+            context_usage,
         } => {
+            let context_usage_json = context_usage
+                .as_ref()
+                .and_then(|u| serde_json::to_string(u).ok());
             let n = conn.execute(
-                "UPDATE sessions SET in_flight_turn_seq=NULL, updated_at=?2, status=?3, last_error=?4
+                "UPDATE sessions SET in_flight_turn_seq=NULL, updated_at=?2, status=?3, last_error=?4, context_usage_json=?7
                  WHERE id=?1 AND in_flight_turn_seq=?5 AND daemon_epoch_id=?6 AND status!='stopped'",
-                params![session_id,now_ms() as i64,status_to_str(*status),error,turn_seq,epoch],
+                params![session_id,now_ms() as i64,status_to_str(*status),error,turn_seq,epoch,context_usage_json],
             ).map_err(|e| e.to_string())?;
             require_one(n, "release turn claim")?;
         }
@@ -1466,7 +1486,11 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
             driver_handle_json,
         } => {
             let _ = conn.execute(
-                "UPDATE sessions SET driver_handle_json = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE sessions
+                 SET context_usage_json = CASE WHEN driver_handle_json IS ?2 THEN context_usage_json ELSE NULL END,
+                     driver_handle_json = ?2,
+                     updated_at = ?3
+                 WHERE id = ?1",
                 params![session_id, driver_handle_json, now_ms() as i64],
             );
         }
@@ -1878,7 +1902,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    left_room, recovery_attempted_seq
+                    left_room, recovery_attempted_seq, context_usage_json
              FROM sessions ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load sessions: {e}"))?;
@@ -1895,6 +1919,9 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                 "context_replay" => Some(ResumeMode::ContextReplay),
                 _ => None,
             });
+            let context_usage: Option<ContextUsage> = r
+                .get::<_, Option<String>>(22)?
+                .and_then(|raw| serde_json::from_str(&raw).ok());
             Ok((
                 r.get::<_, bool>(20)?,
                 r.get::<_, Option<u64>>(21)?,
@@ -1914,6 +1941,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         resume_mode: parsed_resume_mode,
                         interrupted_turn_seq,
                         last_turn_metrics: None,
+                        context_usage,
                     },
                     daemon_epoch_id: r.get(10)?,
                     driver_handle_json: r.get(11)?,
@@ -2235,6 +2263,7 @@ mod tests {
                     resume_mode: None,
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
+                    context_usage: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: Some("{\"piSessionFile\":\"/tmp/a.jsonl\"}".into()),
@@ -2331,6 +2360,7 @@ mod tests {
                         resume_mode: None,
                         interrupted_turn_seq: None,
                         last_turn_metrics: None,
+                        context_usage: None,
                     },
                     daemon_epoch_id: Some(ep.clone()),
                     driver_handle_json: None,

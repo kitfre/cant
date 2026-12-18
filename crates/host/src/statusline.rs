@@ -384,6 +384,7 @@ mod tests {
                 workspace_id: "abcd1234-5678".into(),
                 generation: 3,
                 active: true,
+                usage: None,
             }),
             jobs: vec![
                 JobSummary {
