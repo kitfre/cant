@@ -19,7 +19,7 @@ use cant_host::store::StateStore;
 use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
-    STEEL,
+    STEEL, SUB_LLM_ENV,
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -302,9 +302,22 @@ fn merge_disabled(cfg: &CantConfig, cli_disable: Vec<String>) -> Vec<String> {
     out
 }
 
+fn check_sub_llm_entry(command: &Commands, marker: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    if !matches!(command, Commands::Hook { .. }) && marker.is_some_and(|v| !v.is_empty()) {
+        return Err(format!(
+            "cant is disabled inside a sub-LM process ({SUB_LLM_ENV} is set)."
+        ));
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if let Err(e) = check_sub_llm_entry(&cli.command, std::env::var_os(SUB_LLM_ENV).as_deref()) {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
     let cfg = CantConfig::load();
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
@@ -1004,5 +1017,32 @@ mod tests {
             ws("codex-b", "/other-b", true),
         ];
         assert_eq!(resolve_attached_session(&ambiguous, "/repo"), None);
+    }
+
+    #[test]
+    fn sub_llm_marker_blocks_non_hook_entry_points() {
+        let marker = Some(std::ffi::OsStr::new("1"));
+        assert!(check_sub_llm_entry(&Commands::Ping, marker).is_err());
+        assert!(check_sub_llm_entry(
+            &Commands::Mcp {
+                disable: Vec::new(),
+                driver: None,
+                language: "steel".into(),
+                background_tool: false,
+            },
+            marker,
+        )
+        .is_err());
+        assert!(check_sub_llm_entry(
+            &Commands::Hook {
+                kind: HookCommand::PreInvocation {
+                    host: hook::HookHost::Auto,
+                },
+            },
+            marker,
+        )
+        .is_ok());
+        assert!(check_sub_llm_entry(&Commands::Ping, None).is_ok());
+        assert!(check_sub_llm_entry(&Commands::Ping, Some(std::ffi::OsStr::new(""))).is_ok());
     }
 }

@@ -17,6 +17,7 @@ use crate::statusline::{
 };
 use cant_protocol::daemon::{
     forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, STEEL,
+    SUB_LLM_ENV,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -55,6 +56,11 @@ fn request_id_key(id: &Value) -> Option<String> {
 }
 
 pub async fn run_mcp_stdio(socket_path: &Path, options: McpOptions) -> Result<(), String> {
+    if std::env::var_os(SUB_LLM_ENV).is_some_and(|v| !v.is_empty()) {
+        return Err(format!(
+            "cant mcp is disabled inside a sub-LM process ({SUB_LLM_ENV} is set)."
+        ));
+    }
     run_mcp_io(
         tokio::io::stdin(),
         tokio::io::stdout(),

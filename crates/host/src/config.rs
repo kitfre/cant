@@ -28,10 +28,17 @@ pub struct CantConfig {
     pub pool_dir: Option<PathBuf>,
     #[serde(default)]
     pub pool: PoolConfig,
+    /// Pure sub-LM calls (`llm/ask`, `llm/map`) through headless `agy`.
+    #[serde(default, skip_serializing_if = "LlmConfig::is_empty")]
+    pub llm: LlmConfig,
     /// Non-pool consumers still get their historical best-effort settings. Never
     /// authorize a pool (or write defaults back) after a failed parse.
     #[serde(skip)]
     pub pool_parse_error: bool,
+    /// Set when `config.json` could not be read or its `llm` subsection failed to parse.
+    /// Refuses `llm/*` calls and prevents `save_to` from overwriting a malformed config.
+    #[serde(skip)]
+    pub llm_parse_error: bool,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
 }
@@ -149,6 +156,33 @@ impl Default for PoolConfig {
             sccache: SccacheMode::Auto,
             repos: BTreeMap::new(),
         }
+    }
+}
+
+/// Operator overrides for `llm/*`; every value is clamped to the capability's hard bounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Model ID passed to `agy --model` (default: `gemini-helium-low`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Ceiling for `llm/map` concurrency (default and hard maximum: 4 and 8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    /// Per-call timeout when `#:timeout-seconds` is omitted (default: 60, range 5..=300).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_timeout_seconds: Option<u64>,
+    /// `agy` executable (default: `$CANT_AGY_BIN`, then `agy` on the daemon's `PATH`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+}
+
+impl LlmConfig {
+    pub fn is_empty(&self) -> bool {
+        self.default_model.is_none()
+            && self.max_concurrency.is_none()
+            && self.default_timeout_seconds.is_none()
+            && self.binary.is_none()
     }
 }
 
@@ -442,23 +476,68 @@ impl CantConfig {
             Err(_) => {
                 return Self {
                     pool_parse_error: true,
+                    llm_parse_error: true,
                     ..Self::default()
                 }
             }
         };
-        serde_json::from_str(&text).unwrap_or_else(|_| {
-            let mut config = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|mut v| {
-                    let fields = v.as_object_mut()?;
-                    fields.remove("pool");
-                    fields.remove("poolDir");
-                    serde_json::from_value::<Self>(v).ok()
-                })
-                .unwrap_or_default();
-            config.pool_parse_error = true;
-            config
-        })
+        if let Ok(config) = serde_json::from_str::<Self>(&text) {
+            return config;
+        }
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self {
+                pool_parse_error: true,
+                llm_parse_error: true,
+                ..Self::default()
+            };
+        };
+        let Some(fields) = value.as_object_mut() else {
+            return Self {
+                pool_parse_error: true,
+                llm_parse_error: true,
+                ..Self::default()
+            };
+        };
+        let pool_bad = fields
+            .get("pool")
+            .is_some_and(|v| serde_json::from_value::<PoolConfig>(v.clone()).is_err())
+            || fields
+                .get("poolDir")
+                .is_some_and(|v| serde_json::from_value::<Option<PathBuf>>(v.clone()).is_err());
+        let llm_bad = fields
+            .get("llm")
+            .is_some_and(|v| serde_json::from_value::<LlmConfig>(v.clone()).is_err());
+        if pool_bad {
+            fields.remove("pool");
+            fields.remove("poolDir");
+        }
+        if llm_bad {
+            fields.remove("llm");
+        }
+        if !pool_bad && !llm_bad {
+            fields.remove("pool");
+            fields.remove("poolDir");
+            fields.remove("llm");
+        }
+        match serde_json::from_value::<Self>(value) {
+            Ok(mut config) => {
+                config.pool_parse_error = pool_bad || !llm_bad;
+                config.llm_parse_error = llm_bad || !pool_bad;
+                config
+            }
+            Err(_) => Self {
+                pool_parse_error: true,
+                llm_parse_error: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn validated_llm(&self) -> Result<&LlmConfig, String> {
+        if self.llm_parse_error {
+            return Err("Cant config is unreadable or has an invalid 'llm' section.".into());
+        }
+        Ok(&self.llm)
     }
 
     pub fn pool_settings(&self) -> Result<PoolSettings, PoolError> {
@@ -535,7 +614,7 @@ impl CantConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if self.pool_parse_error {
+        if self.pool_parse_error || self.llm_parse_error {
             return Err(PoolError::InvalidConfig.to_string());
         }
         if let Some(parent) = path.parent() {
@@ -725,5 +804,85 @@ mod tests {
         assert_eq!(loaded.worker_driver.as_deref(), Some("pi"));
         assert_eq!(loaded.worker_model.as_deref(), Some("demo-model"));
         assert_eq!(loaded.strict, Some(true));
+        assert!(loaded.llm.is_empty());
+    }
+
+    #[test]
+    fn llm_config_is_optional_and_round_trips() {
+        let legacy: CantConfig = serde_json::from_str(r#"{"workerDriver":"agy"}"#).unwrap();
+        assert!(legacy.llm.is_empty());
+
+        let parsed: CantConfig = serde_json::from_str(
+            r#"{
+                "llm": {
+                    "defaultModel": "gemini-helium-medium",
+                    "maxConcurrency": 6,
+                    "defaultTimeoutSeconds": 90,
+                    "binary": "/workspace/demo/bin/agy"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.llm.default_model.as_deref(),
+            Some("gemini-helium-medium")
+        );
+        assert_eq!(parsed.llm.max_concurrency, Some(6));
+        assert_eq!(parsed.llm.default_timeout_seconds, Some(90));
+        assert_eq!(
+            parsed.llm.binary.as_deref(),
+            Some(Path::new("/workspace/demo/bin/agy"))
+        );
+    }
+
+    #[test]
+    fn malformed_llm_preserves_other_settings_refuses_llm_and_blocks_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_tmp = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let pool_dir = pool_tmp.path().join("pool");
+        for bad in [
+            format!(
+                r#"{{"disabledNamespaces":["llm"],"workerDriver":"pi","poolDir":{pool:?},"llm":{{"maxConcurrency":"4"}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+            format!(
+                r#"{{"disabledNamespaces":["llm"],"workerDriver":"pi","poolDir":{pool:?},"llm":{{"unknownKey":true}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            let cfg = CantConfig::load_from(&path);
+            assert_eq!(cfg.disabled_namespaces, vec!["llm"]);
+            assert_eq!(cfg.worker_driver.as_deref(), Some("pi"));
+            assert!(!cfg.pool_parse_error);
+            assert!(cfg.pool_settings().is_ok());
+            assert!(cfg.llm_parse_error);
+            assert!(cfg.validated_llm().is_err());
+            assert!(cfg.save_to(&path).is_err());
+        }
+
+        // Malformed JSON or broken symlink fails both pool and llm safely.
+        std::fs::write(&path, "{").unwrap();
+        let corrupt = CantConfig::load_from(&path);
+        assert!(corrupt.pool_parse_error);
+        assert!(corrupt.llm_parse_error);
+        assert!(corrupt.validated_llm().is_err());
+        assert!(corrupt.save_to(&path).is_err());
+
+        // Malformed pool still preserves a valid llm section.
+        std::fs::write(
+            &path,
+            r#"{"pool":{"sccache":"always"},"llm":{"defaultModel":"gemini-helium-medium"}}"#,
+        )
+        .unwrap();
+        let bad_pool = CantConfig::load_from(&path);
+        assert!(bad_pool.pool_parse_error);
+        assert!(!bad_pool.llm_parse_error);
+        assert_eq!(
+            bad_pool.validated_llm().unwrap().default_model.as_deref(),
+            Some("gemini-helium-medium")
+        );
+        assert!(bad_pool.save_to(&path).is_err());
     }
 }

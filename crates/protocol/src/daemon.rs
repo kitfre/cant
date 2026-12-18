@@ -68,9 +68,15 @@ pub struct WorkspaceKey {
     pub env: BTreeMap<String, String>,
 }
 
+/// Cooperative depth-1 marker set on `llm/*` child processes. Non-hook `cant` CLI/MCP entry
+/// points exit before socket lookup when set, `cant hook` short-circuits, and `llm/*` refuses
+/// nested calls when forwarded via `WorkspaceKey.env`. Not an OS sandbox against raw socket access.
+pub const SUB_LLM_ENV: &str = "CANT_SUB_LLM";
+
 const FORWARDED_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_", "SCCACHE_"];
 const FORWARDED_ENV_KEYS: &[&str] = &[
     "CANT_ROOM_CHANNEL",
+    SUB_LLM_ENV,
     "RUSTFLAGS",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
@@ -1983,6 +1989,7 @@ mod tests {
             ("SCCACHE_DIR", "/cache/sccache"),
             ("RUSTC_WRAPPER", "sccache"),
             ("CANT_FORWARD_ENV", "CUSTOM_TOOL_CACHE, EMPTY_VAR"),
+            ("CANT_SUB_LLM", "1"),
             ("CUSTOM_TOOL_CACHE", "/cache/custom"),
             ("EMPTY_VAR", ""),
             ("TERM", "xterm-256color"),
@@ -1996,6 +2003,7 @@ mod tests {
             env.get("BEAVER_WORKSPACE").map(String::as_str),
             Some("/repo/spindle")
         );
+        assert_eq!(env.get(super::SUB_LLM_ENV).map(String::as_str), Some("1"));
         assert_eq!(
             env.get("SCCACHE_DIR").map(String::as_str),
             Some("/cache/sccache")

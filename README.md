@@ -229,6 +229,16 @@ Cross-harness delivery is honest about driver capabilities:
 - **Antigravity (`agy`) & Codex**: bridges non-native active skills via a bounded `[room skills]` launch index and marks disabled native skills via `[disabled room skills]`, reporting delivery modes from the final bounded launch plan.
 - **Steel REPL**: live managed sessions can inspect and read their authorized effective-enabled skills via read-only `(skills/list)` and `(skills/read "<name>")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
 
+## Pure sub-LM calls (`llm/ask` & `llm/map`)
+
+Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks in Steel outside its main chat window:
+
+- `(llm/ask prompt [#:input data] [#:model model] [#:schema json-schema] [#:timeout-seconds secs])` — single pure turn returning `{ok, value, text, structured, model, durationMs, usage, error?}` (`value` holds `structured_output` when `#:schema` is passed, else `text`).
+- `(llm/map prompt items [#:model model] [#:schema json-schema] [#:concurrency n] [#:max-items n] [#:timeout-seconds secs])` — bounded concurrent map (default concurrency `4`, hard max `8`; default `max-items` `64`, hard max `128`; `128 KiB` per serialized item; `32 KiB` prompt; `5..=300s` timeout) preserving input order with per-item error isolation.
+- **Auth & model selection:** built-in support targets a cached Google-account OAuth login (`~/.gemini/antigravity-cli/antigravity-oauth-token`, default model `gemini-helium-low`). Because the isolated per-turn `HOME` intentionally omits arbitrary user `settings.json` keys such as `modelProvider`, non-OAuth provider profiles are not inherited (setting `#:model` alone does not enable API-key auth). Run `agy models` under your Google-account login to list supported slugs and override per call with `#:model` or globally via `llm.defaultModel` in `config.json`.
+- **Runner protocol ceilings:** Steel-to-host tool requests are capped at `2 MiB` aggregate per call (`DEFAULT_MAX_PROTOCOL_BYTES`), and `llm/*` replies are budgeted to `1920 KiB` aggregate (dropping duplicate `text` before converting excess rows to bounded `error.kind = "size"` entries so successful siblings are never lost).
+- **Isolation scope:** each turn runs `agy --no-server` in a throwaway temp workspace and isolated `HOME` / `XDG_*` profile (copying only cached OAuth credentials when present—never user hooks, plugins, rules, skills, or MCP configs—with a tool-less custom agent, deny-all `--settings`, `--disable-slash-commands`, stripped `CANT_*` env vars, a supervised process group killed on exit/timeout/cancellation, and `CANT_SUB_LLM=1`, which causes non-hook `cant` CLI/MCP entry points to exit before socket lookup, `cant hook` to short-circuit, and `llm/*` to reject nested calls). This isolates the backend profile and cooperatively blocks Cant recursion; like the rest of Cant, it is not an OS container or VM sandbox against arbitrary same-user processes.
+
 ## Security & notes
 
 **Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with [channels/update](skills/steel/references/channels.md#updating-a-room) exposes its existing chat history and Room Env to other local peers.
@@ -246,7 +256,13 @@ Optional config lives at `~/.config/cant/config.json` (or `$CANT_CONFIG`):
   "disabledNamespaces": [],
   "workerDriver": "agy",
   "workerModel": null,
-  "strict": true
+  "strict": true,
+  "llm": {
+    "defaultModel": "gemini-helium-low",
+    "maxConcurrency": 8,
+    "defaultTimeoutSeconds": 60,
+    "binary": null
+  }
 }
 ```
 

@@ -12,12 +12,16 @@
 
 use cant_host::daemon::send_daemon_request_if_running;
 use cant_protocol::daemon::{
-    ChannelNotice, CompletionNotice, DaemonRequest, DaemonResponse, HarnessKind,
+    ChannelNotice, CompletionNotice, DaemonRequest, DaemonResponse, HarnessKind, SUB_LLM_ENV,
 };
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::Path;
+
+fn is_sub_llm_process() -> bool {
+    std::env::var_os(SUB_LLM_ENV).is_some_and(|v| !v.is_empty())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookHost {
@@ -221,6 +225,10 @@ fn strict_redirect_reason(tool_name: &str) -> &'static str {
 }
 
 pub fn run_pre_tool(strict: bool, host: HookHost) -> Result<(), String> {
+    if is_sub_llm_process() {
+        println!("{{}}");
+        return Ok(());
+    }
     let payload = read_stdin_json()?;
     let response = process_pre_tool_for_host(&payload, strict, host);
     println!("{}", serde_json::to_string(&response).unwrap());
@@ -445,6 +453,10 @@ async fn drain_session_notices(
 }
 
 pub async fn run_pre_invocation(socket_path: &Path, host: HookHost) -> Result<(), String> {
+    if is_sub_llm_process() {
+        println!("{{}}");
+        return Ok(());
+    }
     let payload = read_stdin_json()?;
     let effective = resolve_host(host, &payload);
     let (session_id, cwd, harness) = match effective {
@@ -470,6 +482,10 @@ pub async fn run_pre_invocation(socket_path: &Path, host: HookHost) -> Result<()
 }
 
 pub async fn run_post_tool(socket_path: &Path, host: HookHost) -> Result<(), String> {
+    if is_sub_llm_process() {
+        println!("{{}}");
+        return Ok(());
+    }
     let payload = read_stdin_json()?;
     let effective = resolve_host(host, &payload);
     let (session_id, cwd, harness) = match effective {
@@ -513,6 +529,13 @@ fn format_codex_stop_response(
 }
 
 pub async fn run_stop(socket_path: &Path, host: HookHost) -> Result<(), String> {
+    if is_sub_llm_process() {
+        match host {
+            HookHost::Codex => println!("{{}}"),
+            HookHost::Agy | HookHost::Auto => println!("{}", json!({ "decision": "allow" })),
+        }
+        return Ok(());
+    }
     let payload = read_stdin_json()?;
     match resolve_host(host, &payload) {
         HookHost::Codex => {

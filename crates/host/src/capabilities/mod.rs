@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod files;
+pub mod llm;
 pub mod net;
 pub mod output;
 pub mod process;
@@ -15,6 +16,7 @@ pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     workspace::register(catalog);
     workspaces::register(catalog);
     net::register(catalog);
+    llm::register(catalog);
     crate::jobs::register_job_capabilities(catalog);
     crate::comms::register_comms_capabilities(catalog);
     crate::sessions::register_session_capabilities(catalog);
@@ -131,5 +133,9 @@ mod tests {
             by_name("skills.read"),
             "{description?, digest, markdown, name, origin, path?}"
         );
+        assert!(by_name("llm.ask").contains("structured"));
+        assert!(by_name("llm.ask").contains("durationMs"));
+        assert!(by_name("llm.map").contains("results: [{"));
+        assert!(by_name("llm.map").contains("succeeded"));
     }
 }
