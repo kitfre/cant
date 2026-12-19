@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -37,46 +38,40 @@ test("attachAdapter rejects immediately when daemon returns an error frame (e.g.
 	}
 });
 
-test("subscribe notifies onClose when daemon drops the connection after ack, but not on manual unsubscribe", async () => {
-	const sock = join(tmpdir(), `cant-sub-close-${randomUUID().slice(0, 8)}.sock`);
-	const conns: import("node:net").Socket[] = [];
-	const server = createServer((conn) => {
-		conns.push(conn);
-		conn.once("data", () => {
-			conn.write(`${JSON.stringify({ type: "ok" })}\n`);
+for (const outcome of ["rejected", "dropped", "unsubscribed"]) {
+	test(`onClose reports only an unexpected loss of a live subscription: ${outcome}`, { timeout: 5_000 }, async (t) => {
+		const dir = mkdtempSync(join(tmpdir(), "cant-sub-"));
+		const socketPath = join(dir, "cant.sock");
+		const server = createServer((conn) => {
+			conn.once("data", () => {
+				const reply = outcome === "rejected" ? { type: "error", message: "unavailable" } : { type: "ok" };
+				conn.write(`${JSON.stringify(reply)}\n`);
+				if (outcome === "dropped") conn.end();
+			});
 		});
-	});
-	await new Promise<void>((resolve) => server.listen(sock, resolve));
-	try {
-		const client = new CantClient({ socketPath: sock });
-		let dropCloses = 0;
-		const unsub1 = await client.subscribe("s1", () => {}, {
-			onClose: () => {
-				dropCloses++;
-			},
+		t.after(() => {
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
 		});
-		conns[0]!.destroy();
-		for (let i = 0; i < 20 && dropCloses === 0; i++) {
-			await new Promise((r) => setTimeout(r, 10));
+		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+		const client = new CantClient({ socketPath });
+		// Observe the client socket's close event rather than sleeping to infer callback delivery.
+		const socket = await client.connectOrSpawn();
+		t.after(() => { socket.destroy(); });
+		client.connectOrSpawn = async () => socket;
+		const closed = once(socket, "close");
+		const onClose = t.mock.fn();
+		const subscription = client.subscribe("s1", () => {}, { onClose });
+		if (outcome === "rejected") {
+			await assert.rejects(subscription, /unavailable/);
+		} else {
+			const unsubscribe = await subscription;
+			if (outcome === "unsubscribed") unsubscribe();
 		}
-		assert.equal(dropCloses, 1, "expected onClose to fire once on unexpected disconnect");
-		unsub1();
-
-		let manualCloses = 0;
-		const unsub2 = await client.subscribe("s1", () => {}, {
-			onClose: () => {
-				manualCloses++;
-			},
-		});
-		unsub2();
-		await new Promise((r) => setTimeout(r, 30));
-		assert.equal(manualCloses, 0, "manual unsubscribe must not fire onClose");
-	} finally {
-		for (const c of conns) c.destroy();
-		server.close();
-		rmSync(sock, { force: true });
-	}
-});
+		await closed;
+		assert.equal(onClose.mock.callCount(), outcome === "dropped" ? 1 : 0);
+	});
+}
 
 test("CantClient reverse-RPC external capabilities, Pi worker driver, and live Subscribe events", async (t) => {
 	const dir = mkdtempSync(join(tmpdir(), "cant-pi-"));
