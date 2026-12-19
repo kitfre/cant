@@ -28,7 +28,7 @@ pub struct CantConfig {
     pub pool_dir: Option<PathBuf>,
     #[serde(default)]
     pub pool: PoolConfig,
-    /// Pure sub-LM calls (`llm/ask`, `llm/map`) through headless `agy`.
+    /// Pure sub-LM calls (`llm/ask`, `llm/map`) through an isolated backend.
     #[serde(default, skip_serializing_if = "LlmConfig::is_empty")]
     pub llm: LlmConfig,
     /// Durable context frame log, observation masking, and per-harness auto-rotation.
@@ -257,11 +257,35 @@ impl Default for PoolConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum LlmDriver {
+    #[default]
+    Agy,
+    Pi,
+}
+
+// Serde's default externally tagged enum also accepts {"pi": null}.
+impl TryFrom<String> for LlmDriver {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "agy" => Ok(Self::Agy),
+            "pi" => Ok(Self::Pi),
+            _ => Err("expected 'agy' or 'pi'"),
+        }
+    }
+}
+
 /// Operator overrides for `llm/*`; every value is clamped to the capability's hard bounds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct LlmConfig {
-    /// Model ID passed to `agy --model` (default: `gemini-helium-low`).
+    /// Driver for calls without an explicit selection (default: agy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_driver: Option<LlmDriver>,
+    /// Model for the default driver only; switching drivers uses the other driver's own default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     /// Ceiling for `llm/map` concurrency (default and hard maximum: 4 and 8).
@@ -277,7 +301,8 @@ pub struct LlmConfig {
 
 impl LlmConfig {
     pub fn is_empty(&self) -> bool {
-        self.default_model.is_none()
+        self.default_driver.is_none()
+            && self.default_model.is_none()
             && self.max_concurrency.is_none()
             && self.default_timeout_seconds.is_none()
             && self.binary.is_none()
@@ -953,6 +978,12 @@ mod tests {
     fn llm_config_is_optional_and_round_trips() {
         let legacy: CantConfig = serde_json::from_str(r#"{"workerDriver":"agy"}"#).unwrap();
         assert!(legacy.llm.is_empty());
+        let only_driver = serde_json::json!({"defaultDriver":"pi"});
+        let pi: LlmConfig = serde_json::from_value(only_driver.clone()).unwrap();
+        assert!(!pi.is_empty());
+        assert_eq!(pi.default_driver, Some(LlmDriver::Pi));
+        assert_eq!(serde_json::to_value(pi).unwrap(), only_driver);
+        assert!(serde_json::from_str::<LlmConfig>(r#"{"defaultDriver":"codex"}"#).is_err());
 
         let parsed: CantConfig = serde_json::from_str(
             r#"{

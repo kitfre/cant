@@ -1,6 +1,7 @@
 //! Pure, depth-1 sub-LM calls: `llm/ask` and `llm/map`.
 //!
-//! Each turn runs headless `agy` (`--no-server`) in a throwaway sandbox with an isolated
+//! Pi uses a single SDK completion, not an agent session (see `pi`).
+//! AGY runs headless `agy` (`--no-server`) in a throwaway sandbox with an isolated
 //! `HOME` / `XDG_*` profile (copying only cached OAuth credentials when present, never user
 //! hooks, plugins, rules, skills, or MCP configs), a workspace containing only a tool-less
 //! custom agent, deny-all permission settings, stripped `CANT_*` env vars, and `CANT_SUB_LLM=1`.
@@ -10,11 +11,13 @@
 //! This isolates the backend profile and cooperatively blocks Cant recursion; it is not an OS
 //! container or VM sandbox against arbitrary same-user processes.
 
+mod pi;
+
 use crate::capability::{
     steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
     CapabilityMeta,
 };
-use crate::config::{CantConfig, LlmConfig};
+use crate::config::{CantConfig, LlmConfig, LlmDriver};
 use crate::pool::runtime::GroupChild;
 use async_trait::async_trait;
 use cant_protocol::daemon::SUB_LLM_ENV;
@@ -25,7 +28,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -33,6 +36,16 @@ use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
 const DEFAULT_MODEL: &str = "gemini-helium-low";
+
+impl LlmDriver {
+    fn native_model(self) -> &'static str {
+        match self {
+            Self::Agy => DEFAULT_MODEL,
+            Self::Pi => pi::DEFAULT_MODEL,
+        }
+    }
+}
+
 const DEFAULT_CONCURRENCY: u64 = 4;
 const MAX_CONCURRENCY: usize = 8;
 const DEFAULT_MAX_ITEMS: u64 = 64;
@@ -86,7 +99,10 @@ const JSON_SCHEMA_TYPES: &[&str] = &[
 /// Operator configuration resolved against the hard bounds.
 #[derive(Debug, Clone)]
 struct Backend {
-    binary: OsString,
+    default_driver: LlmDriver,
+    // Pin one SDK per batch without probing a Pi installation on AGY calls.
+    pi: OnceLock<Result<pi::Launch, &'static str>>,
+    agy_binary: OsString,
     default_model: String,
     max_concurrency: usize,
     default_timeout_secs: u64,
@@ -103,8 +119,11 @@ struct Backend {
 
 impl Backend {
     fn from_config(config: &LlmConfig) -> Self {
+        let default_driver = config.default_driver.unwrap_or_default();
         Self {
-            binary: config
+            default_driver,
+            pi: OnceLock::new(),
+            agy_binary: config
                 .binary
                 .clone()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -117,7 +136,7 @@ impl Backend {
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| DEFAULT_MODEL.into()),
+                .unwrap_or_else(|| default_driver.native_model().into()),
             max_concurrency: config
                 .max_concurrency
                 .unwrap_or(MAX_CONCURRENCY)
@@ -166,6 +185,7 @@ impl Backend {
 /// Validated settings shared by every turn of one call.
 #[derive(Debug)]
 struct Turn {
+    driver: LlmDriver,
     model: String,
     schema: Option<String>,
     timeout_secs: u64,
@@ -173,8 +193,16 @@ struct Turn {
 
 impl Turn {
     fn parse(tool: &str, args: &Value, backend: &Backend) -> Result<Self, CapabilityError> {
+        let driver = match args.get("driver") {
+            None => backend.default_driver,
+            Some(value) => LlmDriver::deserialize(value)
+                .map_err(|_| invalid(tool, "'driver' must be 'agy' or 'pi'."))?,
+        };
         let model = match args.get("model") {
-            None | Some(Value::Null) => backend.default_model.trim().to_string(),
+            None | Some(Value::Null) if driver == backend.default_driver => {
+                backend.default_model.clone()
+            }
+            None | Some(Value::Null) => driver.native_model().into(),
             Some(Value::String(model)) => model.trim().to_string(),
             Some(_) => return Err(invalid(tool, "'model' must be a string.")),
         };
@@ -183,7 +211,18 @@ impl Turn {
             || model.starts_with('-')
             || model.chars().any(char::is_control)
         {
-            return Err(invalid(tool, format!("Invalid model ID {model:?}.")));
+            return Err(invalid(tool, "Invalid model ID."));
+        }
+        if driver == LlmDriver::Pi {
+            if !pi::valid_model(&model) {
+                return Err(invalid(tool, "Pi requires an exact provider/model ID."));
+            }
+            if args.get("schema").is_some_and(|s| !s.is_null()) {
+                return Err(invalid(
+                    tool,
+                    "Pi does not support 'schema'; select driver 'agy' for structured output.",
+                ));
+            }
         }
         let schema = match args.get("schema") {
             None | Some(Value::Null) => None,
@@ -193,6 +232,7 @@ impl Turn {
             .unwrap_or(backend.default_timeout_secs)
             .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
         Ok(Self {
+            driver,
             model,
             schema,
             timeout_secs,
@@ -200,7 +240,7 @@ impl Turn {
     }
 
     /// Every value is attached with `=`, so none can be read as another flag.
-    fn argv(&self, sandbox: &Path) -> Vec<OsString> {
+    fn agy_argv(&self, sandbox: &Path) -> Vec<OsString> {
         let mut argv: Vec<OsString> = vec![
             "--no-server".into(),
             "--input-format=stream-json".into(),
@@ -417,24 +457,39 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 struct Sandbox(tempfile::TempDir);
 
 impl Sandbox {
-    fn create(schema: Option<&str>, real_home: Option<&Path>) -> std::io::Result<Self> {
+    fn empty() -> std::io::Result<Self> {
         let root = tempfile::Builder::new().prefix("cant-sub-llm-").tempdir()?;
-        let agents = root.path().join("work/.agents/agents");
-        let isolated_home = root.path().join("home");
-        let agy_dir = isolated_home.join(".gemini/antigravity-cli");
-        let runtime_dir = root.path().join("runtime");
-
-        std::fs::create_dir_all(&agents)?;
-        std::fs::create_dir_all(&agy_dir)?;
-        std::fs::create_dir_all(isolated_home.join(".config"))?;
-        std::fs::create_dir_all(isolated_home.join(".local/share"))?;
-        std::fs::create_dir_all(isolated_home.join(".cache"))?;
-        std::fs::create_dir_all(&runtime_dir)?;
+        for dir in [
+            "work",
+            "home/.config",
+            "home/.local/share",
+            "home/.cache",
+            "runtime",
+        ] {
+            std::fs::create_dir_all(root.path().join(dir))?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&agy_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(
+                root.path().join("runtime"),
+                std::fs::Permissions::from_mode(0o700),
+            )?;
+        }
+        Ok(Self(root))
+    }
+
+    fn agy(schema: Option<&str>, real_home: Option<&Path>) -> std::io::Result<Self> {
+        let sandbox = Self::empty()?;
+        let root = sandbox.root();
+        let agents = root.join("work/.agents/agents");
+        let agy_dir = root.join("home/.gemini/antigravity-cli");
+        std::fs::create_dir_all(&agents)?;
+        std::fs::create_dir_all(&agy_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&agy_dir, std::fs::Permissions::from_mode(0o700))?;
         }
 
         if let Some(real_home) = real_home {
@@ -457,11 +512,11 @@ impl Sandbox {
                 "deny": DENY_ALL
             }
         });
-        std::fs::write(root.path().join("settings.json"), settings.to_string())?;
+        std::fs::write(root.join("settings.json"), settings.to_string())?;
         if let Some(schema) = schema {
-            std::fs::write(root.path().join("schema.json"), schema)?;
+            std::fs::write(root.join("schema.json"), schema)?;
         }
-        Ok(Self(root))
+        Ok(sandbox)
     }
 
     fn root(&self) -> &Path {
@@ -547,9 +602,11 @@ enum TurnError {
     Io(std::io::Error),
     #[error("timed out after {0}s")]
     Timeout(u64),
+    #[error("Pi: {0}")]
+    PiStatus(&'static str),
     #[error("agy finished with status {status}: {message}")]
     Status { status: String, message: String },
-    #[error("agy protocol error: {0}")]
+    #[error("sub-LM protocol error: {0}")]
     Protocol(String),
     #[error("a schema was requested but agy returned no structured_output")]
     Unstructured,
@@ -561,7 +618,7 @@ impl TurnError {
             Self::Spawn(_) => "spawn",
             Self::Io(_) => "io",
             Self::Timeout(_) => "timeout",
-            Self::Status { .. } => "status",
+            Self::Status { .. } | Self::PiStatus(_) => "status",
             Self::Protocol(_) => "protocol",
             Self::Unstructured => "schema",
         }
@@ -786,23 +843,42 @@ async fn execute(
     content: &str,
     usage: &mut Option<Usage>,
 ) -> Result<Reply, TurnError> {
-    let sandbox = Sandbox::create(turn.schema.as_deref(), backend.auth_profile_home.as_deref())
-        .map_err(TurnError::Io)?;
-    let mut cmd = Command::new(&backend.binary);
-    cmd.args(turn.argv(sandbox.root()))
-        .current_dir(sandbox.root().join("work"))
-        .env_clear()
-        .envs(child_env(std::env::vars_os(), sandbox.root()))
+    let (sandbox, mut cmd) = match turn.driver {
+        LlmDriver::Agy => {
+            let sandbox =
+                Sandbox::agy(turn.schema.as_deref(), backend.auth_profile_home.as_deref())
+                    .map_err(TurnError::Io)?;
+            let mut cmd = Command::new(&backend.agy_binary);
+            cmd.args(turn.agy_argv(sandbox.root()))
+                .env_clear()
+                .envs(child_env(std::env::vars_os(), sandbox.root()));
+            (sandbox, cmd)
+        }
+        LlmDriver::Pi => {
+            let launch = backend
+                .pi
+                .get_or_init(pi::Launch::resolve)
+                .as_ref()
+                .map_err(|msg| TurnError::Spawn(std::io::Error::other(*msg)))?;
+            let sandbox = Sandbox::empty().map_err(TurnError::Io)?;
+            let cmd = launch.command(sandbox.root(), &turn.model);
+            (sandbox, cmd)
+        }
+    };
+    cmd.current_dir(sandbox.root().join("work"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(match turn.driver {
+            LlmDriver::Agy => Stdio::piped(),
+            LlmDriver::Pi => Stdio::null(),
+        })
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(TurnError::Spawn)?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let stderr = child.stderr.take();
     let mut child = GroupChild::from(child);
     // Supervise the entire process group immediately: whether the leader exits normally
     // (with descendants still holding stderr or detached) or is cancelled/timed out,
@@ -815,12 +891,19 @@ async fn execute(
         let _ = stdin.write_all(line.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }));
-    let stderr_task = AbortOnDropHandle::new(tokio::spawn(read_tail(stderr)));
+    let stderr_task = stderr.map(|s| AbortOnDropHandle::new(tokio::spawn(read_tail(s))));
     let timeout = backend.effective_timeout(turn.timeout_secs);
     let max_stdout = backend.effective_max_stdout();
 
+    enum Output {
+        Agy(Option<Envelope>),
+        Pi(Vec<u8>),
+    }
     let session = async {
-        let envelope = read_envelope(stdout, max_stdout).await;
+        let envelope = match turn.driver {
+            LlmDriver::Agy => read_envelope(stdout, max_stdout).await.map(Output::Agy),
+            LlmDriver::Pi => pi::read(stdout, max_stdout).await.map(Output::Pi),
+        };
         // Abort any blocked stdin write immediately so overflow/early exit never stalls
         // waiting on a child that stopped reading stdin.
         drop(feed_task);
@@ -828,7 +911,10 @@ async fn execute(
             child.start_kill();
         }
         let status = child.wait().await;
-        let stderr = stderr_task.await.unwrap_or_default();
+        let stderr = match stderr_task {
+            Some(task) => task.await.unwrap_or_default(),
+            None => String::new(),
+        };
         (envelope, stderr, status)
     };
     let (envelope, stderr, status) = match tokio::time::timeout(timeout, session).await {
@@ -841,8 +927,9 @@ async fn execute(
     };
 
     let envelope = match envelope {
-        Ok(Some(env)) => env,
-        Ok(None) => {
+        Ok(Output::Pi(bytes)) => return pi::finish(&bytes, status.map_err(TurnError::Io)?, usage),
+        Ok(Output::Agy(Some(env))) => env,
+        Ok(Output::Agy(None)) => {
             let exit = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             let detail = if stderr.is_empty() {
                 format!("no result event ({exit})")
@@ -853,7 +940,7 @@ async fn execute(
         }
         Err(StreamReadError::Overflow(limit)) => {
             return Err(TurnError::Io(std::io::Error::other(format!(
-                "agy output exceeded {limit} bytes"
+                "sub-LM output exceeded {limit} bytes"
             ))));
         }
         Err(StreamReadError::TrailingOutput) => {
@@ -1178,6 +1265,7 @@ fn turn_properties() -> Map<String, Value> {
 pub fn register(catalog: &CapabilityCatalog) {
     let shared_params = json!({
         "model": { "type": "string" },
+        "driver": { "type": "string", "enum": ["agy", "pi"] },
         "schema": { "type": "object" },
         "timeoutSeconds": { "type": "integer", "minimum": MIN_TIMEOUT_SECS, "maximum": MAX_TIMEOUT_SECS }
     });
@@ -1194,8 +1282,8 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_ask".into(),
         api_path: vec!["llm".into(), "ask".into()],
         description: format!(
-            "One pure sub-LM turn through headless `agy --no-server` using cached Google-account OAuth (default model {DEFAULT_MODEL}; list OAuth slugs with `agy models` and override via `#:model` or `llm.defaultModel`): isolated temp HOME/workspace (omits user settings/hooks/plugins/MCP, so custom API-key profiles are not inherited), tool-less agent, deny-all settings, and depth-1 `CANT_SUB_LLM=1` guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). With `schema`, `value` is `structured_output`; otherwise it is text. Reply is budgeted to {} KiB (under the 2 MiB runner frame limit). Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
-            MAX_REPLY_BYTES / 1024
+            "One pure sub-LM turn. #:driver overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). #:model wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with #:schema (agy only), structured_output. Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
+            MAX_REPLY_BYTES / 1024, pi_model = pi::DEFAULT_MODEL
         ),
         params_schema: json!({
             "type": "object",
@@ -1221,7 +1309,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_map".into(),
         api_path: vec!["llm".into(), "map".into()],
         description: format!(
-            "Run one pure sub-LM turn (see llm/ask) per item, `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `max-items` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate Steel request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
+            "Run one pure sub-LM turn per item (same #:driver and #:model rules as llm/ask; #:schema is agy-only), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `max-items` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate Steel request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
             MAX_REPLY_BYTES / 1024
         ),
         params_schema: json!({
@@ -1285,7 +1373,9 @@ mod tests {
 
     fn test_backend(binary: PathBuf) -> Backend {
         Backend {
-            binary: binary.into_os_string(),
+            default_driver: LlmDriver::Agy,
+            pi: OnceLock::new(),
+            agy_binary: binary.into_os_string(),
             default_model: DEFAULT_MODEL.into(),
             max_concurrency: MAX_CONCURRENCY,
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
@@ -1371,7 +1461,7 @@ mod tests {
         std::fs::write(cfg_dir.join("hooks.json"), r#"{"bad":true}"#).unwrap();
         std::fs::write(cfg_dir.join("mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
 
-        let sb = Sandbox::create(None, Some(fake_home.path())).unwrap();
+        let sb = Sandbox::agy(None, Some(fake_home.path())).unwrap();
         let sb_home = sb.root().join("home");
         assert_eq!(
             std::fs::read(sb_home.join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap(),
@@ -1397,6 +1487,7 @@ mod tests {
     #[test]
     fn config_and_turn_bounds_clamp_and_validate() {
         let cfg = LlmConfig {
+            default_driver: None,
             default_model: Some("  ".into()),
             max_concurrency: Some(99),
             default_timeout_seconds: Some(999),
@@ -1406,13 +1497,70 @@ mod tests {
         assert_eq!(backend.default_model, DEFAULT_MODEL);
         assert_eq!(backend.max_concurrency, MAX_CONCURRENCY);
         assert_eq!(backend.default_timeout_secs, MAX_TIMEOUT_SECS);
-        assert_eq!(backend.binary, OsString::from("/workspace/demo/agy"));
+        assert_eq!(backend.agy_binary, OsString::from("/workspace/demo/agy"));
 
         let turn = Turn::parse("llm.ask", &json!({ "timeoutSeconds": 1 }), &backend).unwrap();
         assert_eq!(turn.timeout_secs, MIN_TIMEOUT_SECS);
 
         let err = Turn::parse("llm.ask", &json!({ "model": "--evil" }), &backend).unwrap_err();
         assert_eq!(err.name(), "ToolArgumentError");
+    }
+
+    #[test]
+    fn driver_scopes_configured_model_and_respects_explicit_overrides() {
+        for (driver, configured, other, native) in [
+            (None, "custom-agy", "pi", pi::DEFAULT_MODEL),
+            (Some(LlmDriver::Agy), "custom-agy", "pi", pi::DEFAULT_MODEL),
+            (Some(LlmDriver::Pi), "demo/configured", "agy", DEFAULT_MODEL),
+        ] {
+            let backend = Backend::from_config(&LlmConfig {
+                default_driver: driver,
+                default_model: Some(configured.into()),
+                ..Default::default()
+            });
+            let parse = |args: Value| Turn::parse("llm.ask", &args, &backend).unwrap();
+            assert_eq!(parse(json!({})).model, configured);
+            assert_eq!(
+                parse(json!({"driver":driver.unwrap_or_default()})).model,
+                configured
+            );
+            assert_eq!(parse(json!({"driver":other})).model, native);
+            for selected in ["agy", "pi"] {
+                let turn = parse(json!({"driver":selected,"model":"demo/explicit"}));
+                assert_eq!(turn.model, "demo/explicit");
+                assert_eq!(json!(turn.driver), selected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_driver_pi_model_and_schema_are_rejected_even_for_empty_maps() {
+        let backend = test_backend(PathBuf::new());
+        for mut args in [
+            json!({"driver":"codex"}),
+            json!({"driver":42}),
+            json!({"driver":{"pi":null}}),
+            json!({"driver":null}),
+            json!({"driver":"pi", "schema":{"type":"object"}}),
+        ] {
+            args["prompt"] = json!("test");
+            args["items"] = json!([]);
+            assert_eq!(
+                ask(&backend, &args).await.unwrap_err().name(),
+                "ToolArgumentError"
+            );
+            assert_eq!(
+                map(&backend, &args).await.unwrap_err().name(),
+                "ToolArgumentError"
+            );
+        }
+        for model in [
+            "luna", "a/b:high", "a/*", "x/", "/y", "x//y", "x/--flag", "x/../y", "x/y z",
+        ] {
+            assert!(
+                Turn::parse("llm.ask", &json!({"driver":"pi", "model":model}), &backend).is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1537,6 +1685,7 @@ from pathlib import Path
 
 Path({marker:?}).write_text("ran")
 args = sys.argv[1:]
+assert '--model=gemini-helium-low' in args
 schema_path = next(a.split("=", 1)[1] for a in args if a.startswith("--json-schema="))
 schema = json.loads(Path(schema_path).read_text())
 msg = json.loads(sys.stdin.readline())
@@ -1600,9 +1749,14 @@ print(json.dumps({{
             },
             "required": ["bytes", "hasEvilFlag"]
         });
+        // An explicit AGY turn keeps its own model and schema support under Pi defaults.
+        let mut backend = backend;
+        backend.default_driver = LlmDriver::Pi;
+        backend.default_model = pi::DEFAULT_MODEL.into();
         let out = ask(
             &backend,
             &json!({
+                "driver": "agy",
                 "prompt": "Inspect input",
                 "input": big_chunk,
                 "schema": schema,
