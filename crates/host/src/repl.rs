@@ -972,10 +972,11 @@ impl ReplManager {
         launch: InteractiveLaunchConfig,
     ) -> Self {
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-        let sessions = Arc::new(SessionManager::with_store(
+        let sessions = Arc::new(SessionManager::build(
             Arc::clone(&comms),
             launch,
-            Arc::clone(&store),
+            Some(Arc::clone(&store)),
+            Arc::clone(&jobs),
         ));
         Self {
             pool_config: Default::default(),
@@ -1072,8 +1073,8 @@ impl ReplManager {
         let cwd_path = PathBuf::from(&key.cwd);
         let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
         // Resolve a live managed Codex thread identity (`codex-<thread>`) to its active
-        // managed `sess_...` ID specifically for pool lease admission, keeping `key.session_id`
-        // unchanged so MCP workspace/job/statusline keying never drifts.
+        // managed `sess_...` ID for pool admission and job delivery. Keep the
+        // original workspace identity for MCP history and statusline keying.
         let pool_sid = self.sessions.resolve_live_codex_session(&key.session_id);
         let _writer = self.sessions.pool().guard_repl(
             pool_sid.as_deref().unwrap_or(&key.session_id),
@@ -1142,7 +1143,7 @@ impl ReplManager {
             self.store
                 .send(crate::store::StoreOp::AppendContextFrame(Box::new(
                     crate::store::context::NewContextFrame {
-                        session_id: frame_sid,
+                        session_id: frame_sid.clone(),
                         channel_id,
                         kind: crate::store::context::FrameKind::ReplEval,
                         summary: Some(summary),
@@ -1157,11 +1158,24 @@ impl ReplManager {
                         created_at_ms: crate::now_ms(),
                     },
                 )));
-            if let Some(delta) = self.comms.take_env_delta_for_session(&sid) {
+            // Settled jobs ride along with the result, so a busy turn sees them
+            // now and no later wake can replay an already-superseded outcome.
+            // Unmanaged clients own their push/hook path. Managed Pi (even
+            // roomless) and MCP drivers instead share this single consumer.
+            let settled = self
+                .sessions
+                .has_session(&frame_sid)
+                .then(|| self.jobs.drain_notices(&frame_sid, true))
+                .filter(|batch| !batch.is_empty())
+                .map(|batch| crate::jobs::format_completions(&batch));
+            for block in [self.comms.take_env_delta_for_session(&sid), settled]
+                .into_iter()
+                .flatten()
+            {
                 if !resp.text.is_empty() {
                     resp.text.push_str("\n\n");
                 }
-                resp.text.push_str(&delta);
+                resp.text.push_str(&block);
             }
         }
         Ok(resp)
@@ -1356,6 +1370,37 @@ mod tests {
         ReplRequest::Eval {
             code: code.into(),
             inputs: BTreeMap::from([("text".into(), "orchid".into())]),
+        }
+    }
+
+    impl ReplManager {
+        pub(crate) async fn eval_for_test(&self, sid: &str, cwd: &Path) -> String {
+            let key = WorkspaceKey {
+                session_id: sid.into(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                language: STEEL.into(),
+                disabled_namespaces: vec![],
+                worker_driver: "agy".into(),
+                env: BTreeMap::new(),
+            };
+            self.run(
+                key.clone(),
+                ReplRequest::History {
+                    id: None,
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+            let ws = self.workspace_mutex_for_test(&key).await.unwrap();
+            ws.lock().await.executor = Some(runner(
+                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"42"}}'
+                read -r frame"#,
+            ));
+            let reply = self.run(key, eval("42")).await.unwrap();
+            assert!(!reply.is_error, "{}", reply.text);
+            reply.text
         }
     }
 

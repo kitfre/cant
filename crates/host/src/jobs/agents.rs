@@ -7,8 +7,8 @@ use crate::capability::{
 use crate::comms::{ChannelArg, WorkerPeerGuard};
 use crate::jobs::driver::{ProgressCallback, WorkerOutcome, WorkerSpec};
 use crate::jobs::{
-    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming, NotifyMode,
-    MAX_OUTPUT_REPLY_BYTES,
+    log_hint, non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming,
+    NotifyMode, MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
@@ -133,6 +133,10 @@ impl DelegateJob {
                 self.elapsed_ms(),
                 text.chars().take(240).collect::<String>()
             ),
+            exit_code: None,
+            log_hint: Some(log_hint(&self.id)),
+            revision: None,
+            finished_at_ms: self.timing.finished_at_ms(),
         })
     }
 }
@@ -305,7 +309,8 @@ impl Worker {
         let mut receipt =
             json!({"id":id, "name":self.spec.name, "status":"queued", "notify":notify.as_str()});
         let jobs = Arc::clone(&ctx.jobs);
-        let session_id = ctx.session_id.clone();
+        let session_id = ctx.sessions.job_owner(&ctx.session_id);
+        let managed = jobs.managed_owner(&session_id);
         let cancel = CancellationToken::new();
         let job = {
             let mut map = jobs.delegates.lock().unwrap();
@@ -359,21 +364,19 @@ impl Worker {
                 }
             });
             let result = self.execute(&jobs, Some(&job), cancel, progress).await;
-            let notice = {
-                let mut g = job.lock().unwrap();
-                if g.status == WorkerStatus::Cancelled {
-                    return;
-                }
-                g.status = match result {
-                    Ok(outcome) => WorkerStatus::Completed(outcome),
-                    Err(error) => WorkerStatus::Failed(error),
-                };
-                g.timing.finish();
-                jobs.emit_event(&session_id, DaemonEvent::JobUpdated { job: g.summary() });
-                g.notice()
+            let mut g = job.lock().unwrap();
+            if g.status == WorkerStatus::Cancelled {
+                return;
+            }
+            g.status = match result {
+                Ok(outcome) => WorkerStatus::Completed(outcome),
+                Err(error) => WorkerStatus::Failed(error),
             };
-            if let Some(n) = notice {
-                jobs.push_notice(session_id, n);
+            g.timing.finish();
+            jobs.emit_event(&session_id, DaemonEvent::JobUpdated { job: g.summary() });
+            // Under the job lock, like scripts: inspection never races the notice.
+            if let Some(n) = g.notice() {
+                jobs.publish_notice(session_id, n, managed);
             }
         });
         Ok(receipt)
@@ -454,6 +457,7 @@ impl Capability for AgentsResult {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| CapabilityError::invalid_args("agents.result", "Missing 'id'."))?;
+        let owner = ctx.sessions.job_owner(&ctx.session_id);
         let job = ctx
             .jobs
             .delegates
@@ -465,11 +469,14 @@ impl Capability for AgentsResult {
                 CapabilityError::exec("JobNotFoundError", format!("No delegate job '{id}'."))
             })?;
         let g = job.lock().unwrap();
-        if g.session_id != ctx.session_id {
+        if g.session_id != owner {
             return Err(CapabilityError::exec(
                 "JobOwnershipError",
                 "Delegate job belongs to another session.",
             ));
+        }
+        if g.status.is_terminal() {
+            ctx.jobs.dismiss_notice(&owner, id);
         }
         let (name, truncated) = truncate_head_utf8(&g.name, MAX_OUTPUT_REPLY_BYTES);
         let mut result = json!({

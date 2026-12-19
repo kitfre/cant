@@ -439,6 +439,7 @@ async fn fetch_job_tail_response(
     session_id: &str,
     job_id: &str,
     max_bytes: usize,
+    completion: Option<&cant_protocol::daemon::CompletionNotice>,
 ) -> Value {
     let req = DaemonRequest::JobTail {
         id: job_id.to_string(),
@@ -454,11 +455,15 @@ async fn fetch_job_tail_response(
             summary,
         }) => {
             let is_err = !matches!(status.as_str(), "succeeded" | "completed");
-            mcp_tool_result(
-                id,
-                format_job_tail(summary.as_ref(), &jid, &kind, &status, &output),
-                is_err,
-            )
+            let tail = format_job_tail(summary.as_ref(), &jid, &kind, &status, &output);
+            let text = match completion {
+                Some(n) => format!(
+                    "{}\n\n{tail}",
+                    format_watched_notices(std::slice::from_ref(n), &[])
+                ),
+                None => tail,
+            };
+            mcp_tool_result(id, text, is_err)
         }
         Ok(DaemonResponse::Error { message }) => mcp_tool_result(id, message, true),
         Ok(_) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
@@ -561,7 +566,7 @@ async fn handle_background_tool_call(
             }
 
             drop(sub);
-            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes).await
+            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes, None).await
         }
         BackgroundToolRequest::Watch {
             id: Some(job_id),
@@ -597,14 +602,6 @@ async fn handle_background_tool_call(
                     output,
                     summary,
                 }) if !is_active_status(&status) => {
-                    let _ = send_daemon_request_if_running(
-                        socket_path,
-                        &DaemonRequest::DismissNotice {
-                            session_id: session_id.clone(),
-                            job_id: jid.clone(),
-                        },
-                    )
-                    .await;
                     let is_err = !matches!(status.as_str(), "succeeded" | "completed");
                     return mcp_tool_result(
                         id,
@@ -650,15 +647,7 @@ async fn handle_background_tool_call(
             }
 
             drop(sub);
-            let _ = send_daemon_request_if_running(
-                socket_path,
-                &DaemonRequest::DismissNotice {
-                    session_id: session_id.clone(),
-                    job_id: job_id.clone(),
-                },
-            )
-            .await;
-            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes).await
+            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes, None).await
         }
         BackgroundToolRequest::Watch {
             id: None,
@@ -738,20 +727,13 @@ async fn handle_background_tool_call(
                             if notice.notify == "active" =>
                         {
                             drop(sub);
-                            let _ = send_daemon_request_if_running(
-                                socket_path,
-                                &DaemonRequest::DismissNotice {
-                                    session_id: session_id.clone(),
-                                    job_id: notice.job_id.clone(),
-                                },
-                            )
-                            .await;
                             return fetch_job_tail_response(
                                 socket_path,
                                 id,
                                 &session_id,
                                 &notice.job_id,
                                 max_bytes,
+                                Some(&notice),
                             )
                             .await;
                         }
@@ -1432,6 +1414,46 @@ mod tests {
                 .status,
             WorkerStatus::Cancelled
         );
+
+        // An operator peek and a denied read leave a failure outstanding;
+        // only the owner's terminal MCP tail acknowledges it before a retry.
+        jobs.delegates.lock().unwrap()["del-a"]
+            .lock()
+            .unwrap()
+            .status = WorkerStatus::Failed("demo failure".into());
+        let mut notice = cant_protocol::daemon::CompletionNotice {
+            job_id: "del-a".into(),
+            kind: "delegate".into(),
+            name: "audit".into(),
+            status: "failed".into(),
+            notify: "active".into(),
+            summary: "demo failure".into(),
+            exit_code: None,
+            log_hint: Some(crate::jobs::log_hint("del-a")),
+            revision: None,
+            finished_at_ms: Some(1),
+        };
+        jobs.push_notice("sess-a".into(), notice.clone());
+        for (sid, all, denied) in [
+            ("sess-b", false, true),
+            ("sess-b", true, false),
+            ("sess-a", false, false),
+        ] {
+            let reply=handle_mcp_request(&sock,&opts,"fallback",dir.path().to_str().unwrap(),&json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"jobs","arguments":{"op":"tail","id":"del-a","sessionId":sid,"allSessions":all}}})).await.unwrap();
+            assert_eq!(reply["result"]["isError"], denied);
+            if sid != "sess-a" {
+                let pending = jobs.drain_notices("sess-a", true);
+                assert_eq!(pending.len(), 1);
+                jobs.push_notice("sess-a".into(), pending[0].clone());
+            }
+        }
+        notice.job_id = "retry".into();
+        notice.status = "completed".into();
+        notice.summary = "verified".into();
+        jobs.push_notice("sess-a".into(), notice);
+        let notices = jobs.drain_notices("sess-a", true);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].job_id, "retry");
 
         let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
         let _ = daemon_handle.await;

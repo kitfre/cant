@@ -6,8 +6,8 @@ use crate::capability::{
     CapabilityMeta,
 };
 use crate::jobs::{
-    non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming, NotifyMode,
-    MAX_OUTPUT_REPLY_BYTES,
+    log_hint, non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming,
+    NotifyMode, MAX_OUTPUT_REPLY_BYTES,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, JobSummary};
@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -131,8 +132,26 @@ fn resolve_script_command(cwd: &Path, script: &str) -> String {
     script.to_string()
 }
 
+/// Best effort and bounded; sample before the command can mutate HEAD.
+async fn short_revision(cwd: &Path) -> Option<String> {
+    let probe = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .current_dir(cwd)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .ok()?
+        .ok()?;
+    let rev = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !rev.is_empty()).then_some(rev)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_script_job(
+pub(crate) async fn start_script_job(
     sessions: &crate::sessions::SessionManager,
     jobs: &Arc<JobManager>,
     session_id: String,
@@ -142,6 +161,13 @@ pub(crate) fn start_script_job(
     mut env: BTreeMap<String, String>,
     notify: NotifyMode,
 ) -> Result<(JobSummary, Option<u32>), CapabilityError> {
+    let session_id = sessions.job_owner(&session_id);
+    let managed = jobs.managed_owner(&session_id);
+    let revision = if notify == NotifyMode::Off {
+        None
+    } else {
+        short_revision(&cwd).await
+    };
     let _gate = sessions
         .admit()
         .map_err(|e| CapabilityError::exec("DaemonDraining", e))?;
@@ -279,7 +305,9 @@ pub(crate) fn start_script_job(
         let _ = t_out.await;
         let _ = t_err.await;
 
-        let (notice_opt, final_session) = {
+        // Publish the terminal state and its notice under the job lock: an
+        // inspection either precedes both or sees, and dismisses, the notice.
+        {
             let mut g = job_wait.lock().unwrap();
             let code = status_res.and_then(|s| s.code());
             #[cfg(unix)]
@@ -301,10 +329,12 @@ pub(crate) fn start_script_job(
                 g.status = ScriptStatus::Failed;
             }
             g.timing.finish();
+            jobs_mgr.emit_event(
+                &session_id,
+                cant_protocol::daemon::DaemonEvent::JobUpdated { job: g.summary() },
+            );
 
-            let notice = if g.cancelled_explicitly || g.notify == NotifyMode::Off {
-                None
-            } else {
+            if !g.cancelled_explicitly && g.notify != NotifyMode::Off {
                 let tail_preview: String = g
                     .tail(400)
                     .lines()
@@ -315,17 +345,18 @@ pub(crate) fn start_script_job(
                     .rev()
                     .collect::<Vec<_>>()
                     .join(" | ");
-                Some(CompletionNotice {
+                let notice = CompletionNotice {
                     job_id: g.id.clone(),
                     kind: "script".into(),
                     name: g.script.clone(),
                     status: g.status_str().into(),
                     notify: g.notify.as_str().into(),
                     summary: format!(
-                        "`{}` {} (exit={:?}, {}ms){}",
-                        g.script,
+                        "`{}` {} (exit={}, {}ms){}",
+                        g.script.chars().take(96).collect::<String>(),
                         g.status_str(),
-                        g.exit_code,
+                        g.exit_code
+                            .map_or_else(|| "-".into(), |code| code.to_string()),
                         g.elapsed_ms(),
                         if tail_preview.is_empty() {
                             String::new()
@@ -333,18 +364,13 @@ pub(crate) fn start_script_job(
                             format!(" — {tail_preview}")
                         }
                     ),
-                })
-            };
-            (notice, session_id)
-        };
-
-        let final_summary = job_wait.lock().unwrap().summary();
-        jobs_mgr.emit_event(
-            &final_session,
-            cant_protocol::daemon::DaemonEvent::JobUpdated { job: final_summary },
-        );
-        if let Some(n) = notice_opt {
-            jobs_mgr.push_notice(final_session, n);
+                    exit_code: g.exit_code,
+                    log_hint: Some(log_hint(&g.id)),
+                    revision,
+                    finished_at_ms: g.timing.finished_at_ms(),
+                };
+                jobs_mgr.publish_notice(session_id, notice, managed);
+            }
         }
     });
 
@@ -412,7 +438,8 @@ impl Capability for BackgroundStart {
             argv,
             env,
             notify,
-        )?;
+        )
+        .await?;
 
         Ok(json!({
             "id": summary.id,
@@ -445,6 +472,7 @@ impl Capability for BackgroundOutput {
             })?),
             None => None,
         };
+        let owner = ctx.sessions.job_owner(&ctx.session_id);
         let job = ctx
             .jobs
             .scripts
@@ -457,11 +485,15 @@ impl Capability for BackgroundOutput {
             })?;
 
         let mut g = job.lock().unwrap();
-        if g.session_id != ctx.session_id {
+        if g.session_id != owner {
             return Err(CapabilityError::exec(
                 "JobOwnershipError",
                 "Background script belongs to another session.",
             ));
+        }
+        // Reading a settled result consumes its completion notice.
+        if g.settled {
+            ctx.jobs.dismiss_notice(&owner, id);
         }
 
         let dropped_chars = g.dropped_bytes.saturating_sub(g.cursor);
@@ -508,6 +540,7 @@ impl Capability for BackgroundStatus {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| CapabilityError::invalid_args("background.status", "Missing 'id'."))?;
+        let owner = ctx.sessions.job_owner(&ctx.session_id);
         let job = ctx
             .jobs
             .scripts
@@ -519,11 +552,14 @@ impl Capability for BackgroundStatus {
                 CapabilityError::exec("JobNotFoundError", format!("No background script '{id}'."))
             })?;
         let g = job.lock().unwrap();
-        if g.session_id != ctx.session_id {
+        if g.session_id != owner {
             return Err(CapabilityError::exec(
                 "JobOwnershipError",
                 "Background script belongs to another session.",
             ));
+        }
+        if g.settled {
+            ctx.jobs.dismiss_notice(&owner, id);
         }
         Ok(json!({
             "id": g.id,
@@ -554,6 +590,7 @@ impl Capability for BackgroundList {
             .unwrap_or(20)
             .clamp(1, 50) as usize;
 
+        let owner = ctx.sessions.job_owner(&ctx.session_id);
         let mut owned: Vec<Value> = ctx
             .jobs
             .scripts
@@ -562,7 +599,7 @@ impl Capability for BackgroundList {
             .values()
             .filter_map(|j| {
                 let g = j.lock().unwrap();
-                if g.session_id != ctx.session_id {
+                if g.session_id != owner {
                     return None;
                 }
                 Some(json!({
@@ -605,6 +642,7 @@ impl Capability for BackgroundCancel {
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| CapabilityError::invalid_args("background.cancel", "Missing 'id'."))?;
+        let owner = ctx.sessions.job_owner(&ctx.session_id);
         let job = ctx
             .jobs
             .scripts
@@ -617,7 +655,7 @@ impl Capability for BackgroundCancel {
             })?;
         {
             let g = job.lock().unwrap();
-            if g.session_id != ctx.session_id {
+            if g.session_id != owner {
                 return Err(CapabilityError::exec(
                     "JobOwnershipError",
                     "Background script belongs to another session.",

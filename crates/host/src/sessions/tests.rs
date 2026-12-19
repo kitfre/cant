@@ -2466,8 +2466,9 @@ done
                 TurnStamp {
                     generation: 1,
                     seq: 1,
+                    origin: NoticeKind::Ordinary,
                     audience: TurnAudience::Coordination,
-                    before: Some(before)
+                    before: Some(before),
                 },
                 &[],
                 "private reply",
@@ -2573,7 +2574,7 @@ done
             crate::comms::env::RoomSetOpts {
                 name: "status".into(),
                 kind: cant_protocol::daemon::RoomBindingKind::Value {
-                    value: json!({ "status": "done", "summary": "verified" }),
+                    value: json!({ "status": "done", "summary": "all green" }),
                 },
                 doc: Some("Peer workstream status".into()),
                 shared: false,
@@ -3770,7 +3771,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-live-1","configOptions"
 
 # Turn 1: soft turn error (429 / quota)
 read -r p1
-echo '{"jsonrpc":"2.0","id":10,"error":{"code":429,"message":"Rate limit exceeded"}}'
+echo '{"jsonrpc":"2.0","id":10,"error":{"code":429,"message":"Resource exhausted"}}'
 
 # SetModel 1: hot switch to fixture-beta
 read -r sm1
@@ -3849,6 +3850,11 @@ exec sleep 30
     .await
     .expect("soft turn error");
     assert!(errored.last_error.as_deref().unwrap().contains("429"));
+    assert!(
+        mgr.inner.lock().unwrap().sessions[&started.id]
+            .runtime
+            .auto_paused
+    );
 
     // Hot in-place switch clears last_error and updates model.
     let (switched, mode) = mgr.set_model(&started.id, "fixture-beta").await.unwrap();
@@ -3856,6 +3862,11 @@ exec sleep 30
     assert_eq!(switched.model.as_deref(), Some("fixture-beta"));
     assert_eq!(switched.status, SessionStatus::Idle);
     assert!(switched.last_error.is_none());
+    assert!(
+        !mgr.inner.lock().unwrap().sessions[&started.id]
+            .runtime
+            .auto_paused
+    );
     let req1 = fixture.read_json("set_model_1.json");
     assert_eq!(req1["method"], "session/set_config_option");
     assert_eq!(req1["params"]["sessionId"], "acp-live-1");
@@ -5402,6 +5413,7 @@ mod coordination {
         TurnStamp {
             generation,
             seq,
+            origin: NoticeKind::Ordinary,
             audience: TurnAudience::Coordination,
             before: None,
         }
@@ -5520,7 +5532,21 @@ done
                 .unwrap();
         }
         fn hit(&self, mgr: &SessionManager) {
-            publish_binding(&mgr.comms, &self.room, CHILD, "status");
+            mgr.comms
+                .room_env_set(
+                    CHILD,
+                    Some(&self.room),
+                    crate::comms::env::RoomSetOpts {
+                        name: "status".into(),
+                        kind: cant_protocol::daemon::RoomBindingKind::Value {
+                            value: json!({"status":"done","summary":"finished"}),
+                        },
+                        shared: false,
+                        expectation: CasExpectation::Any,
+                        doc: None,
+                    },
+                )
+                .unwrap();
         }
         fn pending(&self, mgr: &SessionManager) -> Vec<(NoticeKey, Coordination)> {
             mgr.store
@@ -5634,7 +5660,7 @@ done
                         crate::comms::env::RoomSetOpts {
                             name: "status".into(),
                             kind: cant_protocol::daemon::RoomBindingKind::Value {
-                                value: json!({"status":status}),
+                                value: json!({"status":status, "summary":"finished"}),
                             },
                             shared: false,
                             expectation: CasExpectation::Any,
@@ -6238,6 +6264,748 @@ done
             panic!("expected pending notice")
         };
         key
+    }
+
+    async fn settle(
+        mgr: &SessionManager,
+        cwd: &Path,
+        sid: &str,
+        code: i32,
+    ) -> cant_protocol::daemon::CompletionNotice {
+        settle_with(mgr, cwd, sid, code, crate::jobs::NotifyMode::Active).await
+    }
+
+    async fn settle_with(
+        mgr: &SessionManager,
+        cwd: &Path,
+        sid: &str,
+        code: i32,
+        mode: crate::jobs::NotifyMode,
+    ) -> cant_protocol::daemon::CompletionNotice {
+        let mut events = mgr.jobs.subscribe_events();
+        let (start, _) = crate::jobs::background::start_script_job(
+            mgr,
+            &mgr.jobs,
+            sid.into(),
+            cwd.into(),
+            "/bin/sh".into(),
+            vec!["-c".into(), format!("echo check-{code}; exit {code}")],
+            Default::default(),
+            mode,
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let (_, DaemonEvent::JobCompleted { notice }) = events.recv().await.unwrap() {
+                    assert_eq!(notice.job_id, start.id);
+                    assert_eq!(notice.exit_code, Some(code));
+                    assert!(notice.finished_at_ms.is_some());
+                    return notice;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn busy_eval_delivers_mixed_completions_once_without_an_idle_turn() {
+        let w = World::new(false, false);
+        let cwd = w.fixture.dir.path();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Demo",
+                "-c",
+                "user.email=demo@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "demo",
+            ],
+        ] {
+            assert!(tokio::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .await
+                .unwrap()
+                .success());
+        }
+        let repl = crate::repl::ReplManager::with_store(
+            Arc::new(StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(crate::adapter::AdapterHub::new()),
+            Arc::new(JobManager::new(Default::default())),
+            Arc::new(StateStore::open(&w.cfg).unwrap().0),
+        );
+        let mgr = repl.sessions();
+        let mut inbox = attach(mgr, CHIEF);
+        let seq = mgr
+            .begin_prompt(CHIEF, 1, "busy", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        let mut jobs = Vec::new();
+        for code in [1, 0, 7] {
+            jobs.push(settle(mgr, cwd, CHIEF, code).await);
+            mgr.scan_pending();
+            assert!(w.pending(mgr).is_empty());
+        }
+        let mut events = mgr.jobs.subscribe_events();
+        crate::jobs::background::start_script_job(
+            mgr,
+            &mgr.jobs,
+            CHIEF.into(),
+            cwd.into(),
+            "git".into(),
+            [
+                "-c",
+                "user.name=Demo",
+                "-c",
+                "user.email=demo@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "advance",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            Default::default(),
+            crate::jobs::NotifyMode::Active,
+        )
+        .await
+        .unwrap();
+        let changed = timeout(Duration::from_secs(5), async {
+            loop {
+                if let (_, DaemonEvent::JobCompleted { notice }) = events.recv().await.unwrap() {
+                    break notice;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(changed.exit_code, Some(0));
+        assert_eq!(
+            changed.revision, jobs[0].revision,
+            "capture before the job moves HEAD"
+        );
+        let mut passive = jobs[0].clone();
+        passive.job_id = "passive-check".into();
+        passive.notify = "passive".into();
+        mgr.jobs.push_notice(CHIEF.into(), passive);
+        let text = repl.eval_for_test(CHIEF, cwd).await;
+        assert_eq!(text.matches("[background-jobs]").count(), 1);
+        assert!(text.contains("passive-check"));
+        for notice in jobs {
+            let code = notice.exit_code.unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains(&notice.job_id))
+                .unwrap();
+            for part in [
+                format!("exit={code}"),
+                format!("check-{code}"),
+                format!("rev {}", notice.revision.unwrap()),
+                format!("(jobs/tail \"{}\")", notice.job_id),
+                notice.status,
+            ] {
+                assert!(line.contains(&part), "{line} lacks {part}");
+            }
+        }
+        mgr.finalize_turn(CHIEF, stamp(1, seq), completed(""), |_, _| vec![])
+            .unwrap();
+        mgr.scan_pending();
+        assert!(inbox.cmd_rx.try_recv().is_err());
+        assert!(mgr.jobs.drain_notices(CHIEF, true).is_empty());
+        assert!(w.pending(mgr).is_empty());
+        w.close(mgr.clone());
+    }
+
+    #[tokio::test]
+    async fn busy_last_eval_race_and_idle_completion_each_claim_one_quiet_batch() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHILD);
+        let _parent = attach(&mgr, CHIEF);
+        for busy in [true, false] {
+            let turn = busy.then(|| begin_child(&mgr, &w.room));
+            let mut ids = vec![];
+            for code in [0, 2, 0] {
+                ids.push(settle(&mgr, w.fixture.dir.path(), CHILD, code).await.job_id);
+                mgr.scan_pending();
+                assert_eq!(w.pending(&mgr).len(), usize::from(!busy));
+            }
+            if let Some(mut turn) = turn {
+                turn.before = None; // isolate the wake's handoff from the original task
+                mgr.finalize_turn(CHILD, turn, completed(""), |_, _| vec![])
+                    .unwrap();
+            }
+            assert_eq!(w.pending(&mgr).len(), 1);
+            let key = queued_key(&mgr, &mut inbox);
+            let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            assert!(matches!(claim.kind, NoticeKind::Jobs));
+            assert_eq!(claim.prompt.matches("[background-jobs]").count(), 1);
+            assert!(ids.iter().all(|id| claim.prompt.contains(id)));
+            let wake = TurnStamp {
+                origin: claim.kind,
+                before: Some(0),
+                ..stamp(1, claim.seq)
+            };
+            mgr.finalize_turn(CHILD, wake, completed(""), |_, _| vec![])
+                .unwrap();
+            mgr.scan_pending();
+            assert!(inbox.cmd_rx.try_recv().is_err());
+            assert!(w.pending(&mgr).is_empty());
+        }
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn staggered_job_replies_stay_local_but_errors_and_ordinary_finals_reach_parent() {
+        for busy in [false, true] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let mut child = attach(&mgr, CHILD);
+            let mut parent = attach(&mgr, CHIEF);
+            let task = begin_child(&mgr, &w.room);
+            w.watch(&mgr, true);
+            w.hit(&mgr);
+            mgr.finalize_turn(CHILD, task, completed("finished"), |_, _| vec![])
+                .unwrap();
+            let key = queued_key(&mgr, &mut parent);
+            let watch = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            let finish_parent = || {
+                mgr.finalize_turn(CHIEF, stamp(1, watch.seq), completed(""), |_, _| vec![])
+                    .unwrap()
+            };
+            if !busy {
+                finish_parent();
+            }
+            let reply = "Earlier check already fixed";
+            let mut job = settle(&mgr, w.fixture.dir.path(), CHILD, 1).await;
+            for code in [0, 2, 0] {
+                let key = queued_key(&mgr, &mut child);
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(
+                    claim.prompt.contains(&job.job_id) && claim.prompt.contains("channels/send")
+                );
+                let turn = TurnStamp {
+                    origin: claim.kind,
+                    before: mgr.snapshot_child_room_rev(CHILD, &w.room),
+                    ..stamp(1, claim.seq)
+                };
+                job = settle(&mgr, w.fixture.dir.path(), CHILD, code).await;
+                mgr.finalize_turn(CHILD, turn, completed(reply), |_, _| vec![])
+                    .unwrap();
+                mgr.scan_pending();
+                assert!(parent.cmd_rx.try_recv().is_err());
+                assert!(w
+                    .pending(&mgr)
+                    .iter()
+                    .all(|(key, _)| key.recipient == CHILD));
+            }
+            assert_eq!(
+                mgr.session_history(CHILD)
+                    .unwrap()
+                    .1
+                    .iter()
+                    .filter(|turn| turn.text == reply)
+                    .count(),
+                3
+            );
+            if busy {
+                finish_parent();
+            }
+            let key = queued_key(&mgr, &mut child);
+            let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            assert!(claim.prompt.contains(&job.job_id));
+            let turn = TurnStamp {
+                origin: claim.kind,
+                before: Some(1),
+                ..stamp(1, claim.seq)
+            };
+            let mut end = completed("");
+            if let TurnEnd::Complete { error, .. } = &mut end {
+                *error = Some("driver failed".into());
+            }
+            mgr.finalize_turn(CHILD, turn, end, |_, _| vec![]).unwrap();
+            let ordinary = begin_child(&mgr, &w.room);
+            mgr.finalize_turn(CHILD, ordinary, completed(reply), |_, _| vec![])
+                .unwrap();
+            let key = queued_key(&mgr, &mut parent);
+            let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+            assert!(claim.prompt.contains("(error)]: driver failed"));
+            assert_eq!(claim.prompt.matches(reply).count(), 1);
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn gated_active_job_wakes_rotated_peer_once_without_waking_parent() {
+        check_rotated_job(false).await;
+    }
+
+    #[tokio::test]
+    async fn active_job_rebinds_during_rotation_shutdown_without_stale_publication() {
+        check_rotated_job(true).await;
+    }
+
+    async fn check_rotated_job(during_shutdown: bool) {
+        let w = World::new(false, false);
+        if during_shutdown {
+            // Only EOF on the old driver's stdin may release the job. Hold teardown
+            // until its replacement has claimed and answered the completion.
+            let gate = "touch release\nwhile [ ! -f retire ]; do sleep 0.01; done";
+            fs::write(&w.fixture.script, format!("{HANDSHAKE}{REPLY}\n{gate}\n")).unwrap();
+        }
+        let mgr = w.boot();
+        let mut events = mgr.subscribe_events();
+        mgr.wake_session(CHILD, false).await.unwrap();
+        wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+        let (job, _) = crate::jobs::background::start_script_job(
+            &mgr,
+            &mgr.jobs,
+            CHILD.into(),
+            w.fixture.dir.path().into(),
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "while [ ! -f release ]; do sleep 0.01; done; echo ready".into(),
+            ],
+            Default::default(),
+            crate::jobs::NotifyMode::Active,
+        )
+        .await
+        .unwrap();
+        let checkpoint = mgr
+            .materialize_auto_checkpoint(CHILD, Some(&w.room))
+            .unwrap();
+        let old = mgr.inner.lock().unwrap().sessions[CHILD]
+            .runtime
+            .commands()
+            .unwrap();
+        assert!(mgr.schedule_rotation(CHILD, checkpoint.id.clone()).unwrap());
+        if !during_shutdown {
+            wait_for_status(&mut events, CHILD, SessionStatus::Hibernated).await;
+            fs::write(w.fixture.dir.path().join("release"), "").unwrap();
+        }
+        let mut updates = events.resubscribe();
+        wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+        if during_shutdown {
+            assert!(!old.is_closed());
+            fs::write(w.fixture.dir.path().join("retire"), "").unwrap();
+            timeout(Duration::from_secs(5), old.closed()).await.unwrap();
+            while let Ok((id, event)) = updates.try_recv() {
+                if let DaemonEvent::SessionUpdated { session } = event {
+                    assert_eq!(id, CHILD);
+                    assert_ne!(session.status, SessionStatus::Hibernated);
+                }
+            }
+        }
+        let (current, generation) = mgr.live_summary(CHILD).unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(current.active_checkpoint_id, Some(checkpoint.id));
+        mgr.scan_pending();
+        let turns = mgr.session_history(CHILD).unwrap().1;
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].text.contains(&job.id) && turns[0].text.contains("channels/send"));
+        assert_eq!(turns[1].text, "ack");
+        assert_eq!(
+            mgr.session_history(CHIEF).unwrap().0.status,
+            SessionStatus::Hibernated
+        );
+        assert!(!mgr.jobs.has_active_notice(CHILD) && w.pending(&mgr).is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn reset_revokes_preexisting_and_late_job_notices_without_rebinding() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _child = attach(&mgr, CHILD);
+        let cwd = w.fixture.dir.path();
+        settle(&mgr, cwd, CHILD, 0).await;
+        mgr.scan_pending();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        let mut events = mgr.jobs.subscribe_events();
+        let (job, _) = crate::jobs::background::start_script_job(
+            &mgr,
+            &mgr.jobs,
+            CHILD.into(),
+            cwd.into(),
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "while [ ! -f release ]; do sleep 0.01; done; exit 1".into(),
+            ],
+            Default::default(),
+            crate::jobs::NotifyMode::Active,
+        )
+        .await
+        .unwrap();
+        mgr.reset_session(CHILD).unwrap();
+        fs::write(cwd.join("release"), "").unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(events.recv().await.unwrap().1, DaemonEvent::JobUpdated {job} if job.status == "failed") { break; }
+            }
+        }).await.unwrap();
+        // Taking the job lock synchronizes with notice publication. This is a non-consuming preview.
+        assert_eq!(
+            mgr.jobs
+                .tail_job(&job.id, 256, None)
+                .unwrap()
+                .summary
+                .status,
+            "failed"
+        );
+        mgr.scan_pending();
+        assert!(mgr.jobs.drain_notices(CHILD, true).is_empty());
+        assert!(w.pending(&mgr).is_empty());
+        assert_eq!(
+            mgr.session_history(CHILD).unwrap().0.status,
+            SessionStatus::Hibernated
+        );
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn paused_managed_job_pressure_keeps_bounded_failures_latest_and_removal_fence() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut parent = attach(&mgr, CHIEF);
+        let seq = mgr
+            .begin_prompt(CHIEF, 1, "work", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        mgr.finalize_turn(
+            CHIEF,
+            stamp(1, seq),
+            completed("⚠ Individual quota reached."),
+            |_, _| vec![],
+        )
+        .unwrap();
+        let mut notice = settle(&mgr, w.fixture.dir.path(), CHIEF, 1).await;
+        let first = notice.job_id.clone();
+        notice.summary = "界".repeat(4096);
+        notice.name = notice.summary.clone();
+        for mode in ["active", "passive"] {
+            notice.notify = mode.into();
+            for i in 0..80 {
+                notice.job_id = format!("{mode}-{i}");
+                notice.log_hint = Some(crate::jobs::log_hint(&notice.job_id));
+                notice.status = if mode == "passive" && i < 20 {
+                    "failed"
+                } else {
+                    "succeeded"
+                }
+                .into();
+                mgr.jobs.push_notice(CHIEF.into(), notice.clone());
+            }
+        }
+        mgr.scan_pending();
+        assert!(parent.cmd_rx.try_recv().is_err() && w.pending(&mgr).is_empty());
+        mgr.wake_session(CHIEF, false).await.unwrap();
+        let key = queued_key(&mgr, &mut parent);
+        let prompt = mgr.begin_coordination(&key, 1).unwrap().unwrap().prompt;
+        assert!(prompt.contains(&first) && prompt.contains("active-79"));
+        assert!(
+            prompt.contains("65 earlier active results omitted (0 failed)")
+                && prompt.contains("jobs/list")
+        );
+        assert!(prompt.len() < 12 * 1024 && !prompt.contains("passive-"));
+        let passive = mgr.jobs.drain_notices(CHIEF, true);
+        assert_eq!(passive.len(), 16);
+        assert!(passive[0]
+            .summary
+            .contains("64 earlier passive results omitted (5 failed)"));
+        assert!(passive
+            .iter()
+            .all(|n| n.name.len() <= 128 && n.summary.len() <= 640));
+        assert_eq!(passive.last().unwrap().job_id, "passive-79");
+        notice.notify = "active".into();
+        mgr.jobs.push_notice(CHILD.into(), notice);
+        mgr.stop_session(CHILD).unwrap();
+        mgr.scan_pending();
+        assert_eq!(
+            mgr.session_history(CHILD).unwrap().0.status,
+            SessionStatus::Stopped
+        );
+        mgr.remove_session(CHILD).unwrap();
+        assert!(mgr.jobs.drain_notices(CHILD, true).is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn job_marker_distinguishes_reboot_loss_from_consumption() {
+        for read in ["none", "inline", "tail"] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let _inbox = attach(&mgr, CHIEF);
+            let n = settle(&mgr, w.fixture.dir.path(), CHIEF, 2).await;
+            mgr.scan_pending();
+            assert_eq!(w.pending(&mgr).len(), 1);
+            match read {
+                "inline" => {
+                    assert_eq!(mgr.jobs.drain_notices(CHIEF, true).len(), 1);
+                }
+                "tail" => {
+                    mgr.jobs.read_tail(&n.job_id, 256, Some(CHIEF)).unwrap();
+                }
+                _ => {}
+            }
+            w.close(mgr);
+            let mgr = w.boot();
+            mgr.scan_pending();
+            assert_eq!(
+                mgr.session_history(CHIEF).unwrap().0.status,
+                SessionStatus::Hibernated
+            );
+            let mut inbox = attach(&mgr, CHIEF);
+            if read == "none" {
+                let key = queued_key(&mgr, &mut inbox);
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(claim.prompt.contains("lost when the daemon restarted"));
+                assert!(
+                    claim.kind == NoticeKind::LostJobs && claim.prompt.contains("channels/send")
+                );
+            }
+            mgr.scan_pending();
+            assert!(w.pending(&mgr).is_empty());
+            assert!(inbox.cmd_rx.try_recv().is_err());
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn live_arrival_after_loss_claims_both_once_and_keeps_reply_local() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _child = attach(&mgr, CHILD);
+        settle(&mgr, w.fixture.dir.path(), CHILD, 1).await;
+        mgr.scan_pending();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        w.close(mgr);
+        let mgr = w.boot();
+        let mut events = mgr.subscribe_events();
+        mgr.scan_pending();
+        assert_eq!(
+            mgr.session_history(CHILD).unwrap().0.status,
+            SessionStatus::Hibernated
+        );
+        let fresh = settle(&mgr, w.fixture.dir.path(), CHILD, 0).await;
+        mgr.start_channel_router();
+        wait_for_status(&mut events, CHILD, SessionStatus::Running).await;
+        wait_for_status(&mut events, CHILD, SessionStatus::Idle).await;
+        let turns = mgr.session_history(CHILD).unwrap().1;
+        assert_eq!(turns.len(), 2);
+        assert!(
+            turns[0].text.contains(&fresh.job_id)
+                && turns[0].text.contains("lost when the daemon restarted")
+        );
+        assert_eq!(turns[1].text, "ack");
+        assert!(w.pending(&mgr).is_empty() && !mgr.jobs.has_active_notice(CHILD));
+        assert_eq!(
+            mgr.session_history(CHIEF).unwrap().0.status,
+            SessionStatus::Hibernated
+        );
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn codex_job_keeps_its_managed_owner_across_a_switch_and_queue_pressure() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            let e = inner.sessions.get_mut(CHIEF).unwrap();
+            e.summary.driver = "codex".into();
+            e.driver_handle_json = Some(
+                serde_json::to_string(&DriverSessionHandle::Codex {
+                    thread_id: "demo".into(),
+                })
+                .unwrap(),
+            );
+        }
+        let mut events = mgr.jobs.subscribe_events();
+        let (job, _) = crate::jobs::background::start_script_job(
+            &mgr,
+            &mgr.jobs,
+            "codex-demo".into(),
+            w.fixture.dir.path().into(),
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "while [ ! -f release ]; do sleep 0.01; done; echo switched".into(),
+            ],
+            Default::default(),
+            crate::jobs::NotifyMode::Active,
+        )
+        .await
+        .unwrap();
+        assert_eq!(job.session_id, CHIEF);
+        mgr.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(CHIEF)
+            .unwrap()
+            .change_model(Some(InteractiveDriver::Pi), "fixture".into());
+        fs::write(w.fixture.dir.path().join("release"), "ok").unwrap();
+        let notice = timeout(Duration::from_secs(5), async {
+            loop {
+                if let (_, DaemonEvent::JobCompleted { notice }) = events.recv().await.unwrap() {
+                    break notice;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for i in 0..260 {
+            let mut other = notice.clone();
+            other.job_id = format!("external-{i}");
+            mgr.jobs.push_notice("external".into(), other);
+        }
+        let key = queued_key(&mgr, &mut inbox);
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.contains(&job.id));
+        assert!(!claim.prompt.contains("external-"));
+        assert!(mgr
+            .jobs
+            .read_tail(&job.id, 256, Some(CHIEF))
+            .unwrap()
+            .output
+            .contains("switched"));
+        assert!(mgr
+            .jobs
+            .read_tail(&job.id, 256, Some("codex-demo"))
+            .is_err());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn roomless_pi_event_eval_and_idle_turn_have_one_delivery_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"set -eu
+[ "$CANT_WORKER_TURNS" = managed ]
+read -r init
+echo '{"type":"response","id":"init-1","success":true,"data":{}}'
+for turn in first wake last; do
+    read -r prompt
+    while [ ! -f "$turn" ]; do sleep 0.01; done
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[]}}'
+    echo '{"type":"agent_settled"}'
+done
+exec sleep 10"#;
+        let repl = crate::repl::ReplManager::with_launch(
+            Arc::new(StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(crate::adapter::AdapterHub::new()),
+            Arc::new(JobManager::new(Default::default())),
+            Arc::new(StateStore::in_memory()),
+            InteractiveLaunchConfig {
+                pi: crate::sessions::pi_rpc::PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script.into(), "pi".into()],
+                },
+                ..Default::default()
+            },
+        );
+        let mgr = repl.sessions();
+        let mut events = mgr.subscribe_events();
+        let sid = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        mgr.prompt(&sid, "first".into()).await.unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Running).await;
+        let inline = settle(mgr, dir.path(), &sid, 1).await;
+        let passive = settle_with(mgr, dir.path(), &sid, 0, crate::jobs::NotifyMode::Passive).await;
+        let text = repl.eval_for_test(&sid, dir.path()).await;
+        assert!(text.contains(&inline.job_id) && text.contains(&passive.job_id));
+        fs::write(dir.path().join("first"), "").unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        let wake = settle(mgr, dir.path(), &sid, 0).await;
+        wait_for_status(&mut events, &sid, SessionStatus::Running).await;
+        let last = settle(mgr, dir.path(), &sid, 7).await;
+        fs::write(dir.path().join("wake"), "").unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Running).await;
+        fs::write(dir.path().join("last"), "").unwrap();
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        let prompts: Vec<_> = mgr
+            .session_history(&sid)
+            .unwrap()
+            .1
+            .into_iter()
+            .filter(|t| t.role == "user")
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[1].contains(&wake.job_id) && prompts[2].contains(&last.job_id));
+        assert!(prompts
+            .iter()
+            .all(|p| !p.contains(&inline.job_id) && !p.contains(&passive.job_id)));
+        let external = settle(mgr, dir.path(), "pi-standalone", 0).await;
+        assert!(!repl
+            .eval_for_test("pi-standalone", dir.path())
+            .await
+            .contains(&external.job_id));
+        assert!(mgr.comms.pending_notices().is_empty());
+        mgr.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn inspected_failures_never_replay_after_a_green_retry() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        let mut ctx = session_context(&w.fixture);
+        ctx.jobs = mgr.jobs.clone();
+        ctx.session_id = CHIEF.into();
+        crate::jobs::register_job_capabilities(&ctx.catalog);
+        let seq = mgr
+            .begin_prompt(CHIEF, 1, "retry", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        let mut failed = vec![];
+        for tool in [
+            "__cant_jobs_tail",
+            "__cant_background_output",
+            "__cant_background_status",
+        ] {
+            let notice = settle(&mgr, &ctx.cwd, CHIEF, 1).await;
+            ctx.catalog
+                .get_by_tool_name(tool)
+                .unwrap()
+                .call(&ctx, json!({"id":notice.job_id}))
+                .await
+                .unwrap();
+            failed.push(notice.job_id);
+        }
+        let green = settle(&mgr, &ctx.cwd, CHIEF, 0).await;
+        mgr.finalize_turn(CHIEF, stamp(1, seq), completed(""), |_, _| vec![])
+            .unwrap();
+        let key = queued_key(&mgr, &mut inbox);
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.contains(&green.job_id));
+        assert!(failed.iter().all(|id| !claim.prompt.contains(id)));
+        mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| vec![])
+            .unwrap();
+        mgr.scan_pending();
+        assert!(w.pending(&mgr).is_empty());
+        assert!(inbox.cmd_rx.try_recv().is_err());
+        w.close(mgr);
     }
 
     fn post(
@@ -7945,19 +8713,550 @@ done
     }
 
     #[test]
+    fn silent_quit_never_wakes_after_one_shot_rewrite_or_legacy_restart() {
+        for claimed in [false, true] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let mut parent = attach(&mgr, CHIEF);
+            let _child = attach(&mgr, CHILD);
+            let turn = begin_child(&mgr, &w.room);
+            w.watch(&mgr, true);
+            w.hit(&mgr);
+            let key = queued_key(&mgr, &mut parent);
+            for early in [true, false] {
+                if claimed == early {
+                    let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                    assert!(claim.prompt.contains("[room-watch"));
+                    mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| vec![])
+                        .unwrap();
+                }
+                if early {
+                    w.hit(&mgr);
+                    mgr.finalize_turn(CHILD, turn, completed(""), |_, _| vec![])
+                        .unwrap();
+                    let quit = begin_child(&mgr, &w.room);
+                    mgr.finalize_turn(CHILD, quit, completed(" (no reply) "), |_, _| vec![])
+                        .unwrap();
+                }
+            }
+            assert!(w.pending(&mgr).is_empty());
+            w.close(mgr);
+            let payload = json!({"ChildEnded":{"child_id":CHILD,"turn_seq":9,"handle":"scout","failed":false,"excerpt":"(no reply)"}});
+            w.db().execute("INSERT INTO coordination(channel_id,recipient,cause,revision,payload,child_id,wake_eligible,queue_order) VALUES (?1,?2,'child:sess_scout:9',9,?3,?4,1,99)", (&w.room, CHIEF,payload.to_string(),CHILD)).unwrap();
+            let mgr = w.boot();
+            let mut parent = attach(&mgr, CHIEF);
+            let key = queued_key(&mgr, &mut parent);
+            assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+            assert!(w.pending(&mgr).is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn distinct_watched_final_joins_pending_watch_or_follows_a_claim() {
+        for claimed in [false, true] {
+            for failed in [false, true] {
+                let w = World::new(false, false);
+                let mgr = w.boot();
+                let _child = attach(&mgr, CHILD);
+                let mut parent = attach(&mgr, CHIEF);
+                let turn = begin_child(&mgr, &w.room);
+                w.watch(&mgr, true);
+                w.hit(&mgr);
+                let watch = queued_key(&mgr, &mut parent);
+                if claimed {
+                    let claim = mgr.begin_coordination(&watch, 1).unwrap().unwrap();
+                    mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| vec![])
+                        .unwrap();
+                }
+                let end = if failed {
+                    TurnEnd::Failed("missing source".into())
+                } else {
+                    completed("Which file?")
+                };
+                mgr.finalize_turn(CHILD, turn, end, |_, _| vec![]).unwrap();
+                let key = if claimed {
+                    queued_key(&mgr, &mut parent)
+                } else {
+                    watch
+                };
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert_eq!(claim.prompt.contains("[room-watch"), !claimed);
+                assert!(claim.prompt.contains(if failed {
+                    "(error)]: missing source"
+                } else {
+                    "(idle)]: Which file?"
+                }));
+                assert!(w.pending(&mgr).is_empty());
+                w.close(mgr);
+            }
+        }
+    }
+
+    #[test]
+    fn matching_status_snapshot_survives_overwrite_even_when_claimed_before_final() {
+        for claimed in [false, true] {
+            let w = World::new(false, false);
+            let mgr = w.boot();
+            let _child = attach(&mgr, CHILD);
+            let mut parent = attach(&mgr, CHIEF);
+            let turn = begin_child(&mgr, &w.room);
+            w.watch(&mgr, true);
+            let question = "Which source file?";
+            mgr.comms
+                .room_env_set(
+                    CHILD,
+                    Some(&w.room),
+                    crate::comms::env::RoomSetOpts {
+                        name: "status".into(),
+                        kind: cant_protocol::daemon::RoomBindingKind::Value {
+                            value: json!({"status":"question","summary":question}),
+                        },
+                        shared: false,
+                        expectation: CasExpectation::Any,
+                        doc: None,
+                    },
+                )
+                .unwrap();
+            if claimed {
+                let key = queued_key(&mgr, &mut parent);
+                let watch = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(watch.prompt.contains(question));
+                mgr.finalize_turn(CHIEF, stamp(1, watch.seq), completed(""), |_, _| vec![])
+                    .unwrap();
+            }
+            mgr.finalize_turn(CHILD, turn, completed(question), |_, _| vec![])
+                .unwrap();
+            w.hit(&mgr);
+            assert_eq!(w.pending(&mgr).len(), usize::from(!claimed));
+            w.close(mgr);
+            let mgr = w.boot();
+            if !claimed {
+                let mut parent = attach(&mgr, CHIEF);
+                let key = queued_key(&mgr, &mut parent);
+                let watch = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(watch.prompt.contains("question · Which source file?"));
+                assert!(!watch.prompt.contains("finished"));
+            }
+            assert!(w.pending(&mgr).is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[test]
+    fn report_pressure_keeps_recent_errors_and_latest_with_history_pointers() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _child = attach(&mgr, CHILD);
+        for index in 0..32 {
+            let turn = begin_child(&mgr, &w.room);
+            let mut end = completed(&format!("update-{index} {}", "界".repeat(2048)));
+            if let TurnEnd::Complete { error, .. } = &mut end {
+                if index < 10 {
+                    *error = Some(format!("problem-{index}"));
+                }
+            }
+            mgr.finalize_turn(CHILD, turn, end, |_, _| vec![]).unwrap();
+        }
+        let rows = w.pending(&mgr);
+        assert_eq!(rows.len(), 1);
+        assert!(serde_json::to_vec(&rows[0].1).unwrap().len() < 12 * 1024);
+        w.close(mgr);
+        let mgr = w.boot();
+        let mut parent = attach(&mgr, CHIEF);
+        let key = queued_key(&mgr, &mut parent);
+        let prompt = mgr.begin_coordination(&key, 1).unwrap().unwrap().prompt;
+        assert_eq!(prompt.matches("[peer-turn-ended").count(), 8);
+        assert!(prompt.contains("24 earlier reports omitted (3 errors)"));
+        assert!(prompt.contains("(error)]: problem-9") && prompt.contains("(idle)]: update-31"));
+        assert!(
+            prompt.contains(&format!("session history {CHILD}, turn")) && prompt.len() < 12 * 1024
+        );
+        w.close(mgr);
+    }
+
+    #[test]
+    fn stopping_child_revokes_linked_failure_but_leaves_watch_after_restart() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _child = attach(&mgr, CHILD);
+        let turn = begin_child(&mgr, &w.room);
+        w.watch(&mgr, true);
+        w.hit(&mgr);
+        mgr.finalize_turn(
+            CHILD,
+            turn,
+            TurnEnd::Failed("private failure".into()),
+            |_, _| vec![],
+        )
+        .unwrap();
+        assert_eq!(w.pending(&mgr).len(), 2);
+        mgr.stop_session(CHILD).unwrap();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        w.close(mgr);
+        let mgr = w.boot();
+        let mut parent = attach(&mgr, CHIEF);
+        let key = queued_key(&mgr, &mut parent);
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.contains("[room-watch"));
+        assert!(!claim.prompt.contains("private failure"));
+        assert!(w.pending(&mgr).is_empty());
+        w.close(mgr);
+    }
+
+    #[test]
+    fn coalesced_reports_survive_reboot_with_full_text_and_per_turn_attribution() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let _parent = attach(&mgr, CHIEF);
+        let _child = attach(&mgr, CHILD);
+        let busy = mgr
+            .begin_prompt(CHIEF, 1, "busy", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        let blocker = format!("{}: missing input", "x".repeat(512));
+        let mut failure = completed("");
+        if let TurnEnd::Complete { error, .. } = &mut failure {
+            *error = Some(blocker.clone());
+        }
+        for end in [
+            completed("Which file?"),
+            failure,
+            completed("New result"),
+            completed(""),
+        ] {
+            let turn = begin_child(&mgr, &w.room);
+            mgr.finalize_turn(CHILD, turn, end, |_, _| vec![]).unwrap();
+            assert_eq!(w.pending(&mgr).len(), 1);
+        }
+        mgr.finalize_turn(CHIEF, stamp(1, busy), completed(""), |_, _| vec![])
+            .unwrap();
+        w.close(mgr);
+        let mgr = w.boot();
+        let mut parent = attach(&mgr, CHIEF);
+        let key = queued_key(&mgr, &mut parent);
+        let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+        assert!(claim.prompt.contains("(idle)]: Which file?"));
+        assert!(claim.prompt.contains(&format!("(error)]: {blocker}")));
+        assert!(claim.prompt.contains("(idle)]: New result"));
+        assert!(!claim.prompt.contains("(no reply)"));
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn soft_quota_fences_exact_threshold_and_accepted_drop_with_reserved_work() {
+        const QUOTA: &str = r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"1"}}}'
+read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-1"}}'
+read -r first
+while [ ! -f release ]; do sleep 0.01; done
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","model":"alpha","used":170000,"size":200000}}}'
+if [ -f drop ]; then
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"usage_update","used":25000,"size":200000}}}'
+fi
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Individual quota reached."}}}}'
+echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn"}}'
+if [ -f drop ]; then
+    read -r switch
+    echo '{"jsonrpc":"2.0","id":11,"result":{"configOptions":[{"id":"model","currentValue":"beta"}]}}'
+fi
+"#;
+        for (drop, manual) in [(false, false), (false, true), (true, false), (true, true)] {
+            let w = World::new(false, false);
+            let cwd = w.fixture.dir.path();
+            if drop {
+                fs::write(cwd.join("drop"), "").unwrap();
+            }
+            fs::write(&w.fixture.script, format!("{QUOTA}{REPLY}")).unwrap();
+            let mgr = w.boot();
+            mgr.set_context_config_override(Some(crate::config::ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+            let mut events = mgr.subscribe_events();
+            mgr.wake_session(CHIEF, false).await.unwrap();
+            wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            mgr.prompt(CHIEF, "busy".into()).await.unwrap();
+            wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+            if manual {
+                let cp = mgr
+                    .materialize_auto_checkpoint(CHIEF, Some(&w.room))
+                    .unwrap();
+                assert!(mgr.schedule_rotation(CHIEF, cp.id).unwrap());
+            }
+            mgr.prompt(CHIEF, "reserved".into()).await.unwrap();
+            let reserved = || {
+                mgr.inner.lock().unwrap().sessions[CHIEF]
+                    .runtime
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .queued
+                    .len()
+            };
+            assert_eq!(reserved(), 1);
+            let job = settle(&mgr, cwd, CHIEF, 0).await;
+            fs::write(cwd.join("release"), "").unwrap();
+            let paused = wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            assert!(paused.last_error.unwrap().contains("coordination paused"));
+            assert_eq!(paused.auto_rotate_percent, Some(80));
+            let usage = paused.context_usage.unwrap();
+            if drop {
+                assert_eq!(usage.used_tokens, 25_000);
+                assert_eq!(usage.effective_window().get(), 170_000);
+            } else {
+                assert!(usage.percent() >= 80.0);
+            }
+            // Wait until the old reservation has actually been dequeued, not just until Idle.
+            timeout(Duration::from_secs(5), async {
+                while reserved() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            mgr.scan_pending();
+            assert!(mgr.coordination_paused(CHIEF));
+            assert!(mgr.jobs.has_active_notice(CHIEF));
+            assert!(mgr.active_checkpoint_for_session(CHIEF).is_none());
+            assert!(mgr.take_pending_rotation(CHIEF).is_none());
+            assert_eq!(w.pending(&mgr).len(), 1);
+            while let Ok((_, event)) = events.try_recv() {
+                assert!(
+                    !matches!(event, DaemonEvent::SessionUpdated { .. }),
+                    "unexpected second state publication"
+                );
+            }
+            if drop {
+                let (switched, mode) = mgr
+                    .set_runtime_with_options(CHIEF, None, "beta", true)
+                    .await
+                    .unwrap();
+                assert_eq!(mode, ModelSwitchMode::InPlace);
+                assert!(switched.context_usage.is_none());
+            } else {
+                mgr.wake_session(CHIEF, false).await.unwrap();
+            }
+            for _ in 0..2 {
+                wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
+                wait_for_status(&mut events, CHIEF, SessionStatus::Idle).await;
+            }
+            let turns = mgr.session_history(CHIEF).unwrap().1;
+            assert_eq!(turns.len(), 6);
+            assert_eq!(turns[2].text, "reserved");
+            assert!(turns[4].text.contains(&job.job_id));
+            assert!(!mgr.jobs.has_active_notice(CHIEF) && w.pending(&mgr).is_empty());
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_cancels_rotation_reservation_and_blocks_internal_resume() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let mut inbox = attach(&mgr, CHIEF);
+        let seq = mgr
+            .begin_prompt(CHIEF, 1, "prepare rotation", TurnAudience::Coordination)
+            .unwrap()
+            .unwrap();
+        let cp = mgr
+            .materialize_auto_checkpoint(CHIEF, Some(&w.room))
+            .unwrap();
+        assert!(mgr.schedule_rotation(CHIEF, cp.id.clone()).unwrap());
+        mgr.comms
+            .stage_prompt(CHIEF, Some(&w.room), "deferred".into())
+            .unwrap();
+        let key = queued_key(&mgr, &mut inbox);
+        mgr.finalize_turn(
+            CHIEF,
+            stamp(1, seq),
+            completed("⚠ Individual quota reached."),
+            |_, _| vec![],
+        )
+        .unwrap();
+        assert!(mgr.take_pending_rotation(CHIEF).is_none());
+        assert!(!mgr.schedule_rotation(CHIEF, cp.id).unwrap());
+        let pending: Option<String> = w
+            .db()
+            .query_row(
+                "SELECT pending_rotation_cp_id FROM sessions WHERE id=?1",
+                [CHIEF],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pending.is_none());
+        assert!(mgr
+            .resume_locked(CHIEF, WakeIntent::Internal, None)
+            .is_err());
+        assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+        assert_eq!(w.pending(&mgr).len(), 1);
+        mgr.wake_session(CHIEF, false).await.unwrap();
+        let key = queued_key(&mgr, &mut inbox);
+        assert_eq!(
+            mgr.begin_coordination(&key, 1).unwrap().unwrap().prompt,
+            "deferred"
+        );
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn codex_typed_quota_and_wrapped_turn_failures_pause_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"set -eu
+read -r init
+echo '{"id":1,"result":{"serverInfo":{"name":"demo"}}}'
+read -r initialized
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"demo"}}}'
+read -r turn
+echo '{"id":3,"result":{"turn":{"id":"one"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"one","status":"failed","error":{"message":"You’ve hit your usage limit"}}}}'
+read -r turn
+echo '{"id":4,"result":{"turn":{"id":"two"}}}'
+echo '{"method":"error","params":{"threadId":"demo","turnId":"two","willRetry":false,"error":{"message":"Try again later","codexErrorInfo":"usageLimitExceeded"}}}'
+exec sleep 10"#;
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                codex: crate::sessions::codex_app::CodexLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), script.into(), "codex".into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut events = mgr.subscribe_events();
+        let sid = mgr
+            .start_session(StartSessionOpts {
+                driver: "codex".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .id;
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        for prompt in ["one", "two"] {
+            mgr.prompt(&sid, prompt.into()).await.unwrap();
+            wait_for_status(&mut events, &sid, SessionStatus::Running).await;
+            let idle = wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+            assert!(idle.last_error.unwrap().contains("coordination paused"));
+            assert!(mgr.coordination_paused(&sid));
+            mgr.wake_session(&sid, false).await.unwrap();
+        }
+        mgr.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn quota_pauses_reserved_wakes_until_resume_or_model_switch() {
+        for (index, message) in [
+            "⚠ Individual quota reached. Retry later.",
+            "⚠ 5-hour third-party usage limit reached. Switch models.",
+            "HTTP 429: cant_handle_demo",
+            "provider: insufficient_quota",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let w = World::new(false, false);
+            let mut mgr = w.boot();
+            let mut parent = attach(&mgr, CHIEF);
+            let seq = mgr
+                .begin_prompt(CHIEF, 1, "busy", TurnAudience::Coordination)
+                .unwrap()
+                .unwrap();
+            w.watch(&mgr, false);
+            w.hit(&mgr);
+            mgr.comms
+                .stage_prompt(CHIEF, Some(&w.room), "still owed".into())
+                .unwrap();
+            let reserved = [queued_key(&mgr, &mut parent), queued_key(&mgr, &mut parent)];
+            let end = match index {
+                2 => TurnEnd::Complete {
+                    metrics: TurnTimingTracker::new(Instant::now()).finish(
+                        Instant::now(),
+                        seq,
+                        None,
+                    ),
+                    text: String::new(),
+                    error: Some(message.into()),
+                },
+                3 => TurnEnd::Failed(message.into()),
+                _ => completed(message),
+            };
+            mgr.finalize_turn(CHIEF, stamp(1, seq), end, |_, _| vec![])
+                .unwrap();
+            for key in reserved {
+                assert!(mgr.begin_coordination(&key, 1).unwrap().is_none());
+            }
+            if index == 3 {
+                mgr.finish_runtime(CHIEF, 1, RuntimeEnd::Error(message.into()));
+            }
+            mgr.scan_pending();
+            assert!(parent.cmd_rx.try_recv().is_err());
+            assert_eq!(w.pending(&mgr).len(), 2);
+            {
+                let inner = mgr.inner.lock().unwrap();
+                let e = &inner.sessions[CHIEF];
+                assert!(e.runtime.auto_paused, "{message}");
+                let diagnostic = e.summary.last_error.as_deref().unwrap();
+                assert!(diagnostic.starts_with(super::super::coordination::QUOTA_PAUSE));
+                assert!(!diagnostic.contains("cant_handle_demo"));
+            }
+            if index < 2 {
+                mgr.wake_session(CHIEF, false).await.unwrap();
+            } else {
+                w.close(mgr);
+                mgr = w.boot();
+                mgr.scan_pending();
+                assert!(
+                    mgr.inner.lock().unwrap().sessions[CHIEF]
+                        .runtime
+                        .auto_paused
+                );
+                assert_eq!(w.pending(&mgr).len(), 2);
+                mgr.set_runtime_with_options(CHIEF, Some("pi"), "fixture-next", true)
+                    .await
+                    .unwrap();
+                assert!(
+                    !mgr.inner.lock().unwrap().sessions[CHIEF]
+                        .runtime
+                        .auto_paused
+                );
+                parent = attach(&mgr, CHIEF);
+            }
+            for expected in ["[room-watch", "still owed"] {
+                let key = queued_key(&mgr, &mut parent);
+                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                assert!(claim.prompt.contains(expected));
+                mgr.finalize_turn(CHIEF, stamp(1, claim.seq), completed(""), |_, _| vec![])
+                    .unwrap();
+            }
+            assert!(w.pending(&mgr).is_empty());
+            w.hit(&mgr);
+            assert_eq!(w.pending(&mgr).len(), 1, "watch remains armed");
+            w.close(mgr);
+        }
+    }
+
+    #[test]
     fn watch_and_child_turns_keep_fifo_barriers_live_and_after_restart() {
         for reboot in [false, true] {
             let w = World::new(false, false);
             let mut mgr = w.boot();
             let mut inbox = attach(&mgr, CHIEF);
-            let end = |seq, message: &str| {
+            // Distinct children remain FIFO barriers; repeated endings from
+            // one child are covered by the coalescing test above.
+            let end = |id: &str, handle: &str, seq, message: &str| {
                 let child = ChildHandoff {
                     room: w.room.clone(),
                     parent: CHIEF.into(),
                     before: 0,
-                    child_id: CHILD.into(),
+                    child_id: id.into(),
                     turn_seq: seq,
-                    handle: "scout".into(),
+                    handle: handle.into(),
                     failed: true,
                     excerpt: message.into(),
                 };
@@ -7965,11 +9264,11 @@ done
                     .commit_handoff(child, |op| mgr.store.as_ref().unwrap().commit(op.unwrap()))
                     .unwrap();
             };
-            end(1, "first error");
+            end(CHILD, "scout", 1, "first error");
             mgr.comms
                 .stage_prompt(CHIEF, Some(&w.room), "intervening task".into())
                 .unwrap();
-            end(2, "second error");
+            end("sess_fern", "fern", 2, "second error");
             w.watch(&mgr, false);
             w.hit(&mgr);
             mgr.scan_pending();

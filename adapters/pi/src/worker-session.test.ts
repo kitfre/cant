@@ -183,7 +183,7 @@ async function jobSession(t: TestContext, env: NodeJS.ProcessEnv) {
 	}
 	const complete = (notify: string) => emit({
 		event: "job_completed",
-		notice: { jobId: "bg-1", kind: "background", name: "check", status: "completed", summary: "Checks passed", notify },
+		notice: { jobId: "bg-1", kind: "background", name: "check", status: "completed", summary: "Checks passed", notify, revision: "abc4567", logHint: '(jobs/tail "bg-1")' },
 	});
 	return { emit, complete, request, sendMessage };
 }
@@ -211,36 +211,27 @@ test("ordinary workers ignore channel messages but still deliver Pi follow-ups w
 	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
 });
 
-test("managed workers queue active completions through cantd and defer passive ones until the next turn", async (t) => {
-	const { complete, request, sendMessage } = await jobSession(t, managedEnv);
-	const content = "Cant background job completed:\n- [background bg-1] Checks passed";
-	complete("off");
-	assert.equal(request.mock.callCount(), 0);
-	assert.equal(sendMessage.mock.callCount(), 0);
-	complete("active");
-	assert.equal(sendMessage.mock.callCount(), 0);
-	assert.deepEqual(request.mock.calls[0]!.arguments, [
-		{ type: "session_prompt", session_id: "sess_demo", prompt: content },
-	]);
-	complete("passive");
-	assert.equal(request.mock.callCount(), 1);
-	assert.equal(sendMessage.mock.callCount(), 1);
-	assert.deepEqual(sendMessage.mock.calls[0]!.arguments, [
-		{ customType: "cant-job-completion", content, display: true },
-		{ triggerTurn: false, deliverAs: "nextTurn" },
-	]);
+test("managed workers leave both active and passive completions to cantd with or without a room", async (t) => {
+	for (const env of [managedEnv, { ...managedEnv, CANT_ROOM_CHANNEL: "ch-demo" }]) {
+		await t.test("CANT_ROOM_CHANNEL" in env ? "room member" : "roomless", async (sub) => {
+			const { complete, request, sendMessage } = await jobSession(sub, env);
+			complete("off");
+			complete("active");
+			complete("passive");
+			await setImmediate();
+			assert.equal(request.mock.callCount(), 0);
+			assert.equal(sendMessage.mock.callCount(), 0);
+		});
+	}
 });
 
-test("a rejected managed completion never falls back to a Pi message", async (t) => {
-	const { complete, request, sendMessage } = await jobSession(t, managedEnv);
-	const error = t.mock.method(console, "error", () => {});
-	request.mock.mockImplementation(async () => {
-		throw new Error("Session stopped");
-	});
-	complete("active");
-	await setImmediate();
-	assert.equal(error.mock.callCount(), 1);
-	assert.equal(sendMessage.mock.callCount(), 0);
+test("standalone Pi pushes metadata without triggering a turn for passive jobs", async (t) => {
+	const { complete, request, sendMessage } = await jobSession(t, {});
+	complete("passive");
+	assert.equal(request.mock.callCount(), 0);
+	assert.equal(sendMessage.mock.callCount(), 1);
+	assert.match(sendMessage.mock.calls[0]!.arguments[0].content, /rev abc4567 · \(jobs\/tail "bg-1"\)/);
+	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: false, deliverAs: "nextTurn" });
 });
 
 test("standalone Pi ignores an inherited managed-turn flag", async (t) => {

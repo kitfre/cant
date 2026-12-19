@@ -790,7 +790,8 @@ impl CommsHub {
                         .map(|(_, p)| p.order)
                         .max()
                         .unwrap_or_default();
-                    comms_inner.headless = snap.headless.into_iter().collect();
+                    comms_inner.headless =
+                        snap.headless.into_iter().map(Pending::restore).collect();
                     for pc in snap.channels {
                         if let Some(num) = pc
                             .row
@@ -861,7 +862,7 @@ impl CommsHub {
                                 next_seq: pc.row.next_seq,
                                 last_reply_ordinal: 0,
                                 env: room_env,
-                                pending: pc.pending.into_iter().collect(),
+                                pending: pc.pending.into_iter().map(Pending::restore).collect(),
                                 claimed_watches: HashMap::new(),
                             },
                         );
@@ -3278,6 +3279,7 @@ impl CommsHub {
         let mut ops = Vec::new();
         let mut pending = HashMap::<NoticeKey, Pending>::new();
         let mut tails = HashMap::<String, NoticeKey>::new();
+        let mut retired = Vec::<NoticeKey>::new();
         let mut last_order = inner.last_order;
         let mut events = Vec::new();
         for change in changes {
@@ -3315,6 +3317,16 @@ impl CommsHub {
                     // Later changes in a retirement batch see the staged tail,
                     // including its updated count, before consulting the inbox.
                     let recipient = &hit.watcher_session_id;
+                    // The child published past any silent ending still owed to
+                    // this watcher: the watch becomes the one actionable handoff.
+                    let stale = ch.idle_handoffs(&change.by_session_id, Some(recipient));
+                    let handoff = !stale.is_empty();
+                    for key in stale {
+                        if !retired.contains(&key) {
+                            ops.push(ch.pending[&key].delete(&key));
+                            retired.push(key);
+                        }
+                    }
                     let tail = tails
                         .get(recipient)
                         .map(|k| (k, &pending[k]))
@@ -3335,7 +3347,8 @@ impl CommsHub {
                         change: Box::new(change.clone()),
                         note: hit.note.clone(),
                         count: previous.as_ref().map_or(1, |(_, _, n)| n.saturating_add(1)),
-                        handoff: false,
+                        snapshot: binding.and_then(coordination::status_snapshot),
+                        handoff,
                     };
                     let (key, order) = match previous {
                         Some((key, order, _)) => (key, order),
@@ -3367,6 +3380,7 @@ impl CommsHub {
         ch.env = env;
         ch.claimed_watches
             .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
+        ch.pending.retain(|k, _| !retired.contains(k));
         if !pending.is_empty() {
             inner.last_order = last_order;
             ch.pending.extend(pending);

@@ -36,6 +36,7 @@ use crate::comms::{
 use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
+use crate::jobs::JobManager;
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
 use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
@@ -296,6 +297,7 @@ struct TurnStamp {
     generation: u64,
     seq: u64,
     audience: TurnAudience,
+    origin: NoticeKind,
     // Room revision at turn start; None excludes parent handoff.
     before: Option<u64>,
 }
@@ -371,6 +373,16 @@ impl SessionEntry {
         } else {
             turns.drain(..excess);
         }
+    }
+
+    /// Idle between turns: settled jobs wait for a wake instead of the next eval.
+    fn awaits_jobs(&self) -> bool {
+        !self.runtime.auto_paused
+            && matches!(self.runtime.turn, TurnState::Idle)
+            && matches!(
+                self.summary.status,
+                SessionStatus::Idle | SessionStatus::Hibernated
+            )
     }
 
     fn persist(&self, store: Option<&StateStore>) {
@@ -594,6 +606,7 @@ pub struct SessionManager {
     wake_lock: Mutex<Phase>,
     drain: Arc<Drain>,
     comms: Arc<CommsHub>,
+    jobs: Arc<JobManager>,
     store: Option<Arc<StateStore>>,
     pub(crate) launch: InteractiveLaunchConfig,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
@@ -703,7 +716,12 @@ impl SessionManager {
     }
 
     pub fn with_launch_config(comms: Arc<CommsHub>, launch: InteractiveLaunchConfig) -> Self {
-        Self::build(comms, launch, None)
+        Self::build(
+            comms,
+            launch,
+            None,
+            Arc::new(JobManager::new(Default::default())),
+        )
     }
 
     pub fn with_store(
@@ -711,14 +729,21 @@ impl SessionManager {
         launch: InteractiveLaunchConfig,
         store: Arc<StateStore>,
     ) -> Self {
-        Self::build(comms, launch, Some(store))
+        Self::build(
+            comms,
+            launch,
+            Some(store),
+            Arc::new(JobManager::new(Default::default())),
+        )
     }
 
-    fn build(
+    pub(crate) fn build(
         comms: Arc<CommsHub>,
         launch: InteractiveLaunchConfig,
         store: Option<Arc<StateStore>>,
+        jobs: Arc<JobManager>,
     ) -> Self {
+        jobs.bind_inbox(&comms);
         let mut sessions_inner = SessionsInner::default();
         let mut candidates = Vec::new();
         let mut reconciled = true;
@@ -743,6 +768,7 @@ impl SessionManager {
                         let sid = ps.row.summary.id.clone();
                         let summary = &ps.row.summary;
                         comms.register_managed(&sid, summary.channel_id.as_deref());
+                        jobs.register_managed(&sid);
                         if !ps.left_room {
                             if let Err(e) = comms.restore_session_peer(summary) {
                                 reconciled = false;
@@ -780,6 +806,10 @@ impl SessionManager {
                         if ps.imported_through.is_some() {
                             strict_imports.insert(sid.clone());
                         }
+                        let auto_paused = hydrated_summary
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|error| error.starts_with(coordination::QUOTA_PAUSE));
                         sessions_inner.order.push(sid.clone());
                         sessions_inner.sessions.insert(
                             sid,
@@ -793,6 +823,7 @@ impl SessionManager {
                                 resume_mode: ps.row.resume_mode,
                                 created_at: ps.row.created_at,
                                 runtime: SessionRuntime {
+                                    auto_paused,
                                     turn: match (
                                         ps.row.interrupted_turn_seq,
                                         ps.row.in_flight_turn_seq,
@@ -825,6 +856,7 @@ impl SessionManager {
             wake_lock: Mutex::default(),
             drain: Arc::default(),
             comms,
+            jobs,
             store,
             launch,
             event_tx,
@@ -979,6 +1011,15 @@ impl SessionManager {
         )));
     }
 
+    fn coordination_paused(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(id)
+            .is_some_and(|e| e.runtime.auto_paused)
+    }
+
     fn take_pending_rotation(&self, session_id: &str) -> Option<PendingRotation> {
         self.inner
             .lock()
@@ -1032,6 +1073,9 @@ impl SessionManager {
         let Some(entry) = inner.sessions.get_mut(session_id) else {
             return Ok(false);
         };
+        if entry.runtime.auto_paused {
+            return Ok(false);
+        }
         if entry.imported_through.is_some() {
             return Err(
                 "Cannot rotate an imported native session; imported sessions require their native handle."
@@ -1234,23 +1278,13 @@ impl SessionManager {
                 overflow,
             };
             if mgr
-                .resume_locked(session_id, WakeIntent::Resume, Some(handoff))
+                .resume_locked(session_id, WakeIntent::Internal, Some(handoff))
                 .is_err()
             {
-                mgr.emit(
-                    session_id,
-                    DaemonEvent::SessionUpdated {
-                        session: latest_summary,
-                    },
-                );
+                mgr.publish_snapshot(latest_summary);
             }
         } else {
-            mgr.emit(
-                session_id,
-                DaemonEvent::SessionUpdated {
-                    session: latest_summary,
-                },
-            );
+            mgr.publish_snapshot(latest_summary);
             drop(ticket);
             drop(gate);
             mgr.comms.coordination_ready.notify_one();
@@ -1593,7 +1627,10 @@ impl SessionManager {
 
     /// Publish a pre-enriched snapshot without reloading policy inside a lifecycle fence.
     fn publish_summary(&self, entry: &SessionEntry) {
-        let session = entry.summary.clone();
+        self.publish_snapshot(entry.summary.clone());
+    }
+
+    fn publish_snapshot(&self, session: SessionSummary) {
         let _ = self
             .event_tx
             .send((session.id.clone(), DaemonEvent::SessionUpdated { session }));
@@ -1631,10 +1668,14 @@ impl SessionManager {
             return;
         }
         let ready = self.comms.coordination_ready.clone();
+        let settled = self.jobs.settled();
         let scanner = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                ready.notified().await;
+                tokio::select! {
+                    _ = ready.notified() => {},
+                    _ = settled.notified() => {},
+                }
                 let Some(mgr) = scanner.upgrade() else {
                     break;
                 };
@@ -1644,6 +1685,16 @@ impl SessionManager {
                 mgr.scan_pending_async().await;
             }
         });
+    }
+
+    fn stage_jobs_wake(&self, entry: &SessionEntry) {
+        let id = &entry.summary.id;
+        if let Err(err) = self
+            .comms
+            .stage_jobs(id, entry.summary.channel_id.as_deref(), &self.jobs)
+        {
+            tracing::warn!(recipient = %id, %err, "background-job wake not staged");
+        }
     }
 
     fn take_overflow(
@@ -1881,6 +1932,10 @@ impl SessionManager {
             .as_deref()?;
         let (peer_handle, parent) = self.parent_steward(inner, session_id, channel_id)?;
         let errored = turn_error.is_some();
+        if !errored && (stamp.origin.is_job() || crate::comms::coordination::silent(assistant_text))
+        {
+            return None;
+        }
         let mentioned = stamp.audience == TurnAudience::Room
             && parent
                 .parent_handle
@@ -1901,12 +1956,21 @@ impl SessionManager {
             tracing::debug!(child = session_id, parent = %parent.parent_session_id, reason = "mention admitted", "parent handoff suppressed");
             return None;
         }
-        let raw_excerpt = redact(turn_error.unwrap_or(assistant_text).to_owned());
-        let excerpt = compact_single_line_excerpt(
-            &raw_excerpt,
-            200,
-            if errored { "turn failed" } else { "(no reply)" },
-        );
+        let mut excerpt = redact(assistant_text.trim().to_owned());
+        if let Some(error) = turn_error {
+            let detail = redact(error.trim().to_owned());
+            let detail = if detail.is_empty() {
+                "turn failed"
+            } else {
+                &detail
+            };
+            // Keep the failure visible even if the accompanying reply exceeds the preview.
+            excerpt = if crate::comms::coordination::silent(&excerpt) || excerpt == detail {
+                detail.to_owned()
+            } else {
+                format!("{detail}\n{excerpt}")
+            };
+        }
         Some(ChildHandoff {
             room: channel_id.into(),
             parent: parent.parent_session_id,
@@ -2218,7 +2282,6 @@ impl SessionManager {
                     "Room already has a steward. Stop or remove it before starting another.".into(),
                 );
             }
-            self.ensure_channel_router();
             let joined = self.comms.bind_new_session(
                 &session_id,
                 &cwd_path,
@@ -2445,14 +2508,24 @@ impl SessionManager {
         handoff: Option<Handoff>,
     ) -> Result<SessionSummary, String> {
         let (summary, system_prompt, resume_handle, strict_native, retry) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
-                .get(session_id)
+                .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
             if entry.runtime.live.is_some() {
+                if !intent.automatic()
+                    && entry.runtime.auto_paused
+                    && entry.summary.status == SessionStatus::Idle
+                {
+                    entry.runtime.auto_paused = false;
+                    entry.summary.last_error = None;
+                    entry.persist(self.store.as_deref());
+                    self.publish_summary(entry);
+                    self.comms.coordination_ready.notify_one();
+                }
                 return Ok(entry.summary.clone());
             }
             if matches!(entry.summary.status, SessionStatus::Stopped) {
@@ -2714,10 +2787,12 @@ impl SessionManager {
                 entry.summary.interrupted_turn_seq = None;
             }
             entry.persist(self.store.as_deref());
+            self.jobs.register_managed(&session_id);
             self.comms
                 .register_managed(&session_id, entry.summary.channel_id.as_deref());
             (entry.summary.clone(), entry.runtime.generation, inbox, init)
         };
+        self.ensure_channel_router();
         self.comms.coordination_ready.notify_one();
         proc.child()
             .supervise_group(&writer, Some(self.drain.owner()));
@@ -2727,12 +2802,7 @@ impl SessionManager {
             generation,
             _writer: writer,
         };
-        self.emit(
-            &session_id,
-            DaemonEvent::SessionUpdated {
-                session: summary.clone(),
-            },
-        );
+        self.publish_snapshot(summary.clone());
         #[cfg(test)]
         assert!(is_resume || !self.panic_before_supervisor.load(Ordering::Relaxed));
         self.drain.supervise(Self::run_session(
@@ -3193,6 +3263,7 @@ impl SessionManager {
                     let stamp = TurnStamp {
                         generation: runtime_gen,
                         seq: turn_seq,
+                        origin: claim.map_or(NoticeKind::Ordinary, |(_, kind)| kind),
                         audience,
                         before,
                     };
@@ -3531,6 +3602,9 @@ impl SessionManager {
                                 break;
                             }
                             turns_on_handle = turns_on_handle.saturating_add(1);
+                            if mgr.coordination_paused(&session_id) {
+                                continue;
+                            }
                             let manual_cp = mgr.take_pending_rotation(&session_id);
                             let is_manual_rotation = manual_cp.is_some();
                             let rotate_cp_id = if let Some(pending) = manual_cp {
@@ -3619,6 +3693,9 @@ impl SessionManager {
                     }
                 }
                 SessionCommand::Rotate { checkpoint_id } => {
+                    if mgr.coordination_paused(&session_id) {
+                        continue;
+                    }
                     match Self::perform_deferred_rotation(
                         mgr,
                         &session_id,
@@ -3676,6 +3753,7 @@ impl SessionManager {
                                     if !outcome.available_models.is_empty() {
                                         entry.summary.available_models = outcome.available_models;
                                     }
+                                    entry.runtime.auto_paused = false;
                                     entry.summary.last_error = None;
                                     Self::enrich_summary_with(
                                         &policy,
@@ -3684,6 +3762,7 @@ impl SessionManager {
                                     );
                                     entry.persist(mgr.store.as_deref());
                                     mgr.publish_summary(entry);
+                                    mgr.comms.coordination_ready.notify_one();
                                     entry.summary.clone()
                                 };
                                 let _ = reply.send(Ok((summary, ModelSwitchMode::InPlace)));
@@ -3700,6 +3779,7 @@ impl SessionManager {
                     } else {
                         let _ = proc.shutdown().await;
                         drop(push_guard);
+                        let ctx_cfg = mgr.context_config_policy();
                         let mut gate = mgr.gate();
                         if !mgr.continuing(&mut gate) {
                             let _ = reply.send(Err("Daemon stopping".into()));
@@ -3724,7 +3804,6 @@ impl SessionManager {
                             };
                             entry.summary.status = SessionStatus::Hibernated;
                             entry.change_model(switched_driver, model);
-                            let ctx_cfg = mgr.context_config_policy();
                             Self::enrich_summary_with(
                                 &ctx_cfg,
                                 &mut entry.summary,
@@ -3747,17 +3826,12 @@ impl SessionManager {
                             pending,
                             overflow,
                         };
-                        match mgr.resume_locked(&session_id, WakeIntent::Resume, Some(handoff)) {
+                        match mgr.resume_locked(&session_id, WakeIntent::Internal, Some(handoff)) {
                             Ok(summary) => {
                                 let _ = reply.send(Ok((summary, switch_mode)));
                             }
                             Err(err) => {
-                                mgr.emit(
-                                    &session_id,
-                                    DaemonEvent::SessionUpdated {
-                                        session: hibernated_summary,
-                                    },
-                                );
+                                mgr.publish_snapshot(hibernated_summary);
                                 let _ = reply.send(Err(err));
                             }
                         }
@@ -3806,7 +3880,7 @@ impl SessionManager {
             return self.prompt(session_id, prompt).await;
         }
         let reacquired = self
-            .reacquire_for_resume(session_id, WakeIntent::Resume)
+            .reacquire_for_resume(session_id, WakeIntent::Internal)
             .await?;
         let guard = match self.admit() {
             Ok(g) => g,
@@ -3874,7 +3948,7 @@ impl SessionManager {
             should_wake
         };
         if should_wake {
-            if let Err(err) = self.wake_session_locked(&guard, session_id, WakeIntent::Resume) {
+            if let Err(err) = self.wake_session_locked(&guard, session_id, WakeIntent::Internal) {
                 if reacquired && self.live_summary(session_id).is_none() {
                     self.pool.close_session(session_id);
                 }
@@ -4163,6 +4237,7 @@ impl SessionManager {
             },
         }
 
+        let ctx_cfg = self.context_config_policy();
         let target = {
             // A detached switch must not rewrite the driver between wake's snapshot
             // and attach. Neither lock may span the catalog probe or command awaits.
@@ -4178,7 +4253,6 @@ impl SessionManager {
                 None => {
                     let was_error = entry.summary.status == SessionStatus::Error;
                     entry.change_model(requested_driver, resolved_model.clone());
-                    let ctx_cfg = self.context_config_policy();
                     Self::enrich_summary_with(
                         &ctx_cfg,
                         &mut entry.summary,
@@ -4230,12 +4304,7 @@ impl SessionManager {
                     }
                 }
                 let summary = *summary;
-                self.emit(
-                    session_id,
-                    DaemonEvent::SessionUpdated {
-                        session: summary.clone(),
-                    },
-                );
+                self.publish_snapshot(summary.clone());
                 self.comms.coordination_ready.notify_one();
                 Ok((summary, ModelSwitchMode::DeferredOnWake))
             }
@@ -4267,6 +4336,7 @@ impl SessionManager {
                 return Err(format!("Unknown session '{session_id}'."));
             }
             self.comms.revoke_managed(session_id, ManagedExit::Stop)?;
+            self.jobs.reset_managed(session_id);
             inner.previews.remove_session(session_id);
             let entry = inner.sessions.get_mut(session_id).unwrap();
             let resolved: Vec<String> = entry.pending_permissions.drain().map(|(k, _)| k).collect();
@@ -4360,6 +4430,7 @@ impl SessionManager {
         inner.previews.remove_session(session_id);
         self.reply_routes.forget(session_id);
         let entry = inner.sessions.get_mut(session_id)?;
+        self.jobs.reset_managed(session_id);
         let stop = entry.runtime.live.take().map(|live| live.stop);
         self.pool.close_session(session_id);
         entry.runtime.generation = entry.runtime.generation.saturating_add(1);
@@ -4610,6 +4681,7 @@ impl SessionManager {
 
     fn finish_removal(&self, entry: SessionEntry) {
         let session_id = entry.summary.id.as_str();
+        self.jobs.forget_managed(session_id);
         self.pool.close_session(session_id);
         self.unregister_pins(session_id);
         self.strict_imports.lock().unwrap().remove(session_id);
@@ -4631,6 +4703,17 @@ impl SessionManager {
         if let Some(store) = self.store.as_ref() {
             store.remove_pi_session_files(session_id);
         }
+    }
+
+    /// Resolve at launch and at scoped reads, not at completion: an old Codex
+    /// thread can cease to be live during rotation or a driver switch.
+    pub(crate) fn job_owner(&self, sid: &str) -> String {
+        if sid.starts_with("codex-") {
+            if let Some(owner) = self.resolve_live_codex_session(sid) {
+                return owner;
+            }
+        }
+        sid.to_owned()
     }
 
     pub fn has_session(&self, session_id: &str) -> bool {
@@ -4825,7 +4908,11 @@ impl SessionManager {
                 None
             } else if entry.restore_parked() {
                 match end {
-                    RuntimeEnd::Error(error) => entry.summary.last_error = Some(redact(error)),
+                    RuntimeEnd::Error(error) => {
+                        if !entry.runtime.auto_paused {
+                            entry.summary.last_error = Some(redact(error));
+                        }
+                    }
                     RuntimeEnd::Uncommitted(_) => {
                         entry.summary.last_error =
                             Some("Recovery could not be finalized; original retry retained".into())
@@ -4856,7 +4943,9 @@ impl SessionManager {
                     }
                     RuntimeEnd::Error(error) => {
                         entry.summary.status = SessionStatus::Error;
-                        entry.summary.last_error = Some(redact(error));
+                        if !entry.runtime.auto_paused {
+                            entry.summary.last_error = Some(redact(error));
+                        }
                     }
                 }
                 if !shutdown {
@@ -4982,41 +5071,6 @@ fn control_reason(reason: Option<&str>) -> Option<String> {
         .take(240)
         .collect();
     (!text.is_empty()).then(|| text.trim_end().to_owned())
-}
-
-fn compact_single_line_excerpt(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let mut out = String::new();
-    let mut chars = 0usize;
-    let mut truncated = false;
-    for word in raw.split_whitespace() {
-        if !out.is_empty() {
-            if chars + 1 > max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            chars += 1;
-        }
-        for ch in word.chars() {
-            if chars >= max_chars {
-                truncated = true;
-                break;
-            }
-            out.push(ch);
-            chars += 1;
-        }
-        if truncated {
-            break;
-        }
-    }
-    if out.is_empty() {
-        fallback.to_string()
-    } else if truncated {
-        out.push('…');
-        out
-    } else {
-        out
-    }
 }
 
 pub fn register_session_capabilities(catalog: &crate::capability::CapabilityCatalog) {

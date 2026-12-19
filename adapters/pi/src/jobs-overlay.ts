@@ -596,19 +596,14 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 	});
 
 	const deliverCompletion = (notice: CompletionNotice) => {
-		if (notice.notify === "off") return;
-		const content = `Cant background job completed:\n- [${notice.kind} ${notice.jobId}] ${notice.summary}`;
+		// Managed Pi (with or without a room) consumes both modes via cantd.
+		if (workerMode === "managed" || notice.notify === "off") return;
+		const detail = [notice.summary, notice.revision && `rev ${notice.revision}`, notice.logHint].filter(Boolean).join(" · ");
+		const content = `Cant background job completed:\n- [${notice.kind} ${notice.jobId}] ${detail}`;
 		const active = notice.notify === "active";
-		if (workerMode === "managed" && active) {
-			// A Pi follow-up could settle as part of a public room reply. Let cantd own the turn instead.
-			void client.request({ type: "session_prompt", session_id: sessionId, prompt: content }).catch((err) => {
-				console.error(`[cant-pi] Failed to queue completion for ${notice.jobId}:`, err);
-			});
-			return;
-		}
 		pi.sendMessage(
 			{ customType: "cant-job-completion", content, display: true },
-			{ triggerTurn: active, deliverAs: workerMode === "managed" ? "nextTurn" : "followUp" },
+			{ triggerTurn: active, deliverAs: active ? "followUp" : "nextTurn" },
 		);
 	};
 

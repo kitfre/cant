@@ -587,16 +587,25 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::ListJobs { session_id } => DaemonResponse::Jobs {
-                jobs: manager.jobs().list_all_jobs(session_id.as_deref()),
+                jobs: manager.jobs().list_all_jobs(
+                    session_id
+                        .as_deref()
+                        .map(|s| manager.sessions().job_owner(s))
+                        .as_deref(),
+                ),
             },
             DaemonRequest::JobTail {
                 id,
                 max_bytes,
                 session_id,
-            } => match manager
-                .jobs()
-                .tail_job(&id, max_bytes, session_id.as_deref())
-            {
+            } => match manager.jobs().read_tail(
+                &id,
+                max_bytes,
+                session_id
+                    .as_deref()
+                    .map(|s| manager.sessions().job_owner(s))
+                    .as_deref(),
+            ) {
                 Ok(tail) => DaemonResponse::JobTail {
                     id,
                     kind: tail.summary.kind.clone(),
@@ -632,7 +641,9 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         args,
                         env,
                         mode,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok((job, pid)) => DaemonResponse::ScriptJobStarted { job, pid },
                         Err(err) => DaemonResponse::Error {
                             message: err.to_string(),
@@ -642,7 +653,13 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::CancelJob { id, session_id } => {
-                match manager.jobs().cancel_any_job(&id, session_id.as_deref()) {
+                match manager.jobs().cancel_any_job(
+                    &id,
+                    session_id
+                        .as_deref()
+                        .map(|s| manager.sessions().job_owner(s))
+                        .as_deref(),
+                ) {
                     Ok(()) => DaemonResponse::Ok,
                     Err(err) => DaemonResponse::Error {
                         message: err.to_string(),
@@ -650,7 +667,9 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
             }
             DaemonRequest::DismissNotice { session_id, job_id } => {
-                manager.jobs().dismiss_notice(&session_id, &job_id);
+                manager
+                    .jobs()
+                    .dismiss_notice(&manager.sessions().job_owner(&session_id), &job_id);
                 DaemonResponse::Ok
             }
             DaemonRequest::DrainNotices {
@@ -663,7 +682,9 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 let kind = harness.unwrap_or_else(|| crate::comms::infer_harness(&session_id));
                 manager.comms().touch_peer(&session_id, cwd_path, kind);
                 DaemonResponse::Notices {
-                    notices: manager.jobs().drain_notices(&session_id, include_passive),
+                    notices: manager
+                        .jobs()
+                        .drain_notices(&manager.sessions().job_owner(&session_id), include_passive),
                     channel_messages: manager.comms().drain_notices(&session_id),
                 }
             }
@@ -1572,6 +1593,13 @@ async fn run_subscription(
     } else {
         None
     };
+    // Revalidate the thread alias on each job event: a subscription can
+    // outlive the managed driver's native handle.
+    let job_filter = || {
+        session_filter
+            .as_deref()
+            .map(|sid| manager.sessions().job_owner(sid))
+    };
     let mut rx = manager.jobs().subscribe_split();
     let mut sessions_rx = manager.sessions().subscribe_events();
     let mut comms_rx = include_channels.then(|| manager.comms().subscribe_events());
@@ -1648,7 +1676,7 @@ async fn run_subscription(
             ev = rx.lifecycle.recv() => {
                 match ev {
                     Ok((sid, event)) => {
-                        if session_filter.as_deref().is_none_or(|f| f == sid)
+                        if job_filter().as_deref().is_none_or(|f| f == sid)
                             && write_response(&mut write_half, &DaemonResponse::Event(event))
                                 .await
                                 .is_err()
@@ -1657,7 +1685,7 @@ async fn run_subscription(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let jobs = manager.jobs().list_all_jobs(session_filter.as_deref());
+                        let jobs = manager.jobs().list_all_jobs(job_filter().as_deref());
                         for job in jobs {
                             let ev = cant_protocol::daemon::DaemonEvent::JobUpdated { job };
                             if write_response(&mut write_half, &DaemonResponse::Event(ev))
@@ -1818,7 +1846,7 @@ async fn run_subscription(
             ev = rx.output.recv(), if include_output => {
                 match ev {
                     Ok((sid, event)) => {
-                        if session_filter.as_deref().is_none_or(|f| f == sid)
+                        if job_filter().as_deref().is_none_or(|f| f == sid)
                             && write_response(&mut write_half, &DaemonResponse::Event(event))
                                 .await
                                 .is_err()
@@ -2614,6 +2642,10 @@ pub(crate) mod tests {
                     status: "succeeded".into(),
                     notify: "active".into(),
                     summary: "done".into(),
+                    exit_code: Some(0),
+                    log_hint: None,
+                    revision: None,
+                    finished_at_ms: None,
                 },
             },
         );

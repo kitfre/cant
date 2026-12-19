@@ -149,13 +149,13 @@ impl PiRpcProcess {
             .envs(&env.slot_env)
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &env.session_id)
+            .env("CANT_WORKER_TURNS", "managed")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(ref ch) = env.room_channel {
-            cmd.env("CANT_ROOM_CHANNEL", ch)
-                .env("CANT_WORKER_TURNS", "managed");
+            cmd.env("CANT_ROOM_CHANNEL", ch);
         }
         if let Some(m) = env
             .model

@@ -1704,6 +1704,16 @@ pub struct CompletionNotice {
     pub status: String,
     pub notify: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Steel expression that reads the full log, e.g. `(jobs/tail "<id>")`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_hint: Option<String>,
+    /// Short VCS revision of the job's cwd at start, when cheaply available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

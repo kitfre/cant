@@ -352,11 +352,7 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
 pub fn format_watched_notices(notices: &[CompletionNotice], channels: &[ChannelNotice]) -> String {
     let mut sections = Vec::new();
     if !notices.is_empty() {
-        let mut lines = vec!["Cant background job completions:".to_string()];
-        for n in notices {
-            lines.push(format!("- [{} {}] {}", n.kind, n.job_id, n.summary));
-        }
-        sections.push(lines.join("\n"));
+        sections.push(super::format_completions(notices));
     }
     if !channels.is_empty() {
         let mut lines = vec!["Cant channel messages:".to_string()];
@@ -503,7 +499,8 @@ impl Capability for JobsList {
             .clamp(1, 50) as usize;
 
         let all = filter_jobs(
-            ctx.jobs.list_all_jobs(Some(&ctx.session_id)),
+            ctx.jobs
+                .list_all_jobs(Some(&ctx.sessions.job_owner(&ctx.session_id))),
             active_only,
             kind,
         );
@@ -543,7 +540,11 @@ impl Capability for JobsTail {
 
         let tail = ctx
             .jobs
-            .tail_job(id, max_bytes, Some(&ctx.session_id))
+            .read_tail(
+                id,
+                max_bytes,
+                Some(&ctx.sessions.job_owner(&ctx.session_id)),
+            )
             .map_err(|e| CapabilityError::exec("JobError", e.to_string()))?;
 
         let mut result = steel_job(&tail.summary);
@@ -568,7 +569,7 @@ impl Capability for JobsCancel {
             })?;
 
         ctx.jobs
-            .cancel_any_job(id, Some(&ctx.session_id))
+            .cancel_any_job(id, Some(&ctx.sessions.job_owner(&ctx.session_id)))
             .map_err(|e| CapabilityError::exec("JobError", e.to_string()))?;
 
         Ok(json!({

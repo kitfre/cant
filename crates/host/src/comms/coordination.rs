@@ -9,11 +9,74 @@ pub struct NoticeKey {
     pub(crate) cause: String,
 }
 
+impl NoticeKey {
+    const JOBS: &str = "jobs";
+
+    pub(crate) fn is_jobs(&self) -> bool {
+        self.cause == Self::JOBS
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InterruptedChild {
     pub(crate) id: String,
     pub(crate) seq: u64,
     pub(crate) parent: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChildReport {
+    pub(crate) turn_seq: u64,
+    pub(crate) failed: bool,
+    pub(crate) excerpt: String,
+}
+
+const REPORT_BYTES: usize = 1024;
+const EARLIER_REPORTS: usize = 7;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct OmittedReports {
+    pub(crate) total: u64,
+    pub(crate) errors: u64,
+}
+
+fn status_fields(binding: &RoomBinding) -> impl Iterator<Item = &str> {
+    let fields = match &binding.kind {
+        cant_protocol::daemon::RoomBindingKind::Value { value } => {
+            [Some(value), value.get("status"), value.get("summary")]
+        }
+        _ => [None; 3],
+    };
+    fields.into_iter().flatten().filter_map(|v| v.as_str())
+}
+
+// Capture the same fields used as evidence of duplicate delivery, before a
+// claimed watch can race a child final or a subsequent write to the binding.
+pub(super) fn status_snapshot(binding: &RoomBinding) -> Option<String> {
+    if !binding.key.ends_with("/status") {
+        return None;
+    }
+    let fields: Vec<_> = status_fields(binding)
+        .map(|s| {
+            let (preview, clipped) = truncate_utf8(
+                &crate::pool::runtime::redact(s.trim().to_owned()),
+                REPORT_BYTES,
+            );
+            if clipped {
+                format!(
+                    "{preview} (see session history {})",
+                    binding.owner_session_id
+                )
+            } else {
+                preview
+            }
+        })
+        .collect();
+    (!fields.is_empty()).then(|| fields.join(" · "))
+}
+
+pub(crate) fn silent(text: &str) -> bool {
+    matches!(text.trim(), "" | NO_REPLY)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -40,7 +103,9 @@ pub enum Coordination {
         change: Box<RoomEnvChange>,
         note: Option<String>,
         count: u64,
-        // This exact payload replaced a child-ended notification at commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<String>,
+        // Pinned at commit: this watch replaces or carries a child report.
         #[serde(default)]
         handoff: bool,
     },
@@ -50,11 +115,24 @@ pub enum Coordination {
         handle: String,
         failed: bool,
         excerpt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        earlier: Vec<ChildReport>,
+        #[serde(default)]
+        omitted: OmittedReports,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watch_rev: Option<u64>,
     },
     Recovered {
         children: Vec<InterruptedChild>,
     },
+    /// Background jobs settled while the recipient was idle. Rendered from the
+    /// job queue at claim time, so anything already delivered inline is skipped.
+    Jobs,
+    // In-memory interpretation of an unconsumed marker from a prior epoch.
+    LostJobs,
 }
+
+pub(crate) const NO_REPLY: &str = "(no reply)";
 
 pub(crate) fn room_header(msg: &ChannelMessage) -> String {
     let Some(origin) = &msg.origin else {
@@ -73,6 +151,56 @@ pub(crate) fn direct_header(msg: &ChannelMessage) -> String {
 }
 
 impl Coordination {
+    // Apply on restore as well: older rows may contain unbounded aggregates.
+    fn limit_reports(&mut self) {
+        let Self::ChildEnded {
+            child_id,
+            turn_seq,
+            excerpt,
+            earlier,
+            omitted,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let bound = |text: &mut String, seq| {
+            if text.len() > REPORT_BYTES {
+                let (preview, _) = truncate_utf8(text, REPORT_BYTES);
+                *text = format!("{preview} (see session history {child_id}, turn {seq})");
+            }
+        };
+        bound(excerpt, *turn_seq);
+        // Reserve the latest report separately; prefer recent errors to old successes.
+        if earlier.len() > EARLIER_REPORTS {
+            let excess = earlier.len() - EARLIER_REPORTS;
+            let mut errors = earlier
+                .iter()
+                .filter(|r| r.failed)
+                .count()
+                .saturating_sub(EARLIER_REPORTS);
+            let mut successes = excess - errors;
+            omitted.total += excess as u64;
+            omitted.errors += errors as u64;
+            earlier.retain(|r| {
+                let discard = if r.failed {
+                    &mut errors
+                } else {
+                    &mut successes
+                };
+                if *discard == 0 {
+                    return true;
+                }
+                *discard -= 1;
+                false
+            });
+            earlier.shrink_to_fit();
+        }
+        for report in earlier {
+            bound(&mut report.excerpt, report.turn_seq);
+        }
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         match self {
             Self::Direct { seq, .. } | Self::RoomPost { seq, .. } => *seq,
@@ -80,6 +208,7 @@ impl Coordination {
             Self::Watch { change, .. } => change.rev,
             Self::ChildEnded { turn_seq, .. } => *turn_seq,
             Self::Recovered { .. } => 1, // each fenced aggregate has a unique key
+            Self::Jobs | Self::LostJobs => 1, // at most one per recipient
         }
     }
 
@@ -97,6 +226,7 @@ impl Coordination {
                 child_id, turn_seq, ..
             } => format!("child:{child_id}:{turn_seq}"),
             Self::Recovered { .. } => format!("recovery:{}", uuid::Uuid::new_v4()),
+            Self::Jobs | Self::LostJobs => NoticeKey::JOBS.into(),
         };
         NoticeKey {
             room: room.map(str::to_owned),
@@ -129,15 +259,26 @@ pub(crate) enum Lane {
 }
 
 impl Pending {
-    pub(super) fn new(notice: Coordination, order: u64) -> Self {
+    pub(super) fn restore((key, mut pending): (NoticeKey, Self)) -> (NoticeKey, Self) {
+        if matches!(pending.notice, Coordination::Jobs) {
+            pending.notice = Coordination::LostJobs;
+        }
+        pending.notice.limit_reports();
+        (key, pending)
+    }
+    pub(super) fn new(mut notice: Coordination, order: u64) -> Self {
+        notice.limit_reports();
         Self {
-            wake: !matches!(notice, Coordination::Recovered { .. }),
+            wake: !matches!(notice, Coordination::Recovered { .. } | Coordination::Jobs),
             notice,
             order,
         }
     }
     pub(super) fn put(&self, key: &NoticeKey) -> StoreOp {
         StoreOp::PutNotice(key.clone(), Box::new(self.clone()))
+    }
+    pub(super) fn delete(&self, key: &NoticeKey) -> StoreOp {
+        StoreOp::DeleteNotice(key.clone(), self.notice.revision())
     }
 }
 
@@ -154,36 +295,34 @@ pub(crate) struct ChildHandoff {
     pub excerpt: String,
 }
 
-enum WatchProof<'a> {
-    Claimed,
-    Pending(&'a NoticeKey, &'a mut Pending),
-}
-
 impl ChannelRecord {
-    fn watch_proof(
-        &mut self,
+    /// Equality with a published field is proof of duplication. A separate
+    /// question or result cannot be inferred from punctuation or status alone.
+    fn status_match(
+        &self,
         child: &str,
         handle: &str,
-        parent: &str,
         before: u64,
-    ) -> Option<WatchProof<'_>> {
-        let (binding, revision) = self.env.child_status(child, handle)?;
-        if revision <= before {
+        text: &str,
+    ) -> Option<(&str, u64, bool)> {
+        let binding = self.env.child_status(child, handle)?;
+        if binding.rev <= before {
             return None;
         }
-        if self.claimed_watches.get(&(binding.clone(), parent.into())) == Some(&revision) {
-            return Some(WatchProof::Claimed);
-        }
-        self.pending.iter_mut().find_map(|(k, p)| {
-            if k.recipient == parent
-                && matches!(&p.notice, Coordination::Watch { change, .. }
-                if change.key == binding && change.rev == revision)
-            {
-                Some(WatchProof::Pending(k, p))
-            } else {
-                None
-            }
-        })
+        let covered = status_fields(binding).any(|field| field.trim() == text.trim());
+        Some((&binding.key, binding.rev, covered))
+    }
+
+    /// Unclaimed silent (non-failed) endings from `child`, optionally only those owed to `parent`.
+    pub(super) fn idle_handoffs(&self, child: &str, parent: Option<&str>) -> Vec<NoticeKey> {
+        self.pending
+            .iter()
+            .filter(|(k, p)| {
+                parent.is_none_or(|id| k.recipient == id)
+                    && matches!(&p.notice, Coordination::ChildEnded { child_id, failed: false, excerpt, .. } if child_id == child && silent(excerpt))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     pub(super) fn active_member(&self, sid: &str) -> bool {
@@ -217,13 +356,22 @@ impl ChannelRecord {
                 Coordination::Watch { .. }
                 | Coordination::Direct { .. }
                 | Coordination::Prompt { .. }
-                | Coordination::RoomPost { .. } => true,
+                | Coordination::RoomPost { .. }
+                | Coordination::Jobs
+                | Coordination::LostJobs => true,
             }
         });
     }
 }
 
 impl CommsInner {
+    fn inbox(&mut self, home: Option<&str>) -> &mut HashMap<NoticeKey, Pending> {
+        match home {
+            Some(room) => &mut self.channels.get_mut(room).unwrap().pending,
+            None => &mut self.headless,
+        }
+    }
+
     // All reservations stay in pending until claimed. A watch can replace
     // only its own tail, never step across a later item in another channel.
     pub(super) fn pending_tail(&self, recipient: &str) -> Option<(&NoticeKey, &Pending)> {
@@ -276,7 +424,8 @@ impl CommsInner {
                         Coordination::Prompt {
                             audience: TurnAudience::Coordination,
                             ..
-                        }
+                        } | Coordination::Jobs
+                            | Coordination::LostJobs
                     )
                 });
         };
@@ -293,6 +442,7 @@ impl CommsInner {
             Coordination::Prompt { audience, .. } => {
                 home == Some(room) && *audience == TurnAudience::Coordination
             }
+            Coordination::Jobs | Coordination::LostJobs => home == Some(room),
             Coordination::RoomPost {
                 room: source,
                 audience,
@@ -319,6 +469,7 @@ impl CommsInner {
 
 pub(crate) struct ClaimContext<'a> {
     pub notice: &'a Coordination,
+    pub linked: Option<&'a Coordination>,
     pub label: &'a str,
     pub delta: Option<String>,
     pub members: &'a BTreeSet<String>,
@@ -361,7 +512,7 @@ impl CommsHub {
             .into_iter()
             .map(|(key, p)| Offer {
                 key: key.clone(),
-                wake: p.wake,
+                wake: p.wake && !matches!(&p.notice, Coordination::ChildEnded { failed:false, excerpt, earlier, .. } if silent(excerpt) && earlier.is_empty()),
                 lane: match &p.notice {
                     Coordination::Direct { .. } => Lane::Direct,
                     Coordination::Prompt { .. } | Coordination::RoomPost { .. } => Lane::Input,
@@ -402,13 +553,99 @@ impl CommsHub {
             store.commit(pending.put(&key))?;
         }
         inner.last_order = order;
-        match home {
-            Some(room) => &mut inner.channels.get_mut(room).unwrap().pending,
-            None => &mut inner.headless,
-        }
-        .insert(key.clone(), pending);
+        inner.inbox(home).insert(key.clone(), pending);
         self.coordination_ready.notify_one();
         Ok(key)
+    }
+
+    /// A consumed batch must not look lost after restart. Serialize the empty
+    /// check with staging and claim (room lock before the job queue lock).
+    pub(crate) fn retire_job_wake(
+        &self,
+        sid: &str,
+        jobs: &crate::jobs::JobManager,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(home) = inner.managed.get(sid).cloned() else {
+            return Ok(());
+        };
+        let key = Coordination::Jobs.key(home.as_deref(), sid);
+        let inbox = match home {
+            Some(room) => {
+                &mut inner
+                    .channels
+                    .get_mut(&room)
+                    .ok_or("Job home unavailable")?
+                    .pending
+            }
+            None => &mut inner.headless,
+        };
+        let Some(p) = inbox.get(&key) else {
+            return Ok(());
+        };
+        if matches!(p.notice, Coordination::Jobs) && !jobs.has_active_notice(sid) {
+            if let Some(store) = &self.store {
+                store.commit(p.delete(&key))?;
+            }
+            inbox.remove(&key);
+        }
+        Ok(())
+    }
+
+    /// One pending wake per recipient, however many jobs settle before it runs.
+    pub(crate) fn stage_jobs(
+        &self,
+        recipient: &str,
+        home: Option<&str>,
+        jobs: &crate::jobs::JobManager,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.active_home(recipient, home) {
+            return Ok(());
+        }
+        let key = Coordination::Jobs.key(home, recipient);
+        if inner.inbox(home).contains_key(&key) || !jobs.has_active_notice(recipient) {
+            return Ok(());
+        }
+        let order = inner.last_order + 1;
+        let pending = Pending::new(Coordination::Jobs, order);
+        if let Some(store) = &self.store {
+            store.commit(pending.put(&key))?;
+        }
+        inner.last_order = order;
+        inner.inbox(home).insert(key, pending);
+        self.coordination_ready.notify_one();
+        Ok(())
+    }
+
+    /// A child that begins a newer turn makes its earlier silent endings stale.
+    /// Failures stay: a blocker is still owed to the parent.
+    pub(crate) fn retire_idle_handoffs(&self, child: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let stale: Vec<(String, NoticeKey)> = inner
+            .channels
+            .iter()
+            .flat_map(|(room, ch)| {
+                ch.idle_handoffs(child, None)
+                    .into_iter()
+                    .map(move |k| (room.clone(), k))
+            })
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        if let Some(store) = &self.store {
+            let ops = stale
+                .iter()
+                .map(|(room, k)| inner.channels[room].pending[k].delete(k))
+                .collect();
+            store.commit(StoreOp::Atomic(ops))?;
+        }
+        for (room, k) in stale {
+            tracing::debug!(child, recipient = %k.recipient, cause = %k.cause, reason = "newer turn", "pruning notice");
+            inner.channels.get_mut(&room).unwrap().pending.remove(&k);
+        }
+        Ok(())
     }
 
     pub(crate) fn authorized_child(
@@ -458,39 +695,100 @@ impl CommsHub {
         else {
             return commit(None);
         };
-        // Hold the room lock across proof validation and turn release. A
-        // pending proof becomes immutable in the very same SQLite transaction.
-        if !failed {
-            if let Some(proof) = ch.watch_proof(&child_id, &handle, &parent, before) {
-                tracing::debug!(child = %child_id, parent = %parent, before, reason = "watch proof", "parent handoff suppressed");
-                return match proof {
-                    WatchProof::Claimed => commit(None),
-                    WatchProof::Pending(key, pending) => {
-                        let mut pinned = pending.clone();
-                        if let Coordination::Watch { handoff, .. } = &mut pinned.notice {
-                            *handoff = true;
-                        }
-                        commit(Some(pinned.put(key)))?;
-                        *pending = pinned;
-                        Ok(())
-                    }
-                };
+        // Keep the child row independently revocable. A pending watch can
+        // claim it in the same transaction, but only with child authorization.
+        let mut pin = None;
+        let mut watch_rev = None;
+        if let Some((binding, rev, covered)) = ch.status_match(&child_id, &handle, before, &excerpt)
+        {
+            if !failed
+                && covered
+                && ch
+                    .claimed_watches
+                    .get(&(binding.to_owned(), parent.clone()))
+                    == Some(&rev)
+            {
+                return commit(None);
+            }
+            let watch = ch.pending.iter().find(|(key, p)| {
+                key.recipient == parent
+                    && matches!(
+                        &p.notice, Coordination::Watch { change, .. }
+                            if change.key == binding && change.rev == rev
+                    )
+            });
+            if let Some((k, p)) = watch {
+                let mut pinned = p.clone();
+                if let Coordination::Watch { handoff, .. } = &mut pinned.notice {
+                    *handoff = true;
+                }
+                if !failed && covered {
+                    commit(Some(pinned.put(k)))?;
+                    let k = k.clone();
+                    ch.pending.insert(k, pinned);
+                    return Ok(());
+                }
+                pin = Some((k.clone(), pinned));
+                watch_rev = Some(rev);
             }
         }
-        tracing::debug!(child = %child_id, parent = %parent, before, failed, "staging parent handoff");
+        let mut earlier = Vec::new();
+        let mut omitted = OmittedReports::default();
+        let mut superseded = Vec::new();
+        for (key, pending) in &ch.pending {
+            let Coordination::ChildEnded {
+                child_id: child,
+                turn_seq: seq,
+                failed,
+                excerpt,
+                earlier: reports,
+                omitted: prior,
+                ..
+            } = &pending.notice
+            else {
+                continue;
+            };
+            if key.recipient != parent || child != &child_id {
+                continue;
+            }
+            if *seq >= turn_seq {
+                return commit(None);
+            }
+            omitted.total += prior.total;
+            omitted.errors += prior.errors;
+            earlier.extend_from_slice(reports);
+            if *failed || !silent(excerpt) {
+                earlier.push(ChildReport {
+                    turn_seq: *seq,
+                    failed: *failed,
+                    excerpt: excerpt.clone(),
+                });
+            }
+            superseded.push(key.clone());
+        }
+        earlier.sort_by_key(|r| r.turn_seq);
         let notice = Coordination::ChildEnded {
             child_id,
             turn_seq,
             handle,
             failed,
             excerpt,
+            earlier,
+            watch_rev,
+            omitted,
         };
         let key = notice.key(Some(&room), &parent);
-        if ch.pending.contains_key(&key) {
-            return commit(None);
-        }
         let pending = Pending::new(notice, order);
-        commit(Some(pending.put(&key)))?;
+        let mut ops: Vec<StoreOp> = superseded.iter().map(|k| ch.pending[k].delete(k)).collect();
+        ops.extend(pin.as_ref().map(|(k, p)| p.put(k)));
+        ops.push(pending.put(&key));
+        commit(Some(StoreOp::Atomic(ops)))?;
+        if let Some((k, p)) = pin {
+            ch.pending.insert(k, p);
+        }
+        for k in &superseded {
+            ch.pending.remove(k);
+        }
         ch.pending.insert(key, pending);
         inner.last_order = order;
         self.coordination_ready.notify_one();
@@ -553,7 +851,7 @@ impl CommsHub {
         &self,
         key: &NoticeKey,
         session: &SessionSummary,
-        claim: impl FnOnce(ClaimContext<'_>) -> Result<T, String>,
+        claim: impl FnOnce(ClaimContext<'_>) -> Result<Option<T>, String>,
     ) -> Result<Option<T>, String> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.authorized(key, session) {
@@ -563,6 +861,7 @@ impl CommsHub {
             let notice = &inner.headless[key].notice;
             let value = claim(ClaimContext {
                 notice,
+                linked: None,
                 label: "",
                 delta: None,
                 members: &BTreeSet::new(),
@@ -570,7 +869,22 @@ impl CommsHub {
                 consume: StoreOp::DeleteNotice(key.clone(), notice.revision()),
             })?;
             inner.headless.remove(key);
-            return Ok(Some(value));
+            return Ok(value);
+        };
+        let ch = &inner.channels[room];
+        let link = match &ch.pending[key].notice {
+            Coordination::Watch {
+                change,
+                handoff: true,
+                ..
+            } => ch.pending.iter().find_map(|(k, p)| {
+                let linked = matches!(
+                    &p.notice, Coordination::ChildEnded { child_id, watch_rev: Some(rev), .. }
+                        if *rev == change.rev && *child_id == change.by_session_id
+                );
+                (linked && inner.authorized(k, session)).then(|| k.clone())
+            }),
+            _ => None,
         };
         let ch = inner.channels.get_mut(room).unwrap();
         let notice = &ch.pending[key].notice;
@@ -615,8 +929,15 @@ impl CommsHub {
         let delta = env
             .as_mut()
             .and_then(|e| e.take_delta(&key.recipient, &label));
+        let linked = if let Some(k) = &link {
+            consume = StoreOp::Atomic(vec![consume, ch.pending[k].delete(k)]);
+            Some(&ch.pending[k].notice)
+        } else {
+            None
+        };
         let value = claim(ClaimContext {
             notice,
+            linked,
             label: &label,
             delta,
             members: &ch.members,
@@ -631,11 +952,15 @@ impl CommsHub {
             ch.notified_cursors.insert(key.recipient.clone(), seq);
             self.coordination_ready.notify_one();
         }
-        if let Some(env) = env {
+        // Dropping an obsolete ending must not acknowledge an unseen room delta.
+        if let Some(env) = env.filter(|_| value.is_some()) {
             ch.env = env;
         }
         ch.pending.remove(key);
-        Ok(Some(value))
+        if let Some(k) = link {
+            ch.pending.remove(&k);
+        }
+        Ok(value)
     }
 
     pub(crate) fn reset_coordination(

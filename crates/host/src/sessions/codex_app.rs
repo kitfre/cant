@@ -486,10 +486,7 @@ impl CodexAppProcess {
                             if let Some(act) = thoughts.finalize() {
                                 on_event(act);
                             }
-                            let err = params["error"]["message"]
-                                .as_str()
-                                .unwrap_or("Codex turn error")
-                                .to_string();
+                            let err = turn_error(&params["error"], "Codex turn error");
                             on_event(SessionEvent::TurnComplete {
                                 assistant_text,
                                 stop_reason: "error".into(),
@@ -546,12 +543,7 @@ impl CodexAppProcess {
                             }
                             let status = turn["status"].as_str().unwrap_or("completed").to_string();
                             let err = if status != "completed" && status != "interrupted" {
-                                Some(
-                                    turn["error"]["message"]
-                                        .as_str()
-                                        .map(|m| format!("Codex turn {status}: {m}"))
-                                        .unwrap_or_else(|| format!("Codex turn {status}")),
-                                )
+                                Some(turn_error(&turn["error"], &format!("Codex turn {status}")))
                             } else {
                                 None
                             };
@@ -694,6 +686,23 @@ fn extract_codex_driver_version(init: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+// Keep provider categories that can be more specific than the message.
+fn turn_error(error: &Value, prefix: &str) -> String {
+    let info = &error["codexErrorInfo"];
+    let suffix = if error["code"] == 429
+        || info["httpConnectionFailed"]["httpStatusCode"] == 429
+        || info["responseStreamDisconnected"]["httpStatusCode"] == 429
+    {
+        " (429)"
+    } else if info == "usageLimitExceeded" || error["code"] == "usage_limit_exceeded" {
+        " (usageLimitExceeded)"
+    } else {
+        ""
+    };
+    let message = error["message"].as_str().unwrap_or("unknown error");
+    format!("{prefix}: {message}{suffix}")
 }
 
 fn parse_codex_approval(

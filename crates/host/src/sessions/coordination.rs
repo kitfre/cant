@@ -37,11 +37,17 @@ pub(super) enum NoticeKind {
     Direct,
     RoomPost(TurnAudience, u64),
     Ordinary,
+    Jobs,
+    LostJobs,
     Recovery,
     RecoveryOnly,
 }
 
 impl NoticeKind {
+    pub(super) fn is_job(self) -> bool {
+        matches!(self, Self::Jobs | Self::LostJobs)
+    }
+
     pub(super) fn source_seq(self) -> Option<u64> {
         match self {
             Self::RoomPost(_, seq) => Some(seq),
@@ -52,7 +58,9 @@ impl NoticeKind {
         match self {
             Self::Direct => TurnAudience::Direct,
             Self::RoomPost(audience, _) => audience,
-            Self::Ordinary | Self::Recovery | Self::RecoveryOnly => TurnAudience::Coordination,
+            Self::Ordinary | Self::Jobs | Self::LostJobs | Self::Recovery | Self::RecoveryOnly => {
+                TurnAudience::Coordination
+            }
         }
     }
 }
@@ -96,6 +104,7 @@ impl SessionEntry {
 pub(super) enum WakeIntent<'a> {
     Resume,
     Retry,
+    Internal,
     Coordination(&'a NoticeKey),
     Recovery(&'a NoticeKey),
 }
@@ -111,11 +120,15 @@ impl<'a> WakeIntent<'a> {
     }
     pub(super) fn validate(self, mgr: &SessionManager, entry: &SessionEntry) -> Result<(), String> {
         let s = &entry.summary;
+        if self.automatic() && entry.runtime.auto_paused {
+            return Err("Automatic coordination is paused".into());
+        }
         let allowed = match self {
-            Self::Resume | Self::Retry => true,
+            Self::Resume | Self::Retry | Self::Internal => true,
             Self::Coordination(key) => {
                 s.status == SessionStatus::Hibernated
                     && matches!(entry.runtime.turn, TurnState::Idle)
+                    && (!key.is_jobs() || mgr.jobs.has_active_notice(&s.id))
                     && mgr.comms.authorized_notice(key, s)
             }
             Self::Recovery(key) => {
@@ -212,6 +225,109 @@ impl SessionsInner {
     }
 }
 
+fn render_reports(notice: &Coordination) -> Option<String> {
+    let Coordination::ChildEnded {
+        handle,
+        child_id,
+        omitted,
+        failed,
+        excerpt,
+        earlier,
+        ..
+    } = notice
+    else {
+        return None;
+    };
+    let mut lines = Vec::new();
+    if omitted.total != 0 {
+        lines.push(format!(
+            "{} earlier reports omitted ({} errors); see session history {child_id}",
+            omitted.total, omitted.errors
+        ));
+    }
+    for report in earlier {
+        let kind = if report.failed { "error" } else { "idle" };
+        lines.push(format!(
+            "[peer-turn-ended @{handle} ({kind})]: {} (turn {})",
+            report.excerpt, report.turn_seq
+        ));
+    }
+    // Legacy rows may predate suppression of empty acknowledgements.
+    if *failed || !crate::comms::coordination::silent(excerpt) {
+        let kind = if *failed { "error" } else { "idle" };
+        lines.push(format!("[peer-turn-ended @{handle} ({kind})]: {excerpt}"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+// Persist this marker with ReleaseTurnClaim. Do not copy arbitrary provider
+// diagnostics (which may include request headers) into the session error.
+pub(super) const QUOTA_PAUSE: &str =
+    "Provider quota exhausted; coordination paused until resume or sessions/set-model";
+
+/// Protocol errors may wrap a provider diagnostic in transport details. In
+/// assistant output accept only an error line, never a mention in prose.
+fn is_quota_exhausted(error: Option<&str>, text: &str) -> bool {
+    use std::sync::LazyLock;
+    const DIAGNOSTIC: &str = concat!(
+        r"(?:individual quota reached|quota (?:reached|exceeded)|insufficient_quota|",
+        r"(?:you (?:have )?)?exceeded your current quota|rate[ _-]limit[ _-]exceeded|",
+        r"(?:\d+[- ]hour )?(?:third-party )?usage limit reached|you(?:'|’| ha)ve hit your usage limit|",
+        r"too many requests|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|code|error)[\s\x22:=]+429)\b"
+    );
+    static PROTOCOL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)\b{DIAGNOSTIC}|(?:^|:\s*)429\b|\(429\)\s*$|\busageLimitExceeded\b"
+        ))
+        .unwrap()
+    });
+    static WARNING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)^(?:(?:⚠️?\s*|(?:api )?error:\s*){DIAGNOSTIC}(?:[.:!…,;].*|\s+too many requests)?|{DIAGNOSTIC}(?:\s+too many requests)?[.!…]*)$"
+        ))
+        .unwrap()
+    });
+    let line = text.trim();
+    error.is_some_and(|e| PROTOCOL.is_match(e))
+        || (line.len() <= 512 && !line.contains('\n') && WARNING.is_match(line))
+}
+
+#[test]
+fn quota_classifier_distinguishes_provider_lines_from_discussion() {
+    for line in [
+        "⚠ Individual quota reached...",
+        "⚠ 5-hour third-party usage limit reached. Resets later.",
+        "insufficient_quota",
+        "Error: rate limit exceeded",
+        "quota exceeded",
+        "HTTP 429 Too Many Requests",
+    ] {
+        assert!(is_quota_exhausted(None, line), "{line}");
+        assert!(is_quota_exhausted(Some(&format!("provider: {line}")), ""));
+    }
+    for error in [
+        "agy ACP session/prompt: Resource exhausted (429)",
+        "Codex turn failed: You’ve hit your usage limit",
+        "Codex turn failed: 429 Too Many Requests",
+        "Codex turn failed: 429",
+    ] {
+        assert!(is_quota_exhausted(Some(error), ""), "{error}");
+    }
+    for text in [
+        "HTTP 429 is our retry case",
+        "HTTP 429: the retry example is documented.",
+        "Quota exceeded. I added a test for this message.",
+        "Documented quota exceeded and rate limit exceeded.",
+        "⚠ Test HTTP 429 handling",
+        "Error: tests expected insufficient_quota",
+        "Here is the output:\n⚠ Individual quota reached",
+        "quota exceeded checks passed",
+        "HTTP 4290",
+    ] {
+        assert!(!is_quota_exhausted(None, text), "{text}");
+    }
+}
+
 impl SessionManager {
     pub(super) fn is_recovering(&self, id: &str) -> bool {
         self.inner
@@ -280,6 +396,14 @@ impl SessionManager {
     fn collect_scan_batch(&self) -> Option<ScanBatch> {
         const LIMIT: usize = 4;
         let mut inner = self.inner.lock().unwrap();
+        // A completion, resume, or model switch may have made an idle session
+        // eligible. Busy turns consume notices inline or at finalize_turn.
+        let owners = self.jobs.active_notice_owners();
+        for owner in &owners {
+            if let Some(entry) = inner.sessions.get(owner).filter(|e| e.awaits_jobs()) {
+                self.stage_jobs_wake(entry);
+            }
+        }
         let pending = self.comms.pending_notices();
         self.reserve_live(&mut inner, &pending, false);
         if inner.recovery.stop.is_cancelled() {
@@ -314,8 +438,15 @@ impl SessionManager {
             if entry.runtime.live.is_some() || selected.contains(sid) {
                 continue;
             }
+            // A persisted marker alone never wakes a session. Only an unread,
+            // live active batch can do so; validate again after pool admission.
+            let wake = if key.is_jobs() {
+                owners.contains(sid)
+            } else {
+                wake
+            };
             let reason = if !wake {
-                "recovery only"
+                "not wake eligible"
             } else if entry.runtime.auto_paused {
                 "auto paused"
             } else if entry.summary.status != SessionStatus::Hibernated
@@ -462,12 +593,14 @@ impl SessionManager {
                 "Coordination deferred; explicit repair or resume required: {err}"
             )));
             e.persist(self.store.as_deref());
-            self.emit(
-                id,
-                DaemonEvent::SessionUpdated {
-                    session: e.summary.clone(),
-                },
-            );
+            self.publish_summary(e);
+        }
+    }
+
+    // Best effort: an obsolete ending is dropped again when dequeued.
+    fn retire_idle_handoffs(&self, child: &str) {
+        if let Err(err) = self.comms.retire_idle_handoffs(child) {
+            tracing::warn!(child, %err, "stale handoffs not retired");
         }
     }
 
@@ -504,6 +637,7 @@ impl SessionManager {
         self.commit_claim(id, &turn, audience, None, None)?;
         entry.summary.interrupted_turn_seq = None;
         self.publish_claim(entry, turn, &policy);
+        self.retire_idle_handoffs(id);
         Ok(Some(seq))
     }
 
@@ -594,11 +728,23 @@ impl SessionManager {
             } => (Some(metrics), text, error),
             TurnEnd::Failed(error) => (None, String::new(), Some(error)),
         };
-        let posted = if text.is_empty() || stamp.audience != TurnAudience::Room {
-            Vec::new()
+        let quota = is_quota_exhausted(error.as_deref(), &text);
+        let error = if quota {
+            let code = if error.as_deref().is_some_and(|e| e.contains("429")) {
+                " (429)"
+            } else {
+                ""
+            };
+            Some(format!("{QUOTA_PAUSE}{code}"))
         } else {
-            post(&text, Recipients(Some(&inner)))
+            error.map(redact)
         };
+        let posted =
+            if crate::comms::coordination::silent(&text) || stamp.audience != TurnAudience::Room {
+                Vec::new()
+            } else {
+                post(&text, Recipients(Some(&inner)))
+            };
         let handoff = self.handoff_candidate(&inner, id, stamp, &posted, &text, error.as_deref());
         let assistant = (!text.is_empty()).then(|| SessionTurn {
             seq: entry.next_turn_seq + 1,
@@ -632,6 +778,12 @@ impl SessionManager {
                         audience: stamp.audience,
                     });
                 }
+                if quota {
+                    ops.push(StoreOp::SetPendingRotation {
+                        session_id: id.into(),
+                        checkpoint_id: None,
+                    });
+                }
                 ops.extend(notice);
                 store.commit(StoreOp::Atomic(ops))?;
             }
@@ -660,6 +812,10 @@ impl SessionManager {
         } else {
             entry.runtime.turn = TurnState::Idle;
         }
+        if quota {
+            entry.runtime.auto_paused = true;
+            entry.pending_rotation = None;
+        }
         entry.summary.last_error = error;
         // Error and recovery-only writers publish their terminal state only
         // after generation-checked detach, never a transient reusable Idle.
@@ -674,13 +830,19 @@ impl SessionManager {
             );
             if !entry.runtime.recovering() {
                 entry.summary.status = SessionStatus::Idle;
-                Self::enrich_summary_with(
-                    &policy,
-                    &mut entry.summary,
-                    entry.imported_through.is_some(),
-                );
-                self.publish_summary(entry);
             }
+        }
+        if entry.summary.status == SessionStatus::Idle || quota {
+            Self::enrich_summary_with(
+                &policy,
+                &mut entry.summary,
+                entry.imported_through.is_some(),
+            );
+            self.publish_summary(entry);
+        }
+        // A job that settled after the turn's last eval: wake once, not never.
+        if entry.awaits_jobs() && self.jobs.has_active_notice(id) {
+            self.stage_jobs_wake(entry);
         }
         Ok(())
     }
@@ -714,6 +876,10 @@ impl SessionManager {
         if !e.runtime.live.as_mut().unwrap().queued.remove(key) {
             return Ok(None);
         }
+        // Paused: the notice stays durable and is reserved again on resume.
+        if e.runtime.auto_paused {
+            return Ok(None);
+        }
         let parked = e.runtime.recovering();
         let parked_seq = e.summary.interrupted_turn_seq;
         let seq = e.next_turn_seq + 1;
@@ -722,6 +888,7 @@ impl SessionManager {
             .claim_notice(key, &inner.sessions[id].summary, |ctx| {
                 let crate::comms::coordination::ClaimContext {
                     notice,
+                    linked,
                     label,
                     delta,
                     members,
@@ -735,7 +902,25 @@ impl SessionManager {
                     Coordination::Direct { .. } => NoticeKind::Direct,
                     Coordination::Recovered { .. } if parked => NoticeKind::RecoveryOnly,
                     Coordination::Recovered { .. } => NoticeKind::Recovery,
+                    Coordination::Jobs => NoticeKind::Jobs,
+                    Coordination::LostJobs => NoticeKind::LostJobs,
                     _ => NoticeKind::Ordinary,
+                };
+                let commit = |prompt: Option<String>| {
+                    let Some(prompt) = prompt else {
+                        if let Some(store) = &self.store {
+                            store.commit(consume)?;
+                        }
+                        return Ok(None);
+                    };
+                    let turn = SessionTurn {
+                        seq,
+                        role: "user".into(),
+                        text: redact(prompt),
+                        timestamp_ms: now_ms(),
+                    };
+                    self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
+                    Ok(Some((turn, kind)))
                 };
                 let prompt = match notice {
                     Coordination::Prompt { prompt, .. } => Some(prompt.clone()),
@@ -752,6 +937,7 @@ impl SessionManager {
                     Coordination::Watch {
                         watch_id,
                         change,
+                        snapshot,
                         note,
                         count,
                         ..
@@ -766,48 +952,55 @@ impl SessionManager {
                         } else {
                             String::new()
                         };
-                        Some(format!(
+                        let mut prompt = format!(
                             "[room-watch {label} r{} · {watch_id}]{hits}\n  {} {}  (by {}){note}",
                             change.rev, change.key, detail, change.by_handle
-                        ))
+                        );
+                        if let Some(status) = snapshot {
+                            prompt.push_str("\n  status at trigger: ");
+                            prompt.push_str(status);
+                        }
+                        if let Some(report) = linked.and_then(render_reports) {
+                            prompt.push('\n');
+                            prompt.push_str(&report);
+                        }
+                        Some(prompt)
                     }
-                    Coordination::ChildEnded {
-                        handle,
-                        failed,
-                        excerpt,
-                        ..
-                    } => {
-                        let kind = if *failed { "error" } else { "idle" };
+                    Coordination::ChildEnded { .. } => render_reports(notice).map(|report| {
                         let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
-                        Some(format!(
-                            "{delta}[peer-turn-ended @{handle} ({kind})]: {excerpt}"
-                        ))
-                    }
+                        format!("{delta}{report}")
+                    }),
                     Coordination::Recovered { children } => {
                         inner.recovery_prompt(key, label, children, members, parked)
                     }
-                };
-                let Some(prompt) = prompt else {
-                    if let Some(store) = &self.store {
-                        store.commit(consume)?;
+                    Coordination::Jobs | Coordination::LostJobs => {
+                        // A new live batch can share a still-unclaimed loss receipt.
+                        return self.jobs.claim_active(id, |batch| {
+                            let mut prompt = match batch {
+                                Some(text) => text,
+                                None if kind == NoticeKind::LostJobs => "[background-jobs]".into(),
+                                None => return commit(None),
+                            };
+                            if kind == NoticeKind::LostJobs {
+                                prompt.push_str("\nA prior completion batch was lost when the daemon restarted. Its logs are unavailable; verify outcomes before retrying.");
+                            }
+                            prompt.push_str(concat!(
+                                "\nYour reply stays in session history. Escalate genuine questions or blockers ",
+                                "explicitly via a watched status update (room/set) or a direct channel (channels/send)."
+                            ));
+                            commit(Some(prompt))
+                        });
                     }
-                    return Ok(None);
                 };
-                let turn = SessionTurn {
-                    seq,
-                    role: "user".into(),
-                    text: redact(prompt),
-                    timestamp_ms: now_ms(),
-                };
-                self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
-                Ok(Some((turn, kind)))
+                commit(prompt)
             })?;
-        let Some((turn, kind)) = claimed.flatten() else {
+        let Some((turn, kind)) = claimed else {
             return Ok(None);
         };
         let entry = inner.sessions.get_mut(id).unwrap();
         let prompt = turn.text.clone();
         self.publish_claim(entry, turn, &policy);
+        self.retire_idle_handoffs(id);
         Ok(Some(NoticeClaim { prompt, seq, kind }))
     }
 

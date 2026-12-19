@@ -414,10 +414,10 @@ impl super::CommsHub {
 }
 
 impl RoomEnv {
-    pub(super) fn child_status(&self, child: &str, handle: &str) -> Option<(String, u64)> {
+    pub(super) fn child_status(&self, child: &str, handle: &str) -> Option<&RoomBinding> {
         let key = RoomBindingKey::for_write("status", handle, false).ok()?;
         let binding = self.bindings.get(key.as_str())?;
-        (binding.owner_session_id == child).then(|| (key.full, binding.rev))
+        (binding.owner_session_id == child).then_some(binding)
     }
 
     pub fn from_persisted(

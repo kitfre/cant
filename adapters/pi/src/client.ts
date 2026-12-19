@@ -55,6 +55,10 @@ export interface CompletionNotice {
 	status: string;
 	notify: string;
 	summary: string;
+	exitCode?: number;
+	logHint?: string;
+	revision?: string;
+	finishedAtMs?: number;
 }
 
 export type ChannelKind = "direct" | "room";

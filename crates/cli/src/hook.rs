@@ -369,37 +369,7 @@ fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
     json!({ "decision": "allow" })
 }
 
-fn format_all_notices(notices: &[CompletionNotice], channels: &[ChannelNotice]) -> String {
-    let mut sections = Vec::new();
-    if !notices.is_empty() {
-        let mut lines = vec!["Cant background job completions:".to_string()];
-        for n in notices {
-            lines.push(format!("- [{} {}] {}", n.kind, n.job_id, n.summary));
-        }
-        sections.push(lines.join("\n"));
-    }
-    if !channels.is_empty() {
-        let mut lines = vec!["Cant channel messages:".to_string()];
-        for m in channels {
-            let label = m
-                .channel_name
-                .as_deref()
-                .map(|n| format!("#{n}"))
-                .unwrap_or_else(|| m.channel_id.clone());
-            let trunc = if m.truncated { " (truncated)" } else { "" };
-            lines.push(format!(
-                "- [{label} from {}]{trunc} {}",
-                m.from_handle, m.body
-            ));
-            lines.push(format!(
-                "  Reply with: (channels/send \"{}\" \"...\")",
-                m.channel_id
-            ));
-        }
-        sections.push(lines.join("\n"));
-    }
-    sections.join("\n\n")
-}
+use cant_host::jobs::unified::format_watched_notices as format_all_notices;
 
 fn format_notice_response(
     host: HookHost,
@@ -743,6 +713,10 @@ mod tests {
             status: "succeeded".into(),
             notify: "active".into(),
             summary: "ok (0)".into(),
+            exit_code: Some(0),
+            log_hint: Some("(jobs/tail \"bg-1\")".into()),
+            revision: Some("ab12345".into()),
+            finished_at_ms: None,
         }];
 
         let ups = format_notice_response(HookHost::Codex, "UserPromptSubmit", &notices, &[]);
@@ -770,7 +744,8 @@ mod tests {
         let stop_cont =
             format_codex_stop_response(&json!({"stop_hook_active": false}), &notices, &[]);
         assert_eq!(stop_cont["decision"], "block");
-        assert!(stop_cont["reason"].as_str().unwrap().contains("bg-1"));
+        let reason = stop_cont["reason"].as_str().unwrap();
+        assert!(reason.contains("(jobs/tail \"bg-1\")") && reason.contains("rev ab12345"));
 
         let stop_guard =
             format_codex_stop_response(&json!({"stop_hook_active": true}), &notices, &[]);
