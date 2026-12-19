@@ -91,3 +91,15 @@ Pins are workspace-local JSON data (128 keys / 96 KiB total), not closures. Pin 
 ```
 
 Use a private, untracked path, not a file in a public checkout. Do not save credentials. The standard file and JSON limits apply. Load never installs bindings. Explicitly rebind selected values.
+
+## Durable context frames & checkpoints (`ctx/*`)
+
+User turns, assistant replies, and REPL evaluations are recorded automatically in an append-only durable frame log that survives runner restarts and session rotations:
+
+- `(ctx/log [#:since cp] [#:kind kind] [#:limit n] [#:pinned #t/#f])` — list cheap frame metadata without dumping raw bodies.
+- `(ctx/frame id [#:offset n] [#:limit n])` — fetch a frame's lossless body on demand (paged in 64 KiB chunks).
+- `(ctx/pin id)` / `(ctx/unpin id)` — keep important frames full in observation-masked projections and protected from retention GC.
+- `(ctx/fold ids #:as summary)` — append a lossless `fold` frame summarizing `ids` while keeping originals readable via `(ctx/frame id)`.
+- `(ctx/slice [#:since cp] [#:kinds '(...)] [#:frames '(...)] [#:recent n] [#:max-tokens n])` — preview an observation-masked projection.
+- `(ctx/checkpoint! [#:brief text] [#:since cp] [#:recent n] [#:max-tokens n] [#:rotate #t])` — create an immutable checkpoint (capturing `workspace/pins` and room digest revision) and optionally schedule clean deferred idle-boundary rotation.
+- `(ctx/checkpoints [#:limit n])` / `(ctx/inspect cp-id [#:offset n] [#:limit n])` / `(ctx/branch cp-id [#:handle ...] [#:driver ...] [#:prompt ...])` — inspect your checkpoints or branch a new peer seeded with an owned snapshot of a checkpoint.

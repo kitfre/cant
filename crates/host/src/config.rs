@@ -31,6 +31,9 @@ pub struct CantConfig {
     /// Pure sub-LM calls (`llm/ask`, `llm/map`) through headless `agy`.
     #[serde(default, skip_serializing_if = "LlmConfig::is_empty")]
     pub llm: LlmConfig,
+    /// Durable context frame log, observation masking, and per-harness auto-rotation.
+    #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
+    pub context: ContextConfig,
     /// Non-pool consumers still get their historical best-effort settings. Never
     /// authorize a pool (or write defaults back) after a failed parse.
     #[serde(skip)]
@@ -39,8 +42,103 @@ pub struct CantConfig {
     /// Refuses `llm/*` calls and prevents `save_to` from overwriting a malformed config.
     #[serde(skip)]
     pub llm_parse_error: bool,
+    /// Set when `config.json` could not be read or its `context` subsection failed to parse/validate.
+    /// Disables automatic rotation safely and prevents `save_to` from overwriting a malformed config.
+    #[serde(skip)]
+    pub context_parse_error: bool,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
+}
+
+fn default_auto_rotate_percent() -> Option<u8> {
+    Some(80)
+}
+
+fn default_recent_full_frames() -> usize {
+    8
+}
+
+fn default_max_seed_tokens() -> usize {
+    12_000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContextConfig {
+    /// Global auto-rotation threshold percent (`Some(1..=99)` enables; `None` or `Some(0)` disables).
+    #[serde(default = "default_auto_rotate_percent")]
+    pub auto_rotate_percent: Option<u8>,
+    /// Per-driver threshold overrides keyed by driver name (`"agy"`, `"pi"`, `"codex"`).
+    /// Setting a driver to `null` or `0` disables auto-rotation for that driver.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drivers: BTreeMap<String, Option<u8>>,
+    /// Number of most-recent non-pinned frames kept `full` in default observation masking.
+    #[serde(default = "default_recent_full_frames")]
+    pub recent_full_frames: usize,
+    /// Hard token cap on projected checkpoint seed size.
+    #[serde(default = "default_max_seed_tokens")]
+    pub max_seed_tokens: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            auto_rotate_percent: default_auto_rotate_percent(),
+            drivers: BTreeMap::new(),
+            recent_full_frames: default_recent_full_frames(),
+            max_seed_tokens: default_max_seed_tokens(),
+        }
+    }
+}
+
+impl ContextConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(pct) = self.auto_rotate_percent {
+            if pct > 99 {
+                return Err(format!(
+                    "context.autoRotatePercent must be between 0 and 99 (got {pct})"
+                ));
+            }
+        }
+        for (driver, pct) in &self.drivers {
+            if driver.trim().is_empty() {
+                return Err("context.drivers keys must be non-empty".into());
+            }
+            if let Some(p) = pct {
+                if *p > 99 {
+                    return Err(format!(
+                        "context.drivers.{driver} must be between 0 and 99 (got {p})"
+                    ));
+                }
+            }
+        }
+        if self.max_seed_tokens == 0 {
+            return Err("context.maxSeedTokens must be positive".into());
+        }
+        Ok(())
+    }
+
+    /// Resolve effective auto-rotation threshold for a driver (`None` = disabled).
+    pub fn effective_rotate_percent(&self, driver: &str) -> Option<u8> {
+        let override_val = self.drivers.get(driver).or_else(|| {
+            let lower = driver.to_ascii_lowercase();
+            self.drivers.get(&lower).or_else(|| {
+                self.drivers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(driver))
+                    .map(|(_, v)| v)
+            })
+        });
+        let raw = match override_val {
+            Some(opt) => *opt,
+            None => self.auto_rotate_percent,
+        };
+        raw.filter(|&p| p > 0 && p <= 99)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,6 +462,10 @@ fn default_inline_threshold_bytes() -> usize {
     16 * 1024
 }
 
+fn default_max_context_frames_per_session() -> usize {
+    500
+}
+
 /// Configuration for `cantd`'s local SQLite + compressed blob state store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -389,6 +491,9 @@ pub struct PersistenceConfig {
     /// Payloads larger than this spill out of SQLite into `blobs/<2-hex>/<blake3>.zst` (default: 16 KiB).
     #[serde(default = "default_inline_threshold_bytes")]
     pub inline_threshold_bytes: usize,
+    /// Maximum unpinned, unreferenced context frames retained per session (default: 500).
+    #[serde(default = "default_max_context_frames_per_session")]
+    pub max_context_frames_per_session: usize,
 }
 
 impl Default for PersistenceConfig {
@@ -401,6 +506,7 @@ impl Default for PersistenceConfig {
             closed_room_ttl_days: default_closed_room_ttl_days(),
             max_blob_bytes: default_max_blob_bytes(),
             inline_threshold_bytes: default_inline_threshold_bytes(),
+            max_context_frames_per_session: default_max_context_frames_per_session(),
         }
     }
 }
@@ -477,17 +583,21 @@ impl CantConfig {
                 return Self {
                     pool_parse_error: true,
                     llm_parse_error: true,
+                    context_parse_error: true,
                     ..Self::default()
                 }
             }
         };
         if let Ok(config) = serde_json::from_str::<Self>(&text) {
-            return config;
+            if config.context.validate().is_ok() {
+                return config;
+            }
         }
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Self {
                 pool_parse_error: true,
                 llm_parse_error: true,
+                context_parse_error: true,
                 ..Self::default()
             };
         };
@@ -495,6 +605,7 @@ impl CantConfig {
             return Self {
                 pool_parse_error: true,
                 llm_parse_error: true,
+                context_parse_error: true,
                 ..Self::default()
             };
         };
@@ -507,6 +618,12 @@ impl CantConfig {
         let llm_bad = fields
             .get("llm")
             .is_some_and(|v| serde_json::from_value::<LlmConfig>(v.clone()).is_err());
+        let context_bad = fields.get("context").is_some_and(|v| {
+            serde_json::from_value::<ContextConfig>(v.clone())
+                .map_err(|_| ())
+                .and_then(|c| c.validate().map_err(|_| ()))
+                .is_err()
+        });
         if pool_bad {
             fields.remove("pool");
             fields.remove("poolDir");
@@ -514,20 +631,27 @@ impl CantConfig {
         if llm_bad {
             fields.remove("llm");
         }
-        if !pool_bad && !llm_bad {
+        if context_bad {
+            fields.remove("context");
+        }
+        let any_known_bad = pool_bad || llm_bad || context_bad;
+        if !any_known_bad {
             fields.remove("pool");
             fields.remove("poolDir");
             fields.remove("llm");
+            fields.remove("context");
         }
         match serde_json::from_value::<Self>(value) {
             Ok(mut config) => {
-                config.pool_parse_error = pool_bad || !llm_bad;
-                config.llm_parse_error = llm_bad || !pool_bad;
+                config.pool_parse_error = pool_bad || !any_known_bad;
+                config.llm_parse_error = llm_bad || !any_known_bad;
+                config.context_parse_error = context_bad || !any_known_bad;
                 config
             }
             Err(_) => Self {
                 pool_parse_error: true,
                 llm_parse_error: true,
+                context_parse_error: true,
                 ..Self::default()
             },
         }
@@ -538,6 +662,24 @@ impl CantConfig {
             return Err("Cant config is unreadable or has an invalid 'llm' section.".into());
         }
         Ok(&self.llm)
+    }
+
+    /// Effective auto-rotation threshold for a driver, safely disabled if `context` config failed to parse.
+    pub fn effective_rotate_percent(&self, driver: &str) -> Option<u8> {
+        if self.context_parse_error {
+            return None;
+        }
+        self.context.effective_rotate_percent(driver)
+    }
+
+    /// Global auto-rotation threshold, safely disabled if `context` config failed to parse.
+    pub fn global_auto_rotate_percent(&self) -> Option<u8> {
+        if self.context_parse_error {
+            return None;
+        }
+        self.context
+            .auto_rotate_percent
+            .filter(|&p| p > 0 && p <= 99)
     }
 
     pub fn pool_settings(&self) -> Result<PoolSettings, PoolError> {
@@ -614,7 +756,7 @@ impl CantConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if self.pool_parse_error || self.llm_parse_error {
+        if self.pool_parse_error || self.llm_parse_error || self.context_parse_error {
             return Err(PoolError::InvalidConfig.to_string());
         }
         if let Some(parent) = path.parent() {
@@ -884,5 +1026,92 @@ mod tests {
             Some("gemini-helium-medium")
         );
         assert!(bad_pool.save_to(&path).is_err());
+    }
+
+    #[test]
+    fn context_config_defaults_overrides_and_malformed_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        // Default config: 80% global, 8 recent full frames, 12_000 max seed tokens.
+        let def = ContextConfig::default();
+        assert_eq!(def.auto_rotate_percent, Some(80));
+        assert_eq!(def.recent_full_frames, 8);
+        assert_eq!(def.max_seed_tokens, 12_000);
+        assert_eq!(def.effective_rotate_percent("agy"), Some(80));
+        assert_eq!(def.effective_rotate_percent("pi"), Some(80));
+        assert_eq!(def.effective_rotate_percent("codex"), Some(80));
+
+        // Per-driver overrides + explicit null/0 disable.
+        std::fs::write(
+            &path,
+            r#"{"context":{"autoRotatePercent":80,"drivers":{"agy":85,"pi":null,"codex":0},"recentFullFrames":6,"maxSeedTokens":9000}}"#,
+        )
+        .unwrap();
+        let cfg = CantConfig::load_from(&path);
+        assert!(!cfg.context_parse_error);
+        assert_eq!(cfg.effective_rotate_percent("agy"), Some(85));
+        assert_eq!(cfg.effective_rotate_percent("AGY"), Some(85));
+        assert_eq!(cfg.effective_rotate_percent("pi"), None);
+        assert_eq!(cfg.effective_rotate_percent("codex"), None);
+        assert_eq!(cfg.effective_rotate_percent("other"), Some(80));
+        assert_eq!(cfg.context.recent_full_frames, 6);
+        assert_eq!(cfg.context.max_seed_tokens, 9000);
+
+        // Explicit global null disables unless driver overrides.
+        std::fs::write(
+            &path,
+            r#"{"context":{"autoRotatePercent":null,"drivers":{"agy":70}}}"#,
+        )
+        .unwrap();
+        let disabled_global = CantConfig::load_from(&path);
+        assert!(!disabled_global.context_parse_error);
+        assert_eq!(disabled_global.effective_rotate_percent("pi"), None);
+        assert_eq!(disabled_global.effective_rotate_percent("agy"), Some(70));
+
+        // Malformed context (unknown field, out-of-range > 99, zero maxSeedTokens)
+        // disables auto-rotation safely while preserving valid pool, llm, disabledNamespaces.
+        let pool_tmp = tempfile::tempdir().unwrap();
+        let pool_dir = pool_tmp.path().join("pool-root");
+        for bad in [
+            format!(
+                r#"{{"disabledNamespaces":["net"],"poolDir":{pool:?},"llm":{{"defaultModel":"gemini-helium-medium"}},"context":{{"unknownField":1}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+            format!(
+                r#"{{"disabledNamespaces":["net"],"poolDir":{pool:?},"llm":{{"defaultModel":"gemini-helium-medium"}},"context":{{"autoRotatePercent":100}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+            format!(
+                r#"{{"disabledNamespaces":["net"],"poolDir":{pool:?},"llm":{{"defaultModel":"gemini-helium-medium"}},"context":{{"drivers":{{"pi":120}}}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+            format!(
+                r#"{{"disabledNamespaces":["net"],"poolDir":{pool:?},"llm":{{"defaultModel":"gemini-helium-medium"}},"context":{{"maxSeedTokens":0}}}}"#,
+                pool = pool_dir.to_string_lossy()
+            ),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            let parsed = CantConfig::load_from(&path);
+            assert!(
+                parsed.context_parse_error,
+                "expected context_parse_error for {bad}"
+            );
+            assert!(
+                !parsed.pool_parse_error,
+                "pool should remain valid for {bad}"
+            );
+            assert!(!parsed.llm_parse_error, "llm should remain valid for {bad}");
+            assert_eq!(parsed.disabled_namespaces, vec!["net"]);
+            assert_eq!(
+                parsed.validated_llm().unwrap().default_model.as_deref(),
+                Some("gemini-helium-medium")
+            );
+            assert!(parsed.pool_settings().is_ok());
+            assert_eq!(parsed.effective_rotate_percent("agy"), None);
+            assert_eq!(parsed.global_auto_rotate_percent(), None);
+            assert!(parsed.context_parse_error);
+            assert!(parsed.save_to(&path).is_err());
+        }
     }
 }

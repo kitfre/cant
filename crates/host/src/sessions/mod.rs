@@ -162,6 +162,14 @@ enum SessionCommand {
         model: String,
         reply: oneshot::Sender<Result<(SessionSummary, ModelSwitchMode), String>>,
     },
+    Rotate {
+        checkpoint_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingRotation {
+    pub checkpoint_id: String,
 }
 
 struct PendingPermission {
@@ -181,6 +189,9 @@ struct SessionRuntime {
     live: Option<LiveSession>,
     turn: TurnState,
     auto_paused: bool,
+    /// Queued inputs parked while a rotated driver process shuts down; cleared on reset/stop
+    /// and adopted cleanly if a competing wake attaches before shutdown finishes.
+    rotating_handoff: Option<Reservations>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -322,6 +333,8 @@ struct SessionEntry {
     created_at: u64,
     runtime: SessionRuntime,
     pending_permissions: HashMap<String, PendingPermission>,
+    pending_rotation: Option<PendingRotation>,
+    checkpoint_seed_pending: bool,
 }
 
 impl SessionEntry {
@@ -416,6 +429,7 @@ impl SessionEntry {
             interrupted_turn_seq,
             resume_mode: self.resume_mode.clone(),
             system_prompt: self.system_prompt.clone(),
+            checkpoint_seed_pending: self.checkpoint_seed_pending,
             next_turn_seq: self.next_turn_seq,
             created_at: self.created_at,
             updated_at: now_ms(),
@@ -568,6 +582,10 @@ pub struct SessionManager {
     pub(crate) panic_before_supervisor: AtomicBool,
     catalog: ModelCatalogCache,
     skill_roots: std::sync::RwLock<skills::SkillDiscoveryRoots>,
+    #[cfg(test)]
+    context_config_override: std::sync::RwLock<Option<crate::config::ContextConfig>>,
+    session_pins: Mutex<HashMap<String, std::sync::Weak<crate::capabilities::workspace::Pins>>>,
+    strict_imports: Mutex<HashSet<String>>,
     inner: Mutex<SessionsInner>,
 }
 
@@ -678,6 +696,7 @@ impl SessionManager {
         let mut sessions_inner = SessionsInner::default();
         let mut candidates = Vec::new();
         let mut reconciled = true;
+        let mut strict_imports = HashSet::new();
         if let Some(ref st) = store {
             if let Err(e) = st.reconcile_previous_epoch() {
                 reconciled = false;
@@ -714,12 +733,24 @@ impl SessionManager {
                         }
                         let mut turns = ps.turns;
                         SessionEntry::trim_history(&mut turns, ps.row.interrupted_turn_seq);
+                        let seed_pending = ps.row.checkpoint_seed_pending
+                            && ps.row.summary.active_checkpoint_id.is_some();
+                        let hydrate_cfg = crate::config::CantConfig::load();
+                        let mut hydrated_summary = ps.row.summary;
+                        Self::enrich_summary_with(
+                            &hydrate_cfg,
+                            &mut hydrated_summary,
+                            ps.imported_through.is_some(),
+                        );
+                        if ps.imported_through.is_some() {
+                            strict_imports.insert(sid.clone());
+                        }
                         sessions_inner.order.push(sid.clone());
                         sessions_inner.sessions.insert(
                             sid,
                             SessionEntry {
                                 imported_through: ps.imported_through,
-                                summary: ps.row.summary,
+                                summary: hydrated_summary,
                                 turns,
                                 next_turn_seq: ps.row.next_turn_seq,
                                 system_prompt: ps.row.system_prompt,
@@ -741,6 +772,8 @@ impl SessionManager {
                                     ..Default::default()
                                 },
                                 pending_permissions: HashMap::new(),
+                                pending_rotation: None,
+                                checkpoint_seed_pending: seed_pending,
                             },
                         );
                     }
@@ -766,8 +799,387 @@ impl SessionManager {
             panic_before_supervisor: AtomicBool::new(false),
             catalog: ModelCatalogCache::new(),
             skill_roots: std::sync::RwLock::new(skills::SkillDiscoveryRoots::default_for_runtime()),
+            #[cfg(test)]
+            context_config_override: std::sync::RwLock::new(None),
+            session_pins: Mutex::new(HashMap::new()),
+            strict_imports: Mutex::new(strict_imports),
             inner: Mutex::new(sessions_inner),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_context_config_override(&self, cfg: Option<crate::config::ContextConfig>) {
+        *self.context_config_override.write().unwrap() = cfg;
+        let policy = self.context_config_policy();
+        let mut inner = self.inner.lock().unwrap();
+        for entry in inner.sessions.values_mut() {
+            Self::enrich_summary_with(
+                &policy,
+                &mut entry.summary,
+                entry.imported_through.is_some(),
+            );
+        }
+    }
+
+    pub(crate) fn context_config_policy(&self) -> crate::config::CantConfig {
+        #[cfg(test)]
+        if let Some(ctx) = self.context_config_override.read().unwrap().clone() {
+            return crate::config::CantConfig {
+                context: ctx,
+                ..crate::config::CantConfig::default()
+            };
+        }
+        crate::config::CantConfig::load()
+    }
+
+    fn enrich_summary_with(
+        cfg: &crate::config::CantConfig,
+        summary: &mut SessionSummary,
+        is_strict_import: bool,
+    ) {
+        summary.auto_rotate_percent = if is_strict_import {
+            None
+        } else {
+            cfg.effective_rotate_percent(&summary.driver)
+        };
+    }
+
+    pub(crate) fn effective_rotate_percent(&self, driver: &str) -> Option<u8> {
+        self.context_config_policy()
+            .effective_rotate_percent(driver)
+    }
+
+    pub(crate) fn global_auto_rotate_percent(&self) -> Option<u8> {
+        self.context_config_policy().global_auto_rotate_percent()
+    }
+
+    pub(crate) fn is_strict_import(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| e.imported_through.is_some())
+    }
+
+    pub(crate) fn register_pins(
+        &self,
+        session_id: &str,
+        pins: &Arc<crate::capabilities::workspace::Pins>,
+    ) {
+        let mut map = self.session_pins.lock().unwrap();
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(session_id.to_owned(), Arc::downgrade(pins));
+    }
+
+    pub(crate) fn unregister_pins(&self, session_id: &str) {
+        self.session_pins.lock().unwrap().remove(session_id);
+    }
+
+    pub(crate) fn snapshot_pins(
+        &self,
+        session_id: &str,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut map = self.session_pins.lock().unwrap();
+        if let Some(weak) = map.get(session_id) {
+            if let Some(pins) = weak.upgrade() {
+                return pins.snapshot();
+            }
+            map.remove(session_id);
+        }
+        serde_json::Map::new()
+    }
+
+    pub(crate) fn active_checkpoint_for_session(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .and_then(|e| e.summary.active_checkpoint_id.clone())
+    }
+
+    pub(crate) fn session_driver(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .map(|e| e.summary.driver.clone())
+    }
+
+    pub(super) fn record_turn_context_frame(
+        &self,
+        session_id: &str,
+        channel_id: Option<&str>,
+        kind: crate::store::context::FrameKind,
+        text: &str,
+        turn_seq: u64,
+        timestamp_ms: u64,
+    ) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        store.send(StoreOp::AppendContextFrame(Box::new(
+            crate::store::context::NewContextFrame {
+                session_id: session_id.to_owned(),
+                channel_id: channel_id.map(ToOwned::to_owned),
+                kind,
+                summary: None,
+                body: text.to_owned(),
+                pinned: false,
+                refs: Some(serde_json::json!({ "turnSeq": turn_seq })),
+                created_at_ms: timestamp_ms,
+            },
+        )));
+    }
+
+    fn take_pending_rotation(&self, session_id: &str) -> Option<PendingRotation> {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(session_id)
+            .and_then(|e| e.pending_rotation.take())
+    }
+
+    fn materialize_auto_checkpoint(
+        &self,
+        session_id: &str,
+        channel_id: Option<&str>,
+    ) -> Result<crate::store::context::ContextCheckpoint, String> {
+        let Some(ref store) = self.store else {
+            return Err("No state store configured for auto-checkpoint".into());
+        };
+        let cfg = self.context_config_policy();
+        let parent_cp_id = self.active_checkpoint_for_session(session_id);
+        let pins = self.snapshot_pins(session_id);
+        let digest_rev = channel_id.and_then(|ch| self.comms.room_digest_rev(ch));
+        store.create_context_checkpoint(crate::store::context::CreateCheckpointRequest {
+            session_id: session_id.to_owned(),
+            channel_id: channel_id.map(ToOwned::to_owned),
+            parent_cp_id: parent_cp_id.clone(),
+            since_cp_id: parent_cp_id,
+            brief: String::new(),
+            pins,
+            digest_rev,
+            recent_full_frames: cfg.context.recent_full_frames,
+            max_seed_tokens: cfg.context.max_seed_tokens,
+            trigger: crate::store::context::CheckpointTrigger::AutoThreshold,
+            created_at_ms: now_ms(),
+        })
+    }
+
+    /// Schedule a clean deferred idle-boundary rotation to `checkpoint_id`.
+    /// Returns `Ok(true)` if rotation was scheduled/applied on a managed session,
+    /// or `Ok(false)` if `session_id` is an unmanaged transient REPL session.
+    ///
+    /// Reservations (`pending_rotation_cp_id`) are checked and committed durably
+    /// before reporting `Ok(true)` so rolling checkpoint pruning preserves the target.
+    /// If the daemon restarts before turn completion, `reconcile_epoch` clears the
+    /// transient reservation while keeping the immutable checkpoint durable.
+    pub(crate) fn schedule_rotation(
+        &self,
+        session_id: &str,
+        checkpoint_id: String,
+    ) -> Result<bool, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get_mut(session_id) else {
+            return Ok(false);
+        };
+        if entry.imported_through.is_some() {
+            return Err(
+                "Cannot rotate an imported native session; imported sessions require their native handle."
+                    .into(),
+            );
+        }
+        if matches!(
+            entry.summary.status,
+            SessionStatus::Stopped | SessionStatus::Error
+        ) {
+            return Ok(false);
+        }
+        // If a turn is currently running (normal case when called from agent's REPL during a turn),
+        // reserve the target durably BEFORE marking pending_rotation so pruning cannot drop it.
+        if !matches!(entry.runtime.turn, TurnState::Idle) {
+            if let Some(ref store) = self.store {
+                store.commit(StoreOp::SetPendingRotation {
+                    session_id: session_id.to_owned(),
+                    checkpoint_id: Some(checkpoint_id.clone()),
+                })?;
+            }
+            entry.pending_rotation = Some(PendingRotation { checkpoint_id });
+            return Ok(true);
+        }
+        // If live and idle, reserve durably first and then enqueue a Rotate command onto the inbox.
+        if let Some(live) = entry.runtime.live.as_mut() {
+            if let Some(ref store) = self.store {
+                store.commit(StoreOp::SetPendingRotation {
+                    session_id: session_id.to_owned(),
+                    checkpoint_id: Some(checkpoint_id.clone()),
+                })?;
+            }
+            let admitted = self.admitted(
+                session_id,
+                SessionCommand::Rotate {
+                    checkpoint_id: checkpoint_id.clone(),
+                },
+            );
+            if let Err(tokio::sync::mpsc::error::TrySendError::Full(cmd)) =
+                live.cmd_tx.try_send(admitted)
+            {
+                live.overflow.push_back(cmd);
+                live.overflow_ready.notify_one();
+            }
+            return Ok(true);
+        }
+        // If already hibernated/interrupted without a live runtime, commit durably WHILE HOLDING
+        // `inner` so no concurrent `UpsertSession` (e.g. rename) can overwrite the rotated state!
+        if let Some(ref store) = self.store {
+            store.commit(StoreOp::RotateSession {
+                session_id: session_id.to_owned(),
+                active_checkpoint_id: checkpoint_id.clone(),
+                updated_at: now_ms(),
+            })?;
+        }
+        entry.driver_handle_json = None;
+        entry.summary.context_usage = None;
+        entry.summary.resume_mode = None;
+        entry.resume_mode = None;
+        entry.summary.active_checkpoint_id = Some(checkpoint_id);
+        entry.checkpoint_seed_pending = true;
+        entry.pending_rotation = None;
+        let summary = entry.summary.clone();
+        drop(inner);
+        self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn perform_deferred_rotation(
+        mgr: &Arc<Self>,
+        session_id: &str,
+        runtime_gen: u64,
+        cp_id: String,
+        proc: InteractiveBackend,
+        push_guard: Option<PushGuard>,
+        stop: &CancellationToken,
+        ticket: Ticket,
+        cmd_rx: &mut mpsc::Receiver<Admitted>,
+    ) -> Result<(), Box<(InteractiveBackend, Option<PushGuard>, String)>> {
+        // Atomically fence, commit SQLite RotateSession, AND transition the in-memory entry
+        // inside one locked section BEFORE awaiting `proc.shutdown()`. This prevents any
+        // concurrent `UpsertSession` (e.g. `rename_session`) during delayed shutdown from
+        // persisting the stale pre-rotation native handle/usage back over the committed rotation.
+        {
+            let mut gate = mgr.gate();
+            if !mgr.continuing(&mut gate) {
+                return Ok(());
+            }
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return Ok(());
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+                || entry.runtime.live.is_none()
+            {
+                return Ok(());
+            }
+            if entry.imported_through.is_some() {
+                return Err(Box::new((
+                    proc,
+                    push_guard,
+                    "Cannot rotate an imported native session".into(),
+                )));
+            }
+            if let Some(ref store) = mgr.store {
+                if let Err(err) = store.commit(StoreOp::RotateSession {
+                    session_id: session_id.to_owned(),
+                    active_checkpoint_id: cp_id.clone(),
+                    updated_at: now_ms(),
+                }) {
+                    return Err(Box::new((proc, push_guard, err)));
+                }
+            }
+            let live = entry.runtime.live.take().unwrap();
+            entry.summary.status = SessionStatus::Hibernated;
+            entry.driver_handle_json = None;
+            entry.summary.context_usage = None;
+            entry.summary.resume_mode = None;
+            entry.resume_mode = None;
+            entry.summary.active_checkpoint_id = Some(cp_id);
+            entry.checkpoint_seed_pending = true;
+            entry.pending_rotation = None;
+            let mut saved = Reservations::new();
+            while let Ok(admitted) = cmd_rx.try_recv() {
+                if !matches!(admitted.command, SessionCommand::Rotate { .. }) {
+                    saved.push_back(admitted);
+                }
+            }
+            for admitted in live.overflow {
+                if !matches!(admitted.command, SessionCommand::Rotate { .. }) {
+                    saved.push_back(admitted);
+                }
+            }
+            entry.runtime.rotating_handoff = (!saved.is_empty()).then_some(saved);
+        }
+        let _ = proc.shutdown().await;
+        drop(push_guard);
+        let mut gate = mgr.gate();
+        if !mgr.continuing(&mut gate) {
+            return Ok(());
+        }
+        // Recheck generation and lifecycle under the gate after shutdown so a concurrent
+        // reset, stop, removal, or competing wake during shutdown is NEVER overridden by
+        // a stale handoff or stale Hibernated event.
+        let (latest_summary, saved_handoff) = {
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return Ok(());
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+                || entry.runtime.live.is_some()
+            {
+                return Ok(());
+            }
+            (entry.summary.clone(), entry.runtime.rotating_handoff.take())
+        };
+        if let Some(overflow) = saved_handoff.filter(|q| !q.is_empty()) {
+            let handoff = Handoff {
+                init: ticket,
+                pending: Vec::new(),
+                overflow,
+            };
+            if mgr
+                .resume_locked(session_id, WakeIntent::Resume, Some(handoff))
+                .is_err()
+            {
+                mgr.emit(
+                    session_id,
+                    DaemonEvent::SessionUpdated {
+                        session: latest_summary,
+                    },
+                );
+            }
+        } else {
+            mgr.emit(
+                session_id,
+                DaemonEvent::SessionUpdated {
+                    session: latest_summary,
+                },
+            );
+            drop(ticket);
+            drop(gate);
+            mgr.comms.coordination_ready.notify_one();
+        }
+        Ok(())
     }
 
     pub(super) fn skill_roots(&self) -> skills::SkillDiscoveryRoots {
@@ -815,7 +1227,22 @@ impl SessionManager {
         self.event_tx.subscribe()
     }
 
-    fn emit(&self, session_id: &str, event: DaemonEvent) {
+    fn emit(&self, session_id: &str, mut event: DaemonEvent) {
+        match &mut event {
+            DaemonEvent::SessionUpdated { session } | DaemonEvent::SessionReset { session } => {
+                let cfg = self.context_config_policy();
+                let is_import = self.strict_imports.lock().unwrap().contains(&session.id);
+                Self::enrich_summary_with(&cfg, session, is_import);
+            }
+            DaemonEvent::ChannelReset { reset_sessions, .. } => {
+                let cfg = self.context_config_policy();
+                let imports = self.strict_imports.lock().unwrap();
+                for session in reset_sessions.iter_mut() {
+                    Self::enrich_summary_with(&cfg, session, imports.contains(&session.id));
+                }
+            }
+            _ => {}
+        }
         let _ = self.event_tx.send((session_id.to_string(), event));
     }
 
@@ -1183,9 +1610,37 @@ impl SessionManager {
 
     pub(crate) async fn start_pooled(
         self: &Arc<Self>,
+        opts: StartSessionOpts,
+        workspace: cant_protocol::pool::WorkspaceOptions,
+        admission: SessionAdmission,
+    ) -> Result<SessionSummary, String> {
+        self.start_pooled_inner(opts, workspace, admission, None)
+            .await
+    }
+
+    pub(crate) async fn start_pooled_with_checkpoint(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        workspace: cant_protocol::pool::WorkspaceOptions,
+        admission: SessionAdmission,
+        src_checkpoint_id: String,
+        src_session_id: String,
+    ) -> Result<SessionSummary, String> {
+        self.start_pooled_inner(
+            opts,
+            workspace,
+            admission,
+            Some((src_checkpoint_id, src_session_id)),
+        )
+        .await
+    }
+
+    async fn start_pooled_inner(
+        self: &Arc<Self>,
         mut opts: StartSessionOpts,
         workspace: cant_protocol::pool::WorkspaceOptions,
         admission: SessionAdmission,
+        branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
         use crate::capabilities::workspaces::Caller;
         use crate::pool::{Acquire, Claimant};
@@ -1267,7 +1722,7 @@ impl SessionManager {
             })
             .and_then(|_| {
                 opts.cwd = grant.path.to_string_lossy().into_owned();
-                self.start_prepared(opts, driver, admission, sid.clone())
+                self.start_prepared(opts, driver, admission, sid.clone(), branch_source)
             });
         if result.is_err() {
             self.pool.close_session(&sid);
@@ -1280,6 +1735,25 @@ impl SessionManager {
         opts: StartSessionOpts,
     ) -> Result<SessionSummary, String> {
         self.start_with_admission(opts, SessionAdmission::LocalAdmin)
+    }
+
+    pub(crate) fn start_with_checkpoint(
+        self: &Arc<Self>,
+        opts: StartSessionOpts,
+        admission: SessionAdmission,
+        src_checkpoint_id: String,
+        src_session_id: String,
+    ) -> Result<SessionSummary, String> {
+        drop(self.admit()?);
+        self.pool.reject_bare(Path::new(opts.cwd.trim()))?;
+        let driver = InteractiveDriver::parse(&opts.driver)?;
+        self.start_prepared(
+            opts,
+            driver,
+            admission,
+            format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            Some((src_checkpoint_id, src_session_id)),
+        )
     }
 
     fn start_with_admission(
@@ -1295,6 +1769,7 @@ impl SessionManager {
             driver,
             admission,
             format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            None,
         )
     }
 
@@ -1304,6 +1779,7 @@ impl SessionManager {
         driver: InteractiveDriver,
         admission: SessionAdmission,
         session_id: String,
+        branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
         let cwd_trimmed = opts.cwd.trim();
         if cwd_trimmed.is_empty() {
@@ -1396,7 +1872,33 @@ impl SessionManager {
             }
         }
 
-        let summary = SessionSummary {
+        let active_checkpoint_id = if let Some((src_cp_id, src_sid)) = branch_source {
+            let store = self
+                .store
+                .as_ref()
+                .ok_or_else(|| "Context store is not configured".to_string())?;
+            match store.clone_checkpoint_for_branch(
+                &src_cp_id,
+                &src_sid,
+                &session_id,
+                channel_id.clone(),
+                now_ms(),
+            ) {
+                Ok(cloned) => Some(cloned.id),
+                Err(e) => {
+                    drop(push_guard);
+                    if channel_id.is_some() {
+                        self.comms.remove_peer(&session_id);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
+        let ctx_cfg = self.context_config_policy();
+        let mut summary = SessionSummary {
             id: session_id.clone(),
             driver: driver.name().into(),
             cwd: cwd_trimmed.to_string(),
@@ -1412,9 +1914,12 @@ impl SessionManager {
             interrupted_turn_seq: None,
             last_turn_metrics: None,
             context_usage: None,
+            active_checkpoint_id: active_checkpoint_id.clone(),
+            auto_rotate_percent: None,
         };
+        Self::enrich_summary_with(&ctx_cfg, &mut summary, false);
 
-        self.launch(
+        let launched = self.launch(
             Launch {
                 driver,
                 summary,
@@ -1424,7 +1929,15 @@ impl SessionManager {
                 push_guard,
             },
             LaunchMode::Fresh { registration },
-        )
+        );
+        if launched.is_err() && active_checkpoint_id.is_some() {
+            if let Some(ref store) = self.store {
+                store.send(StoreOp::DeleteSessionContext {
+                    session_id: session_id.clone(),
+                });
+            }
+        }
+        launched
     }
 
     /// If `session_id` is a detached `Hibernated` or `Interrupted` pooled session
@@ -1712,9 +2225,14 @@ impl SessionManager {
             system_prompt,
             pi_session_file: (driver == InteractiveDriver::Pi)
                 .then(|| {
-                    self.store
-                        .as_ref()
-                        .and_then(|s| s.pi_session_path(&session_id))
+                    self.store.as_ref().and_then(|s| {
+                        if resume_handle.is_none() {
+                            if let Some(cp_id) = summary.active_checkpoint_id.as_deref() {
+                                return s.fresh_pi_session_path(&session_id, cp_id);
+                            }
+                        }
+                        s.pi_session_path(&session_id)
+                    })
                 })
                 .flatten(),
             resume_handle,
@@ -1758,6 +2276,8 @@ impl SessionManager {
                             created_at: now_ms(),
                             runtime: SessionRuntime::default(),
                             pending_permissions: HashMap::new(),
+                            pending_rotation: None,
+                            checkpoint_seed_pending: summary.active_checkpoint_id.is_some(),
                         },
                     );
                     (None, None)
@@ -1770,6 +2290,7 @@ impl SessionManager {
             entry.summary.cwd = summary.cwd;
             entry.summary.status = SessionStatus::Starting;
             entry.summary.last_error = None;
+            let adopted_handoff = entry.runtime.rotating_handoff.take();
             let inbox = entry
                 .runtime
                 .attach(retry.map(|cmd| self.admitted(&session_id, cmd)));
@@ -1802,6 +2323,16 @@ impl SessionManager {
             } else {
                 self.drain.ticket(&session_id, DrainPhase::Initializing)
             };
+            if let Some(saved) = adopted_handoff.filter(|q| !q.is_empty()) {
+                let live = entry.runtime.live.as_mut().unwrap();
+                for cmd in saved {
+                    if let SessionCommand::Coordinate(key) = &cmd.command {
+                        live.queued.insert(key.clone());
+                    }
+                    live.overflow.push_back(cmd);
+                }
+                live.overflow_ready.notify_one();
+            }
             if matches!(entry.runtime.turn, TurnState::Idle) {
                 entry.summary.interrupted_turn_seq = None;
             }
@@ -1839,14 +2370,97 @@ impl SessionManager {
         Ok(summary)
     }
 
-    fn build_resume_replay_preamble(&self, session_id: &str) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
-        let entry = inner.sessions.get(session_id)?;
-        if entry.turns.is_empty() {
+    fn has_pending_checkpoint_seed(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| e.checkpoint_seed_pending && e.summary.active_checkpoint_id.is_some())
+    }
+
+    /// Atomically validate/fetch the owned checkpoint seed and clear `checkpoint_seed_pending`
+    /// in SQLite BEFORE updating RAM; propagates storage/missing-seed errors cleanly.
+    fn consume_pending_checkpoint_seed(&self, session_id: &str) -> Result<Option<String>, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get_mut(session_id) else {
+            return Ok(None);
+        };
+        if !entry.checkpoint_seed_pending {
+            return Ok(None);
+        }
+        let Some(cp_id) = entry.summary.active_checkpoint_id.clone() else {
+            return Err("Pending checkpoint seed has no active checkpoint ID.".into());
+        };
+        let Some(ref store) = self.store else {
+            return Err("Durable state store unavailable for pending checkpoint seed.".into());
+        };
+        let seed = store.consume_pending_checkpoint_seed(session_id, &cp_id)?;
+        entry.checkpoint_seed_pending = false;
+        Ok(Some(seed))
+    }
+
+    fn build_resume_replay_preamble(
+        &self,
+        session_id: &str,
+        exclude_turn_seq: u64,
+    ) -> Option<String> {
+        let (active_cp, fallback_turns) = {
+            let inner = self.inner.lock().unwrap();
+            let entry = inner.sessions.get(session_id)?;
+            let prior_turns: Vec<SessionTurn> = entry
+                .turns
+                .iter()
+                .filter(|t| t.seq < exclude_turn_seq)
+                .cloned()
+                .collect();
+            (entry.summary.active_checkpoint_id.clone(), prior_turns)
+        };
+        if let Some(ref store) = self.store {
+            // Non-native ContextReplay fallback: use observation-masked durable frame projection,
+            // excluding the just-claimed live turn so it is never duplicated and legacy v19
+            // sessions without prior frames fall through cleanly to legacy turn history.
+            let cfg = self.context_config_policy();
+            let prior_brief = active_cp.as_deref().and_then(|id| {
+                let cp = store.get_context_checkpoint(id).ok().flatten()?;
+                if cp.session_id == session_id && !cp.brief.trim().is_empty() {
+                    Some((cp.id, cp.brief))
+                } else {
+                    None
+                }
+            });
+            let opts = crate::store::context::SliceOptions {
+                recent_full_frames: cfg.context.recent_full_frames,
+                max_seed_tokens: cfg.context.max_seed_tokens,
+                header_label: active_cp.clone().unwrap_or_else(|| "context-replay".into()),
+                brief: None,
+                prior_brief,
+                pins: Some(self.snapshot_pins(session_id)),
+                digest_rev: self
+                    .room_channel_for_session(session_id)
+                    .and_then(|ch| self.comms.room_digest_rev(&ch)),
+                carry_pinned: true,
+                exclude_turn_seq: Some(exclude_turn_seq),
+            };
+            if let Ok(proj) =
+                store.slice_context_frames(session_id, active_cp.clone(), None, None, opts)
+            {
+                if !proj.frames.is_empty() {
+                    return Some(proj.seed_text);
+                }
+            }
+            if let Some(cp_id) = active_cp {
+                if let Ok(Some(cp)) = store.get_context_checkpoint(&cp_id) {
+                    if cp.session_id == session_id {
+                        return Some(cp.projected_seed);
+                    }
+                }
+            }
+        }
+        if fallback_turns.is_empty() {
             return None;
         }
-        let recent: Vec<String> = entry
-            .turns
+        let recent: Vec<String> = fallback_turns
             .iter()
             .rev()
             .take(10)
@@ -1878,7 +2492,7 @@ impl SessionManager {
         spawn_env: InteractiveSpawnEnv,
         mut proc: InteractiveBackend,
         (inbox, init): (Inbox, Ticket),
-        push_guard: Option<PushGuard>,
+        mut push_guard: Option<PushGuard>,
         is_resume: bool,
     ) {
         let mgr = &exit.sessions;
@@ -2016,7 +2630,10 @@ impl SessionManager {
                 .get(&session_id)
                 .is_some_and(|e| e.next_turn_seq == 0);
         let mut primer_sent = is_resume && init_outcome.resumed_natively && !needs_primer;
+        let started_from_checkpoint = mgr.has_pending_checkpoint_seed(&session_id);
+        let mut seed_delivered_this_handle = false;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
+        let mut turns_on_handle: u64 = 0;
         let mut skill_context = spawn_env.session_skills.format_prompt_context();
 
         loop {
@@ -2046,9 +2663,6 @@ impl SessionManager {
                 break;
             }
             mgr.comms.coordination_ready.notify_one();
-            let replay = (replay_pending && !matches!(cmd, SessionCommand::SetModel { .. }))
-                .then(|| mgr.build_resume_replay_preamble(&session_id))
-                .flatten();
             let (cmd, claim) = match cmd {
                 SessionCommand::Coordinate(key) => {
                     match mgr.begin_coordination(&key, runtime_gen) {
@@ -2096,8 +2710,6 @@ impl SessionManager {
                     // A direct thread has its own reply instruction. Never forward
                     // its response excerpt to a home-room parent as a handoff.
                     let direct = audience == TurnAudience::Direct;
-                    let replay = replay.filter(|_| !recovery);
-                    replay_pending = false;
                     let turn_seq = match claim {
                         Some((seq, _)) => seq,
                         None => match mgr.begin_prompt(&session_id, runtime_gen, &prompt, audience)
@@ -2116,6 +2728,52 @@ impl SessionManager {
                                 return;
                             }
                         },
+                    };
+
+                    let before = channel_id
+                        .as_deref()
+                        .filter(|_| !recovery && !direct)
+                        .and_then(|ch_id| mgr.snapshot_child_room_rev(&session_id, ch_id));
+                    let stamp = TurnStamp {
+                        generation: runtime_gen,
+                        seq: turn_seq,
+                        audience,
+                        before,
+                    };
+
+                    // Atomically fetch + consume durable checkpoint seed ONLY after an eligible
+                    // non-recovery turn is claimed; propagate storage/missing-seed failures cleanly.
+                    let pending_seed = if !recovery {
+                        match mgr.consume_pending_checkpoint_seed(&session_id) {
+                            Ok(seed) => {
+                                if seed.is_some() {
+                                    seed_delivered_this_handle = true;
+                                }
+                                seed
+                            }
+                            Err(err) => {
+                                exit.fail(
+                                    proc,
+                                    push_guard,
+                                    &stop,
+                                    format!("Could not consume pending checkpoint seed: {err}"),
+                                    Some(stamp),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let replay = if pending_seed.is_some() {
+                        replay_pending = false;
+                        None
+                    } else if replay_pending && !recovery {
+                        replay_pending = false;
+                        mgr.build_resume_replay_preamble(&session_id, turn_seq)
+                    } else {
+                        None
                     };
 
                     ticket.set(DrainPhase::Running, Some(turn_seq));
@@ -2151,21 +2809,16 @@ impl SessionManager {
                     } else {
                         prompt.clone()
                     };
+                    // Deliver a pending checkpoint seed even if primer_sent was already true
+                    // (e.g. branched session initialized, restarted, natively resumed before first prompt).
+                    let effective_prompt = match pending_seed {
+                        Some(seed) => format!("{seed}\n\n{effective_prompt}"),
+                        None => effective_prompt,
+                    };
 
                     let effective_prompt = match skill_context.take() {
                         Some(ctx) => format!("{ctx}\n\n{effective_prompt}"),
                         None => effective_prompt,
-                    };
-
-                    let before = channel_id
-                        .as_deref()
-                        .filter(|_| !recovery && !direct)
-                        .and_then(|ch_id| mgr.snapshot_child_room_rev(&session_id, ch_id));
-                    let stamp = TurnStamp {
-                        generation: runtime_gen,
-                        seq: turn_seq,
-                        audience,
-                        before,
                     };
 
                     let reply_channel = channel_id
@@ -2175,6 +2828,8 @@ impl SessionManager {
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
+                    let mut exact_usage_this_turn: Option<cant_protocol::daemon::ContextUsage> =
+                        None;
                     let reply_turn = reply_channel
                         .zip(source_seq)
                         .and_then(|(room, seq)| mgr.reply_routes.activate(&session_id, room, seq));
@@ -2283,6 +2938,9 @@ impl SessionManager {
                                             u.model = active_observed_model.clone();
                                         }
                                     }
+                                    exact_usage_this_turn = usage.clone().filter(|u| {
+                                        u.source == cant_protocol::daemon::ContextUsageSource::Exact
+                                    });
                                     let updated = {
                                         let mut inner = mgr.inner.lock().unwrap();
                                         inner
@@ -2362,10 +3020,102 @@ impl SessionManager {
                             if matches!(claim, Some((_, NoticeKind::RecoveryOnly))) {
                                 break;
                             }
+                            turns_on_handle = turns_on_handle.saturating_add(1);
+                            let manual_cp = mgr.take_pending_rotation(&session_id);
+                            let rotate_cp_id = if let Some(pending) = manual_cp {
+                                Some(pending.checkpoint_id)
+                            } else if !mgr.is_strict_import(&session_id) {
+                                let min_turns =
+                                    if started_from_checkpoint || seed_delivered_this_handle {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                if turns_on_handle >= min_turns && mgr.store.is_some() {
+                                    if let Some(threshold) =
+                                        mgr.effective_rotate_percent(current_driver.name())
+                                    {
+                                        if exact_usage_this_turn.as_ref().is_some_and(|u| {
+                                            u.source
+                                                == cant_protocol::daemon::ContextUsageSource::Exact
+                                                && u.percent() >= threshold as f64
+                                        }) {
+                                            match mgr.materialize_auto_checkpoint(
+                                                &session_id,
+                                                channel_id.as_deref(),
+                                            ) {
+                                                Ok(cp) => Some(cp.id),
+                                                Err(e) => {
+                                                    eprintln!(
+                                                        "cant auto-checkpoint error for {session_id}: {e}"
+                                                    );
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(cp_id) = rotate_cp_id {
+                                match Self::perform_deferred_rotation(
+                                    mgr,
+                                    &session_id,
+                                    runtime_gen,
+                                    cp_id,
+                                    proc,
+                                    push_guard,
+                                    &stop,
+                                    ticket,
+                                    &mut cmd_rx,
+                                )
+                                .await
+                                {
+                                    Ok(()) => return,
+                                    Err(err_box) => {
+                                        let (kept_proc, kept_push, err) = *err_box;
+                                        eprintln!(
+                                            "cant deferred rotation failed for {session_id}: {err}"
+                                        );
+                                        proc = kept_proc;
+                                        push_guard = kept_push;
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             exit.fail(proc, push_guard, &stop, err, Some(stamp)).await;
                             return;
+                        }
+                    }
+                }
+                SessionCommand::Rotate { checkpoint_id } => {
+                    match Self::perform_deferred_rotation(
+                        mgr,
+                        &session_id,
+                        runtime_gen,
+                        checkpoint_id,
+                        proc,
+                        push_guard,
+                        &stop,
+                        ticket,
+                        &mut cmd_rx,
+                    )
+                    .await
+                    {
+                        Ok(()) => return,
+                        Err(err_box) => {
+                            let (kept_proc, kept_push, err) = *err_box;
+                            eprintln!("cant idle rotation failed for {session_id}: {err}");
+                            proc = kept_proc;
+                            push_guard = kept_push;
                         }
                     }
                 }
@@ -2446,6 +3196,12 @@ impl SessionManager {
                             };
                             entry.summary.status = SessionStatus::Hibernated;
                             entry.change_model(switched_driver, model);
+                            let ctx_cfg = mgr.context_config_policy();
+                            Self::enrich_summary_with(
+                                &ctx_cfg,
+                                &mut entry.summary,
+                                entry.imported_through.is_some(),
+                            );
                             entry.persist(mgr.store.as_deref());
                             (entry.summary.clone(), live.overflow)
                         };
@@ -2894,6 +3650,12 @@ impl SessionManager {
                 None => {
                     let was_error = entry.summary.status == SessionStatus::Error;
                     entry.change_model(requested_driver, resolved_model.clone());
+                    let ctx_cfg = self.context_config_policy();
+                    Self::enrich_summary_with(
+                        &ctx_cfg,
+                        &mut entry.summary,
+                        entry.imported_through.is_some(),
+                    );
                     if was_error {
                         entry.summary.status = SessionStatus::Hibernated;
                     }
@@ -2988,6 +3750,7 @@ impl SessionManager {
                 None
             };
             entry.runtime.turn = TurnState::Idle;
+            entry.runtime.rotating_handoff = None;
             self.pool.close_session(session_id);
             let stop = entry.runtime.live.take().map(|live| live.stop);
             (stop, resolved, updated)
@@ -3046,11 +3809,13 @@ impl SessionManager {
         self.pool.close_session(session_id);
         entry.runtime.generation = entry.runtime.generation.saturating_add(1);
         entry.imported_through = None;
+        self.strict_imports.lock().unwrap().remove(session_id);
         entry.driver_handle_json = None;
         entry.turns.clear();
         entry.next_turn_seq = 0;
         entry.runtime.auto_paused = false;
         entry.runtime.turn = TurnState::Idle;
+        entry.runtime.rotating_handoff = None;
         entry.resume_mode = None;
         entry.summary.status = SessionStatus::Hibernated;
         entry.summary.last_error = None;
@@ -3060,18 +3825,20 @@ impl SessionManager {
         entry.summary.interrupted_turn_seq = None;
         entry.summary.last_turn_metrics = None;
         entry.summary.context_usage = None;
+        entry.summary.active_checkpoint_id = None;
+        entry.checkpoint_seed_pending = false;
+        entry.pending_rotation = None;
+        let ctx_cfg = self.context_config_policy();
+        Self::enrich_summary_with(&ctx_cfg, &mut entry.summary, false);
+        self.unregister_pins(session_id);
         let resolved_perms: Vec<String> =
             entry.pending_permissions.drain().map(|(k, _)| k).collect();
         Some((stop, resolved_perms, entry.summary.clone()))
     }
 
     fn remove_pi_transcript(&self, session_id: &str) {
-        if let Some(path) = self
-            .store
-            .as_ref()
-            .and_then(|s| s.pi_session_path(session_id))
-        {
-            let _ = std::fs::remove_file(path);
+        if let Some(store) = self.store.as_ref() {
+            store.remove_pi_session_files(session_id);
         }
     }
 
@@ -3288,6 +4055,8 @@ impl SessionManager {
     fn finish_removal(&self, entry: SessionEntry) {
         let session_id = entry.summary.id.as_str();
         self.pool.close_session(session_id);
+        self.unregister_pins(session_id);
+        self.strict_imports.lock().unwrap().remove(session_id);
         if let Some(live) = entry.runtime.live {
             live.stop.cancel();
         }
@@ -3303,12 +4072,8 @@ impl SessionManager {
             },
         );
         // Never follow a driver-provided path, a workspace path, or a source transcript.
-        if let Some(path) = self
-            .store
-            .as_ref()
-            .and_then(|s| s.pi_session_path(session_id))
-        {
-            let _ = std::fs::remove_file(path);
+        if let Some(store) = self.store.as_ref() {
+            store.remove_pi_session_files(session_id);
         }
     }
 
@@ -3394,6 +4159,7 @@ impl SessionManager {
         &self,
         viewer: Option<&str>,
     ) -> (Vec<SessionSummary>, Vec<PermissionRequest>) {
+        let ctx_cfg = self.context_config_policy();
         let inner = self.inner.lock().unwrap();
         let mut sessions = Vec::with_capacity(inner.order.len());
         let mut pending = Vec::new();
@@ -3402,7 +4168,9 @@ impl SessionManager {
                 if viewer.is_some_and(|id| !self.session_visible(id, entry)) {
                     continue;
                 }
-                sessions.push(entry.summary.clone());
+                let mut summary = entry.summary.clone();
+                Self::enrich_summary_with(&ctx_cfg, &mut summary, entry.imported_through.is_some());
+                sessions.push(summary);
                 let mut perms: Vec<PermissionRequest> = entry
                     .pending_permissions
                     .values()

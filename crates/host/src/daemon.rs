@@ -481,6 +481,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             },
             DaemonRequest::Status => {
                 let workspaces = manager.list_workspaces().await;
+                let auto_rotate_percent = manager.sessions().global_auto_rotate_percent();
                 let st = Arc::clone(manager.store());
                 match tokio::task::spawn_blocking(move || st.restart_totals(None)).await {
                     Ok(Ok(repl_restarts)) => DaemonResponse::Status {
@@ -489,6 +490,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                             pid: std::process::id(),
                             workspaces,
                             repl_restarts,
+                            auto_rotate_percent,
                         },
                     },
                     Ok(Err(message)) => DaemonResponse::Error { message },
@@ -3972,6 +3974,8 @@ pub(crate) mod tests {
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
                     context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: None,
@@ -3979,6 +3983,7 @@ pub(crate) mod tests {
                 interrupted_turn_seq: None,
                 resume_mode: None,
                 system_prompt: None,
+                checkpoint_seed_pending: false,
                 next_turn_seq: 0,
                 created_at: 100,
                 updated_at: 100,

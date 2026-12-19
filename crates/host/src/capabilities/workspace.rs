@@ -23,6 +23,15 @@ enum Op {
 }
 
 impl Pins {
+    pub fn snapshot(&self) -> Map<String, Value> {
+        self.0.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, key: &str, value: Value) {
+        self.0.lock().unwrap().insert(key.to_owned(), value);
+    }
+
     fn apply(&self, op: Op, args: Value) -> Result<Value, CapabilityError> {
         let mut pins = self.0.lock().unwrap();
         if matches!(op, Op::List) {

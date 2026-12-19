@@ -252,6 +252,10 @@ impl ReplWorkspace {
     async fn clear_workspace(&mut self) -> (u64, u64) {
         self.history.clear();
         self.pins = Default::default();
+        self.sessions.unregister_pins(&self.session_id);
+        if let Some(canonical) = self.sessions.resolve_live_codex_session(&self.session_id) {
+            self.sessions.unregister_pins(&canonical);
+        }
         self.retained_bytes = 0;
         self.drop_executor().await
     }
@@ -1094,7 +1098,10 @@ impl ReplManager {
                 .clone()
         };
         let is_close = matches!(request, ReplRequest::Close);
-        let is_eval = matches!(request, ReplRequest::Eval { .. });
+        let eval_code = match &request {
+            ReplRequest::Eval { code, .. } => Some(code.clone()),
+            _ => None,
+        };
         if !is_close {
             self.comms.touch_peer(&sid, &cwd_path, harness);
         }
@@ -1105,13 +1112,51 @@ impl ReplManager {
         ws.env = incoming_env;
         ws.disabled_namespaces = disabled_namespaces;
         ws.worker_driver = driver;
+        let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
+        if !is_close {
+            self.sessions.register_pins(&frame_sid, &ws.pins);
+        }
         let mut resp = ws.run_scoped(request, reply).await;
         if is_close {
+            self.sessions.unregister_pins(&frame_sid);
+            if frame_sid != sid {
+                self.sessions.unregister_pins(&sid);
+            }
             // A managed peer belongs to its session, not to this REPL workspace.
             if !self.sessions.has_session(&sid) {
                 self.comms.close_transient_peer(&sid);
             }
-        } else if is_eval {
+        } else if let Some(code) = eval_code {
+            let first_line = code
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let sub_label = resp
+                .submission_id
+                .map(|n| format!("#{n} "))
+                .unwrap_or_default();
+            let summary = format!("[{sub_label}{}] {first_line}", resp.status);
+            let body = format!("```scheme\n{}\n```\n\n{}", code.trim(), resp.text.trim());
+            let channel_id = self.sessions.room_channel_for_session(&frame_sid);
+            self.store
+                .send(crate::store::StoreOp::AppendContextFrame(Box::new(
+                    crate::store::context::NewContextFrame {
+                        session_id: frame_sid,
+                        channel_id,
+                        kind: crate::store::context::FrameKind::ReplEval,
+                        summary: Some(summary),
+                        body,
+                        pinned: false,
+                        refs: Some(json!({
+                            "submissionId": resp.submission_id,
+                            "generation": resp.generation,
+                            "status": resp.status,
+                            "isError": resp.is_error,
+                        })),
+                        created_at_ms: crate::now_ms(),
+                    },
+                )));
             if let Some(delta) = self.comms.take_env_delta_for_session(&sid) {
                 if !resp.text.is_empty() {
                     resp.text.push_str("\n\n");
@@ -1740,5 +1785,66 @@ mod tests {
         assert_eq!(stats["restarts"]["budgetSources"], json!(1));
         assert_eq!(stats["restarts"]["reset"], json!(1));
         assert_eq!(stats["restarts"]["total"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn repl_eval_passively_records_redacted_durable_frame() {
+        let mgr = ReplManager::for_test();
+        let key = WorkspaceKey {
+            session_id: "sess_repl_frame".into(),
+            cwd: "/workspace/demo".into(),
+            language: "steel".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "agy".into(),
+            env: BTreeMap::new(),
+        };
+        let _ = mgr
+            .run(
+                key.clone(),
+                ReplRequest::History {
+                    id: None,
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let ws_mutex = mgr.workspace_mutex_for_test(&key).await.unwrap();
+            let mut ws = ws_mutex.lock().await;
+            ws.executor = Some(runner(
+                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"42","type":"number","truncated":false},"console":[]}'
+                   read -r _next"#,
+            ));
+        }
+        let resp = mgr
+            .run(
+                key.clone(),
+                ReplRequest::Eval {
+                    code: r#"(define token "cant_lease_replsecret12345678901234") (+ 20 22)"#
+                        .into(),
+                    inputs: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "ok");
+
+        // Flush store and confirm ReplEval frame was passively persisted with secret redacted.
+        mgr.store().flush();
+        let frames = mgr
+            .store()
+            .list_context_frames("sess_repl_frame", None, None, None, 10)
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].kind, crate::store::context::FrameKind::ReplEval);
+        let full = mgr
+            .store()
+            .get_context_frame(&frames[0].id)
+            .unwrap()
+            .unwrap();
+        assert!(!full.body.contains("cant_lease_replsecret12345678901234"));
+        assert!(full.body.contains("[redacted]"));
+        assert!(full.body.contains("(+ 20 22)"));
     }
 }

@@ -1003,3 +1003,30 @@ fn repl_bound_tracks_user_macros_and_input_hints_available_keys() {
         "unexpected input error: {err}"
     );
 }
+
+#[test]
+fn ctx_checkpoint_bang_macro_forwards_keywords_and_is_documented() {
+    let mut w = fixture();
+    let desc = submit(
+        &mut w,
+        json!({"op":"describe","name":"ctx/checkpoint!"}),
+        "",
+        json!({}),
+    )
+    .unwrap();
+    assert!(
+        desc["documentation"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ctx/checkpoint!"),
+        "expected documentation for ctx/checkpoint!: {desc}"
+    );
+    // Stub ctx/checkpoint to capture forwarded keyword args cleanly.
+    eval(&mut w, "(define (ctx/checkpoint . args) args)").unwrap();
+    let res = eval(&mut w, r#"(ctx/checkpoint! #:brief "handoff" #:rotate #f)"#).unwrap();
+    let preview = res["preview"].as_str().unwrap();
+    assert!(
+        preview.contains("handoff") && preview.contains("#f"),
+        "expected keyword forwarding from ctx/checkpoint!: {preview}"
+    );
+}

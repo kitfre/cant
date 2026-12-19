@@ -727,6 +727,12 @@ pub struct SessionSummary {
     /// Latest context-window occupancy of the current driver conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// Active durable context checkpoint applied to (or awaiting) this session's handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_checkpoint_id: Option<String>,
+    /// Effective auto-rotation threshold percent for this session's driver (`None` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rotate_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,6 +1594,9 @@ pub struct DaemonStatusSnapshot {
     pub workspaces: Vec<WorkspaceSummary>,
     #[serde(default)]
     pub repl_restarts: ReplRestartTotals,
+    /// Configured global context auto-rotation threshold percent (`None` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rotate_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -224,6 +224,7 @@ pub(crate) fn builtin_doc(name: &str) -> Option<&'static str> {
         "steward/task!" => "(steward/task! task-id spec) — Publish a shared room/task-<id> task spec in Room Env.",
         "steward/watch-done!" => "(steward/watch-done! key [note]) — Register a one-shot Room Env watch firing when key's status field equals \"done\".",
         "steward/watch-peer!" => "(steward/watch-peer! key [note]) — Register a one-shot Room Env watch firing when key's status field enters done/blocked/proposal/question.",
+        "ctx/checkpoint!" => "(ctx/checkpoint! [#:brief text] [#:since cp] [#:recent n] [#:max-tokens n] [#:rotate #t]) — Create an immutable durable context checkpoint and optionally schedule deferred idle-boundary rotation.",
         _ => return None,
     })
 }
@@ -445,6 +446,11 @@ const SOURCE: &str = r#"
                    #:when-field "status"
                    #:in (list "done" "blocked" "proposal" "question")
                    #:once #t)))))
+
+(define-syntax ctx/checkpoint!
+  (syntax-rules ()
+    ((_ args ...)
+     (ctx/checkpoint args ...))))
 "#;
 
 pub fn install(engine: &mut Engine) -> SteelResult<()> {

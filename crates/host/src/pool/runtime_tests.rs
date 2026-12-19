@@ -884,6 +884,117 @@ async fn leader_exit_terminates_lingering_group_even_if_wait_is_cancelled() {
 }
 
 #[tokio::test]
+async fn ctx_branch_pooled_lost_delivery_rollback_releases_child_and_lease() {
+    use crate::comms::OpenChannelOpts;
+    use crate::store::context::{FrameKind, NewContextFrame};
+    use cant_protocol::daemon::ChannelWorkspace;
+
+    let (mut f, r) = init("git");
+    f.config.pool.slots = 1;
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = ctx
+        .comms
+        .open_channel(
+            "cli-demo",
+            &r,
+            OpenChannelOpts {
+                name: Some("branch-pool".into()),
+                workspaces: vec![ChannelWorkspace {
+                    path: r.to_str().unwrap().into(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+
+    // Parent managed session bound to the mounted room creates a checkpoint.
+    let parent = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_str().unwrap().into(),
+            channel: Some(room.id.clone()),
+            handle: Some("branch-parent".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &parent.id, SessionStatus::Idle).await;
+    mgr.store()
+        .append_context_frame(NewContextFrame {
+            session_id: parent.id.clone(),
+            channel_id: None,
+            kind: FrameKind::User,
+            summary: None,
+            body: "Parent pooled mission".into(),
+            pinned: true,
+            refs: None,
+            created_at_ms: 100,
+        })
+        .unwrap();
+    ctx.session_id = parent.id.clone();
+    ctx.cwd = r.clone();
+
+    let cp_cap = ctx
+        .catalog
+        .get_by_api_path(&["ctx".into(), "checkpoint".into()])
+        .unwrap();
+    let cp = cp_cap
+        .call(&ctx, json!({ "brief": "Pooled seed", "rotate": false }))
+        .await
+        .unwrap();
+    let cp_id = cp["id"].as_str().unwrap().to_owned();
+
+    // Call ctx/branch with a pooled workspace and simulate lost runner delivery by invoking delivery_rollback!
+    let branch_cap = ctx
+        .catalog
+        .get_by_api_path(&["ctx".into(), "branch".into()])
+        .unwrap();
+    let branched = branch_cap
+        .call(
+            &ctx,
+            json!({
+                "id": cp_id,
+                "driver": "pi",
+                "cwd": r.to_str().unwrap(),
+                "handle": "pooled-child",
+                "workspace": { "task": "branch test" }
+            }),
+        )
+        .await
+        .unwrap();
+    let child_id = branched["sessionId"].as_str().unwrap().to_owned();
+    assert!(sessions.has_session(&child_id));
+    assert!(
+        sessions.pool().is_bound(&child_id),
+        "pooled ctx/branch child must be bound to its acquired workspace slot"
+    );
+
+    let rollback = branch_cap
+        .delivery_rollback(&ctx, &branched)
+        .expect("pooled ctx/branch must provide a delivery_rollback closure");
+    rollback();
+
+    assert!(
+        !sessions.has_session(&child_id),
+        "lost-delivery rollback must remove the orphaned branched child"
+    );
+    let slot = released(&mgr).await;
+    assert_eq!(
+        slot.state,
+        SlotState::Idle,
+        "lost-delivery rollback must release the pooled workspace lease back to Idle"
+    );
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn drain_fences_new_pool_starts_but_keeps_the_writer_until_eof() {
     let (f, repo) = init("git");
     let (mgr, _) = manager(&f);

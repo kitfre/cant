@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 19;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -497,6 +497,52 @@ CREATE TABLE repl_restart_totals (
 );
 "#;
 
+const MIGRATION_V20: &str = r#"
+ALTER TABLE sessions ADD COLUMN active_checkpoint_id TEXT;
+ALTER TABLE sessions ADD COLUMN checkpoint_seed_pending INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_seed_pending IN (0, 1));
+ALTER TABLE sessions ADD COLUMN pending_rotation_cp_id TEXT;
+CREATE TABLE context_frames (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    channel_id TEXT,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('user', 'assistant', 'repl_eval', 'receipt', 'digest', 'fold')),
+    summary TEXT NOT NULL,
+    body TEXT NOT NULL,
+    body_blob_hash TEXT,
+    byte_len INTEGER NOT NULL,
+    approx_tokens INTEGER NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    refs_json TEXT,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_context_frames_session_seq ON context_frames(session_id, seq);
+CREATE INDEX idx_context_frames_session_pinned ON context_frames(session_id, pinned, seq);
+CREATE INDEX idx_context_frames_channel ON context_frames(channel_id, created_at_ms);
+
+CREATE TABLE context_checkpoints (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    channel_id TEXT,
+    parent_cp_id TEXT,
+    brief TEXT NOT NULL,
+    projected_seed TEXT NOT NULL,
+    frame_refs_json TEXT NOT NULL,
+    pins_json TEXT NOT NULL,
+    digest_rev INTEGER,
+    total_approx_tokens INTEGER NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'auto_threshold', 'repl_recycle')),
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX idx_context_checkpoints_session ON context_checkpoints(session_id, created_at_ms DESC);
+CREATE INDEX idx_context_checkpoints_channel ON context_checkpoints(channel_id, created_at_ms DESC);
+
+CREATE TRIGGER delete_session_context AFTER DELETE ON sessions BEGIN
+    DELETE FROM context_frames WHERE session_id = old.id;
+    DELETE FROM context_checkpoints WHERE session_id = old.id;
+END;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -733,6 +779,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v19", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v19 migration", e))?;
+    }
+    if version < 20 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v20 migration", e))?;
+        tx.execute_batch(MIGRATION_V20)
+            .map_err(|e| classify_migration_error("apply v20 migration", e))?;
+        tx.pragma_update(None, "user_version", 20u32)
+            .map_err(|e| classify_migration_error("set user_version v20", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v20 migration", e))?;
     }
     Ok(())
 }
@@ -1222,7 +1279,7 @@ mod tests {
 
         let db = Connection::open(&path).unwrap();
         let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap();
-        assert_eq!(count("PRAGMA user_version"), 19);
+        assert_eq!(count("PRAGMA user_version"), CURRENT_SCHEMA_VERSION);
         assert_eq!(count("SELECT count(*) FROM channels"), 1);
         assert_eq!(count("SELECT count(*) FROM sessions WHERE id='guide'"), 1);
         assert_eq!(count("SELECT count(*) FROM skill_overrides"), 1);
@@ -1264,10 +1321,8 @@ mod tests {
         drop(db);
         assert!(matches!(
             StateStore::open(&cfg),
-            Err(DbOpenError::SchemaTooNew {
-                found: 20,
-                supported: 19
-            })
+            Err(DbOpenError::SchemaTooNew { found, supported })
+                if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
         ));
     }
 
@@ -1473,5 +1528,85 @@ mod tests {
             [(1, None), (2, None), (3, Some(position))]
         );
         store.shutdown();
+    }
+
+    #[test]
+    fn migrates_v19_to_v20_preserving_sessions_and_matching_fresh_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in [
+                MIGRATION_V1,
+                MIGRATION_V2,
+                MIGRATION_V3,
+                MIGRATION_V4,
+                MIGRATION_V5,
+                MIGRATION_V6,
+                MIGRATION_V7,
+                MIGRATION_V8,
+                MIGRATION_V9,
+                MIGRATION_V10,
+                MIGRATION_V11,
+                MIGRATION_V12,
+                MIGRATION_V13,
+                MIGRATION_V14,
+                MIGRATION_V15,
+                MIGRATION_V16,
+                MIGRATION_V17,
+                MIGRATION_V18,
+                MIGRATION_V19,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO sessions(id, driver, cwd, role, status, next_turn_seq, created_at, updated_at, context_usage_json)
+                 VALUES ('sess_legacy', 'agy', '/workspace/demo', 'peer', 'hibernated', 2, 100, 200,
+                         '{\"usedTokens\":1000,\"contextWindow\":10000,\"source\":\"exact\",\"updatedAtMs\":200}');
+                 PRAGMA user_version = 19;",
+            )
+            .unwrap();
+        }
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("migrate v19 to v20");
+        assert!(notice.is_none());
+        let snap = store.load_sessions_snapshot().unwrap();
+        assert_eq!(snap.sessions.len(), 1);
+        assert_eq!(snap.sessions[0].row.summary.id, "sess_legacy");
+        assert_eq!(snap.sessions[0].row.summary.active_checkpoint_id, None);
+        assert!(snap.sessions[0].row.summary.context_usage.is_some());
+        store.shutdown();
+
+        let upgraded = Connection::open(&path).unwrap();
+        let fresh = open_in_memory().unwrap();
+        assert_eq!(
+            upgraded
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let schema_objects = |conn: &Connection| -> Vec<(String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name FROM sqlite_master
+                     WHERE name IN ('context_frames', 'context_checkpoints', 'delete_session_context',
+                                    'idx_context_frames_session_seq', 'idx_context_frames_session_pinned',
+                                    'idx_context_frames_channel', 'idx_context_checkpoints_session',
+                                    'idx_context_checkpoints_channel')
+                     ORDER BY type, name",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(schema_objects(&upgraded), schema_objects(&fresh));
+        assert_eq!(schema_objects(&upgraded).len(), 8);
     }
 }

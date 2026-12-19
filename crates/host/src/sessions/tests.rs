@@ -3482,6 +3482,8 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
                     context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: handle_json,
@@ -3489,6 +3491,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                 interrupted_turn_seq: None,
                 resume_mode: None,
                 system_prompt: None,
+                checkpoint_seed_pending: false,
                 next_turn_seq: 1,
                 created_at: 100,
                 updated_at: 100,
@@ -3985,6 +3988,8 @@ exec sleep 30
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
                     context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
                 },
                 daemon_epoch_id: Some("old-epoch".into()),
                 driver_handle_json: Some(handle_json.clone()),
@@ -3992,6 +3997,7 @@ exec sleep 30
                 interrupted_turn_seq: None,
                 resume_mode: None,
                 system_prompt: None,
+                checkpoint_seed_pending: false,
                 next_turn_seq: 1,
                 created_at: 1000,
                 updated_at: 1000,
@@ -4446,6 +4452,8 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
                 interrupted_turn_seq: Some(1),
                 last_turn_metrics: None,
                 context_usage: None,
+                active_checkpoint_id: None,
+                auto_rotate_percent: None,
             },
             daemon_epoch_id: Some("old-epoch".into()),
             driver_handle_json: None,
@@ -4453,6 +4461,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
             interrupted_turn_seq: Some(1),
             resume_mode: None,
             system_prompt: None,
+            checkpoint_seed_pending: false,
             next_turn_seq: 1,
             created_at: 1000,
             updated_at: 1000,
@@ -9570,6 +9579,11 @@ exec sleep 30
                 },
                 Arc::clone(&store),
             ));
+            // This test specifically verifies native resume at 170k/200k (85%) without auto-rotation.
+            mgr.set_context_config_override(Some(crate::config::ContextConfig {
+                auto_rotate_percent: None,
+                ..Default::default()
+            }));
             let mut ev = mgr.subscribe_events();
             let s_alias = mgr
                 .start_session(StartSessionOpts {
@@ -9906,5 +9920,1824 @@ exec sleep 30
             mgr.shutdown_all();
             store.shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn auto_rotation_exact_threshold_no_loop_and_estimated_never_triggers() {
+        use super::pi_rpc::PiLaunchConfig;
+        use crate::config::ContextConfig;
+        use crate::store::context::CheckpointTrigger;
+        use cant_protocol::daemon::ContextUsageSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("agy_prompts.log");
+        let spawn_count = dir.path().join("agy_spawns.log");
+        // Mock ACP script:
+        // - Logs each spawn and each prompt line
+        // - Emits 85% Exact usage on every turn (tests: turn 1 rotates, fresh handle turn 0 does NOT loop, turn 2 rotates again!)
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+echo "spawn" >> {spawn_log:?}
+while IFS= read -r line; do
+  echo "$line" >> {prompt_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn reply"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            spawn_log = spawn_count,
+            prompt_log = prompt_log
+        ));
+
+        let store = Arc::new(crate::store::StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(sess.auto_rotate_percent, Some(80));
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        // Turn 1 hits 85% Exact -> auto-rotates cleanly at turn end to Hibernated with cleared context_usage.
+        mgr.prompt(&sess.id, "initial task payload".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let rotated = wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+        assert_eq!(
+            rotated.context_usage, None,
+            "rotation must clear context_usage"
+        );
+        let cp1 = rotated
+            .active_checkpoint_id
+            .clone()
+            .expect("auto-rotation must set active_checkpoint_id");
+        let cp1_row = store.get_context_checkpoint(&cp1).unwrap().unwrap();
+        assert_eq!(cp1_row.trigger, CheckpointTrigger::AutoThreshold);
+        assert!(cp1_row.projected_seed.contains("initial task payload"));
+
+        // Wake with next prompt on fresh handle:
+        // Opening turn ALSO reports 85% Exact, but MUST NOT immediately re-rotate on turn 0 (anti-loop guard)!
+        mgr.prompt(&sess.id, "work after rotation".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let after_t0 = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(after_t0.active_checkpoint_id.as_deref(), Some(cp1.as_str()));
+        assert_eq!(
+            after_t0.context_usage.as_ref().map(|u| u.used_tokens),
+            Some(85_000)
+        );
+        // Verify opening prompt on fresh handle received projected_seed and suppressed legacy replay!
+        let logged_prompts = std::fs::read_to_string(&prompt_log).unwrap();
+        assert!(
+            logged_prompts.contains(&format!("[context-checkpoint {cp1}]")),
+            "rotated handle must receive checkpoint projected_seed: {logged_prompts}"
+        );
+        assert!(
+            !logged_prompts.contains("[resumed-session-context]"),
+            "legacy 10x800B replay must be suppressed when checkpoint seed applies"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&spawn_count)
+                .unwrap()
+                .lines()
+                .count(),
+            2,
+            "fresh handle must have spawned once on wake without looping"
+        );
+
+        // Turn 2 on the rotated handle hits 85% Exact -> now rotates to cp2 (chained to parent cp1)!
+        mgr.prompt(&sess.id, "second turn on rotated handle".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let rotated2 = wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+        assert_eq!(rotated2.context_usage, None);
+        let cp2 = rotated2
+            .active_checkpoint_id
+            .expect("second auto checkpoint");
+        assert_ne!(cp2, cp1);
+        let cp2_row = store.get_context_checkpoint(&cp2).unwrap().unwrap();
+        assert_eq!(cp2_row.parent_cp_id.as_deref(), Some(cp1.as_str()));
+        mgr.shutdown_all();
+
+        // Estimated usage >= 80% on Pi MUST NEVER trigger auto-rotation!
+        let pi_dir = tempfile::tempdir().unwrap();
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-est-1","model":{"id":"test-m","contextWindow":100000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"est ok"}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"tokens":{"total":90000},"contextUsage":{"tokens":90000,"contextWindow":100000,"percent":90}}}'
+exec sleep 30
+"#;
+        let pi_store = Arc::new(crate::store::StateStore::in_memory());
+        let pi_mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&pi_store))),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), pi_script.into()],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&pi_store),
+        ));
+        pi_mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+        let mut pi_ev = pi_mgr.subscribe_events();
+        let pi_s = pi_mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: pi_dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut pi_ev, &pi_s.id, SessionStatus::Idle).await;
+        pi_mgr
+            .prompt(&pi_s.id, "estimated check".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut pi_ev, &pi_s.id, SessionStatus::Running).await;
+        let pi_idle = wait_for_status(&mut pi_ev, &pi_s.id, SessionStatus::Idle).await;
+        let est = pi_idle.context_usage.expect("estimated usage present");
+        assert_eq!(est.source, ContextUsageSource::Estimated);
+        assert!(est.percent() >= 80.0);
+        // Give a brief settle window and confirm it stayed Idle (NOT Hibernated) with no checkpoints!
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let listed = pi_mgr.list_sessions().0;
+        let cur = listed.iter().find(|s| s.id == pi_s.id).unwrap();
+        assert_eq!(cur.status, SessionStatus::Idle);
+        assert_eq!(cur.active_checkpoint_id, None);
+        assert!(pi_store
+            .list_context_checkpoints(&pi_s.id, 10)
+            .unwrap()
+            .is_empty());
+        pi_mgr.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn pi_rotation_allocates_brand_new_session_file_and_injects_checkpoint_seed() {
+        use super::pi_rpc::PiLaunchConfig;
+        use crate::config::ContextConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("state");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let sessions_log = dir.path().join("pi_session_files.log");
+        let prompts_log = dir.path().join("pi_prompts.log");
+        let script_path = dir.path().join("mock_pi_rot.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                r#"#!/bin/sh
+sf=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--session" ]; then
+    sf="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+echo "$sf" >> {sessions_log:?}
+if [ -n "$sf" ]; then
+  echo '{{"type":"session"}}' >> "$sf"
+fi
+read -r init
+echo "{{\"id\":\"init-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{{\"sessionId\":\"pi-rot\",\"sessionFile\":\"$sf\",\"model\":{{\"id\":\"test-m\",\"contextWindow\":100000}}}}}}"
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"prompt"'*)
+      echo "$line" >> {prompts_log:?}
+      echo "{{\"id\":\"$req_id\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{{\"disposition\":\"started\"}}}}"
+      echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"pi turn done"}}}}'
+      echo '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","usage":{{"input":85000,"output":1000,"cacheRead":0,"cacheWrite":0,"totalTokens":86000}}}}}}'
+      echo '{{"type":"agent_settled"}}'
+      ;;
+    *'"type":"get_session_stats"'*)
+      echo "{{\"id\":\"$req_id\",\"type\":\"response\",\"command\":\"get_session_stats\",\"success\":true,\"data\":{{\"tokens\":{{\"total\":86000}},\"contextUsage\":{{\"tokens\":86000,\"contextWindow\":100000,\"percent\":86.0}}}}}}"
+      ;;
+  esac
+done
+"#,
+                sessions_log = sessions_log,
+                prompts_log = prompts_log
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(store_dir),
+            ..Default::default()
+        };
+        let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: script_path.to_string_lossy().into_owned().into(),
+                    prefix_args: vec![],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: work_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        // Turn 1 hits 86% Exact -> rotates to Hibernated.
+        mgr.prompt(&sess.id, "pi turn one".into()).await.unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let rotated = wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+        let cp_id = rotated.active_checkpoint_id.expect("pi rotated checkpoint");
+        assert_eq!(rotated.context_usage, None);
+
+        // Turn 2 wakes Pi on a brand-new unused session file path!
+        mgr.prompt(&sess.id, "pi turn two".into()).await.unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        let files: Vec<String> = std::fs::read_to_string(&sessions_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(files.len(), 2, "expected 2 Pi launches: {files:?}");
+        assert_ne!(
+            files[0], files[1],
+            "rotated Pi MUST use a brand-new session file path, never reuse the old non-empty JSONL"
+        );
+        assert!(
+            files[1].contains(&cp_id),
+            "rotated Pi session file should encode checkpoint id: {}",
+            files[1]
+        );
+        assert!(
+            std::fs::metadata(&files[0]).unwrap().len() > 0,
+            "old Pi session file remained non-empty and isolated"
+        );
+        let prompts = std::fs::read_to_string(&prompts_log).unwrap();
+        assert!(prompts.contains(&format!("[context-checkpoint {cp_id}]")));
+        assert!(!prompts.contains("[resumed-session-context]"));
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn deferred_rotation_preserves_room_membership_watches_env_and_turns() {
+        use crate::store::context::{CheckpointTrigger, CreateCheckpointRequest};
+        use cant_protocol::daemon::RoomBindingKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompts_log = dir.path().join("room_prompts.log");
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  echo "$line" >> {prompts_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"room ack"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            prompts_log = prompts_log
+        ));
+
+        let store = Arc::new(crate::store::StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let room = comms
+            .open_channel(
+                "human",
+                agy_fixture.dir.path(),
+                crate::comms::OpenChannelOpts {
+                    name: Some("#lab".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        let _ = comms.room_env_set(
+            "human",
+            Some(&room.id),
+            crate::comms::env::RoomSetOpts {
+                name: "digest".into(),
+                kind: RoomBindingKind::Value {
+                    value: json!({"goal": "preserve watches across rotation"}),
+                },
+                doc: None,
+                shared: true,
+                expectation: crate::comms::env::CasExpectation::Any,
+            },
+        );
+
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::clone(&comms),
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.start_channel_router();
+
+        let mut events = mgr.subscribe_events();
+        let peer = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                channel: Some(room.id.clone()),
+                handle: Some("watcher".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+        // Arm a room/watch on worker/status == "done".
+        let (_, watch) = comms
+            .room_env_watch(
+                &peer.id,
+                Some(&room.id),
+                "worker/status",
+                crate::comms::env::RoomWatchFilter::FieldEquals {
+                    field: "status".into(),
+                    value: json!("done"),
+                },
+                true,
+                Some("resume after worker finishes".into()),
+            )
+            .unwrap();
+        assert!(!watch.id.is_empty());
+
+        // Run turn 1 so session_turns and durable context_frames are populated.
+        mgr.prompt(&peer.id, "initial room turn".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &peer.id, SessionStatus::Running).await;
+        wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+        store.flush();
+        let turns_before = mgr.session_history(&peer.id).unwrap().1.len();
+        assert!(turns_before >= 2);
+
+        // Create checkpoint and schedule rotation cleanly (NOT SessionReset!).
+        let cp = store
+            .create_context_checkpoint(CreateCheckpointRequest {
+                session_id: peer.id.clone(),
+                channel_id: Some(room.id.clone()),
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "Paused waiting for worker/status".into(),
+                pins: serde_json::Map::new(),
+                digest_rev: comms.room_digest_rev(&room.id),
+                recent_full_frames: 8,
+                max_seed_tokens: 12_000,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: now_ms(),
+            })
+            .unwrap();
+        assert!(mgr.schedule_rotation(&peer.id, cp.id.clone()).unwrap());
+        let rotated = wait_for_status(&mut events, &peer.id, SessionStatus::Hibernated).await;
+        assert_eq!(
+            rotated.active_checkpoint_id.as_deref(),
+            Some(cp.id.as_str())
+        );
+        assert_eq!(rotated.context_usage, None);
+
+        // Verify room membership, room/env bindings, armed watch, and historical turns ALL survived!
+        assert_eq!(
+            mgr.session_history(&peer.id).unwrap().1.len(),
+            turns_before,
+            "deferred rotation must preserve historical session_turns"
+        );
+        assert_eq!(
+            mgr.room_channel_for_session(&peer.id).as_deref(),
+            Some(room.id.as_str())
+        );
+        let (_, watches) = comms.room_env_watches(&peer.id, Some(&room.id)).unwrap();
+        assert_eq!(watches.len(), 1, "armed room/watch MUST survive rotation");
+
+        // Trigger the armed watch -> rotated peer wakes automatically on a fresh handle
+        // receiving BOTH the checkpoint projected_seed AND the [room-watch] notification!
+        comms.touch_peer("worker-1", agy_fixture.dir.path(), HarnessKind::Worker);
+        comms
+            .join_channel("worker-1", agy_fixture.dir.path(), &room.id)
+            .unwrap();
+        let _ = comms.announce(
+            "worker-1",
+            agy_fixture.dir.path(),
+            Some("worker"),
+            None,
+            None,
+        );
+        let _ = comms.room_env_set(
+            "worker-1",
+            Some(&room.id),
+            crate::comms::env::RoomSetOpts {
+                name: "status".into(),
+                kind: RoomBindingKind::Value {
+                    value: json!({"status": "done"}),
+                },
+                doc: None,
+                shared: false,
+                expectation: crate::comms::env::CasExpectation::Any,
+            },
+        );
+
+        wait_for_status(&mut events, &peer.id, SessionStatus::Running).await;
+        wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+        let prompts = std::fs::read_to_string(&prompts_log).unwrap();
+        assert!(
+            prompts.contains(&format!("[context-checkpoint {}]", cp.id)),
+            "watch wakeup must inject checkpoint projected_seed: {prompts}"
+        );
+        assert!(
+            prompts.contains("[room-watch"),
+            "watch wakeup must deliver the room-watch notice: {prompts}"
+        );
+        assert!(prompts.contains("Paused waiting for worker/status"));
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn strict_imported_session_is_excluded_from_auto_and_manual_rotation() {
+        use crate::config::ContextConfig;
+        use crate::store::context::{
+            CheckpointTrigger, CreateCheckpointRequest, FrameKind, NewContextFrame,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("import_prompts.log");
+        // Mock ACP that supports native loadSession and reports 85% Exact usage on every turn.
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+      echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[]}}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      echo "$line" >> {prompt_log:?}
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-imported","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-imported","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"imported ack"}}}}}}}}'
+      echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      ;;
+  esac
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let sid = "sess_strict_import";
+        let handle_json = serde_json::to_string(&DriverSessionHandle::Agy {
+            acp_session_id: "acp-imported".into(),
+            supports_load: true,
+        })
+        .unwrap();
+        let room_id = {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let room = comms
+                .open_channel(
+                    "cli",
+                    agy_fixture.dir.path(),
+                    OpenChannelOpts {
+                        name: Some("imported-room".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .channel
+                .id;
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    model: None,
+                    available_models: Vec::new(),
+                    channel_id: Some(room.clone()),
+                    handle: Some("imported".into()),
+                    parent_session_id: None,
+                    role: AgentRole::Peer,
+                    status: SessionStatus::Hibernated,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
+                },
+                daemon_epoch_id: None,
+                driver_handle_json: Some(handle_json),
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                checkpoint_seed_pending: false,
+                next_turn_seq: 0,
+                created_at: 100,
+                updated_at: 100,
+            }));
+            store.flush();
+            store.shutdown();
+            let conn = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+            conn.execute(
+                "INSERT INTO conversation_imports
+                    (request_key, intent, source_key, created_room, import_id, channel_id, session_id, first_seq, last_seq)
+                 VALUES ('req-1', 'continue', 'src-1', 1, 'imp-1', ?1, ?2, 1, 1)",
+                rusqlite::params![&room, sid],
+            )
+            .unwrap();
+            room
+        };
+
+        // Boot 1: strict imported session reports auto_rotate_percent = None and refuses rotation.
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+
+            let listed = mgr.list_sessions().0;
+            let imported_sum = listed.iter().find(|s| s.id == sid).unwrap();
+            assert_eq!(
+                imported_sum.auto_rotate_percent, None,
+                "strict imported sessions must report auto_rotate_percent = None"
+            );
+
+            let mut events = mgr.subscribe_events();
+            mgr.prompt(sid, "first imported turn".into()).await.unwrap();
+            wait_for_status(&mut events, sid, SessionStatus::Running).await;
+            let after = wait_for_status(&mut events, sid, SessionStatus::Idle).await;
+            assert_eq!(after.active_checkpoint_id, None);
+            assert_eq!(after.auto_rotate_percent, None);
+            assert_eq!(
+                after.context_usage.as_ref().map(|u| u.used_tokens),
+                Some(85_000),
+                "strict imported session must stay live instead of auto-rotating at 85%"
+            );
+
+            // Manual rotation MUST also be rejected cleanly.
+            store
+                .append_context_frame(NewContextFrame {
+                    session_id: sid.into(),
+                    channel_id: Some(room_id.clone()),
+                    kind: FrameKind::User,
+                    summary: None,
+                    body: "snapshot note".into(),
+                    pinned: false,
+                    refs: None,
+                    created_at_ms: 200,
+                })
+                .unwrap();
+            let cp = store
+                .create_context_checkpoint(CreateCheckpointRequest {
+                    session_id: sid.into(),
+                    channel_id: Some(room_id.clone()),
+                    parent_cp_id: None,
+                    since_cp_id: None,
+                    brief: "snapshot".into(),
+                    pins: serde_json::Map::new(),
+                    digest_rev: None,
+                    recent_full_frames: 8,
+                    max_seed_tokens: 12_000,
+                    trigger: CheckpointTrigger::Manual,
+                    created_at_ms: 201,
+                })
+                .unwrap();
+            let err = mgr
+                .schedule_rotation(sid, cp.id)
+                .expect_err("manual rotation of strict imported session must fail");
+            assert!(err.contains("imported"), "unexpected error: {err}");
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Boot 2 (restart): strict imported session STILL has its native handle and wakes cleanly!
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut events = mgr.subscribe_events();
+            mgr.prompt(sid, "second imported turn after restart".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, sid, SessionStatus::Running).await;
+            let after = wait_for_status(&mut events, sid, SessionStatus::Idle).await;
+            assert_eq!(after.resume_mode, Some(ResumeMode::Native));
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_checkpoint_seed_survives_init_and_daemon_restart_before_first_prompt() {
+        use crate::store::context::{
+            CheckpointTrigger, CreateCheckpointRequest, FrameKind, NewContextFrame,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("restart_seed_prompts.log");
+        // Mock ACP supporting native loadSession so daemon restart resumes natively!
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-branch-native","configOptions":[]}}}}'
+      ;;
+    *'"method":"session/load"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+      echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[]}}}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      echo "$line" >> {prompt_log:?}
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+      echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-branch-native","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"seed ok"}}}}}}}}'
+      echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+      ;;
+  esac
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+
+        // Boot 1: start branch WITHOUT prompting, wait for native init (Idle), then shut down!
+        let (child_id, child_cp_id) = {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            store
+                .append_context_frame(NewContextFrame {
+                    session_id: "sess_parent".into(),
+                    channel_id: None,
+                    kind: FrameKind::User,
+                    summary: None,
+                    body: "Critical parent constraint before restart".into(),
+                    pinned: true,
+                    refs: None,
+                    created_at_ms: 100,
+                })
+                .unwrap();
+            let parent_cp = store
+                .create_context_checkpoint(CreateCheckpointRequest {
+                    session_id: "sess_parent".into(),
+                    channel_id: None,
+                    parent_cp_id: None,
+                    since_cp_id: None,
+                    brief: "Branch mission seed".into(),
+                    pins: serde_json::Map::new(),
+                    digest_rev: None,
+                    recent_full_frames: 8,
+                    max_seed_tokens: 12_000,
+                    trigger: CheckpointTrigger::Manual,
+                    created_at_ms: 101,
+                })
+                .unwrap();
+
+            let mut events = mgr.subscribe_events();
+            let child = mgr
+                .start_with_checkpoint(
+                    StartSessionOpts {
+                        driver: "agy".into(),
+                        cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                        handle: Some("branch-lazy".into()),
+                        ..Default::default()
+                    },
+                    crate::comms::SessionAdmission::LocalAdmin,
+                    parent_cp.id,
+                    "sess_parent".into(),
+                )
+                .unwrap();
+            let child_cp_id = child.active_checkpoint_id.clone().unwrap();
+            wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+
+            // Native handle was saved on init, but NO prompt was delivered yet!
+            mgr.shutdown_all();
+            store.shutdown();
+            (child.id, child_cp_id)
+        };
+
+        // Boot 2: daemon restarts, child resumes natively, and FIRST real prompt STILL gets the seed!
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut events = mgr.subscribe_events();
+            mgr.prompt(&child_id, "first prompt after restart".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &child_id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
+
+            mgr.prompt(&child_id, "second prompt no repeat".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &child_id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
+
+            let lines: Vec<String> = std::fs::read_to_string(&prompt_log)
+                .unwrap()
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            assert_eq!(lines.len(), 2, "expected exactly 2 prompts: {lines:?}");
+            assert!(
+                lines[0].contains(&format!("[context-checkpoint {child_cp_id}]")),
+                "first prompt after restart MUST still receive checkpoint seed: {}",
+                lines[0]
+            );
+            assert!(lines[0].contains("Branch mission seed"));
+            assert!(lines[0].contains("Critical parent constraint before restart"));
+            assert!(
+                !lines[1].contains(&format!("[context-checkpoint {child_cp_id}]")),
+                "second prompt MUST NOT repeat consumed checkpoint seed: {}",
+                lines[1]
+            );
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_second_rotation_carries_pinned_and_prior_brief_after_parent_removal() {
+        use crate::config::ContextConfig;
+        use crate::store::context::{
+            CheckpointTrigger, CreateCheckpointRequest, FrameKind, NewContextFrame,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("branch_rot_prompts.log");
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  echo "$line" >> {prompt_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"step done"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut events = mgr.subscribe_events();
+        let parent = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                handle: Some("parent".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &parent.id, SessionStatus::Idle).await;
+
+        store
+            .append_context_frame(NewContextFrame {
+                session_id: parent.id.clone(),
+                channel_id: None,
+                kind: FrameKind::User,
+                summary: None,
+                body: "PINNED INVARIANT: never rewrite lockfile".into(),
+                pinned: true,
+                refs: None,
+                created_at_ms: 100,
+            })
+            .unwrap();
+        let parent_cp = store
+            .create_context_checkpoint(CreateCheckpointRequest {
+                session_id: parent.id.clone(),
+                channel_id: None,
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "Parent mission: parser cleanup".into(),
+                pins: serde_json::Map::new(),
+                digest_rev: None,
+                recent_full_frames: 8,
+                max_seed_tokens: 12_000,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: 101,
+            })
+            .unwrap();
+
+        let child = mgr
+            .start_with_checkpoint(
+                StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    handle: Some("child".into()),
+                    ..Default::default()
+                },
+                crate::comms::SessionAdmission::LocalAdmin,
+                parent_cp.id,
+                parent.id.clone(),
+            )
+            .unwrap();
+        let child_cp0 = child.active_checkpoint_id.clone().unwrap();
+        wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+
+        // Remove parent completely — child owns its snapshot and must survive intact!
+        mgr.remove_session(&parent.id).unwrap();
+        store.flush();
+
+        // Turn 1 on branched child (85% Exact, anti-loop skips rotation).
+        mgr.prompt(&child.id, "child work step 1".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &child.id, SessionStatus::Running).await;
+        wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+
+        // Turn 2 on branched child (85% Exact -> auto-rotates to child_cp1!).
+        mgr.prompt(&child.id, "child work step 2".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &child.id, SessionStatus::Running).await;
+        let rotated = wait_for_status(&mut events, &child.id, SessionStatus::Hibernated).await;
+        let child_cp1 = rotated
+            .active_checkpoint_id
+            .expect("child should auto-rotate to second checkpoint");
+        assert_ne!(child_cp1, child_cp0);
+
+        let cp1_row = store.get_context_checkpoint(&child_cp1).unwrap().unwrap();
+        assert_eq!(cp1_row.parent_cp_id.as_deref(), Some(child_cp0.as_str()));
+        assert!(
+            cp1_row
+                .projected_seed
+                .contains("Parent mission: parser cleanup"),
+            "second checkpoint must carry forward prior checkpoint brief: {}",
+            cp1_row.projected_seed
+        );
+        assert!(
+            cp1_row
+                .projected_seed
+                .contains("PINNED INVARIANT: never rewrite lockfile"),
+            "second checkpoint must carry forward earlier pinned frame: {}",
+            cp1_row.projected_seed
+        );
+        assert!(
+            cp1_row.projected_seed.contains("child work step 2"),
+            "second checkpoint must include post-branch child work: {}",
+            cp1_row.projected_seed
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[test]
+    fn pins_weak_registration_prunes_dropped_and_unregistered_workspaces() {
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = SessionManager::with_store(comms, InteractiveLaunchConfig::default(), store);
+
+        let pins_a = Arc::new(crate::capabilities::workspace::Pins::default());
+        pins_a.set_for_test("k1", json!("v1"));
+        mgr.register_pins("sess_a", &pins_a);
+        assert_eq!(mgr.snapshot_pins("sess_a").get("k1"), Some(&json!("v1")));
+
+        // Explicit unregister clears pins immediately.
+        mgr.unregister_pins("sess_a");
+        assert!(mgr.snapshot_pins("sess_a").is_empty());
+
+        // Dropping an Arc<Pins> without explicit unregister leaves no leaked strong ref.
+        {
+            let pins_b = Arc::new(crate::capabilities::workspace::Pins::default());
+            pins_b.set_for_test("k2", json!("v2"));
+            mgr.register_pins("sess_b", &pins_b);
+            assert_eq!(mgr.snapshot_pins("sess_b").get("k2"), Some(&json!("v2")));
+        }
+        assert!(mgr.snapshot_pins("sess_b").is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotation_during_delayed_shutdown_is_not_overwritten_by_concurrent_rename() {
+        use crate::config::ContextConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shutdown_marker = dir.path().join("shutdown_started");
+        // Mock ACP that emits 85% Exact usage and delays ~350ms on EOF/SIGTERM shutdown so
+        // rename_session runs right in the middle of proc.shutdown().await!
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"trap 'touch {marker:?}; sleep 0.35; exit 0' TERM
+{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ok"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+touch {marker:?}
+sleep 0.35
+"#,
+            marker = shutdown_marker
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let (sid, cp_id) = {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+
+            let mut events = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    handle: Some("original-handle".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+            // Trigger 85% Exact auto-rotation.
+            mgr.prompt(&sess.id, "trigger rotation".into())
+                .await
+                .unwrap();
+
+            // Wait until the delayed shutdown begins, then execute a concurrent rename_session!
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !shutdown_marker.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            assert!(
+                shutdown_marker.exists(),
+                "expected delayed shutdown to begin"
+            );
+            let renamed = mgr
+                .rename_session(&sess.id, "renamed-during-shutdown")
+                .unwrap();
+            assert_eq!(renamed.handle.as_deref(), Some("renamed-during-shutdown"));
+            assert_eq!(
+                renamed.status,
+                SessionStatus::Hibernated,
+                "in-memory entry must already be transitioned to Hibernated before proc.shutdown()"
+            );
+
+            let hibernated =
+                wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+            assert_eq!(
+                hibernated.handle.as_deref(),
+                Some("renamed-during-shutdown")
+            );
+            let cp = hibernated
+                .active_checkpoint_id
+                .expect("rotated checkpoint must be preserved");
+            mgr.shutdown_all();
+            store.shutdown();
+            (sess.id, cp)
+        };
+
+        // Reopen SQLite from disk: rotated state MUST survive (not overwritten by stale handle/usage!).
+        let (store2, _) = StateStore::open(&cfg).unwrap();
+        let snap = store2.load_sessions_snapshot().unwrap();
+        let row = &snap
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == sid)
+            .unwrap()
+            .row;
+        assert_eq!(row.summary.status, SessionStatus::Hibernated);
+        assert_eq!(
+            row.summary.handle.as_deref(),
+            Some("renamed-during-shutdown")
+        );
+        assert_eq!(
+            row.driver_handle_json, None,
+            "concurrent rename MUST NOT restore stale driver_handle_json"
+        );
+        assert_eq!(
+            row.summary.context_usage, None,
+            "concurrent rename MUST NOT restore stale context_usage"
+        );
+        assert_eq!(
+            row.summary.active_checkpoint_id.as_deref(),
+            Some(cp_id.as_str())
+        );
+        assert!(
+            row.checkpoint_seed_pending,
+            "concurrent rename MUST NOT clear checkpoint_seed_pending"
+        );
+        store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn non_native_replay_excludes_live_turn_and_retains_legacy_v19_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("v19_replay_prompts.log");
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  echo "$line" >> {prompt_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"replied"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let sid = "sess_legacy_v19";
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    model: None,
+                    available_models: Vec::new(),
+                    channel_id: None,
+                    handle: Some("legacy".into()),
+                    parent_session_id: None,
+                    role: AgentRole::Peer,
+                    status: SessionStatus::Hibernated,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
+                },
+                daemon_epoch_id: None,
+                driver_handle_json: None,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                checkpoint_seed_pending: false,
+                next_turn_seq: 2,
+                created_at: 100,
+                updated_at: 100,
+            }));
+            store.send(StoreOp::InsertTurn {
+                session_id: sid.into(),
+                next_turn_seq: 1,
+                turn: SessionTurn {
+                    seq: 1,
+                    role: "user".into(),
+                    text: "legacy goal alpha".into(),
+                    timestamp_ms: 101,
+                },
+                audience: TurnAudience::Coordination,
+            });
+            store.send(StoreOp::InsertTurn {
+                session_id: sid.into(),
+                next_turn_seq: 2,
+                turn: SessionTurn {
+                    seq: 2,
+                    role: "assistant".into(),
+                    text: "legacy answer beta".into(),
+                    timestamp_ms: 102,
+                },
+                audience: TurnAudience::Coordination,
+            });
+            store.flush();
+            store.shutdown();
+        }
+
+        // Boot SessionManager with zero prior context_frames (populated v19 session) and no native resume.
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        let mut events = mgr.subscribe_events();
+        mgr.prompt(sid, "fresh live question".into()).await.unwrap();
+        wait_for_status(&mut events, sid, SessionStatus::Running).await;
+        wait_for_status(&mut events, sid, SessionStatus::Idle).await;
+
+        let delivered = std::fs::read_to_string(&prompt_log).unwrap();
+        assert!(
+            delivered.contains("[resumed-session-context]")
+                && delivered.contains("legacy goal alpha")
+                && delivered.contains("legacy answer beta"),
+            "populated v19 session without prior frames must retain legacy history: {delivered}"
+        );
+        assert_eq!(
+            delivered.matches("fresh live question").count(),
+            1,
+            "live prompt must appear exactly once (never duplicated in replay): {delivered}"
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn missing_checkpoint_seed_fails_turn_without_sending_unseeded_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("should_stay_empty.log");
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  echo "$line" >> {prompt_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let sid = "sess_missing_seed";
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            store.send(StoreOp::UpsertSession(SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    model: None,
+                    available_models: Vec::new(),
+                    channel_id: None,
+                    handle: Some("missing-seed".into()),
+                    parent_session_id: None,
+                    role: AgentRole::Peer,
+                    status: SessionStatus::Hibernated,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: None,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: Some("cp-does-not-exist".into()),
+                    auto_rotate_percent: None,
+                },
+                daemon_epoch_id: None,
+                driver_handle_json: None,
+                in_flight_turn_seq: None,
+                interrupted_turn_seq: None,
+                resume_mode: None,
+                system_prompt: None,
+                checkpoint_seed_pending: true,
+                next_turn_seq: 0,
+                created_at: 100,
+                updated_at: 100,
+            }));
+            store.flush();
+            store.shutdown();
+        }
+
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        let mut events = mgr.subscribe_events();
+        mgr.prompt(sid, "do not send unseeded".into())
+            .await
+            .unwrap();
+        let failed = wait_for_status(&mut events, sid, SessionStatus::Error).await;
+        assert!(
+            failed
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("checkpoint seed"),
+            "missing seed must surface clear error: {:?}",
+            failed.last_error
+        );
+        assert!(
+            !prompt_log.exists(),
+            "driver must NEVER receive an unseeded prompt when seed consumption fails"
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn schedule_rotation_commits_owner_checked_pending_reservation_and_clears_on_restart() {
+        use crate::store::context::{
+            CheckpointTrigger, CreateCheckpointRequest, FrameKind, NewContextFrame,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let agy_fixture = MockAcpFixture::new(&format!("{HANDSHAKE}\nexec sleep 30"));
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+
+        let (sid, cp_id) = {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut events = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+            // Start a turn that blocks in sleep 30 so schedule_rotation reserves pending_rotation_cp_id.
+            mgr.prompt(&sess.id, "in flight".into()).await.unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+
+            // Foreign / unknown checkpoint ID is rejected cleanly by checked SQLite reservation.
+            assert!(mgr
+                .schedule_rotation(&sess.id, "cp-unknown-foreign".into())
+                .is_err());
+
+            // Create owned checkpoint and reserve it while turn is in flight.
+            store
+                .append_context_frame(NewContextFrame {
+                    session_id: sess.id.clone(),
+                    channel_id: None,
+                    kind: FrameKind::User,
+                    summary: None,
+                    body: "keep me".into(),
+                    pinned: false,
+                    refs: None,
+                    created_at_ms: 100,
+                })
+                .unwrap();
+            let cp = store
+                .create_context_checkpoint(CreateCheckpointRequest {
+                    session_id: sess.id.clone(),
+                    channel_id: None,
+                    parent_cp_id: None,
+                    since_cp_id: None,
+                    brief: "Reserved target".into(),
+                    pins: serde_json::Map::new(),
+                    digest_rev: None,
+                    recent_full_frames: 4,
+                    max_seed_tokens: 4_000,
+                    trigger: CheckpointTrigger::Manual,
+                    created_at_ms: 101,
+                })
+                .unwrap();
+            assert!(mgr.schedule_rotation(&sess.id, cp.id.clone()).unwrap());
+
+            // Verify durable pending_rotation_cp_id is already committed before returning Ok(true)!
+            let conn = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+            let reserved: Option<String> = conn
+                .query_row(
+                    "SELECT pending_rotation_cp_id FROM sessions WHERE id = ?1",
+                    rusqlite::params![&sess.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reserved.as_deref(), Some(cp.id.as_str()));
+
+            mgr.shutdown_all();
+            store.shutdown();
+            (sess.id, cp.id)
+        };
+
+        // Restart: reconcile_epoch clears transient pending_rotation_cp_id while keeping the checkpoint durable.
+        let (store2, _) = StateStore::open(&cfg).unwrap();
+        store2.reconcile_previous_epoch().unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+        let after_restart: Option<String> = conn
+            .query_row(
+                "SELECT pending_rotation_cp_id FROM sessions WHERE id = ?1",
+                rusqlite::params![&sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_restart, None);
+        assert!(store2.get_context_checkpoint(&cp_id).unwrap().is_some());
+        store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_updated_events_reflect_live_auto_rotate_percent_policy() {
+        use crate::config::ContextConfig;
+
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#
+        ));
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let idle1 = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(idle1.auto_rotate_percent, Some(80));
+
+        // Update policy at runtime -> subsequent outward SessionUpdated events reflect the new threshold!
+        *mgr.context_config_override.write().unwrap() = Some(ContextConfig {
+            auto_rotate_percent: Some(72),
+            ..Default::default()
+        });
+        mgr.prompt(&sess.id, "hello".into()).await.unwrap();
+        let running = wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        assert_eq!(
+            running.auto_rotate_percent,
+            Some(72),
+            "outward SessionUpdated event must refresh auto_rotate_percent from live policy"
+        );
+        let idle2 = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(idle2.auto_rotate_percent, Some(72));
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn branch_inherited_pin_turn_seq_does_not_collide_with_child_local_replay_exclusion() {
+        use crate::store::context::{CheckpointTrigger, CreateCheckpointRequest, FrameKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let prompt_log = dir.path().join("branch_collision_prompts.log");
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  echo "$line" >> {prompt_log:?}
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ack"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#,
+            prompt_log = prompt_log
+        ));
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+
+        // Boot 1: parent runs 3 turns, pins parent user turn 3 (refs.turnSeq = 3), branches child,
+        // and child completes child turns 1 & 2 (so next child turn will be turnSeq = 3!).
+        let child_id = {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut events = mgr.subscribe_events();
+            let parent = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &parent.id, SessionStatus::Idle).await;
+
+            for (i, msg) in [
+                "parent turn 1",
+                "parent turn 2",
+                "PINNED PARENT TURN 3 RULE",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                mgr.prompt(&parent.id, msg.into()).await.unwrap();
+                wait_for_status(&mut events, &parent.id, SessionStatus::Running).await;
+                wait_for_status(&mut events, &parent.id, SessionStatus::Idle).await;
+                if i == 2 {
+                    store.flush();
+                }
+            }
+            // Pin parent user turn 3 (its refs has {"turnSeq": 3} — wait: user turns are odd seqs 1, 3, 5;
+            // also explicitly record a pinned turnSeq=3 user frame if seqs differed, and pin whichever has turnSeq=3!).
+            let frames = store
+                .list_context_frames(&parent.id, None, Some(FrameKind::User), None, 20)
+                .unwrap();
+            let parent_turn3 = frames
+                .iter()
+                .find(|f| {
+                    f.refs
+                        .as_ref()
+                        .and_then(|v| v.get("turnSeq"))
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(3)
+                })
+                .expect("parent should have a user frame with turnSeq=3");
+            assert!(store
+                .set_context_frame_pinned(&parent.id, &parent_turn3.id, true)
+                .unwrap());
+            let pinned_text = store
+                .get_context_frame(&parent_turn3.id)
+                .unwrap()
+                .unwrap()
+                .body;
+
+            let parent_cp = store
+                .create_context_checkpoint(CreateCheckpointRequest {
+                    session_id: parent.id.clone(),
+                    channel_id: None,
+                    parent_cp_id: None,
+                    since_cp_id: None,
+                    brief: "Branch with pinned turn 3".into(),
+                    pins: serde_json::Map::new(),
+                    digest_rev: None,
+                    recent_full_frames: 8,
+                    max_seed_tokens: 12_000,
+                    trigger: CheckpointTrigger::Manual,
+                    created_at_ms: now_ms(),
+                })
+                .unwrap();
+
+            let child = mgr
+                .start_with_checkpoint(
+                    StartSessionOpts {
+                        driver: "agy".into(),
+                        cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                        ..Default::default()
+                    },
+                    crate::comms::SessionAdmission::LocalAdmin,
+                    parent_cp.id,
+                    parent.id.clone(),
+                )
+                .unwrap();
+            wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+
+            // Complete child turn 1 (user seq=1, assistant seq=2) so next user turn is seq=3!
+            mgr.prompt(&child.id, "child work turn 1".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &child.id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &child.id, SessionStatus::Idle).await;
+            store.flush();
+
+            // Verify cloned pinned frame moved turnSeq -> sourceTurnSeq.
+            let child_pinned = store
+                .list_context_frames(&child.id, None, None, Some(true), 20)
+                .unwrap();
+            assert_eq!(child_pinned.len(), 1);
+            assert_eq!(
+                child_pinned[0].refs.as_ref().and_then(|v| v.get("turnSeq")),
+                None,
+                "cloned frame must not keep parent turnSeq"
+            );
+            assert_eq!(
+                child_pinned[0]
+                    .refs
+                    .as_ref()
+                    .and_then(|v| v.get("sourceTurnSeq"))
+                    .and_then(serde_json::Value::as_u64),
+                Some(3)
+            );
+
+            mgr.shutdown_all();
+            store.shutdown();
+            (child.id, pinned_text)
+        };
+
+        // Clear prompt log before Boot 2 non-native resume on child turnSeq = 3.
+        std::fs::write(&prompt_log, "").unwrap();
+        let (child_id, pinned_text) = child_id;
+
+        // Boot 2: non-native resume for child turnSeq = 3 -> inherited parent pin MUST survive,
+        // while live child turn 3 is excluded from replay (appearing exactly once)!
+        {
+            let (store, _) = StateStore::open(&cfg).unwrap();
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                comms,
+                InteractiveLaunchConfig {
+                    agy: agy_fixture.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            let mut events = mgr.subscribe_events();
+            mgr.prompt(&child_id, "child live prompt turn 3".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &child_id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
+
+            let delivered = std::fs::read_to_string(&prompt_log).unwrap();
+            assert!(
+                delivered.contains(&pinned_text),
+                "inherited pinned frame (sourceTurnSeq=3) MUST NOT be stripped by child turnSeq=3 exclusion: {delivered}"
+            );
+            assert!(
+                delivered.contains("child work turn 1"),
+                "child prior history must be present in non-native replay: {delivered}"
+            );
+            assert_eq!(
+                delivered.matches("child live prompt turn 3").count(),
+                1,
+                "live child turn 3 must not be duplicated in replay: {delivered}"
+            );
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_shutdown_queued_handoff_is_not_restarted_after_concurrent_reset() {
+        use crate::config::ContextConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shutdown_marker = dir.path().join("reset_shutdown_started");
+        let spawn_log = dir.path().join("reset_spawns.log");
+        // Mock ACP:
+        // - Logs every spawn
+        // - Takes 250ms on turn 1 so a second prompt can be queued in cmd_rx before turn 1 ends
+        // - Emits 85% Exact usage to trigger auto-rotation with that queued input as a handoff
+        // - Sleeps 400ms during shutdown after touching `shutdown_marker` so reset_session races in!
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"trap 'touch {marker:?}; sleep 0.4; exit 0' TERM
+echo "spawn" >> {spawns:?}
+{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    sleep 0.25
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+touch {marker:?}
+sleep 0.4
+"#,
+            marker = shutdown_marker,
+            spawns = spawn_log
+        ));
+
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        // Start turn 1 (takes 250ms, triggers 85% auto-rotation) AND immediately queue a second prompt
+        // onto the live inbox so rotation has a non-empty handoff queue!
+        mgr.prompt(&sess.id, "turn 1 triggers rotation".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        mgr.prompt(&sess.id, "queued prompt before reset".into())
+            .await
+            .unwrap();
+
+        // Wait until rotation commits and enters delayed proc.shutdown().
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !shutdown_marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(
+            shutdown_marker.exists(),
+            "expected rotation delayed shutdown to start"
+        );
+
+        // Concurrently reset the session while shutdown is pending with a queued handoff!
+        let reset_summary = mgr.reset_session(&sess.id).unwrap();
+        assert_eq!(reset_summary.status, SessionStatus::Hibernated);
+        assert_eq!(reset_summary.active_checkpoint_id, None);
+
+        // Wait past the 400ms shutdown window: stale handoff MUST NOT restart the reset session!
+        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        let (after, turns) = mgr.session_history(&sess.id).unwrap();
+        assert_eq!(
+            after.status,
+            SessionStatus::Hibernated,
+            "reset session must remain parked in Hibernated, not restarted by stale handoff"
+        );
+        assert_eq!(after.active_checkpoint_id, None);
+        assert!(turns.is_empty(), "reset session must remain empty");
+        let spawn_count = std::fs::read_to_string(&spawn_log).unwrap().lines().count();
+        assert_eq!(
+            spawn_count, 1,
+            "stale rotation handoff must not spawn a second process after reset (saw {spawn_count} spawns)"
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
     }
 }

@@ -1,3 +1,4 @@
+pub mod context;
 pub mod discovery;
 pub mod files;
 pub mod llm;
@@ -17,6 +18,7 @@ pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     workspaces::register(catalog);
     net::register(catalog);
     llm::register(catalog);
+    context::register(catalog);
     crate::jobs::register_job_capabilities(catalog);
     crate::comms::register_comms_capabilities(catalog);
     crate::sessions::register_session_capabilities(catalog);

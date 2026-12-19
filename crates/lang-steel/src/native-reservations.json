@@ -53,6 +53,7 @@
 	"steward/task!",
 	"steward/watch-done!",
 	"steward/watch-peer!",
+	"ctx/checkpoint!",
 	"steel/base",
 	"syntax/loc",
 	"system-time/now",

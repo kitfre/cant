@@ -5,6 +5,7 @@
 //! batched transactions, startup hydration, epoch-based crash reconciliation, and bounded GC.
 
 pub mod blobs;
+pub mod context;
 mod documents;
 pub mod gc;
 mod pool;
@@ -118,6 +119,7 @@ pub struct SessionRow {
     pub next_turn_seq: u64,
     pub created_at: u64,
     pub updated_at: u64,
+    pub checkpoint_seed_pending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +241,19 @@ pub enum StoreOp {
         channel_id: String,
         pinned: bool,
     },
+    AppendContextFrame(Box<context::NewContextFrame>),
+    RotateSession {
+        session_id: String,
+        active_checkpoint_id: String,
+        updated_at: u64,
+    },
+    SetPendingRotation {
+        session_id: String,
+        checkpoint_id: Option<String>,
+    },
+    DeleteSessionContext {
+        session_id: String,
+    },
     SetChannelArchived {
         hub: bool,
         channel_id: String,
@@ -269,6 +284,7 @@ enum StoreCmd {
     Pool(pool::Command),
     Restarts(restarts::Command),
     Skills(skills::Command),
+    Context(context::Command),
     Write(Box<StoreOp>),
     Commit {
         op: Box<StoreOp>,
@@ -418,6 +434,61 @@ impl StateStore {
         Some(dir.join(format!("{session_id}.jsonl")))
     }
 
+    /// Allocate a brand-new unused Pi JSONL session file path for a rotated session.
+    /// Never reuses an existing file so Pi starts genuinely fresh instead of resuming.
+    pub fn fresh_pi_session_path(&self, session_id: &str, checkpoint_id: &str) -> Option<PathBuf> {
+        if !self.persistent || session_id.contains('/') || session_id.is_empty() {
+            return None;
+        }
+        let dir = self.data_dir.as_ref()?.join("driver-sessions").join("pi");
+        let _ = std::fs::create_dir_all(&dir);
+        let safe_cp: String = checkpoint_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect();
+        let base = if safe_cp.is_empty() {
+            format!("{session_id}-rot")
+        } else {
+            format!("{session_id}-{safe_cp}")
+        };
+        let candidate = dir.join(format!("{base}.jsonl"));
+        if !candidate.exists() {
+            return Some(candidate);
+        }
+        for _ in 0..8 {
+            let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let p = dir.join(format!("{base}-{nonce}.jsonl"));
+            if !p.exists() {
+                return Some(p);
+            }
+        }
+        Some(dir.join(format!("{base}-{}.jsonl", uuid::Uuid::new_v4().simple())))
+    }
+
+    /// Remove the primary and any rotated Pi JSONL files belonging to `session_id`.
+    pub fn remove_pi_session_files(&self, session_id: &str) {
+        if !self.persistent || session_id.contains('/') || session_id.is_empty() {
+            return;
+        }
+        let Some(data_dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        let pi_dir = data_dir.join("driver-sessions").join("pi");
+        let exact = format!("{session_id}.jsonl");
+        let prefix = format!("{session_id}-");
+        if let Ok(entries) = std::fs::read_dir(&pi_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name == exact || (name.starts_with(&prefix) && name.ends_with(".jsonl")) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
     /// Best effort: enqueue without awaiting a commit.
     pub fn send(&self, op: StoreOp) {
         let _ = self.tx.send(StoreCmd::Write(Box::new(op)));
@@ -529,6 +600,175 @@ impl StateStore {
         })
     }
 
+    pub fn append_context_frame(
+        &self,
+        req: context::NewContextFrame,
+    ) -> Result<context::ContextFrameMeta, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::AppendFrame {
+                req: Box::new(req),
+                reply,
+            })
+        })
+    }
+
+    pub fn list_context_frames(
+        &self,
+        session_id: &str,
+        since_cp_id: Option<String>,
+        kind: Option<context::FrameKind>,
+        pinned: Option<bool>,
+        limit: usize,
+    ) -> Result<Vec<context::ContextFrameMeta>, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::ListFrames {
+                session_id: session_id.to_owned(),
+                since_cp_id,
+                kind,
+                pinned,
+                limit,
+                reply,
+            })
+        })
+    }
+
+    pub fn get_context_frame(&self, id: &str) -> Result<Option<context::ContextFrame>, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::GetFrame {
+                id: id.to_owned(),
+                reply,
+            })
+        })
+    }
+
+    pub fn set_context_frame_pinned(
+        &self,
+        session_id: &str,
+        id: &str,
+        pinned: bool,
+    ) -> Result<bool, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::SetPinned {
+                session_id: session_id.to_owned(),
+                id: id.to_owned(),
+                pinned,
+                reply,
+            })
+        })
+    }
+
+    pub fn fold_context_frames(
+        &self,
+        session_id: &str,
+        channel_id: Option<String>,
+        ids: Vec<String>,
+        as_text: String,
+        created_at_ms: u64,
+    ) -> Result<context::ContextFrameMeta, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::FoldFrames {
+                session_id: session_id.to_owned(),
+                channel_id,
+                ids,
+                as_text,
+                created_at_ms,
+                reply,
+            })
+        })
+    }
+
+    pub fn slice_context_frames(
+        &self,
+        session_id: &str,
+        since_cp_id: Option<String>,
+        kinds: Option<Vec<context::FrameKind>>,
+        explicit_ids: Option<Vec<String>>,
+        opts: context::SliceOptions,
+    ) -> Result<context::SliceProjection, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::Slice {
+                session_id: session_id.to_owned(),
+                since_cp_id,
+                kinds,
+                explicit_ids,
+                opts: Box::new(opts),
+                reply,
+            })
+        })
+    }
+
+    pub fn create_context_checkpoint(
+        &self,
+        req: context::CreateCheckpointRequest,
+    ) -> Result<context::ContextCheckpoint, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::CreateCheckpoint {
+                req: Box::new(req),
+                reply,
+            })
+        })
+    }
+
+    pub fn list_context_checkpoints(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<context::ContextCheckpointMeta>, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::ListCheckpoints {
+                session_id: session_id.to_owned(),
+                limit,
+                reply,
+            })
+        })
+    }
+
+    pub fn get_context_checkpoint(
+        &self,
+        id: &str,
+    ) -> Result<Option<context::ContextCheckpoint>, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::GetCheckpoint {
+                id: id.to_owned(),
+                reply,
+            })
+        })
+    }
+
+    pub fn clone_checkpoint_for_branch(
+        &self,
+        src_cp_id: &str,
+        src_session_id: &str,
+        dst_session_id: &str,
+        dst_channel_id: Option<String>,
+        created_at_ms: u64,
+    ) -> Result<context::ContextCheckpoint, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::CloneCheckpointForBranch {
+                src_cp_id: src_cp_id.to_owned(),
+                src_session_id: src_session_id.to_owned(),
+                dst_session_id: dst_session_id.to_owned(),
+                dst_channel_id,
+                created_at_ms,
+                reply,
+            })
+        })
+    }
+
+    pub fn consume_pending_checkpoint_seed(
+        &self,
+        session_id: &str,
+        expected_cp_id: &str,
+    ) -> Result<String, String> {
+        self.ask(|reply| {
+            StoreCmd::Context(context::Command::ConsumePendingSeed {
+                session_id: session_id.to_owned(),
+                expected_cp_id: expected_cp_id.to_owned(),
+                reply,
+            })
+        })
+    }
+
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(StoreCmd::Flush(tx)).is_ok() {
@@ -582,7 +822,12 @@ fn run_actor(
                         Err(_) => break,
                     }
                 }
-                if let Err(e) = apply_batch(&mut conn, &blobs, &batch) {
+                if let Err(e) = apply_batch(
+                    &mut conn,
+                    &blobs,
+                    &batch,
+                    cfg.max_context_frames_per_session,
+                ) {
                     eprintln!("cant-store write error: {e}");
                 }
                 if let Some(next) = deferred {
@@ -624,13 +869,18 @@ fn handle_control(
 ) -> bool {
     match cmd {
         StoreCmd::Write(op) => {
-            if let Err(e) = apply_batch(conn, blobs, &[*op]) {
+            if let Err(e) = apply_batch(conn, blobs, &[*op], cfg.max_context_frames_per_session) {
                 eprintln!("cant-store write error: {e}");
             }
             false
         }
         StoreCmd::Commit { op, reply } => {
-            let _ = reply.send(apply_batch(conn, blobs, &[*op]));
+            let _ = reply.send(apply_batch(
+                conn,
+                blobs,
+                &[*op],
+                cfg.max_context_frames_per_session,
+            ));
             false
         }
         StoreCmd::Pool(command) => {
@@ -647,6 +897,10 @@ fn handle_control(
         }
         StoreCmd::Skills(command) => {
             command.execute(conn);
+            false
+        }
+        StoreCmd::Context(command) => {
+            command.execute(conn, blobs, cfg.max_context_frames_per_session);
             false
         }
         StoreCmd::LoadPreludes(reply) => {
@@ -727,7 +981,12 @@ fn handle_control(
                     status_to_str(reset_status),
                     updated_at,
                 )?;
-                apply_op(&tx, blobs, &StoreOp::UpsertChannel(*channel))?;
+                apply_op(
+                    &tx,
+                    blobs,
+                    &StoreOp::UpsertChannel(*channel),
+                    cfg.max_context_frames_per_session,
+                )?;
                 tx.commit().map_err(|e| e.to_string())
             })();
             let _ = reply.send(result);
@@ -781,12 +1040,17 @@ fn record_blob_meta(conn: &Connection, hash: &str, raw_bytes: usize, compressed_
     );
 }
 
-fn apply_batch(conn: &mut Connection, blobs: &BlobStore, ops: &[StoreOp]) -> Result<(), String> {
+fn apply_batch(
+    conn: &mut Connection,
+    blobs: &BlobStore,
+    ops: &[StoreOp],
+    max_context_frames: usize,
+) -> Result<(), String> {
     let tx = conn
         .transaction()
         .map_err(|e| format!("begin write tx: {e}"))?;
     for op in ops {
-        apply_op(&tx, blobs, op)?;
+        apply_op(&tx, blobs, op, max_context_frames)?;
     }
     tx.commit().map_err(|e| format!("commit write tx: {e}"))?;
     Ok(())
@@ -891,7 +1155,12 @@ fn revoke_all(
     Ok(())
 }
 
-fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), String> {
+fn apply_op(
+    conn: &Connection,
+    blobs: &BlobStore,
+    op: &StoreOp,
+    max_context_frames: usize,
+) -> Result<(), String> {
     match op {
         StoreOp::MountPrelude(p) => {
             conn.execute(
@@ -916,7 +1185,12 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
         }
         StoreOp::LeaveRoom(row, sid) => {
             gc::prune_recovery_child(conn, sid, Some(&row.id))?;
-            apply_op(conn, blobs, &StoreOp::UpsertChannel(row.clone()))?;
+            apply_op(
+                conn,
+                blobs,
+                &StoreOp::UpsertChannel(row.clone()),
+                max_context_frames,
+            )?;
             conn.execute(
                 "UPDATE sessions SET left_room=1 WHERE id=?1 AND channel_id=?2",
                 params![sid, row.id],
@@ -956,7 +1230,7 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
         }
         StoreOp::Atomic(ops) => {
             for op in ops {
-                apply_op(conn, blobs, op)?;
+                apply_op(conn, blobs, op, max_context_frames)?;
             }
         }
         StoreOp::DisarmWatch(key) => {
@@ -1304,8 +1578,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    context_usage_json
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                    context_usage_json, active_checkpoint_id, checkpoint_seed_pending
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
                  ON CONFLICT(id) DO UPDATE SET
                     channel_id=excluded.channel_id,
                     parent_session_id=excluded.parent_session_id,
@@ -1321,7 +1595,9 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     last_error=excluded.last_error,
                     next_turn_seq=MAX(sessions.next_turn_seq, excluded.next_turn_seq),
                     updated_at=excluded.updated_at,
-                    context_usage_json=excluded.context_usage_json",
+                    context_usage_json=excluded.context_usage_json,
+                    active_checkpoint_id=COALESCE(excluded.active_checkpoint_id, sessions.active_checkpoint_id),
+                    checkpoint_seed_pending=excluded.checkpoint_seed_pending",
                 params![
                     row.summary.id,
                     row.summary.channel_id,
@@ -1344,6 +1620,8 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                     row.created_at as i64,
                     row.updated_at as i64,
                     context_usage_json,
+                    row.summary.active_checkpoint_id,
+                    if row.checkpoint_seed_pending { 1i64 } else { 0i64 },
                 ],
             )
             .map_err(|e| format!("upsert session {}: {e}", row.summary.id))?;
@@ -1519,6 +1797,83 @@ fn apply_op(conn: &Connection, blobs: &BlobStore, op: &StoreOp) -> Result<(), St
                 "UPDATE channels SET pinned = ?2, updated_at = ?3 WHERE id = ?1",
                 params![channel_id, *pinned as i64, now_ms() as i64],
             );
+        }
+        StoreOp::AppendContextFrame(req) => {
+            let _ = context::append_frame(conn, blobs, req, max_context_frames)?;
+        }
+        StoreOp::RotateSession {
+            session_id,
+            active_checkpoint_id,
+            updated_at,
+        } => {
+            let cp_owned: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM context_checkpoints WHERE id = ?1 AND session_id = ?2",
+                    params![active_checkpoint_id, session_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("verify rotation checkpoint {active_checkpoint_id}: {e}"))?;
+            if cp_owned.is_none() {
+                return Err(format!(
+                    "Unknown or unowned rotation checkpoint '{active_checkpoint_id}' for session '{session_id}'."
+                ));
+            }
+            let n = conn
+                .execute(
+                    "UPDATE sessions
+                     SET status = 'hibernated',
+                         driver_handle_json = NULL,
+                         context_usage_json = NULL,
+                         resume_mode = NULL,
+                         active_checkpoint_id = ?2,
+                         checkpoint_seed_pending = 1,
+                         pending_rotation_cp_id = NULL,
+                         updated_at = ?3
+                     WHERE id = ?1 AND status != 'stopped'",
+                    params![session_id, active_checkpoint_id, *updated_at as i64],
+                )
+                .map_err(|e| format!("rotate session {session_id}: {e}"))?;
+            require_one(n, "rotate session")?;
+        }
+        StoreOp::SetPendingRotation {
+            session_id,
+            checkpoint_id,
+        } => {
+            if let Some(cp_id) = checkpoint_id {
+                let n = conn
+                    .execute(
+                        "UPDATE sessions
+                         SET pending_rotation_cp_id = ?2
+                         WHERE id = ?1
+                           AND status != 'stopped'
+                           AND EXISTS (
+                               SELECT 1 FROM context_checkpoints
+                               WHERE id = ?2 AND session_id = ?1
+                           )",
+                        params![session_id, cp_id],
+                    )
+                    .map_err(|e| format!("set pending rotation {session_id}: {e}"))?;
+                require_one(n, "set pending rotation")?;
+            } else {
+                conn.execute(
+                    "UPDATE sessions SET pending_rotation_cp_id = NULL WHERE id = ?1",
+                    params![session_id],
+                )
+                .map_err(|e| format!("clear pending rotation {session_id}: {e}"))?;
+            }
+        }
+        StoreOp::DeleteSessionContext { session_id } => {
+            conn.execute(
+                "DELETE FROM context_frames WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(|e| format!("delete session context frames {session_id}: {e}"))?;
+            conn.execute(
+                "DELETE FROM context_checkpoints WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(|e| format!("delete session context checkpoints {session_id}: {e}"))?;
         }
         StoreOp::SetChannelArchived {
             hub,
@@ -1902,7 +2257,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     handle, role, status,
                     daemon_epoch_id, driver_handle_json, in_flight_turn_seq, interrupted_turn_seq,
                     resume_mode, system_prompt, last_error, next_turn_seq, created_at, updated_at,
-                    left_room, recovery_attempted_seq, context_usage_json
+                    left_room, recovery_attempted_seq, context_usage_json, active_checkpoint_id, checkpoint_seed_pending
              FROM sessions ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load sessions: {e}"))?;
@@ -1922,6 +2277,8 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
             let context_usage: Option<ContextUsage> = r
                 .get::<_, Option<String>>(22)?
                 .and_then(|raw| serde_json::from_str(&raw).ok());
+            let active_checkpoint_id: Option<String> = r.get(23)?;
+            let checkpoint_seed_pending: bool = r.get::<_, i64>(24)? != 0;
             Ok((
                 r.get::<_, bool>(20)?,
                 r.get::<_, Option<u64>>(21)?,
@@ -1942,6 +2299,8 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         interrupted_turn_seq,
                         last_turn_metrics: None,
                         context_usage,
+                        active_checkpoint_id,
+                        auto_rotate_percent: None,
                     },
                     daemon_epoch_id: r.get(10)?,
                     driver_handle_json: r.get(11)?,
@@ -1952,6 +2311,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                     next_turn_seq: r.get::<_, i64>(17)?.max(0) as u64,
                     created_at: r.get::<_, i64>(18)?.max(0) as u64,
                     updated_at: r.get::<_, i64>(19)?.max(0) as u64,
+                    checkpoint_seed_pending,
                 },
             ))
         })
@@ -2082,7 +2442,8 @@ fn reconcile_epoch(
     tx.execute_batch(
         "DELETE FROM room_env_watches WHERE managed_session_id IS NOT NULL
              AND managed_session_id NOT IN (SELECT id FROM coordination_owners);
-         DELETE FROM coordination WHERE recipient NOT IN (SELECT id FROM coordination_owners);",
+         DELETE FROM coordination WHERE recipient NOT IN (SELECT id FROM coordination_owners);
+         UPDATE sessions SET pending_rotation_cp_id = NULL WHERE pending_rotation_cp_id IS NOT NULL;",
     )
     .map_err(|e| format!("prune orphan coordination: {e}"))?;
     let interrupted = tx
@@ -2172,6 +2533,7 @@ mod tests {
             closed_room_ttl_days: 30,
             max_blob_bytes: 256 * 1024,
             inline_threshold_bytes: 1024,
+            ..Default::default()
         };
 
         let big_body = "alpha-beta-gamma ".repeat(400); // ~6.8 KiB > 1 KiB threshold
@@ -2264,6 +2626,8 @@ mod tests {
                     interrupted_turn_seq: None,
                     last_turn_metrics: None,
                     context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: Some("{\"piSessionFile\":\"/tmp/a.jsonl\"}".into()),
@@ -2274,6 +2638,7 @@ mod tests {
                 next_turn_seq: 1,
                 created_at: old_ts,
                 updated_at: old_ts,
+                checkpoint_seed_pending: false,
             }));
             store.send(StoreOp::InsertActivity {
                 session_id: "sess_abc".into(),
@@ -2361,6 +2726,8 @@ mod tests {
                         interrupted_turn_seq: None,
                         last_turn_metrics: None,
                         context_usage: None,
+                        active_checkpoint_id: None,
+                        auto_rotate_percent: None,
                     },
                     daemon_epoch_id: Some(ep.clone()),
                     driver_handle_json: None,
@@ -2371,6 +2738,7 @@ mod tests {
                     next_turn_seq: in_flight.unwrap_or(1),
                     created_at: ts,
                     updated_at: ts,
+                    checkpoint_seed_pending: false,
                 }));
             }
             store.flush();

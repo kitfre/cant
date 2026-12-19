@@ -239,6 +239,22 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 - **Runner protocol ceilings:** Steel-to-host tool requests are capped at `2 MiB` aggregate per call (`DEFAULT_MAX_PROTOCOL_BYTES`), and `llm/*` replies are budgeted to `1920 KiB` aggregate (dropping duplicate `text` before converting excess rows to bounded `error.kind = "size"` entries so successful siblings are never lost).
 - **Isolation scope:** each turn runs `agy --no-server` in a throwaway temp workspace and isolated `HOME` / `XDG_*` profile (copying only cached OAuth credentials when present—never user hooks, plugins, rules, skills, or MCP configs—with a tool-less custom agent, deny-all `--settings`, `--disable-slash-commands`, stripped `CANT_*` env vars, a supervised process group killed on exit/timeout/cancellation, and `CANT_SUB_LLM=1`, which causes non-hook `cant` CLI/MCP entry points to exit before socket lookup, `cant hook` to short-circuit, and `llm/*` to reject nested calls). This isolates the backend profile and cooperatively blocks Cant recursion; like the rest of Cant, it is not an OS container or VM sandbox against arbitrary same-user processes.
 
+## Durable context frames, checkpoints & auto-rotation (`ctx/*`)
+
+Cant records an append-only durable frame log in SQLite (schema v20: `context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
+
+- **Passive capture:** `user` and `assistant` turns plus session-scoped `repl_eval` executions (with bounded 256 KiB bodies and per-session retention GC that preserves pinned frames and checkpoint-cited frames) are recorded automatically.
+- **Steel `ctx/*` capabilities:**
+  - `(ctx/log [#:since cp] [#:kind kind] [#:limit n] [#:pinned #t/#f])` — cheap metadata inventory (never dumps raw bodies).
+  - `(ctx/frame id [#:offset n] [#:limit n])` — lossless full-body fetch with UTF-8 byte paging (`nextOffset`).
+  - `(ctx/pin id)` / `(ctx/unpin id)` — protect owned frames from observation masking and retention GC.
+  - `(ctx/fold ids #:as summary)` — append a lossless `fold` frame citing `ids` (originals stay readable via `ctx/frame`).
+  - `(ctx/slice [#:since cp] [#:kinds '(...)] [#:frames '(...)] [#:recent n] [#:max-tokens n])` — deterministic observation-masked projection (`full` / `stub` / `fold` breakdown and `seedText`).
+  - `(ctx/checkpoint! [#:brief text] [#:since cp] [#:recent n] [#:max-tokens n] [#:rotate #t])` (alias of `ctx/checkpoint`) — create an immutable checkpoint capturing frames, `workspace/pins`, and room digest revision, optionally scheduling deferred idle-boundary session rotation.
+  - `(ctx/checkpoints [#:limit n])` / `(ctx/inspect cp-id [#:offset n] [#:limit n])` — list and inspect structured checkpoint breakdowns (owner-scoped, paged).
+  - `(ctx/branch cp-id [#:handle name] [#:driver ...] [#:model ...] [#:cwd ...] [#:prompt ...])` — spawn a new peer seeded with an owned snapshot of your checkpoint.
+- **Deferred idle-boundary rotation & configurable per-harness auto-rotation:** configured via `context` in `config.json` (`autoRotatePercent` default `80`, `drivers` per-driver override map e.g. `{"agy": 80, "pi": 85, "codex": null}`, `recentFullFrames` default `8`, `maxSeedTokens` default `12000`). Auto-rotation triggers strictly on `Exact` context usage (never `Estimated`) at clean turn end with an anti-loop guard, stops the old native handle while preserving room membership, watches, cursors, and turn history, allocates a brand-new unused Pi JSONL file on Pi rotation, and injects the checkpoint's `projected_seed` once on the next wake.
+
 ## Security & notes
 
 **Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with [channels/update](skills/steel/references/channels.md#updating-a-room) exposes its existing chat history and Room Env to other local peers.

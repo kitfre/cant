@@ -344,6 +344,19 @@ impl super::CommsHub {
         Some(self.inner.lock().unwrap().channels.get(room)?.env.rev())
     }
 
+    pub(crate) fn room_digest_rev(&self, room: &str) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(room)?;
+        ch.env
+            .bindings
+            .get("room/digest")
+            .map(|b| b.rev)
+            .or_else(|| {
+                let rev = ch.env.rev();
+                (rev > 0).then_some(rev)
+            })
+    }
+
     /// One snapshot under the room access lock. No aliases, namespace fallback,
     /// read cursors, or copies of unrelated room state.
     pub(crate) fn room_computation(

@@ -83,6 +83,7 @@ fn collect_referenced_hashes(conn: &Connection) -> Result<HashSet<String>, Strin
         "SELECT value_blob_hash FROM room_env_bindings WHERE value_blob_hash IS NOT NULL",
         "SELECT text_blob_hash FROM session_turns WHERE text_blob_hash IS NOT NULL",
         "SELECT output_blob_hash FROM session_activities WHERE output_blob_hash IS NOT NULL",
+        "SELECT body_blob_hash FROM context_frames WHERE body_blob_hash IS NOT NULL",
     ];
     for sql in queries {
         let mut stmt = conn
@@ -115,12 +116,25 @@ fn remove_pi_session_files_for_channel(
         return 0;
     };
     let mut freed = 0u64;
-    for sid in rows.flatten() {
-        let path = pi_dir.join(format!("{sid}.jsonl"));
-        if let Ok(meta) = fs::metadata(&path) {
-            let sz = meta.len();
-            if dry_run || fs::remove_file(&path).is_ok() {
-                freed = freed.saturating_add(sz);
+    let Ok(entries) = fs::read_dir(&pi_dir) else {
+        return 0;
+    };
+    let sids: Vec<String> = rows.flatten().collect();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let matches = sids.iter().any(|sid| {
+            name == format!("{sid}.jsonl")
+                || (name.starts_with(&format!("{sid}-")) && name.ends_with(".jsonl"))
+        });
+        if matches {
+            if let Ok(meta) = fs::metadata(&path) {
+                let sz = meta.len();
+                if dry_run || fs::remove_file(&path).is_ok() {
+                    freed = freed.saturating_add(sz);
+                }
             }
         }
     }
@@ -201,10 +215,23 @@ pub(super) fn reset_session_tx(
     )
     .map_err(|e| format!("delete session import record: {e}"))?;
     conn.execute(
+        "DELETE FROM context_frames WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("delete session context frames: {e}"))?;
+    conn.execute(
+        "DELETE FROM context_checkpoints WHERE session_id = ?1",
+        params![session_id],
+    )
+    .map_err(|e| format!("delete session context checkpoints: {e}"))?;
+    conn.execute(
         "UPDATE sessions SET
             status = ?2,
             driver_handle_json = NULL,
             context_usage_json = NULL,
+            active_checkpoint_id = NULL,
+            checkpoint_seed_pending = 0,
+            pending_rotation_cp_id = NULL,
             in_flight_turn_seq = NULL,
             interrupted_turn_seq = NULL,
             recovery_attempted_seq = NULL,
