@@ -2691,3 +2691,1097 @@ async fn external_git_handles_tracked_symlinks_fences_dirty_edits_and_rejects_as
     cmd(&repo, "git commit -m gitmodules");
     assert_eq!(grant(&pool).await, Err(PoolError::Unsafe));
 }
+
+#[tokio::test]
+async fn reset_reconciles_removed_overlay_present_and_absent() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        for delete_first in [false, true] {
+            let (mut f, r) = init(kind);
+            put(
+                &r,
+                ".gitignore",
+                "/target/\n.env\n/local\n/.cargo/config.toml\n*.tmp\n",
+            );
+            if kind == "git" {
+                cmd(&r, "git commit -am ignore-cargo");
+            } else {
+                cmd(&r, "jj commit -m ignore-cargo");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            fs::create_dir(r.join(".cargo")).unwrap();
+            put(&r, ".cargo/config.toml", "[build]\njobs = 4\n");
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            let repo_cfg = f.config.pool.repos.get_mut(&r).unwrap();
+            repo_cfg.slots = Some(1);
+            repo_cfg.overlay = vec![
+                entry(".cargo/config.toml", OverlayMode::Copy),
+                entry("local", OverlayMode::Symlink),
+            ];
+
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            sentinel(p);
+            assert_eq!(get(p, ".cargo/config.toml"), "[build]\njobs = 4\n");
+            assert_eq!(fs::read_link(p.join("local")).unwrap(), r.join("local"));
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            // Remove all overlays from config. Also remove source `local` to verify
+            // dangling removed symlink overlays reconcile cleanly.
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            fs::remove_dir_all(r.join("local")).unwrap();
+            if delete_first {
+                fs::remove_file(p.join(".cargo/config.toml")).unwrap();
+                fs::remove_file(p.join("local")).unwrap();
+            }
+
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(grant(&pool).await, Err(PoolError::Exhausted));
+
+            let idle = pool
+                .reset(dirty.id.clone(), dirty.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert!(!p.join(".cargo/config.toml").exists());
+            assert!(!p.join(".cargo").exists());
+            assert!(p.join("local").symlink_metadata().is_err());
+            assert_eq!(get(p, "target/warm"), "kept");
+            assert!(f.record().overlay_manifest.is_empty());
+
+            // Subsequent acquire, commit, and land succeed with empty manifest.
+            let next = grant(&pool).await.unwrap();
+            assert_eq!(next.slot_id, g.slot_id);
+            put(p, "base", "after-removal\n");
+            if kind == "git" {
+                cmd(p, "git commit -am after-removal");
+            } else {
+                cmd(p, "jj commit -m after-removal");
+            }
+            let released = release(&pool, &next).await.unwrap();
+            let head = ready(&released);
+            let landed = pool
+                .land(fence(&next, released.version), head.clone())
+                .await
+                .unwrap();
+            assert_eq!(landed.state, SlotState::Idle);
+            if kind == "git" {
+                assert_eq!(get(&r, "base"), "after-removal\n");
+            } else {
+                assert_eq!(jj_rev(&r, "trunk"), head.0);
+            }
+            pool.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_reconciles_added_and_mode_changed_overlays() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        for delete_first in [false, true] {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "v1");
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".env", OverlayMode::Copy)];
+
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(get(p, ".env"), "v1");
+            assert!(!fs::symlink_metadata(p.join(".env")).unwrap().is_symlink());
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            // Advance trunk with a new ignore rule for `config/app.env`, flip `.env` Copy -> Symlink,
+            // and add `local` (Symlink) + `config/app.env` (Copy).
+            put(
+                &r,
+                ".gitignore",
+                "/target/\n.env\n/local\n/config/app.env\n*.tmp\n",
+            );
+            if kind == "git" {
+                cmd(&r, "git commit -am ignore-config-env");
+            } else {
+                cmd(&r, "jj commit -m ignore-config-env");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            fs::create_dir(r.join("config")).unwrap();
+            put(&r, "config/app.env", "added");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Symlink),
+                entry("local", OverlayMode::Symlink),
+                entry("config/app.env", OverlayMode::Copy),
+            ];
+            if delete_first {
+                fs::remove_file(p.join(".env")).unwrap();
+            }
+
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            let idle = pool
+                .reset(dirty.id.clone(), dirty.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert_eq!(fs::read_link(p.join(".env")).unwrap(), r.join(".env"));
+            assert_eq!(fs::read_link(p.join("local")).unwrap(), r.join("local"));
+            assert_eq!(get(p, "config/app.env"), "added");
+            assert_eq!(
+                fs::symlink_metadata(p.join("config/app.env"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let manifest = f.record().overlay_manifest;
+            assert_eq!(manifest.len(), 3);
+            assert!(manifest[Path::new(".env")].starts_with("link:"));
+            assert!(manifest[Path::new("local")].starts_with("link:"));
+            assert!(!manifest[Path::new("config/app.env")].starts_with("link:"));
+            pool.shutdown().await.unwrap();
+
+            // Restart, refresh, acquire, and land after Copy -> Symlink flip.
+            let pool = start(&f).await;
+            assert_eq!(
+                pool.refresh(g.slot_id.clone()).await.unwrap().state,
+                SlotState::Idle
+            );
+            let next = grant(&pool).await.unwrap();
+            assert_eq!(next.slot_id, g.slot_id);
+            put(p, "base", "after-symlink-flip\n");
+            if kind == "git" {
+                cmd(p, "git commit -am after-symlink-flip");
+            } else {
+                cmd(p, "jj commit -m after-symlink-flip");
+            }
+            let released = release(&pool, &next).await.unwrap();
+            let head = ready(&released);
+            let landed = pool
+                .land(fence(&next, released.version), head.clone())
+                .await
+                .unwrap();
+            assert_eq!(landed.state, SlotState::Idle);
+            if kind == "git" {
+                assert_eq!(get(&r, "base"), "after-symlink-flip\n");
+            } else {
+                assert_eq!(jj_rev(&r, "trunk"), head.0);
+            }
+            pool.shutdown().await.unwrap();
+
+            // Now flip `.env` and `local` Symlink -> Copy and remove `config/app.env`.
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Copy),
+                entry("local", OverlayMode::Copy),
+            ];
+            if delete_first {
+                fs::remove_file(p.join(".env")).unwrap();
+                fs::remove_file(p.join("local")).unwrap();
+                fs::remove_file(p.join("config/app.env")).unwrap();
+            }
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            let idle = pool
+                .reset(dirty.id.clone(), dirty.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert!(!fs::symlink_metadata(p.join(".env")).unwrap().is_symlink());
+            assert_eq!(get(p, ".env"), "v1");
+            assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+            assert_eq!(get(p, "local/data"), "shared");
+            assert_eq!(get(&r, "local/data"), "shared");
+            assert!(!p.join("config/app.env").exists());
+            assert!(!p.join("config").exists());
+            let manifest = f.record().overlay_manifest;
+            assert_eq!(manifest.len(), 2);
+            assert!(!manifest[Path::new(".env")].starts_with("link:"));
+            assert!(!manifest[Path::new("local")].starts_with("link:"));
+            pool.shutdown().await.unwrap();
+
+            // Restart, refresh, acquire, and land after Symlink -> Copy flip.
+            let pool = start(&f).await;
+            assert_eq!(
+                pool.refresh(g.slot_id.clone()).await.unwrap().state,
+                SlotState::Idle
+            );
+            let next = grant(&pool).await.unwrap();
+            assert_eq!(next.slot_id, g.slot_id);
+            put(p, "base", "after-copy-flip\n");
+            if kind == "git" {
+                cmd(p, "git commit -am after-copy-flip");
+            } else {
+                cmd(p, "jj commit -m after-copy-flip");
+            }
+            let released = release(&pool, &next).await.unwrap();
+            let head = ready(&released);
+            let landed = pool
+                .land(fence(&next, released.version), head.clone())
+                .await
+                .unwrap();
+            assert_eq!(landed.state, SlotState::Idle);
+            if kind == "git" {
+                assert_eq!(get(&r, "base"), "after-copy-flip\n");
+            } else {
+                assert_eq!(jj_rev(&r, "trunk"), head.0);
+            }
+            pool.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_jj_recovers_unsafe_incomplete_and_missing_after_overlay_removal() {
+    if !jj_available() {
+        return;
+    }
+    for reason in [
+        DirtyReason::Unsafe,
+        DirtyReason::Incomplete,
+        DirtyReason::Missing,
+    ] {
+        let (mut f, r) = init("no-colocate");
+        put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+        cmd(&r, "jj commit -m ignore-cargo");
+        cmd(&r, "jj bookmark set trunk -r @-");
+        cmd(&r, "jj bookmark create temporary -r trunk");
+        fs::create_dir(r.join(".cargo")).unwrap();
+        put(&r, ".cargo/config.toml", "[build]\njobs = 2\n");
+        f.config.pool.repos.get_mut(&r).unwrap().overlay =
+            vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+
+        let pool = start(&f).await;
+        let g = pool
+            .acquire(Acquire {
+                repo: pool.snapshot().repos[0].id.clone(),
+                base_ref: (reason == DirtyReason::Missing).then(|| "temporary".into()),
+                ..acquire()
+            })
+            .await
+            .unwrap();
+        let p = &g.path;
+        assert_eq!(get(p, ".cargo/config.toml"), "[build]\njobs = 2\n");
+
+        match reason {
+            DirtyReason::Unsafe => {
+                assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+                // Rewrite trunk so the slot checkout is also stale (old != tip) on reset.
+                put(&r, "base", "rewritten\n");
+                cmd(&r, "jj squash");
+            }
+            DirtyReason::Incomplete => {
+                // Force a real interrupted reset right before the final Idle SQLite
+                // commit so Dirty(Incomplete) + pending Operation::Reset persist on boot.
+                put(p, "extra", "dirty-edit");
+                let dirty = release(&pool, &g).await.unwrap();
+                assert_eq!(dirty_reason(&dirty.state), DirtyReason::Edits);
+                let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+                db.execute_batch(
+                    "CREATE TRIGGER interrupt_jj_reset_idle BEFORE UPDATE ON pool_slots
+                    WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
+                    BEGIN SELECT RAISE(ABORT, 'simulated crash before idle'); END;",
+                )
+                .unwrap();
+                assert_eq!(
+                    pool.reset(dirty.id.clone(), dirty.version, true).await,
+                    Err(PoolError::PersistenceUnavailable)
+                );
+                db.execute_batch("DROP TRIGGER interrupt_jj_reset_idle;")
+                    .unwrap();
+                let persisted = f.record();
+                assert_eq!(dirty_reason(&persisted.state), DirtyReason::Incomplete);
+                assert_eq!(persisted.pending.unwrap().kind, Operation::Reset);
+            }
+            DirtyReason::Missing => {
+                cmd(&r, "jj bookmark delete temporary");
+                assert_eq!(release(&pool, &g).await, Err(PoolError::Changed));
+                assert_eq!(
+                    dirty_reason(&pool.snapshot().repos[0].slots[0].state),
+                    DirtyReason::Missing
+                );
+            }
+            _ => unreachable!(),
+        }
+        if reason == DirtyReason::Incomplete {
+            assert_eq!(
+                pool.shutdown().await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+        } else {
+            pool.shutdown().await.unwrap();
+        }
+
+        // Remove the overlay from config and restart.
+        f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+        let pool = start(&f).await;
+        let dirty = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&dirty.state), reason);
+
+        let idle = pool
+            .reset(dirty.id.clone(), dirty.version, true)
+            .await
+            .unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert!(!p.join(".cargo/config.toml").exists());
+        assert!(!p.join(".cargo").exists());
+        assert!(f.record().overlay_manifest.is_empty());
+        assert_eq!(f.record().anchor.unwrap().base_ref, "trunk");
+        assert_eq!(grant(&pool).await.unwrap().slot_id, g.slot_id);
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reset_overlay_reconciliation_refuses_symlink_escape_hardlink_and_tracked_overlap() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        // Subcase A: stale Copy leaf replaced with symlink pointing outside slot.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+            if kind == "git" {
+                cmd(&r, "git commit -am ignore-cargo");
+            } else {
+                cmd(&r, "jj commit -m ignore-cargo");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            fs::create_dir(r.join(".cargo")).unwrap();
+            put(&r, ".cargo/config.toml", "managed");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            let outside = f.dir.path().join("outside-secret");
+            fs::write(&outside, "keep-me").unwrap();
+            fs::remove_file(p.join(".cargo/config.toml")).unwrap();
+            symlink(&outside, p.join(".cargo/config.toml")).unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::Unsafe)
+            );
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+            assert_eq!(
+                fs::read_link(p.join(".cargo/config.toml")).unwrap(),
+                outside
+            );
+            pool.shutdown().await.unwrap();
+        }
+
+        // Subcase B: stale Copy parent directory replaced with symlink pointing outside slot.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+            if kind == "git" {
+                cmd(&r, "git commit -am ignore-cargo");
+            } else {
+                cmd(&r, "jj commit -m ignore-cargo");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            fs::create_dir(r.join(".cargo")).unwrap();
+            put(&r, ".cargo/config.toml", "managed");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            let outside_dir = f.dir.path().join("outside-dir");
+            fs::create_dir(&outside_dir).unwrap();
+            put(&outside_dir, "config.toml", "outside-file");
+            fs::remove_dir_all(p.join(".cargo")).unwrap();
+            symlink(&outside_dir, p.join(".cargo")).unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::Unsafe)
+            );
+            assert_eq!(get(&outside_dir, "config.toml"), "outside-file");
+            assert_eq!(fs::read_link(p.join(".cargo")).unwrap(), outside_dir);
+            pool.shutdown().await.unwrap();
+        }
+
+        // Subcase C: stale Symlink overlay repointed outside slot.
+        {
+            let (mut f, r) = init(kind);
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry("local", OverlayMode::Symlink)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            let outside = f.dir.path().join("outside-target");
+            fs::write(&outside, "keep-me").unwrap();
+            fs::remove_file(p.join("local")).unwrap();
+            symlink(&outside, p.join("local")).unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::Unsafe)
+            );
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+            assert_eq!(fs::read_link(p.join("local")).unwrap(), outside);
+            pool.shutdown().await.unwrap();
+        }
+
+        // Subcase D: stale Copy overlay replaced with hardlink to external file.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "managed");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".env", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            let outside = f.dir.path().join("outside-hardlink");
+            fs::write(&outside, "keep-me").unwrap();
+            fs::remove_file(p.join(".env")).unwrap();
+            fs::hard_link(&outside, p.join(".env")).unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::Unsafe)
+            );
+            assert!(p.join(".env").exists());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+            pool.shutdown().await.unwrap();
+        }
+
+        // Subcase E: stale overlay overlaps a tracked file in the slot.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+            fs::create_dir(r.join(".cargo")).unwrap();
+            put(&r, ".cargo/keep.toml", "tracked-sibling\n");
+            if kind == "git" {
+                cmd(&r, "git add .gitignore .cargo/keep.toml");
+                cmd(&r, "git commit -am tracked-cargo-sibling");
+            } else {
+                cmd(&r, "jj commit -m tracked-cargo-sibling");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            put(&r, ".cargo/config.toml", "managed");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+
+            // Force-track `.cargo/config.toml` in the slot itself.
+            if kind == "git" {
+                cmd(p, "git add -f .cargo/config.toml");
+                assert_eq!(
+                    cmd(p, "git ls-files .cargo/config.toml"),
+                    ".cargo/config.toml"
+                );
+            } else {
+                cmd(p, "jj file track --include-ignored .cargo/config.toml");
+                assert_eq!(
+                    cmd(p, "jj file list .cargo/config.toml"),
+                    ".cargo/config.toml"
+                );
+            }
+            pool.shutdown().await.unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::Unsafe)
+            );
+            assert_eq!(get(p, ".cargo/config.toml"), "managed");
+            assert_eq!(get(p, ".cargo/keep.toml"), "tracked-sibling\n");
+            pool.shutdown().await.unwrap();
+        }
+
+        // Subcase F: removing stale overlay preserves non-empty parent with tracked sibling.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+            fs::create_dir(r.join(".cargo")).unwrap();
+            put(&r, ".cargo/keep.toml", "tracked-sibling\n");
+            if kind == "git" {
+                cmd(&r, "git add .gitignore .cargo/keep.toml");
+                cmd(&r, "git commit -am tracked-cargo-sibling");
+            } else {
+                cmd(&r, "jj commit -m tracked-cargo-sibling");
+                cmd(&r, "jj bookmark set trunk -r @-");
+            }
+            put(&r, ".cargo/config.toml", "managed");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+            let idle = pool
+                .reset(dirty.id.clone(), dirty.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert!(!p.join(".cargo/config.toml").exists());
+            assert_eq!(get(p, ".cargo/keep.toml"), "tracked-sibling\n");
+            pool.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn non_reset_operations_stay_strict_after_overlay_removal() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        put(&r, ".gitignore", "/target/\n/.cargo/config.toml\n");
+        if kind == "git" {
+            cmd(&r, "git commit -am ignore-cargo");
+        } else {
+            cmd(&r, "jj commit -m ignore-cargo");
+            cmd(&r, "jj bookmark set trunk -r @-");
+        }
+        fs::create_dir(r.join(".cargo")).unwrap();
+        put(&r, ".cargo/config.toml", "managed");
+        let repo_cfg = f.config.pool.repos.get_mut(&r).unwrap();
+        repo_cfg.slots = Some(1);
+        repo_cfg.overlay = vec![entry(".cargo/config.toml", OverlayMode::Copy)];
+
+        let pool = start(&f).await;
+        let g = grant(&pool).await.unwrap();
+        let p = &g.path;
+        put(p, "base", "committed\n");
+        if kind == "git" {
+            cmd(p, "git commit -am committed");
+        } else {
+            cmd(p, "jj commit -m committed");
+        }
+        let released = release(&pool, &g).await.unwrap();
+        let head = ready(&released);
+        pool.shutdown().await.unwrap();
+
+        // Remove overlay and restart: slot must become Dirty(Unsafe), refusing refresh/land/discard/reuse.
+        f.config.pool.repos.get_mut(&r).unwrap().overlay.clear();
+        let pool = start(&f).await;
+        let dirty = &pool.snapshot().repos[0].slots[0];
+        assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+        let refreshed = pool.refresh(dirty.id.clone()).await.unwrap();
+        assert_eq!(dirty_reason(&refreshed.state), DirtyReason::Unsafe);
+        assert_eq!(
+            pool.land(fence(&g, refreshed.version), head).await,
+            Err(PoolError::Changed)
+        );
+        assert_eq!(
+            pool.discard(fence(&g, refreshed.version), true).await,
+            Err(PoolError::RecoveryRequired)
+        );
+        assert_eq!(grant(&pool).await, Err(PoolError::Exhausted));
+        // Only confirmed operator reset reconciles and returns the slot to Idle.
+        let idle = pool
+            .reset(refreshed.id.clone(), refreshed.version, true)
+            .await
+            .unwrap();
+        assert_eq!(idle.state, SlotState::Idle);
+        assert!(!p.join(".cargo/config.toml").exists());
+        assert_eq!(get(p, "base"), "original\n");
+        assert!(f.record().overlay_manifest.is_empty());
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reset_recovers_from_interrupted_install_and_final_commit_on_mode_flip() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+
+        // Case 1: Crash AFTER full overlay::install of mode-flipped overlays, BEFORE final Idle SQLite commit.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "v1");
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Copy),
+                entry("local", OverlayMode::Symlink),
+            ];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            // Flip both modes simultaneously: `.env` Copy -> Symlink, `local` Symlink -> Copy.
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Symlink),
+                entry("local", OverlayMode::Copy),
+            ];
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+
+            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_mode_flip_idle BEFORE UPDATE ON pool_slots
+                WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
+                BEGIN SELECT RAISE(ABORT, 'crash before final idle commit'); END;",
+            )
+            .unwrap();
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            db.execute_batch("DROP TRIGGER interrupt_mode_flip_idle;")
+                .unwrap();
+
+            // Disk already holds the flipped entries, and SQLite holds the journaled
+            // new manifest with Dirty(Incomplete) + pending Operation::Reset.
+            assert_eq!(fs::read_link(p.join(".env")).unwrap(), r.join(".env"));
+            assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+            assert_eq!(get(p, "local/data"), "shared");
+            let persisted = f.record();
+            assert_eq!(dirty_reason(&persisted.state), DirtyReason::Incomplete);
+            assert_eq!(persisted.pending.unwrap().kind, Operation::Reset);
+            assert!(persisted.overlay_manifest[Path::new(".env")].starts_with("link:"));
+            assert!(!persisted.overlay_manifest[Path::new("local")].starts_with("link:"));
+            assert_eq!(
+                pool.shutdown().await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+
+            // Reboot and confirm reset recovers cleanly to Idle, then refresh/acquire/land.
+            let pool = start(&f).await;
+            let recovered_dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(
+                dirty_reason(&recovered_dirty.state),
+                DirtyReason::Incomplete
+            );
+            let idle = pool
+                .reset(recovered_dirty.id.clone(), recovered_dirty.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert_eq!(
+                pool.refresh(idle.id.clone()).await.unwrap().state,
+                SlotState::Idle
+            );
+            let next = grant(&pool).await.unwrap();
+            assert_eq!(next.slot_id, g.slot_id);
+            put(p, "base", "post-crash-land\n");
+            if kind == "git" {
+                cmd(p, "git commit -am post-crash-land");
+            } else {
+                cmd(p, "jj commit -m post-crash-land");
+            }
+            let released = release(&pool, &next).await.unwrap();
+            let head = ready(&released);
+            let landed = pool
+                .land(fence(&next, released.version), head.clone())
+                .await
+                .unwrap();
+            assert_eq!(landed.state, SlotState::Idle);
+            if kind == "git" {
+                assert_eq!(get(&r, "base"), "post-crash-land\n");
+            } else {
+                assert_eq!(jj_rev(&r, "trunk"), head.0);
+            }
+            pool.shutdown().await.unwrap();
+        }
+
+        // Case 2: Mid-install crash AFTER entry 1 (`.env` -> Symlink) is installed and journaled,
+        // BEFORE entry 2 (`local` -> Copy) is installed.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "v1");
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Copy),
+                entry("local", OverlayMode::Symlink),
+            ];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Symlink),
+                entry("local", OverlayMode::Copy),
+            ];
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+
+            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_mid_install BEFORE UPDATE ON pool_slots
+                WHEN json_extract(OLD.record_json, '$.overlay_manifest.local') IS NULL
+                 AND json_extract(NEW.record_json, '$.overlay_manifest.local') IS NOT NULL
+                BEGIN SELECT RAISE(ABORT, 'crash before second overlay'); END;",
+            )
+            .unwrap();
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            db.execute_batch("DROP TRIGGER interrupt_mid_install;")
+                .unwrap();
+
+            assert_eq!(fs::read_link(p.join(".env")).unwrap(), r.join(".env"));
+            assert!(p.join("local").symlink_metadata().is_err());
+            let persisted = f.record();
+            assert_eq!(dirty_reason(&persisted.state), DirtyReason::Incomplete);
+            assert_eq!(persisted.pending.unwrap().kind, Operation::Reset);
+            assert_eq!(persisted.overlay_manifest.len(), 1);
+            assert!(persisted.overlay_manifest[Path::new(".env")].starts_with("link:"));
+            pool.shutdown().await.unwrap();
+
+            // Reboot and retry confirmed reset: completes remaining entry and lands in Idle.
+            let pool = start(&f).await;
+            let incomplete = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+            let idle = pool
+                .reset(incomplete.id.clone(), incomplete.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert_eq!(fs::read_link(p.join(".env")).unwrap(), r.join(".env"));
+            assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+            assert_eq!(get(p, "local/data"), "shared");
+            assert_eq!(f.record().overlay_manifest.len(), 2);
+            pool.shutdown().await.unwrap();
+        }
+
+        // Case 3: Post-crash tampering with a journaled overlay still fails closed with Unsafe.
+        {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "v1");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".env", OverlayMode::Copy)];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                vec![entry(".env", OverlayMode::Symlink)];
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_tamper_test BEFORE UPDATE ON pool_slots
+                WHEN json_extract(NEW.record_json, '$.state.kind') = 'idle'
+                BEGIN SELECT RAISE(ABORT, 'crash before final idle commit'); END;",
+            )
+            .unwrap();
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            db.execute_batch("DROP TRIGGER interrupt_tamper_test;")
+                .unwrap();
+            assert_eq!(
+                pool.shutdown().await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+
+            let outside = f.dir.path().join("outside-post-crash");
+            fs::write(&outside, "untouched").unwrap();
+            fs::remove_file(p.join(".env")).unwrap();
+            symlink(&outside, p.join(".env")).unwrap();
+
+            let pool = start(&f).await;
+            let incomplete = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+            assert_eq!(
+                pool.reset(incomplete.id.clone(), incomplete.version, true)
+                    .await,
+                Err(PoolError::Unsafe)
+            );
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+            assert_eq!(fs::read_link(p.join(".env")).unwrap(), outside);
+            pool.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reset_recovers_retained_copy_replacement_across_post_rename_crash() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        for outcome in [
+            "recover",
+            "tamper",
+            "orphan-staging",
+            "remove-tamper",
+            "remove-recover",
+            "flip-recover",
+        ] {
+            let (mut f, r) = init(kind);
+            put(&r, ".env", "v1");
+            fs::create_dir(r.join("local")).unwrap();
+            put(&r, "local/data", "shared");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Copy),
+                entry("local", OverlayMode::Symlink),
+            ];
+            let pool = start(&f).await;
+            let g = grant(&pool).await.unwrap();
+            let p = &g.path;
+            let old_env_hash = f.record().overlay_manifest[Path::new(".env")].clone();
+            assert_eq!(release(&pool, &g).await.unwrap().state, SlotState::Idle);
+            pool.shutdown().await.unwrap();
+
+            // Change source bytes of retained Copy `.env` while also flipping `local` Symlink -> Copy.
+            put(&r, ".env", "v2");
+            f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                entry(".env", OverlayMode::Copy),
+                entry("local", OverlayMode::Copy),
+            ];
+            let pool = start(&f).await;
+            let dirty = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&dirty.state), DirtyReason::Unsafe);
+
+            // Interrupt finish_overlay_replacement right after `.env` is renamed on disk.
+            let db = rusqlite::Connection::open(f.dir.path().join("state/cant.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER interrupt_copy_finalize BEFORE UPDATE ON pool_slots
+                WHEN json_extract(OLD.record_json, '$.pending_overlay.path') = '.env'
+                 AND json_extract(NEW.record_json, '$.pending_overlay') IS NULL
+                BEGIN SELECT RAISE(ABORT, 'crash after rename before digest finalize'); END;",
+            )
+            .unwrap();
+            assert_eq!(
+                pool.reset(dirty.id.clone(), dirty.version, true).await,
+                Err(PoolError::PersistenceUnavailable)
+            );
+            db.execute_batch("DROP TRIGGER interrupt_copy_finalize;")
+                .unwrap();
+
+            // Disk holds the new `.env` bytes while SQLite still has the old digest
+            // plus the journaled pending_overlay replacement.
+            assert_eq!(get(p, ".env"), "v2");
+            let persisted = f.record();
+            assert_eq!(dirty_reason(&persisted.state), DirtyReason::Incomplete);
+            assert_eq!(persisted.pending.unwrap().kind, Operation::Reset);
+            assert_eq!(persisted.overlay_manifest[Path::new(".env")], old_env_hash);
+            let pending_overlay = persisted.pending_overlay.expect("pending_overlay durable");
+            assert_eq!(pending_overlay.path, PathBuf::from(".env"));
+            assert_eq!(pending_overlay.old_hash, old_env_hash);
+            assert_ne!(pending_overlay.new_hash, old_env_hash);
+            pool.shutdown().await.unwrap();
+
+            if outcome == "tamper" {
+                put(p, ".env", "unrelated-tampered");
+                let pool = start(&f).await;
+                let incomplete = &pool.snapshot().repos[0].slots[0];
+                assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+                assert_eq!(
+                    pool.reset(incomplete.id.clone(), incomplete.version, true)
+                        .await,
+                    Err(PoolError::Unsafe)
+                );
+                assert_eq!(get(p, ".env"), "unrelated-tampered");
+                assert_eq!(f.record().pending_overlay, Some(pending_overlay));
+                pool.shutdown().await.unwrap();
+                continue;
+            }
+
+            if outcome == "remove-tamper" {
+                // Config removes `.env` between interruption and retry, while disk was tampered.
+                // Must still verify pending_overlay before stale classification and fail closed.
+                f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                    vec![entry("local", OverlayMode::Copy)];
+                put(p, ".env", "unrelated-tampered");
+                let pool = start(&f).await;
+                let incomplete = &pool.snapshot().repos[0].slots[0];
+                assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+                assert_eq!(
+                    pool.reset(incomplete.id.clone(), incomplete.version, true)
+                        .await,
+                    Err(PoolError::Unsafe)
+                );
+                assert_eq!(get(p, ".env"), "unrelated-tampered");
+                assert_eq!(f.record().pending_overlay, Some(pending_overlay));
+                pool.shutdown().await.unwrap();
+                continue;
+            }
+
+            if outcome == "remove-recover" {
+                // Config removes `.env` between interruption and retry; authentic `new_hash` bytes
+                // pass pending_overlay verification and are cleanly removed.
+                f.config.pool.repos.get_mut(&r).unwrap().overlay =
+                    vec![entry("local", OverlayMode::Copy)];
+                let pool = start(&f).await;
+                let incomplete = &pool.snapshot().repos[0].slots[0];
+                assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+                let idle = pool
+                    .reset(incomplete.id.clone(), incomplete.version, true)
+                    .await
+                    .unwrap();
+                assert_eq!(idle.state, SlotState::Idle);
+                assert!(p.join(".env").symlink_metadata().is_err());
+                assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+                assert_eq!(get(p, "local/data"), "shared");
+                let final_record = f.record();
+                assert!(final_record.pending_overlay.is_none());
+                assert!(!final_record
+                    .overlay_manifest
+                    .contains_key(Path::new(".env")));
+                assert_eq!(
+                    pool.refresh(idle.id.clone()).await.unwrap().state,
+                    SlotState::Idle
+                );
+                pool.shutdown().await.unwrap();
+                continue;
+            }
+
+            if outcome == "flip-recover" {
+                // Config flips `.env` Copy -> Symlink between interruption and retry; authentic
+                // `new_hash` bytes pass pending_overlay verification and flip cleanly to Symlink.
+                f.config.pool.repos.get_mut(&r).unwrap().overlay = vec![
+                    entry(".env", OverlayMode::Symlink),
+                    entry("local", OverlayMode::Copy),
+                ];
+                let pool = start(&f).await;
+                let incomplete = &pool.snapshot().repos[0].slots[0];
+                assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+                let idle = pool
+                    .reset(incomplete.id.clone(), incomplete.version, true)
+                    .await
+                    .unwrap();
+                assert_eq!(idle.state, SlotState::Idle);
+                assert_eq!(fs::read_link(p.join(".env")).unwrap(), r.join(".env"));
+                assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+                assert_eq!(get(p, "local/data"), "shared");
+                let final_record = f.record();
+                assert!(final_record.pending_overlay.is_none());
+                assert!(final_record.overlay_manifest[Path::new(".env")].starts_with("link:"));
+                assert_eq!(
+                    pool.refresh(idle.id.clone()).await.unwrap().state,
+                    SlotState::Idle
+                );
+                pool.shutdown().await.unwrap();
+                continue;
+            }
+
+            if outcome == "orphan-staging" {
+                let stage = p.join(format!(".cant-{}", uuid::Uuid::new_v4()));
+                fs::write(&stage, "orphaned staging bytes").unwrap();
+                let pool = start(&f).await;
+                let incomplete = &pool.snapshot().repos[0].slots[0];
+                assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+                assert_eq!(
+                    pool.reset(incomplete.id.clone(), incomplete.version, true)
+                        .await,
+                    Err(PoolError::Unsafe)
+                );
+                assert!(stage.exists());
+                pool.shutdown().await.unwrap();
+                continue;
+            }
+
+            // Clean restart + confirmed reset recovers both the replaced Copy and mode flip.
+            let pool = start(&f).await;
+            let incomplete = &pool.snapshot().repos[0].slots[0];
+            assert_eq!(dirty_reason(&incomplete.state), DirtyReason::Incomplete);
+            let idle = pool
+                .reset(incomplete.id.clone(), incomplete.version, true)
+                .await
+                .unwrap();
+            assert_eq!(idle.state, SlotState::Idle);
+            assert_eq!(get(p, ".env"), "v2");
+            assert!(!fs::symlink_metadata(p.join("local")).unwrap().is_symlink());
+            assert_eq!(get(p, "local/data"), "shared");
+            let final_record = f.record();
+            assert!(final_record.pending_overlay.is_none());
+            assert_eq!(
+                final_record.overlay_manifest[Path::new(".env")],
+                pending_overlay.new_hash
+            );
+            assert_eq!(
+                pool.refresh(idle.id.clone()).await.unwrap().state,
+                SlotState::Idle
+            );
+            let next = grant(&pool).await.unwrap();
+            assert_eq!(next.slot_id, g.slot_id);
+            put(p, "base", "after-copy-crash-recover\n");
+            if kind == "git" {
+                cmd(p, "git commit -am after-copy-crash-recover");
+            } else {
+                cmd(p, "jj commit -m after-copy-crash-recover");
+            }
+            let released = release(&pool, &next).await.unwrap();
+            let head = ready(&released);
+            let landed = pool
+                .land(fence(&next, released.version), head.clone())
+                .await
+                .unwrap();
+            assert_eq!(landed.state, SlotState::Idle);
+            if kind == "git" {
+                assert_eq!(get(&r, "base"), "after-copy-crash-recover\n");
+            } else {
+                assert_eq!(jj_rev(&r, "trunk"), head.0);
+            }
+            pool.shutdown().await.unwrap();
+        }
+    }
+}

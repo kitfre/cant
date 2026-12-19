@@ -14,7 +14,7 @@ async fn snapshotting(
     held: &overlay::Reservation,
     args: &[&str],
 ) -> Result<()> {
-    held.reject_staging(repo).await?;
+    held.reject_staging(repo, slot).await?;
     held.run(&slot.path, Vcs::Jj, args).await?;
     Ok(())
 }
@@ -873,52 +873,80 @@ pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Re
 
 pub(super) async fn reset(
     repo: &Repository,
-    s: &SlotRecord,
+    j: &mut Journal,
     base: &Base,
     held: &overlay::Reservation,
+    reconcile_overlays: bool,
 ) -> Result<()> {
+    let s = j.slot().clone();
     let p = &s.path;
-    let w = workspace(repo, s);
+    let w = workspace(repo, &s);
     let op = live(p).await?;
     let tip = private_tip(p, &op, &w).await?;
     let (checkout, old) = checkout_tip(p, &w).await?;
+    held.reject_staging(repo, &s).await?;
     overlay::protect_cache(repo, p, &base.rev).await?;
-    overlay::check_rules(repo, p, true).await?;
+    let active = if reconcile_overlays {
+        let mut protected = overlay::tracked_for_reset(repo, p, Some(&op), &tip).await?;
+        if old != tip {
+            protected.extend(overlay::tracked_for_reset(repo, p, Some(&checkout), &old).await?);
+        }
+        let plan = overlay::plan_reset(repo, &s, held, &protected).await?;
+        overlay::check_rules_for(&plan.active.entries, p, true).await?;
+        if old != tip {
+            overlay::incoming_for(repo, &plan.active.entries, &tip, false).await?;
+            overlay::protect_cache(repo, p, &tip).await?;
+        }
+        repo.registration(&s)?;
+        ensure(bookmark(p, &op, &base.name).await? == base.rev && live(p).await? == op)?;
+        plan.apply(held, p).await?;
+        j.checkpoint_overlay_manifest(plan.active.manifest.clone())
+            .await?;
+        plan.active
+    } else {
+        let active = overlay::ActiveOverlays::strict(repo, &s);
+        overlay::check_rules_for(&active.entries, p, true).await?;
+        active
+    };
     if old != tip {
         // update-stale snapshots at the checkout operation *and* at the
         // current operation. Never merge edits from a stale checkout.
-        overlay::inventory(
+        overlay::inventory_for(
             repo,
-            s,
+            p,
+            &active,
             &old,
             Some(&checkout),
             overlay::Inventory::Clean,
             "",
         )
         .await?;
-        overlay::incoming(repo, &tip, false).await?;
-        overlay::protect_cache(repo, p, &tip).await?;
-        repo.registration(s)?;
+        if !reconcile_overlays {
+            overlay::incoming_for(repo, &active.entries, &tip, false).await?;
+            overlay::protect_cache(repo, p, &tip).await?;
+        }
+        repo.registration(&s)?;
         ensure(live(p).await? == op)?;
-        snapshotting(repo, s, held, &["workspace", "update-stale"]).await?;
-        repo.registration(s)?;
+        snapshotting(repo, &s, held, &["workspace", "update-stale"]).await?;
+        repo.registration(&s)?;
         ensure(live(p).await? == op)?;
-        overlay::check_rules(repo, p, true).await?;
+        overlay::check_rules_for(&active.entries, p, true).await?;
     }
-    overlay::inventory(
+    overlay::inventory_for(
         repo,
-        s,
+        p,
+        &active,
         &tip,
         Some(&op),
         overlay::Inventory::BeforeSnapshot,
         "",
     )
     .await?;
-    repo.registration(s)?;
+    repo.registration(&s)?;
     ensure(bookmark(p, &op, &base.name).await? == base.rev && live(p).await? == op)?;
     // Never abandon the previous stack. A new scratch establishes the next
     // proof interval without moving any shared bookmark.
-    snapshotting(repo, s, held, &["new", &id(&base.rev)]).await
+    snapshotting(repo, &s, held, &["new", &id(&base.rev)]).await
 }
 
 pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observed> {

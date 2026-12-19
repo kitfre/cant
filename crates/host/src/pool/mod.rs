@@ -177,6 +177,16 @@ pub struct Intent {
     pub phase: Phase,
 }
 
+/// Recorded before replacing an existing managed `Copy` overlay during a
+/// confirmed reset and cleared once the finalized digest is durable. Never
+/// accepted by non-reset inspection, land, or discard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOverlayReplacement {
+    pub path: PathBuf,
+    pub old_hash: String,
+    pub new_hash: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SlotRecord {
     pub id: SlotId,
@@ -190,6 +200,8 @@ pub struct SlotRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discard_review: Option<DiscardReview>,
     pub overlay_manifest: BTreeMap<PathBuf, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_overlay: Option<PendingOverlayReplacement>,
     pub pending: Option<Intent>,
     lease_hash: Option<[u8; 32]>,
     #[serde(skip)]
@@ -244,6 +256,128 @@ impl Journal {
         intent.target = Some(target);
         intent.candidate = candidate;
         self.store.pool_cas(&mut self.slot, None).await
+    }
+
+    /// Persist reconciled overlay manifest changes during an active operator
+    /// reset so a crash across install or final commit cannot leave SQLite
+    /// claiming the previous mode while disk holds the reconciled entries.
+    pub(super) async fn checkpoint_overlay_manifest(
+        &mut self,
+        manifest: BTreeMap<PathBuf, String>,
+    ) -> Result<()> {
+        if !self
+            .slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset)
+        {
+            return Err(PoolError::Unsafe);
+        }
+        if self.slot.overlay_manifest == manifest && self.slot.pending_overlay.is_none() {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.slot.overlay_manifest, manifest);
+        let prev_pending = self.slot.pending_overlay.take();
+        if let Err(err) = self.store.pool_cas(&mut self.slot, None).await {
+            self.slot.overlay_manifest = previous;
+            self.slot.pending_overlay = prev_pending;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn checkpoint_overlay_entry(
+        &mut self,
+        path: PathBuf,
+        hash: String,
+    ) -> Result<()> {
+        if !self
+            .slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset)
+        {
+            return Err(PoolError::Unsafe);
+        }
+        if self.slot.overlay_manifest.get(&path) == Some(&hash) {
+            return Ok(());
+        }
+        let previous = self.slot.overlay_manifest.insert(path.clone(), hash);
+        if let Err(err) = self.store.pool_cas(&mut self.slot, None).await {
+            match previous {
+                Some(old) => {
+                    self.slot.overlay_manifest.insert(path, old);
+                }
+                None => {
+                    self.slot.overlay_manifest.remove(&path);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn begin_overlay_replacement(
+        &mut self,
+        path: PathBuf,
+        old_hash: String,
+        new_hash: String,
+    ) -> Result<()> {
+        if !self
+            .slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset)
+            || self.slot.overlay_manifest.get(&path) != Some(&old_hash)
+            || self.slot.pending_overlay.is_some()
+        {
+            return Err(PoolError::Unsafe);
+        }
+        self.slot.pending_overlay = Some(PendingOverlayReplacement {
+            path,
+            old_hash,
+            new_hash,
+        });
+        if let Err(err) = self.store.pool_cas(&mut self.slot, None).await {
+            self.slot.pending_overlay = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_overlay_replacement(
+        &mut self,
+        path: PathBuf,
+        new_hash: String,
+    ) -> Result<()> {
+        if !self
+            .slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset)
+            || !self
+                .slot
+                .pending_overlay
+                .as_ref()
+                .is_some_and(|p| p.path == path && p.new_hash == new_hash)
+        {
+            return Err(PoolError::Unsafe);
+        }
+        let prev_pending = self.slot.pending_overlay.take();
+        let prev_entry = self.slot.overlay_manifest.insert(path.clone(), new_hash);
+        if let Err(err) = self.store.pool_cas(&mut self.slot, None).await {
+            self.slot.pending_overlay = prev_pending;
+            match prev_entry {
+                Some(old) => {
+                    self.slot.overlay_manifest.insert(path, old);
+                }
+                None => {
+                    self.slot.overlay_manifest.remove(&path);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 }
 

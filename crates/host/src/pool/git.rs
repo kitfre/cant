@@ -908,13 +908,13 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
 }
 // Use literal file pathspecs, never `clean .` or a directory preview that
 // implicitly grants permission to remove an entire unreviewed subtree.
-async fn removals(repo: &Repository, p: &Path) -> Result<Vec<String>> {
+async fn removals(entries: &[crate::config::OverlayEntry], p: &Path) -> Result<Vec<String>> {
     let files = git(p, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
     files
         .split_terminator('\0')
         .map(|name| {
             let path = Path::new(name);
-            ensure(!path.starts_with("target") && !overlay::overlaps(&repo.config.overlay, path))?;
+            ensure(!path.starts_with("target") && !overlay::overlaps(entries, path))?;
             ensure(
                 !name.contains(['\r', '\n']) && safe(p.join(path).symlink_metadata())?.is_file(),
             )?;
@@ -938,30 +938,64 @@ pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Re
 
 pub(super) async fn reset(
     repo: &Repository,
-    s: &SlotRecord,
+    j: &mut Journal,
     base: &Base,
     held: &overlay::Reservation,
+    reconcile_overlays: bool,
 ) -> Result<()> {
+    let s = j.slot().clone();
     let p = &s.path;
-    check_head_mode(p, &anchor(s)?.head_mode).await?;
+    check_head_mode(p, &anchor(&s)?.head_mode).await?;
     let current = head(p).await?;
     // Ignore the old lineage, not admin-file safety, index flags, or the
     // inventory. A restore must never touch tracked target/ or overlay files.
-    reflog(s, &current, true)?;
-    overlay::incoming(repo, &current, false).await?;
+    reflog(&s, &current, true)?;
+    let pinned = discard_pin(&s, &current).await?;
     if repo.config.external_git.is_some() {
+        overlay::incoming(repo, &current, false).await?;
         let st = status(p, true).await?;
-        overlay::external_inventory(repo, s, &current, &st, "").await?;
-    } else {
-        overlay::inventory(repo, s, &current, None, overlay::Inventory::Dirty, "").await?;
+        overlay::external_inventory(repo, &s, &current, &st, "").await?;
+        let allowed = removals(&repo.config.overlay, p).await?;
+        repo.registration(&s)?;
+        ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;
+        restore(repo, &s, &repo.config.overlay, &base.rev, allowed, held).await?;
+        if let Some(rev) = pinned {
+            unpin(&s, &rev, held).await?;
+        }
+        return Ok(());
     }
-    let allowed = removals(repo, p).await?;
-    let pinned = discard_pin(s, &current).await?;
-    repo.registration(s)?;
+    let active = if reconcile_overlays {
+        held.reject_staging(repo, &s).await?;
+        let protected = overlay::tracked_for_reset(repo, p, None, &current).await?;
+        let plan = overlay::plan_reset(repo, &s, held, &protected).await?;
+        overlay::incoming_for(repo, &plan.active.entries, &current, false).await?;
+        repo.registration(&s)?;
+        ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;
+        plan.apply(held, p).await?;
+        j.checkpoint_overlay_manifest(plan.active.manifest.clone())
+            .await?;
+        plan.active
+    } else {
+        let active = overlay::ActiveOverlays::strict(repo, &s);
+        overlay::incoming_for(repo, &active.entries, &current, false).await?;
+        active
+    };
+    overlay::inventory_for(
+        repo,
+        p,
+        &active,
+        &current,
+        None,
+        overlay::Inventory::Dirty,
+        "",
+    )
+    .await?;
+    let allowed = removals(&active.entries, p).await?;
+    repo.registration(&s)?;
     ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;
-    restore(repo, s, &base.rev, allowed, held).await?;
+    restore(repo, &s, &active.entries, &base.rev, allowed, held).await?;
     if let Some(rev) = pinned {
-        unpin(s, &rev, held).await?;
+        unpin(&s, &rev, held).await?;
     }
     Ok(())
 }
@@ -1026,10 +1060,10 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
     // Restore can itself change .gitignore. The old HEAD must protect all
     // overlays, and no newly unignored path is authorized for removal.
     overlay::incoming(repo, &obs.head, false).await?;
-    let allowed = removals(repo, p).await?;
+    let allowed = removals(&repo.config.overlay, p).await?;
     repo.recheck(s).await?;
     let held = overlay::Reservation::existing(s)?;
-    restore(repo, s, &obs.target, allowed, &held).await?;
+    restore(repo, s, &repo.config.overlay, &obs.target, allowed, &held).await?;
     if obs.ahead > 0 {
         unpin(s, &obs.head, &held).await?;
     }
@@ -1039,6 +1073,7 @@ pub(super) async fn discard(repo: &Repository, s: &SlotRecord) -> Result<Observe
 async fn restore(
     repo: &Repository,
     s: &SlotRecord,
+    entries: &[crate::config::OverlayEntry],
     target: &Revision,
     mut allowed: Vec<String>,
     held: &overlay::Reservation,
@@ -1086,7 +1121,7 @@ async fn restore(
     }
     repo.registration(s)?;
     check_head_mode(p, &anchor(s)?.head_mode).await?;
-    ensure(removals(repo, p).await? == allowed)?;
+    ensure(removals(entries, p).await? == allowed)?;
     for files in allowed.chunks(64) {
         let mut clean = vec!["--literal-pathspecs", "clean", "-n", "-e", "/target/", "--"];
         clean.extend(files.iter().map(String::as_str));

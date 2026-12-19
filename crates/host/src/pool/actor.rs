@@ -280,6 +280,7 @@ impl SlotRecord {
         self.observed = None;
         self.observed_at_ms = None;
         self.discard_review = None;
+        self.pending_overlay = None;
         self.lease_hash = None;
         self.deadline = None;
         self.sccache = SccacheStatus::Off;
@@ -702,6 +703,7 @@ impl Actor {
                     observed: None,
                     discard_review: None,
                     overlay_manifest: BTreeMap::new(),
+                    pending_overlay: None,
                     pending: None,
                     busy: false,
                     lease_hash: None,
@@ -1119,6 +1121,8 @@ impl Actor {
                 PoolError::Unsafe => {
                     slot = SlotRecord {
                         version: slot.version,
+                        overlay_manifest: slot.overlay_manifest,
+                        pending_overlay: slot.pending_overlay,
                         pending: Some(intent),
                         busy: false,
                         ..self.slots[i].clone()
@@ -1571,6 +1575,9 @@ impl Journal {
                 last_owner,
                 task,
             });
+            if self.slot.pending_overlay.is_some() {
+                return Err(PoolError::RecoveryRequired);
+            }
             self.slot.sccache = provisioned.sccache;
             self.slot.overlay_manifest = provisioned.overlay_manifest;
             self.slot.observed = Some(obs);

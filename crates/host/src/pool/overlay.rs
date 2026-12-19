@@ -50,6 +50,29 @@ fn descend(dir: &File, path: &Path, create: bool) -> Result<File> {
     }
     Ok(dir)
 }
+fn descend_if_exists(dir: &File, path: &Path) -> Result<Option<File>> {
+    let mut dir = safe(dir.try_clone())?;
+    for component in path.components() {
+        let Component::Normal(n) = component else {
+            return Err(PoolError::Unsafe);
+        };
+        match at::openat(
+            &dir,
+            n,
+            OFlags::DIRECTORY
+                | OFlags::RDONLY
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => dir = fd.into(),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(PoolError::Unsafe),
+        }
+    }
+    Ok(Some(dir))
+}
 fn names(dir: &File) -> Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
     for ent in safe(at::Dir::read_from(dir))? {
@@ -99,20 +122,27 @@ impl Reservation {
 
     // A crash can leave unignored copy bytes next to an intact old overlay.
     // Check the parent itself, not just the manifest or tracked paths.
-    pub async fn reject_staging(&self, repo: &Repository) -> Result<()> {
-        if repo.config.overlay.is_empty() {
+    pub async fn reject_staging(&self, repo: &Repository, slot: &SlotRecord) -> Result<()> {
+        if repo.config.overlay.is_empty() && slot.overlay_manifest.is_empty() {
             return Ok(());
         }
         let dir = safe(self.dir.try_clone())?;
-        let parents = repo
+        let mut parents = Paths::new();
+        for path in repo
             .config
             .overlay
             .iter()
-            .map(|e| e.path.parent().map(Path::to_owned).ok_or(PoolError::Unsafe))
-            .collect::<Result<Paths>>()?;
+            .map(|e| e.path.as_path())
+            .chain(slot.overlay_manifest.keys().map(PathBuf::as_path))
+        {
+            valid(path)?;
+            parents.insert(path.parent().ok_or(PoolError::Unsafe)?.to_owned());
+        }
         blocking(move || {
             for path in parents {
-                let parent = descend(&dir, &path, false)?;
+                let Some(parent) = descend_if_exists(&dir, &path)? else {
+                    continue;
+                };
                 ensure(
                     !names(&parent)?
                         .iter()
@@ -195,11 +225,12 @@ fn valid(path: &Path) -> Result<()> {
         }) && !path.starts_with("target"),
     )
 }
-type Paths = BTreeSet<PathBuf>;
+pub(super) type Paths = BTreeSet<PathBuf>;
+fn overlaps_path(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
 pub(super) fn overlaps(entries: &[OverlayEntry], path: &Path) -> bool {
-    entries
-        .iter()
-        .any(|e| path.starts_with(&e.path) || e.path.starts_with(path))
+    entries.iter().any(|e| overlaps_path(&e.path, path))
 }
 
 type Blobs = BTreeMap<PathBuf, (Revision, bool)>;
@@ -209,7 +240,7 @@ struct Tree {
 }
 // The jj backend also uses a Git object store. Inspect the *incoming* tree,
 // not just the checkout's old ignore rules, before any checkout/publication.
-async fn tree(repo: &Repository, rev: &Revision) -> Result<Tree> {
+async fn tree_for(repo: &Repository, rev: &Revision, entries: &[OverlayEntry]) -> Result<Tree> {
     let git_dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
     let listing = git::git(&repo.source, &[&git_dir, "ls-tree", "-rz", &rev.0]).await?;
     let mut rules = Vec::new();
@@ -220,11 +251,11 @@ async fn tree(repo: &Repository, rev: &Revision) -> Result<Tree> {
         valid(path)?;
         ensure(
             (meta.starts_with("100644 blob ") || meta.starts_with("100755 blob "))
-                && !overlaps(&repo.config.overlay, path),
+                && !overlaps(entries, path),
         )?;
         let blob = revision(meta.rsplit(' ').next().ok_or(PoolError::Unsafe)?)?;
         blobs.insert(path.to_owned(), (blob.clone(), meta.starts_with("100755")));
-        if path.ends_with(".gitignore") && !repo.config.overlay.is_empty() {
+        if path.ends_with(".gitignore") && !entries.is_empty() {
             let text = git::git(&repo.source, &[&git_dir, "cat-file", "blob", &blob.0]).await?;
             let parent = path.parent().ok_or(PoolError::Unsafe)?;
             rules.push((parent.to_owned(), matcher(text.as_bytes())?));
@@ -280,6 +311,14 @@ async fn check_ignore(p: &Path, paths: &Paths) -> Result<()> {
     Ok(())
 }
 pub(super) async fn tracked(repo: &Repository, p: &Path, op: Option<&str>) -> Result<Paths> {
+    tracked_for(repo, p, op, &repo.config.overlay).await
+}
+async fn tracked_for(
+    repo: &Repository,
+    p: &Path,
+    op: Option<&str>,
+    entries: &[OverlayEntry],
+) -> Result<Paths> {
     let live;
     let list = match repo.vcs {
         Vcs::Git if repo.config.external_git.is_some() => {
@@ -319,12 +358,22 @@ pub(super) async fn tracked(repo: &Repository, p: &Path, op: Option<&str>) -> Re
         };
         let path = Path::new(name);
         valid(path)?;
-        ensure(!overlaps(&repo.config.overlay, path))?;
+        ensure(!overlaps(entries, path))?;
         // Sparse paths must be absent, not exempt from the disk inventory.
         if !skipped {
             paths.insert(path.to_owned());
         }
     }
+    Ok(paths)
+}
+pub(super) async fn tracked_for_reset(
+    repo: &Repository,
+    p: &Path,
+    op: Option<&str>,
+    head: &Revision,
+) -> Result<Paths> {
+    let mut paths = tracked_for(repo, p, op, &[]).await?;
+    paths.extend(tree_for(repo, head, &[]).await?.blobs.into_keys());
     Ok(paths)
 }
 
@@ -407,8 +456,16 @@ pub(super) async fn blocking<T: Send + 'static>(
 }
 
 pub(super) async fn incoming(repo: &Repository, rev: &Revision, source: bool) -> Result<()> {
+    incoming_for(repo, &repo.config.overlay, rev, source).await
+}
+pub(super) async fn incoming_for(
+    repo: &Repository,
+    entries: &[OverlayEntry],
+    rev: &Revision,
+    source: bool,
+) -> Result<()> {
     if repo.config.external_git.is_some() {
-        ensure(repo.config.overlay.is_empty())?;
+        ensure(repo.config.overlay.is_empty() && entries.is_empty())?;
         let git_dir = format!("--git-dir={}", string(&repo.git_dir()?)?);
         let modules = git::git(
             &repo.source,
@@ -426,18 +483,18 @@ pub(super) async fn incoming(repo: &Repository, rev: &Revision, source: bool) ->
         ensure(modules.is_empty())?;
         return Ok(());
     }
-    let rules = tree(repo, rev).await?.rules;
-    if repo.config.overlay.is_empty() {
+    let rules = tree_for(repo, rev, entries).await?.rules;
+    if entries.is_empty() {
         return Ok(());
     }
     if source {
         if repo.vcs == Vcs::Jj {
-            check_rules(repo, &repo.source, false).await?;
+            check_rules_for(entries, &repo.source, false).await?;
         }
-        tracked(repo, &repo.source, None).await?;
+        tracked_for(repo, &repo.source, None, entries).await?;
     }
     let mut paths = Paths::new();
-    for e in &repo.config.overlay {
+    for e in entries {
         let r = repo.source.clone();
         let entry = e.clone();
         let files = blocking(move || copy_tree(&root(&r)?, &entry, false)).await?;
@@ -469,7 +526,7 @@ pub(super) async fn incoming(repo: &Repository, rev: &Revision, source: bool) ->
                 )
                 .await?
                 .success()?;
-                let rules = tree(repo, &revision(&current)?).await?.rules;
+                let rules = tree_for(repo, &revision(&current)?, entries).await?.rules;
                 for path in paths {
                     ensure(ignored(&rules, &path, repo.source.join(&path).is_dir()))?;
                 }
@@ -502,10 +559,13 @@ pub(super) async fn protect_cache(repo: &Repository, p: &Path, rev: &Revision) -
 // effective on-disk rules *before* snapshotting, not only the revision's
 // rules: a local edit to .gitignore must not accidentally commit a secret.
 pub(super) async fn check_rules(repo: &Repository, p: &Path, slot: bool) -> Result<()> {
-    if repo.config.overlay.is_empty() {
+    check_rules_for(&repo.config.overlay, p, slot).await
+}
+pub(super) async fn check_rules_for(entries: &[OverlayEntry], p: &Path, slot: bool) -> Result<()> {
+    if entries.is_empty() {
         return Ok(());
     }
-    let entries = repo.config.overlay.clone();
+    let entries = entries.to_vec();
     let p = p.to_owned();
     blocking(move || {
         for e in entries {
@@ -532,6 +592,15 @@ pub(super) async fn check_rules(repo: &Repository, p: &Path, slot: bool) -> Resu
     })
     .await
 }
+fn is_link_hash(hash: &str) -> bool {
+    hash.starts_with("link:")
+}
+fn link_hash(target: &Path) -> String {
+    format!(
+        "link:{}",
+        blake3::hash(target.as_os_str().as_encoded_bytes())
+    )
+}
 fn managed(src: &Path, dest: &File, e: &OverlayEntry) -> Result<String> {
     match e.mode {
         OverlayMode::Copy => Ok(digest(&copy_tree(dest, e, true)?)),
@@ -540,36 +609,21 @@ fn managed(src: &Path, dest: &File, e: &OverlayEntry) -> Result<String> {
             let target = src.join(&e.path);
             link(&d, n, &target)?;
             copy_tree(&root(src)?, e, false)?;
-            Ok(format!(
-                "link:{}",
-                blake3::hash(target.as_os_str().as_encoded_bytes())
-            ))
+            Ok(link_hash(&target))
         }
     }
 }
-fn install_entry(
+fn install_copy_tree(
     src: &Path,
     dest: &File,
     e: &OverlayEntry,
     old: Option<&String>,
+    files: &CopyTree,
+    hash: &str,
 ) -> Result<String> {
-    if let Some(old) = old {
-        ensure(managed(src, dest, e)? == *old)?;
-    }
     let (dir, name) = parent(dest, &e.path, true)?;
-    if e.mode == OverlayMode::Symlink {
-        if old.is_none() {
-            safe(at::symlinkat(src.join(&e.path), &dir, name))?;
-        }
-        return managed(src, dest, e);
-    }
-    let files = copy_tree(&root(src)?, e, false)?;
-    let hash = digest(&files);
-    if old == Some(&hash) {
-        return Ok(hash);
-    }
     let temp = PathBuf::from(format!(".cant-{}", uuid::Uuid::new_v4()));
-    for (path, data) in &files {
+    for (path, data) in files {
         let relative = safe(path.strip_prefix(&e.path))?;
         let stage = if relative.as_os_str().is_empty() {
             temp.clone()
@@ -608,7 +662,30 @@ fn install_entry(
         RenameFlags::NOREPLACE,
     ))?;
     ensure(managed(src, dest, e)? == hash)?;
-    Ok(hash)
+    Ok(hash.to_owned())
+}
+fn install_entry(
+    src: &Path,
+    dest: &File,
+    e: &OverlayEntry,
+    old: Option<&String>,
+) -> Result<String> {
+    if let Some(old) = old {
+        ensure(managed(src, dest, e)? == *old)?;
+    }
+    if e.mode == OverlayMode::Symlink {
+        let (dir, name) = parent(dest, &e.path, true)?;
+        if old.is_none() {
+            safe(at::symlinkat(src.join(&e.path), &dir, name))?;
+        }
+        return managed(src, dest, e);
+    }
+    let files = copy_tree(&root(src)?, e, false)?;
+    let hash = digest(&files);
+    if old == Some(&hash) {
+        return Ok(hash);
+    }
+    install_copy_tree(src, dest, e, old, &files, &hash)
 }
 pub(super) async fn install(
     repo: &Repository,
@@ -633,6 +710,108 @@ pub(super) async fn install(
             .collect()
     })
     .await
+}
+
+/// Install overlays during a confirmed operator reset, journaling each entry
+/// through `Journal` so crashes mid-install or before the final Idle commit
+/// keep SQLite's manifest aligned with disk without inferring ownership.
+pub(super) async fn install_journaled(
+    repo: &Repository,
+    j: &mut Journal,
+    reservation: &Reservation,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let slot_path = j.slot().path.clone();
+    tracked(repo, &slot_path, None).await?;
+    reservation.verify(&slot_path)?;
+    for e in &repo.config.overlay {
+        let old = j.slot().overlay_manifest.get(&e.path).cloned();
+        let src = repo.source.clone();
+        let entry = e.clone();
+        if let Some(old_hash) = old {
+            if e.mode == OverlayMode::Symlink {
+                let dest = safe(reservation.dir.try_clone())?;
+                blocking(move || {
+                    ensure(install_entry(&src, &dest, &entry, Some(&old_hash))? == old_hash)
+                })
+                .await?;
+                continue;
+            }
+            // Retained Copy overlay: verify old bytes and snapshot source first.
+            // If source changed, journal old + intended new digests before
+            // replacing so crashes on either side of rename recover cleanly.
+            let dest = safe(reservation.dir.try_clone())?;
+            let src_read = src.clone();
+            let entry_read = entry.clone();
+            let old_check = old_hash.clone();
+            let (files, new_hash) = blocking(move || {
+                ensure(managed(&src_read, &dest, &entry_read)? == old_check)?;
+                let files = copy_tree(&root(&src_read)?, &entry_read, false)?;
+                let hash = digest(&files);
+                Ok((files, hash))
+            })
+            .await?;
+            if new_hash == old_hash {
+                continue;
+            }
+            j.begin_overlay_replacement(e.path.clone(), old_hash.clone(), new_hash.clone())
+                .await?;
+            let dest = safe(reservation.dir.try_clone())?;
+            let old_for_replace = old_hash.clone();
+            let new_for_replace = new_hash.clone();
+            blocking(move || {
+                install_copy_tree(
+                    &src,
+                    &dest,
+                    &entry,
+                    Some(&old_for_replace),
+                    &files,
+                    &new_for_replace,
+                )
+            })
+            .await?;
+            j.finish_overlay_replacement(e.path.clone(), new_hash)
+                .await?;
+            continue;
+        }
+        // Write-ahead the exact target hash/link-hash before creating the new
+        // entry on disk: a crash before creation leaves NOENT (reinstalled on
+        // retry), and a crash after creation matches the journaled digest.
+        match e.mode {
+            OverlayMode::Symlink => {
+                let target = repo.source.join(&e.path);
+                let expected = link_hash(&target);
+                let src_check = src.clone();
+                let entry_check = entry.clone();
+                blocking(move || {
+                    copy_tree(&root(&src_check)?, &entry_check, false)?;
+                    Ok(())
+                })
+                .await?;
+                j.checkpoint_overlay_entry(e.path.clone(), expected.clone())
+                    .await?;
+                let dest = safe(reservation.dir.try_clone())?;
+                let installed = blocking(move || install_entry(&src, &dest, &entry, None)).await?;
+                ensure(installed == expected)?;
+            }
+            OverlayMode::Copy => {
+                let src_read = src.clone();
+                let entry_read = entry.clone();
+                let (files, expected) = blocking(move || {
+                    let files = copy_tree(&root(&src_read)?, &entry_read, false)?;
+                    let hash = digest(&files);
+                    Ok((files, hash))
+                })
+                .await?;
+                j.checkpoint_overlay_entry(e.path.clone(), expected.clone())
+                    .await?;
+                let dest = safe(reservation.dir.try_clone())?;
+                blocking(move || install_copy_tree(&src, &dest, &entry, None, &files, &expected))
+                    .await?;
+            }
+        }
+    }
+    reservation.verify(&slot_path)?;
+    Ok(j.slot().overlay_manifest.clone())
 }
 
 fn walk(
@@ -788,7 +967,8 @@ pub(super) async fn external_inventory(
     ensure(
         repo.config.external_git.is_some()
             && repo.config.overlay.is_empty()
-            && s.overlay_manifest.is_empty(),
+            && s.overlay_manifest.is_empty()
+            && s.pending_overlay.is_none(),
     )?;
     let paths = parse_porcelain_v2_paths(status)?;
     let slot = s.path.clone();
@@ -828,6 +1008,261 @@ pub(super) async fn inspect(repo: &Repository, s: &SlotRecord, obs: &mut Observe
     Ok(())
 }
 
+pub(super) struct ActiveOverlays {
+    pub entries: Vec<OverlayEntry>,
+    pub manifest: BTreeMap<PathBuf, String>,
+}
+
+impl ActiveOverlays {
+    pub fn strict(repo: &Repository, s: &SlotRecord) -> Self {
+        Self {
+            entries: repo.config.overlay.clone(),
+            manifest: s.overlay_manifest.clone(),
+        }
+    }
+}
+
+enum StaleRemoval {
+    Symlink { path: PathBuf, target: PathBuf },
+    CopyTree { entries: BTreeMap<PathBuf, bool> },
+    EmptyParentsOnly { path: PathBuf },
+}
+
+pub(super) struct ResetPlan {
+    pub active: ActiveOverlays,
+    removals: Vec<StaleRemoval>,
+}
+
+fn capture_removal(
+    dir: &File,
+    name: &Path,
+    path: &Path,
+    entries: &mut BTreeMap<PathBuf, bool>,
+) -> Result<()> {
+    valid(path)?;
+    ensure(entries.len() < 16384 && path.components().count() < 128)?;
+    let child = open(dir, name, OFlags::RDONLY)?;
+    let m = safe(child.metadata())?;
+    ensure(m.uid() == unsafe { libc::geteuid() })?;
+    if m.is_dir() {
+        entries.insert(path.to_owned(), true);
+        for n in names(&child)? {
+            capture_removal(&child, &n, &path.join(&n), entries)?;
+        }
+    } else {
+        ensure(m.is_file() && m.nlink() == 1)?;
+        entries.insert(path.to_owned(), false);
+    }
+    Ok(())
+}
+
+fn prune_empty_parents(dest: &File, path: &Path) -> Result<()> {
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        valid(ancestor)?;
+        let Some(grandparent) =
+            descend_if_exists(dest, ancestor.parent().ok_or(PoolError::Unsafe)?)?
+        else {
+            break;
+        };
+        let name = Path::new(ancestor.file_name().ok_or(PoolError::Unsafe)?);
+        match at::unlinkat(&grandparent, name, AtFlags::REMOVEDIR) {
+            Ok(()) => cur = ancestor.parent(),
+            Err(
+                rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST | rustix::io::Errno::NOENT,
+            ) => break,
+            Err(_) => return Err(PoolError::Unsafe),
+        }
+    }
+    Ok(())
+}
+
+/// Plan overlay reconciliation for a confirmed operator reset without mutating
+/// disk. Stale (removed or mode-changed) entries are validated with held dirfds
+/// and `O_NOFOLLOW`; retained entries already deleted on disk are dropped from
+/// the active set so `install` recreates them cleanly.
+pub(super) async fn plan_reset(
+    repo: &Repository,
+    s: &SlotRecord,
+    held: &Reservation,
+    protected_tracked: &Paths,
+) -> Result<ResetPlan> {
+    held.verify(&s.path)?;
+    let dest = safe(held.dir.try_clone())?;
+    let configured = repo.config.overlay.clone();
+    let old_manifest = s.overlay_manifest.clone();
+    let pending = s.pending_overlay.clone();
+    let src = repo.source.clone();
+    let protected = protected_tracked.clone();
+    let plan = blocking(move || {
+        let resolved_pending = if let Some(p) = &pending {
+            valid(&p.path)?;
+            ensure(
+                !is_link_hash(&p.old_hash)
+                    && !is_link_hash(&p.new_hash)
+                    && old_manifest.get(&p.path) == Some(&p.old_hash),
+            )?;
+            let parent_rel = p.path.parent().ok_or(PoolError::Unsafe)?;
+            let leaf = Path::new(p.path.file_name().ok_or(PoolError::Unsafe)?);
+            if let Some(parent_fd) = descend_if_exists(&dest, parent_rel)? {
+                match at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => {
+                        let copy = OverlayEntry {
+                            path: p.path.clone(),
+                            mode: OverlayMode::Copy,
+                        };
+                        let disk_hash = digest(&copy_tree(&dest, &copy, true)?);
+                        ensure(disk_hash == p.old_hash || disk_hash == p.new_hash)?;
+                        Some((p.path.clone(), disk_hash))
+                    }
+                    Err(rustix::io::Errno::NOENT) => None,
+                    Err(_) => return Err(PoolError::Unsafe),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut active_entries = Vec::new();
+        let mut active_manifest = BTreeMap::new();
+        let mut removals = Vec::new();
+        for (path, old_hash) in &old_manifest {
+            valid(path)?;
+            let parent_rel = path.parent().ok_or(PoolError::Unsafe)?;
+            let leaf = Path::new(path.file_name().ok_or(PoolError::Unsafe)?);
+            let retained = configured.iter().find(|e| {
+                e.path == *path && (e.mode == OverlayMode::Symlink) == is_link_hash(old_hash)
+            });
+            if let Some(entry) = retained {
+                let Some(parent_fd) = descend_if_exists(&dest, parent_rel)? else {
+                    continue;
+                };
+                match at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => {
+                        let resolved = resolved_pending
+                            .as_ref()
+                            .filter(|(p, _)| p == path)
+                            .map(|(_, h)| h.clone())
+                            .unwrap_or_else(|| old_hash.clone());
+                        active_entries.push(entry.clone());
+                        active_manifest.insert(path.clone(), resolved);
+                    }
+                    Err(rustix::io::Errno::NOENT) => (),
+                    Err(_) => return Err(PoolError::Unsafe),
+                }
+                continue;
+            }
+            ensure(!protected.iter().any(|t| overlaps_path(t, path)))?;
+            let Some(parent_fd) = descend_if_exists(&dest, parent_rel)? else {
+                continue;
+            };
+            match at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {
+                    removals.push(StaleRemoval::EmptyParentsOnly { path: path.clone() });
+                }
+                Err(_) => return Err(PoolError::Unsafe),
+                Ok(st) => {
+                    if is_link_hash(old_hash) {
+                        ensure(at::FileType::from_raw_mode(st.st_mode) == at::FileType::Symlink)?;
+                        let target = src.join(path);
+                        ensure(link_hash(&target) == *old_hash)?;
+                        link(&parent_fd, leaf, &target)?;
+                        removals.push(StaleRemoval::Symlink {
+                            path: path.clone(),
+                            target,
+                        });
+                    } else {
+                        let mut entries = BTreeMap::new();
+                        capture_removal(&parent_fd, leaf, path, &mut entries)?;
+                        removals.push(StaleRemoval::CopyTree { entries });
+                    }
+                }
+            }
+        }
+        Ok(ResetPlan {
+            active: ActiveOverlays {
+                entries: active_entries,
+                manifest: active_manifest,
+            },
+            removals,
+        })
+    })
+    .await?;
+    held.verify(&s.path)?;
+    Ok(plan)
+}
+
+impl ResetPlan {
+    pub(super) async fn apply(&self, held: &Reservation, slot_path: &Path) -> Result<()> {
+        if self.removals.is_empty() {
+            return Ok(());
+        }
+        held.verify(slot_path)?;
+        let dest = safe(held.dir.try_clone())?;
+        let removals: Vec<_> = self
+            .removals
+            .iter()
+            .map(|r| match r {
+                StaleRemoval::Symlink { path, target } => StaleRemoval::Symlink {
+                    path: path.clone(),
+                    target: target.clone(),
+                },
+                StaleRemoval::CopyTree { entries } => StaleRemoval::CopyTree {
+                    entries: entries.clone(),
+                },
+                StaleRemoval::EmptyParentsOnly { path } => {
+                    StaleRemoval::EmptyParentsOnly { path: path.clone() }
+                }
+            })
+            .collect();
+        blocking(move || {
+            let uid = unsafe { libc::geteuid() };
+            for removal in removals {
+                match removal {
+                    StaleRemoval::Symlink { path, target } => {
+                        let (parent_fd, leaf) = parent(&dest, &path, false)?;
+                        let st = safe(at::statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
+                        ensure(at::FileType::from_raw_mode(st.st_mode) == at::FileType::Symlink)?;
+                        link(&parent_fd, leaf, &target)?;
+                        safe(at::unlinkat(&parent_fd, leaf, AtFlags::empty()))?;
+                        prune_empty_parents(&dest, &path)?;
+                    }
+                    StaleRemoval::CopyTree { entries } => {
+                        for (entry_path, is_dir) in entries.iter().rev() {
+                            let (d, n) = parent(&dest, entry_path, false)?;
+                            if *is_dir {
+                                safe(at::unlinkat(&d, n, AtFlags::REMOVEDIR))?;
+                            } else {
+                                let st = safe(at::statat(&d, n, AtFlags::SYMLINK_NOFOLLOW))?;
+                                ensure(
+                                    at::FileType::from_raw_mode(st.st_mode)
+                                        == at::FileType::RegularFile
+                                        && st.st_nlink == 1
+                                        && st.st_uid == uid,
+                                )?;
+                                safe(at::unlinkat(&d, n, AtFlags::empty()))?;
+                            }
+                        }
+                        if let Some(root_path) = entries.keys().next() {
+                            prune_empty_parents(&dest, root_path)?;
+                        }
+                    }
+                    StaleRemoval::EmptyParentsOnly { path } => {
+                        prune_empty_parents(&dest, &path)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        held.verify(slot_path)
+    }
+}
+
 pub(super) enum Inventory {
     Clean,
     Dirty,
@@ -843,31 +1278,44 @@ pub(super) async fn inventory(
     mode: Inventory,
     seed: &str,
 ) -> Result<String> {
+    ensure(s.pending_overlay.is_none())?;
+    let active = ActiveOverlays::strict(repo, s);
+    inventory_for(repo, &s.path, &active, head, op, mode, seed).await
+}
+
+pub(super) async fn inventory_for(
+    repo: &Repository,
+    slot_path: &Path,
+    active: &ActiveOverlays,
+    head: &Revision,
+    op: Option<&str>,
+    mode: Inventory,
+    seed: &str,
+) -> Result<String> {
     // Validate HEAD separately from the index (which may contain staged
     // deletions). Never restore a tracked file over a managed destination.
-    let head = tree(repo, head).await?;
-    let mut known = tracked(repo, &s.path, op).await?;
+    let head = tree_for(repo, head, &active.entries).await?;
+    let mut known = tracked_for(repo, slot_path, op, &active.entries).await?;
     let clean = matches!(mode, Inventory::Clean);
     let expected = (repo.vcs == Vcs::Jj && clean).then_some(head.blobs);
     if repo.vcs == Vcs::Git {
-        let managed = repo
-            .config
-            .overlay
+        let managed = active
+            .entries
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
-        check_ignore(&s.path, &managed).await?;
+        check_ignore(slot_path, &managed).await?;
         let others = git::git(
-            &s.path,
+            slot_path,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )
         .await?;
         known.extend(others.split_terminator('\0').map(PathBuf::from));
     }
-    let entries = repo.config.overlay.clone();
+    let entries = active.entries.clone();
     let src = repo.source.clone();
-    let slot = s.path.clone();
-    let manifest = s.overlay_manifest.clone();
+    let slot = slot_path.to_owned();
+    let manifest = active.manifest.clone();
     let mut h = blake3::Hasher::new();
     hash_field(&mut h, seed.as_bytes());
     blocking(move || {

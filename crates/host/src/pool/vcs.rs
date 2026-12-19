@@ -556,29 +556,33 @@ impl PoolBackend for VcsBackend {
         j: &mut Journal,
         base: &Base,
     ) -> Result<Provisioned> {
-        let slot = j.slot();
+        let slot = j.slot().clone();
         repo.validate().await?;
         let reset = slot
             .pending
             .as_ref()
             .is_some_and(|i| matches!(i.kind, Operation::Reset | Operation::Discard));
+        let operator_reset = slot
+            .pending
+            .as_ref()
+            .is_some_and(|i| i.kind == Operation::Reset);
         if repo.config.external_git.is_some() {
-            repo.registration(slot)?;
+            repo.registration(&slot)?;
             let held = overlay::Reservation::open_existing(&slot.path)?;
-            ensure(held.identity == anchor(slot)?.identity)?;
+            ensure(held.identity == anchor(&slot)?.identity)?;
             git::validate_worktree(&slot.path).await?;
             ensure(repo.target(&base.name).await? == base.rev)?;
             overlay::incoming(repo, &base.rev, true).await?;
             if reset {
-                git::reset(repo, slot, base, &held).await?;
+                git::reset(repo, j, base, &held, false).await?;
             }
-            let observed = repo.observe(slot, &base.name, Some(&held)).await?;
+            let observed = repo.observe(j.slot(), &base.name, Some(&held)).await?;
             held.verify(&slot.path)?;
             let (sccache, env) = slot_sccache(repo.sccache, &[]);
             return Ok(Provisioned {
                 identity: held.identity,
                 path: slot.path.clone(),
-                head_mode: anchor(slot)?.head_mode.clone(),
+                head_mode: anchor(&slot)?.head_mode.clone(),
                 observed,
                 overlay_manifest: BTreeMap::new(),
                 env,
@@ -588,25 +592,29 @@ impl PoolBackend for VcsBackend {
         ensure(repo.target(&base.name).await? == base.rev)?;
         overlay::incoming(repo, &base.rev, true).await?;
         if reset {
-            anchor(slot)?;
-            repo.registration(slot)?;
+            anchor(&slot)?;
+            repo.registration(&slot)?;
         } else if slot.anchor.is_some() {
-            repo.recheck(slot).await?;
+            repo.recheck(&slot).await?;
         }
         overlay::siblings(repo, true)?;
         ensure(slot.path == repo.bucket.join(format!("slot-{}", slot.index)))?;
         let reservation =
             overlay::Reservation::acquire(&slot.path, slot.anchor.as_ref().map(|a| &a.identity))?;
         match (repo.vcs, reset) {
-            (Vcs::Git, true) => git::reset(repo, slot, base, &reservation).await?,
-            (Vcs::Jj, true) => jj::reset(repo, slot, base, &reservation).await?,
-            (Vcs::Git, false) => git::provision(repo, slot, base, &reservation).await?,
-            (Vcs::Jj, false) => jj::provision(repo, slot, base, &reservation).await?,
+            (Vcs::Git, true) => git::reset(repo, j, base, &reservation, operator_reset).await?,
+            (Vcs::Jj, true) => jj::reset(repo, j, base, &reservation, operator_reset).await?,
+            (Vcs::Git, false) => git::provision(repo, j.slot(), base, &reservation).await?,
+            (Vcs::Jj, false) => jj::provision(repo, j.slot(), base, &reservation).await?,
         }
         reservation.verify(&slot.path)?;
-        repo.registration(slot)?;
-        let mut prepared = slot.clone();
-        prepared.overlay_manifest = overlay::install(repo, slot, &reservation).await?;
+        repo.registration(j.slot())?;
+        let mut prepared = j.slot().clone();
+        prepared.overlay_manifest = if operator_reset {
+            overlay::install_journaled(repo, j, &reservation).await?
+        } else {
+            overlay::install(repo, &prepared, &reservation).await?
+        };
         reservation.verify(&slot.path)?;
         let observed = repo
             .observe(&prepared, &base.name, Some(&reservation))
