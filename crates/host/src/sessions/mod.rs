@@ -4,6 +4,7 @@ pub mod agy_acp;
 pub mod capabilities;
 pub mod catalog;
 pub mod codex_app;
+pub(crate) mod compaction;
 mod compute;
 mod coordination;
 use crate::comms::coordination::{ChildHandoff, Coordination, InterruptedChild, NoticeKey};
@@ -37,11 +38,11 @@ use crate::comms::{
 };
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
-use crate::store::{SessionRow, StateStore, StoreOp};
+use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
-    AgentRole, CatalogModel, ChannelMessage, ChannelSummary, DaemonEvent, HarnessKind, ModelOption,
-    ModelSwitchMode, PermissionRequest, ResumeMode, SessionActivityRecord, SessionStatus,
-    SessionSummary, SessionTurn, TurnMetrics,
+    AgentRole, CatalogModel, ChannelMessage, ChannelSummary, CompactionCeilingSource, ContextUsage,
+    ContextUsageSource, DaemonEvent, HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest,
+    ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -322,6 +323,24 @@ enum RuntimeEnd {
     Error(String),
 }
 
+/// Provenance of the summary's exact usage, not of the last attached process.
+/// Model/window live on the sample itself. Hydrated history has no such proof.
+#[derive(Clone, PartialEq, Eq)]
+struct SampleOrigin {
+    handle_json: String,
+    version: String,
+}
+
+impl SampleOrigin {
+    fn new(handle: Option<&str>, version: &str) -> Option<Self> {
+        let handle = handle.filter(|h| !h.is_empty())?;
+        (!version.is_empty() && version != compaction::UNKNOWN_DRIVER_VERSION).then(|| Self {
+            handle_json: handle.to_owned(),
+            version: version.to_owned(),
+        })
+    }
+}
+
 struct SessionEntry {
     imported_through: Option<u64>,
     summary: SessionSummary,
@@ -335,6 +354,7 @@ struct SessionEntry {
     pending_permissions: HashMap<String, PendingPermission>,
     pending_rotation: Option<PendingRotation>,
     checkpoint_seed_pending: bool,
+    sample_origin: Option<SampleOrigin>,
 }
 
 impl SessionEntry {
@@ -394,12 +414,8 @@ impl SessionEntry {
             self.resume_mode = None;
             self.summary.context_usage = None;
         }
-        if self
-            .summary
-            .model
-            .as_deref()
-            .is_none_or(|prev| !prev.eq_ignore_ascii_case(&model))
-        {
+        self.sample_origin = None;
+        if self.summary.model.as_ref() != Some(&model) {
             self.summary.context_usage = None;
         }
         self.runtime.auto_paused = false;
@@ -565,6 +581,12 @@ impl Drop for RuntimeExit {
     }
 }
 
+#[derive(Default)]
+struct CompactionCeilingState {
+    persisted: HashMap<CompactionCeilingKey, CompactionCeilingRow>,
+    pending_lower: HashMap<CompactionCeilingKey, u64>,
+}
+
 pub struct SessionManager {
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
@@ -580,8 +602,12 @@ pub struct SessionManager {
     shutting_down: AtomicBool,
     #[cfg(test)]
     pub(crate) panic_before_supervisor: AtomicBool,
+    #[cfg(test)]
+    pub(crate) auto_checkpoint_delay_ms: std::sync::atomic::AtomicU64,
     catalog: ModelCatalogCache,
     skill_roots: std::sync::RwLock<skills::SkillDiscoveryRoots>,
+    compaction_config_roots: std::sync::RwLock<compaction::CompactionConfigRoots>,
+    compaction_ceilings: Mutex<CompactionCeilingState>,
     #[cfg(test)]
     context_config_override: std::sync::RwLock<Option<crate::config::ContextConfig>>,
     session_pins: Mutex<HashMap<String, std::sync::Weak<crate::capabilities::workspace::Pins>>>,
@@ -697,7 +723,16 @@ impl SessionManager {
         let mut candidates = Vec::new();
         let mut reconciled = true;
         let mut strict_imports = HashSet::new();
+        let mut compaction_ceilings = CompactionCeilingState::default();
         if let Some(ref st) = store {
+            match st.load_compaction_ceilings() {
+                Ok(rows) => {
+                    for row in rows {
+                        compaction_ceilings.persisted.insert(row.key(), row);
+                    }
+                }
+                Err(e) => eprintln!("cant compaction ceilings hydrate error: {e}"),
+            }
             if let Err(e) = st.reconcile_previous_epoch() {
                 reconciled = false;
                 eprintln!("cant session epoch reconcile error: {e}");
@@ -774,6 +809,7 @@ impl SessionManager {
                                 pending_permissions: HashMap::new(),
                                 pending_rotation: None,
                                 checkpoint_seed_pending: seed_pending,
+                                sample_origin: None,
                             },
                         );
                     }
@@ -797,8 +833,14 @@ impl SessionManager {
             shutting_down: AtomicBool::new(false),
             #[cfg(test)]
             panic_before_supervisor: AtomicBool::new(false),
+            #[cfg(test)]
+            auto_checkpoint_delay_ms: std::sync::atomic::AtomicU64::new(0),
             catalog: ModelCatalogCache::new(),
             skill_roots: std::sync::RwLock::new(skills::SkillDiscoveryRoots::default_for_runtime()),
+            compaction_config_roots: std::sync::RwLock::new(
+                compaction::CompactionConfigRoots::default_for_runtime(),
+            ),
+            compaction_ceilings: Mutex::new(compaction_ceilings),
             #[cfg(test)]
             context_config_override: std::sync::RwLock::new(None),
             session_pins: Mutex::new(HashMap::new()),
@@ -1046,6 +1088,7 @@ impl SessionManager {
             })?;
         }
         entry.driver_handle_json = None;
+        entry.sample_origin = None;
         entry.summary.context_usage = None;
         entry.summary.resume_mode = None;
         entry.resume_mode = None;
@@ -1064,16 +1107,18 @@ impl SessionManager {
         session_id: &str,
         runtime_gen: u64,
         cp_id: String,
+        is_manual: bool,
         proc: InteractiveBackend,
         push_guard: Option<PushGuard>,
         stop: &CancellationToken,
         ticket: Ticket,
         cmd_rx: &mut mpsc::Receiver<Admitted>,
     ) -> Result<(), Box<(InteractiveBackend, Option<PushGuard>, String)>> {
-        // Atomically fence, commit SQLite RotateSession, AND transition the in-memory entry
-        // inside one locked section BEFORE awaiting `proc.shutdown()`. This prevents any
-        // concurrent `UpsertSession` (e.g. `rename_session`) during delayed shutdown from
-        // persisting the stale pre-rotation native handle/usage back over the committed rotation.
+        // Atomically fence, yield to any queued manual Rotate target, commit SQLite RotateSession,
+        // AND transition the in-memory entry inside one locked section BEFORE awaiting
+        // `proc.shutdown()`. This prevents any concurrent `UpsertSession` (e.g. `rename_session`)
+        // during delayed shutdown from persisting stale pre-rotation state, and guarantees an
+        // idle-boundary manual Rotate is never discarded in favor of an auto-checkpoint.
         {
             let mut gate = mgr.gate();
             if !mgr.continuing(&mut gate) {
@@ -1097,12 +1142,42 @@ impl SessionManager {
                     "Cannot rotate an imported native session".into(),
                 )));
             }
+            let mut drained_cmd = Vec::new();
+            while let Ok(admitted) = cmd_rx.try_recv() {
+                drained_cmd.push(admitted);
+            }
+            let mut target_cp_id = cp_id;
+            if !is_manual {
+                if let Some(pending) = entry.pending_rotation.as_ref() {
+                    target_cp_id = pending.checkpoint_id.clone();
+                }
+                for admitted in &drained_cmd {
+                    if let SessionCommand::Rotate { checkpoint_id } = &admitted.command {
+                        target_cp_id = checkpoint_id.clone();
+                    }
+                }
+                if let Some(live) = entry.runtime.live.as_ref() {
+                    for admitted in &live.overflow {
+                        if let SessionCommand::Rotate { checkpoint_id } = &admitted.command {
+                            target_cp_id = checkpoint_id.clone();
+                        }
+                    }
+                }
+            }
             if let Some(ref store) = mgr.store {
                 if let Err(err) = store.commit(StoreOp::RotateSession {
                     session_id: session_id.to_owned(),
-                    active_checkpoint_id: cp_id.clone(),
+                    active_checkpoint_id: target_cp_id.clone(),
                     updated_at: now_ms(),
                 }) {
+                    if !drained_cmd.is_empty() {
+                        if let Some(live) = entry.runtime.live.as_mut() {
+                            for admitted in drained_cmd.into_iter().rev() {
+                                live.overflow.push_front(admitted);
+                            }
+                            live.overflow_ready.notify_one();
+                        }
+                    }
                     return Err(Box::new((proc, push_guard, err)));
                 }
             }
@@ -1112,11 +1187,12 @@ impl SessionManager {
             entry.summary.context_usage = None;
             entry.summary.resume_mode = None;
             entry.resume_mode = None;
-            entry.summary.active_checkpoint_id = Some(cp_id);
+            entry.sample_origin = None;
+            entry.summary.active_checkpoint_id = Some(target_cp_id);
             entry.checkpoint_seed_pending = true;
             entry.pending_rotation = None;
             let mut saved = Reservations::new();
-            while let Ok(admitted) = cmd_rx.try_recv() {
+            for admitted in drained_cmd {
                 if !matches!(admitted.command, SessionCommand::Rotate { .. }) {
                     saved.push_back(admitted);
                 }
@@ -1197,6 +1273,281 @@ impl SessionManager {
         *self.skill_roots.write().unwrap() = roots;
     }
 
+    pub(super) fn compaction_config_roots(&self) -> compaction::CompactionConfigRoots {
+        self.compaction_config_roots.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_compaction_config_roots(&self, roots: compaction::CompactionConfigRoots) {
+        *self.compaction_config_roots.write().unwrap() = roots;
+    }
+
+    /// Resolve once at runtime launch, before taking the lifecycle fence. A new process
+    /// at the same path may be a different version, so never reuse another launch's probe.
+    async fn resolve_driver_version(
+        &self,
+        driver: InteractiveDriver,
+        init_version: Option<String>,
+        stop: &CancellationToken,
+    ) -> Option<String> {
+        if let Some(v) = init_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(v.to_string());
+        }
+        let (program, prefix) = match driver {
+            InteractiveDriver::Agy => (&self.launch.agy.program, &self.launch.agy.prefix_args),
+            InteractiveDriver::Pi => (&self.launch.pi.program, &self.launch.pi.prefix_args),
+            InteractiveDriver::Codex => {
+                (&self.launch.codex.program, &self.launch.codex.prefix_args)
+            }
+        };
+        if !prefix.is_empty() {
+            return Some(compaction::UNKNOWN_DRIVER_VERSION.to_string());
+        }
+        let probed = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            probed = compaction::probe_cli_version(program) => probed,
+        };
+        Some(probed.unwrap_or_else(|| compaction::UNKNOWN_DRIVER_VERSION.to_string()))
+    }
+
+    /// Ownership check, observation enqueue and publication are one lifecycle operation.
+    /// Only short, synchronous mutations and nonblocking sends belong in `commit`.
+    fn with_active_turn(&self, id: &str, stamp: TurnStamp, commit: impl FnOnce(&mut SessionEntry)) {
+        let _gate = self.gate();
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.sessions.get_mut(id).filter(|e| {
+            e.runtime.owns(stamp)
+                && e.runtime.active()
+                && e.summary.status != SessionStatus::Stopped
+        }) {
+            commit(entry);
+        }
+    }
+
+    fn lookup_observed_ceiling(
+        &self,
+        driver: &str,
+        driver_version: &str,
+        model: &str,
+        context_window: u64,
+    ) -> Option<std::num::NonZeroU64> {
+        let model = model.trim();
+        let driver_version = driver_version.trim();
+        if model.is_empty()
+            || driver_version.is_empty()
+            || context_window == 0
+            || i64::try_from(context_window).is_err()
+        {
+            return None;
+        }
+        let key = CompactionCeilingKey {
+            driver: driver.trim().to_ascii_lowercase(),
+            driver_version: driver_version.to_string(),
+            model: model.to_string(),
+            context_window,
+        };
+        self.compaction_ceilings
+            .lock()
+            .unwrap()
+            .persisted
+            .get(&key)
+            .filter(|row| row.source == CompactionCeilingSource::Observed)
+            .and_then(|row| std::num::NonZeroU64::new(row.ceiling_tokens.min(context_window)))
+    }
+
+    /// Only an accepted calibration warrants a post-compaction checkpoint.
+    fn apply_peak_action(
+        &self,
+        driver: &str,
+        version: &str,
+        action: compaction::PeakSampleAction,
+    ) -> bool {
+        use compaction::PeakSampleAction;
+        match action {
+            PeakSampleAction::CalibrateObserved {
+                model,
+                context_window,
+                ceiling_tokens,
+            } => self.record_observed_ceiling(
+                driver,
+                version,
+                &model,
+                context_window,
+                ceiling_tokens,
+                false,
+            ),
+            PeakSampleAction::MaybeBumpObserved {
+                model,
+                context_window,
+                used_tokens,
+            } => {
+                self.maybe_bump_observed_ceiling(
+                    driver,
+                    version,
+                    &model,
+                    context_window,
+                    used_tokens,
+                );
+                false
+            }
+            PeakSampleAction::None => false,
+        }
+    }
+
+    /// Record an observed compaction ceiling with strict bounds pre-validation, ordered persistence,
+    /// and single-drop regression protection for heuristic drops below an existing proven ceiling.
+    fn record_observed_ceiling(
+        &self,
+        driver: &str,
+        driver_version: &str,
+        model: &str,
+        context_window: u64,
+        ceiling_tokens: u64,
+        explicit_harness_signal: bool,
+    ) -> bool {
+        let driver = driver.trim().to_ascii_lowercase();
+        let driver_version = driver_version.trim().to_string();
+        let model = model.trim().to_string();
+        let clamped = ceiling_tokens.min(context_window);
+        let probe_row = CompactionCeilingRow {
+            driver: driver.clone(),
+            driver_version: driver_version.clone(),
+            model: model.clone(),
+            context_window,
+            ceiling_tokens: clamped,
+            source: CompactionCeilingSource::Observed,
+            observed_at_ms: now_ms(),
+        };
+        if crate::store::validate_compaction_ceiling_row(&probe_row).is_err() {
+            return false;
+        }
+        let key = probe_row.key();
+        let mut state = self.compaction_ceilings.lock().unwrap();
+        let existing = state.persisted.get(&key).cloned();
+
+        let (next_ceiling, prev_ts) = match existing {
+            Some(ref prev)
+                if prev.source == CompactionCeilingSource::Observed
+                    && clamped < prev.ceiling_tokens
+                    && !explicit_harness_signal =>
+            {
+                // Protect against single noisy lower drops overwriting a higher proven ceiling:
+                // require a second confirming drop before lowering the persisted observed value.
+                match state.pending_lower.get(&key).copied() {
+                    None => {
+                        state.pending_lower.insert(key, clamped);
+                        return false;
+                    }
+                    Some(prev_cand) => {
+                        state.pending_lower.remove(&key);
+                        (
+                            prev_cand.max(clamped).min(prev.ceiling_tokens),
+                            prev.observed_at_ms,
+                        )
+                    }
+                }
+            }
+            Some(ref prev) => {
+                state.pending_lower.remove(&key);
+                (clamped, prev.observed_at_ms)
+            }
+            None => {
+                state.pending_lower.remove(&key);
+                (clamped, 0)
+            }
+        };
+
+        let ts = now_ms().max(prev_ts.saturating_add(1));
+        let row = CompactionCeilingRow {
+            driver,
+            driver_version,
+            model,
+            context_window,
+            ceiling_tokens: next_ceiling,
+            source: CompactionCeilingSource::Observed,
+            observed_at_ms: ts,
+        };
+        if crate::store::validate_compaction_ceiling_row(&row).is_err() {
+            return false;
+        }
+        state.persisted.insert(row.key(), row.clone());
+        // Enqueue non-blocking StoreOp while holding the per-key state lock so SQLite receives
+        // updates in the exact same order as the in-memory map.
+        if let Some(ref store) = self.store {
+            store.send(StoreOp::UpsertCompactionCeiling(row));
+        }
+        true
+    }
+
+    fn maybe_bump_observed_ceiling(
+        &self,
+        driver: &str,
+        driver_version: &str,
+        model: &str,
+        context_window: u64,
+        used_tokens: u64,
+    ) {
+        let driver = driver.trim().to_ascii_lowercase();
+        let driver_version = driver_version.trim().to_string();
+        let model = model.trim().to_string();
+        let probe_row = CompactionCeilingRow {
+            driver: driver.clone(),
+            driver_version: driver_version.clone(),
+            model: model.clone(),
+            context_window,
+            ceiling_tokens: used_tokens,
+            source: CompactionCeilingSource::Observed,
+            observed_at_ms: now_ms(),
+        };
+        if crate::store::validate_compaction_ceiling_row(&probe_row).is_err() {
+            return;
+        }
+        let key = probe_row.key();
+        let mut state = self.compaction_ceilings.lock().unwrap();
+        // A second lower peak can exceed the first candidate. Only reaching the
+        // proven ceiling refutes the lower range before another drop confirms it.
+        if state
+            .persisted
+            .get(&key)
+            .is_some_and(|row| used_tokens >= row.ceiling_tokens)
+        {
+            state.pending_lower.remove(&key);
+        }
+        if let Some(row) = state.persisted.get_mut(&key) {
+            if row.source == CompactionCeilingSource::Observed && used_tokens > row.ceiling_tokens {
+                let ts = now_ms().max(row.observed_at_ms.saturating_add(1));
+                if i64::try_from(ts).is_err() {
+                    return;
+                }
+                row.ceiling_tokens = used_tokens;
+                row.observed_at_ms = ts;
+                let updated = row.clone();
+                if let Some(ref store) = self.store {
+                    store.send(StoreOp::UpsertCompactionCeiling(updated));
+                }
+            }
+        }
+    }
+
+    fn enrich_context_usage(
+        &self,
+        usage: &mut ContextUsage,
+        driver: &str,
+        driver_version: &str,
+        config: &compaction::DriverCompactionConfig,
+    ) {
+        let observed = usage.model.as_deref().and_then(|m| {
+            self.lookup_observed_ceiling(driver, driver_version, m, usage.context_window.get())
+        });
+        let resolved = compaction::resolve_effective_ceiling(usage, config, observed);
+        usage.set_compaction_ceiling(resolved);
+    }
+
     /// Return the channel bound to `session_id`, or inherited from its ancestor session
     /// so headless child workers can access the parent room's `room/*` environment.
     pub fn room_channel_for_session(&self, session_id: &str) -> Option<String> {
@@ -1225,6 +1576,27 @@ impl SessionManager {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
         self.event_tx.subscribe()
+    }
+
+    fn publish_usage(
+        &self,
+        entry: &mut SessionEntry,
+        usage: Option<ContextUsage>,
+        origin: Option<&SampleOrigin>,
+    ) {
+        entry.sample_origin = origin.cloned();
+        if entry.summary.context_usage != usage {
+            entry.summary.context_usage = usage;
+            self.publish_summary(entry);
+        }
+    }
+
+    /// Publish a pre-enriched snapshot without reloading policy inside a lifecycle fence.
+    fn publish_summary(&self, entry: &SessionEntry) {
+        let session = entry.summary.clone();
+        let _ = self
+            .event_tx
+            .send((session.id.clone(), DaemonEvent::SessionUpdated { session }));
     }
 
     fn emit(&self, session_id: &str, mut event: DaemonEvent) {
@@ -2282,6 +2654,7 @@ impl SessionManager {
                             pending_permissions: HashMap::new(),
                             pending_rotation: None,
                             checkpoint_seed_pending: summary.active_checkpoint_id.is_some(),
+                            sample_origin: None,
                         },
                     );
                     (None, None)
@@ -2537,90 +2910,165 @@ impl SessionManager {
             .observed_model
             .clone()
             .or_else(|| init_outcome.model.clone());
-        {
-            let handle_json = init_outcome
-                .driver_handle
-                .as_ref()
-                .and_then(|h| serde_json::to_string(h).ok());
-            let resume_mode = if is_resume {
-                Some(if init_outcome.resumed_natively {
-                    ResumeMode::Native
-                } else {
-                    ResumeMode::ContextReplay
-                })
+        let Some(driver_version) = mgr
+            .resolve_driver_version(current_driver, init_outcome.driver_version.clone(), &stop)
+            .await
+        else {
+            let _ = proc.shutdown().await;
+            drop(push_guard);
+            mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Stopped);
+            return;
+        };
+        let (mut driver_compaction_config, policy) = {
+            let roots = mgr.compaction_config_roots();
+            let cwd_for_cfg = cwd_path.clone();
+            let sessions = Arc::clone(mgr);
+            let cfg_task = tokio::task::spawn_blocking(move || {
+                (
+                    compaction::load_driver_compaction_config(current_driver, &roots, &cwd_for_cfg),
+                    sessions.context_config_policy(),
+                )
+            });
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {
+                    let _ = proc.shutdown().await;
+                    drop(push_guard);
+                    mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Stopped);
+                    return;
+                }
+                res = cfg_task => res.unwrap_or_else(|_| (compaction::DriverCompactionConfig::None, Default::default())),
+            }
+        };
+        driver_compaction_config
+            .apply_driver_auto_compaction_flag(init_outcome.auto_compaction_enabled);
+        let mut peak_tracker = compaction::CompactionPeakTracker::default();
+        let handle_json = init_outcome
+            .driver_handle
+            .as_ref()
+            .and_then(|h| serde_json::to_string(h).ok());
+        let origin = SampleOrigin::new(handle_json.as_deref(), &driver_version);
+        let published = {
+            let mut gate = mgr.gate();
+            if !mgr.continuing(&mut gate) {
+                false
             } else {
-                None
-            };
-            let mut inner = mgr.inner.lock().unwrap();
-            if let Some(entry) = inner.sessions.get_mut(&session_id) {
-                let handle_rotated = handle_json.is_some()
-                    && entry.driver_handle_json.as_ref() != handle_json.as_ref();
-                let window_changed = init_outcome.observed_context_window.is_some_and(|w| {
-                    entry
-                        .summary
-                        .context_usage
-                        .as_ref()
-                        .is_some_and(|u| u.context_window.get() != w)
-                });
-                let saved_sample_model = entry
-                    .summary
-                    .context_usage
-                    .as_ref()
-                    .and_then(|u| u.model.as_deref());
-                let model_changed =
-                    init_outcome.model.as_deref().is_some_and(|m| {
-                        entry
-                            .summary
-                            .model
-                            .as_deref()
-                            .is_some_and(|prev| !prev.eq_ignore_ascii_case(m))
-                            || saved_sample_model
-                                .is_some_and(|prev| !observed_model_matches_configured(prev, m))
-                    }) || init_outcome.observed_model.as_deref().is_some_and(|obs| {
-                        entry
-                            .summary
-                            .model
-                            .as_deref()
-                            .is_some_and(|prev| !observed_model_matches_configured(prev, obs))
-                            || saved_sample_model
-                                .is_some_and(|prev| !observed_model_matches_configured(prev, obs))
-                    });
-                if !init_outcome.resumed_natively
-                    || handle_rotated
-                    || model_changed
-                    || window_changed
-                {
-                    entry.summary.context_usage = None;
-                }
-                if handle_json.is_some() {
-                    entry.driver_handle_json = handle_json.clone();
-                }
-                if let Some(m) = init_outcome.model {
-                    entry.summary.model = Some(m);
-                }
-                if !init_outcome.available_models.is_empty() {
-                    entry.summary.available_models = init_outcome.available_models;
-                }
-                if let Some(rm) = resume_mode {
-                    entry.summary.resume_mode = Some(rm);
-                    entry.resume_mode = Some(match rm {
-                        ResumeMode::Native => "native".into(),
-                        ResumeMode::ContextReplay => "context_replay".into(),
-                    });
-                }
+                let resume_mode = if is_resume {
+                    Some(if init_outcome.resumed_natively {
+                        ResumeMode::Native
+                    } else {
+                        ResumeMode::ContextReplay
+                    })
+                } else {
+                    None
+                };
+                let mut inner = mgr.inner.lock().unwrap();
+                inner
+                    .sessions
+                    .get_mut(&session_id)
+                    .filter(|entry| {
+                        entry.runtime.generation == runtime_gen
+                            && !stop.is_cancelled()
+                            && entry.summary.status != SessionStatus::Stopped
+                            && entry.runtime.active()
+                    })
+                    .map(|entry| {
+                        let handle_changed =
+                            handle_json.is_some() && entry.driver_handle_json != handle_json;
+                        let configured_mismatch =
+                            active_observed_model.as_deref().is_some_and(|model| {
+                                entry.summary.model.as_deref().is_some_and(|prev| {
+                                    !observed_model_matches_configured(prev, model)
+                                })
+                            });
+                        let sample_changed =
+                            entry.summary.context_usage.as_ref().is_some_and(|u| {
+                                init_outcome
+                                    .observed_context_window
+                                    .is_some_and(|w| u.context_window.get() != w)
+                                    || active_observed_model
+                                        .as_ref()
+                                        .zip(u.model.as_ref())
+                                        .is_some_and(|(a, b)| a != b)
+                            });
+                        if !init_outcome.resumed_natively
+                            || handle_changed
+                            || configured_mismatch
+                            || sample_changed
+                        {
+                            entry.summary.context_usage = None;
+                            entry.sample_origin = None;
+                        } else if let Some(preserved) = entry.summary.context_usage.as_mut() {
+                            // Historical occupancy may still be useful to display. Never promote it
+                            // to a sample of this process merely because the process attached.
+                            let proven = origin.is_some()
+                                && entry.sample_origin == origin
+                                && handle_json == entry.driver_handle_json
+                                && active_observed_model.as_deref().is_some_and(|m| {
+                                    !m.is_empty() && Some(m) == preserved.model.as_deref()
+                                })
+                                && init_outcome.observed_context_window
+                                    == Some(preserved.context_window.get());
+                            if proven {
+                                peak_tracker.seed_from_preserved_usage(preserved);
+                            } else {
+                                entry.sample_origin = None;
+                                preserved.set_compaction_ceiling(None);
+                            }
+                            mgr.enrich_context_usage(
+                                preserved,
+                                current_driver.name(),
+                                &driver_version,
+                                &driver_compaction_config,
+                            );
+                        }
+                        if handle_json.is_some() {
+                            entry.driver_handle_json = handle_json.clone();
+                        }
+                        if let Some(m) = init_outcome.model {
+                            entry.summary.model = Some(m);
+                        }
+                        if !init_outcome.available_models.is_empty() {
+                            entry.summary.available_models = init_outcome.available_models;
+                        }
+                        if let Some(rm) = resume_mode {
+                            entry.summary.resume_mode = Some(rm);
+                            entry.resume_mode = Some(match rm {
+                                ResumeMode::Native => "native".into(),
+                                ResumeMode::ContextReplay => "context_replay".into(),
+                            });
+                        }
+                        entry.summary.status = SessionStatus::Idle;
+                        entry.summary.last_error = None;
+                        Self::enrich_summary_with(
+                            &policy,
+                            &mut entry.summary,
+                            entry.imported_through.is_some(),
+                        );
+                        if !mgr.shutting_down.load(Ordering::SeqCst) {
+                            entry.persist(mgr.store.as_deref());
+                            if let Some(ref store) = mgr.store {
+                                if handle_json.is_some() {
+                                    store.send(StoreOp::UpdateDriverHandle {
+                                        session_id: session_id.clone(),
+                                        driver_handle_json: handle_json,
+                                    });
+                                }
+                            }
+                        }
+                        mgr.publish_summary(entry);
+                    })
+                    .is_some()
             }
-            if let Some(ref store) = mgr.store {
-                if handle_json.is_some() {
-                    store.send(StoreOp::UpdateDriverHandle {
-                        session_id: session_id.clone(),
-                        driver_handle_json: handle_json,
-                    });
-                }
-            }
+        };
+        if !published {
+            let _ = proc.shutdown().await;
+            drop(push_guard);
+            mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Stopped);
+            return;
         }
 
         let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
-        mgr.set_status(&session_id, SessionStatus::Idle, None);
         drop(init);
         mgr.comms.coordination_ready.notify_one();
         // Native context from outside Cant has no room primer. The imported
@@ -2707,6 +3155,10 @@ impl SessionManager {
                     source_seq,
                 } => {
                     while cancel_rx.try_recv().is_ok() {}
+                    let is_manual_compact_turn = compaction::is_manual_compact_prompt(&prompt);
+                    if is_manual_compact_turn {
+                        peak_tracker.on_manual_compact_turn_start();
+                    }
                     let recovery = matches!(
                         claim,
                         Some((_, NoticeKind::Recovery | NoticeKind::RecoveryOnly))
@@ -2744,6 +3196,12 @@ impl SessionManager {
                         audience,
                         before,
                     };
+
+                    if is_manual_compact_turn {
+                        mgr.with_active_turn(&session_id, stamp, |entry| {
+                            mgr.publish_usage(entry, None, None);
+                        });
+                    }
 
                     // Atomically fetch + consume durable checkpoint seed ONLY after an eligible
                     // non-recovery turn is claimed; propagate storage/missing-seed failures cleanly.
@@ -2832,8 +3290,8 @@ impl SessionManager {
                     let mut reply_position = None;
                     let mut timing = TurnTimingTracker::new(Instant::now());
                     let mut turn_outcome: Option<(String, String, Option<String>)> = None;
-                    let mut exact_usage_this_turn: Option<cant_protocol::daemon::ContextUsage> =
-                        None;
+                    let mut exact_percent_this_turn = None;
+                    let mut harness_compacted_this_turn = false;
                     let reply_turn = reply_channel
                         .zip(source_seq)
                         .and_then(|(room, seq)| mgr.reply_routes.activate(&session_id, room, seq));
@@ -2936,34 +3394,82 @@ impl SessionManager {
                                         request,
                                     );
                                 }
-                                SessionEvent::ContextUsage(mut usage) => {
-                                    if let Some(u) = usage.as_mut() {
-                                        if u.model.is_none() {
-                                            u.model = active_observed_model.clone();
-                                        }
-                                    }
-                                    exact_usage_this_turn = usage.clone().filter(|u| {
-                                        u.source == cant_protocol::daemon::ContextUsageSource::Exact
+                                SessionEvent::ObservedModel(model) => {
+                                    active_observed_model = Some(model);
+                                    peak_tracker.reset();
+                                    exact_percent_this_turn = None;
+                                    harness_compacted_this_turn = false;
+                                    mgr.with_active_turn(&session_id, stamp, |entry| {
+                                        mgr.publish_usage(entry, None, None);
                                     });
-                                    let updated = {
-                                        let mut inner = mgr.inner.lock().unwrap();
-                                        inner
-                                            .sessions
-                                            .get_mut(&session_id)
-                                            .filter(|entry| {
-                                                entry.runtime.generation == runtime_gen
-                                                    && entry.summary.context_usage != usage
-                                            })
-                                            .map(|entry| {
-                                                entry.summary.context_usage = usage;
-                                                entry.summary.clone()
-                                            })
+                                }
+                                SessionEvent::ContextUsage(mut usage) => {
+                                    if is_manual_compact_turn {
+                                        usage = None;
+                                    }
+                                    if let Some(u) = usage.as_mut().filter(|u| u.model.is_none()) {
+                                        u.model.clone_from(&active_observed_model);
+                                    }
+                                    let action = match usage.as_ref() {
+                                        Some(u) if u.source == ContextUsageSource::Exact => {
+                                            peak_tracker.on_exact_sample(
+                                                u.used_tokens,
+                                                u.context_window.get(),
+                                                u.model.as_deref(),
+                                                is_manual_compact_turn,
+                                            )
+                                        }
+                                        Some(u) => {
+                                            peak_tracker
+                                                .on_estimated_window(u.context_window.get());
+                                            compaction::PeakSampleAction::None
+                                        }
+                                        None => {
+                                            peak_tracker.clear_peak();
+                                            compaction::PeakSampleAction::None
+                                        }
                                     };
-                                    if let Some(session) = updated {
-                                        mgr.emit(
-                                            &session_id,
-                                            DaemonEvent::SessionUpdated { session },
+                                    mgr.with_active_turn(&session_id, stamp, |entry| {
+                                        harness_compacted_this_turn |= mgr.apply_peak_action(
+                                            current_driver.name(),
+                                            &driver_version,
+                                            action,
                                         );
+                                        if let Some(u) = usage.as_mut() {
+                                            mgr.enrich_context_usage(
+                                                u,
+                                                current_driver.name(),
+                                                &driver_version,
+                                                &driver_compaction_config,
+                                            );
+                                        }
+                                        exact_percent_this_turn = usage
+                                            .as_ref()
+                                            .filter(|u| u.source == ContextUsageSource::Exact)
+                                            .map(ContextUsage::percent);
+                                        mgr.publish_usage(
+                                            entry,
+                                            usage,
+                                            exact_percent_this_turn.and(origin.as_ref()),
+                                        );
+                                    });
+                                }
+                                SessionEvent::HarnessAutoCompacted => {
+                                    if let Some((model, context_window, ceiling_tokens)) =
+                                        peak_tracker
+                                            .on_harness_auto_compacted(is_manual_compact_turn)
+                                    {
+                                        mgr.with_active_turn(&session_id, stamp, |_| {
+                                            mgr.record_observed_ceiling(
+                                                current_driver.name(),
+                                                &driver_version,
+                                                &model,
+                                                context_window,
+                                                ceiling_tokens,
+                                                true,
+                                            );
+                                            harness_compacted_this_turn = true;
+                                        });
                                     }
                                 }
                                 SessionEvent::TurnComplete {
@@ -3026,6 +3532,7 @@ impl SessionManager {
                             }
                             turns_on_handle = turns_on_handle.saturating_add(1);
                             let manual_cp = mgr.take_pending_rotation(&session_id);
+                            let is_manual_rotation = manual_cp.is_some();
                             let rotate_cp_id = if let Some(pending) = manual_cp {
                                 Some(pending.checkpoint_id)
                             } else if !mgr.is_strict_import(&session_id) {
@@ -3039,11 +3546,21 @@ impl SessionManager {
                                     if let Some(threshold) =
                                         mgr.effective_rotate_percent(current_driver.name())
                                     {
-                                        if exact_usage_this_turn.as_ref().is_some_and(|u| {
-                                            u.source
-                                                == cant_protocol::daemon::ContextUsageSource::Exact
-                                                && u.percent() >= threshold as f64
-                                        }) {
+                                        let threshold_crossed = exact_percent_this_turn
+                                            .is_some_and(|pct| pct >= f64::from(threshold));
+                                        if threshold_crossed || harness_compacted_this_turn {
+                                            #[cfg(test)]
+                                            {
+                                                let delay = mgr
+                                                    .auto_checkpoint_delay_ms
+                                                    .load(Ordering::SeqCst);
+                                                if delay > 0 {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_millis(delay),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
                                             match mgr.materialize_auto_checkpoint(
                                                 &session_id,
                                                 channel_id.as_deref(),
@@ -3074,6 +3591,7 @@ impl SessionManager {
                                     &session_id,
                                     runtime_gen,
                                     cp_id,
+                                    is_manual_rotation,
                                     proc,
                                     push_guard,
                                     &stop,
@@ -3106,6 +3624,7 @@ impl SessionManager {
                         &session_id,
                         runtime_gen,
                         checkpoint_id,
+                        true,
                         proc,
                         push_guard,
                         &stop,
@@ -3133,6 +3652,7 @@ impl SessionManager {
                     if let (InteractiveBackend::Agy(agy), None) = (&mut proc, switched_driver) {
                         match agy.set_model(&model, &stop).await {
                             Ok(outcome) => {
+                                let policy = mgr.context_config_policy();
                                 let summary = {
                                     let mut inner = mgr.inner.lock().unwrap();
                                     let Some(entry) = inner.sessions.get_mut(&session_id) else {
@@ -3140,28 +3660,32 @@ impl SessionManager {
                                             .send(Err(format!("Unknown session '{session_id}'.")));
                                         continue;
                                     };
-                                    let model_changed =
-                                        entry.summary.model.as_deref().is_none_or(|prev| {
-                                            !prev.eq_ignore_ascii_case(&outcome.model)
-                                        });
-                                    if model_changed {
+                                    if entry.runtime.generation != runtime_gen
+                                        || !entry.runtime.active()
+                                    {
+                                        let _ = reply.send(Err("Session no longer active".into()));
+                                        continue;
+                                    }
+                                    if active_observed_model.as_ref() != Some(&outcome.model) {
                                         entry.summary.context_usage = None;
                                     }
+                                    entry.sample_origin = None;
+                                    peak_tracker.reset();
                                     active_observed_model = Some(outcome.model.clone());
                                     entry.summary.model = Some(outcome.model);
                                     if !outcome.available_models.is_empty() {
                                         entry.summary.available_models = outcome.available_models;
                                     }
                                     entry.summary.last_error = None;
+                                    Self::enrich_summary_with(
+                                        &policy,
+                                        &mut entry.summary,
+                                        entry.imported_through.is_some(),
+                                    );
                                     entry.persist(mgr.store.as_deref());
+                                    mgr.publish_summary(entry);
                                     entry.summary.clone()
                                 };
-                                mgr.emit(
-                                    &session_id,
-                                    DaemonEvent::SessionUpdated {
-                                        session: summary.clone(),
-                                    },
-                                );
                                 let _ = reply.send(Ok((summary, ModelSwitchMode::InPlace)));
                             }
                             Err(SetModelError::Rejected(err)) => {
@@ -3842,6 +4366,7 @@ impl SessionManager {
         entry.imported_through = None;
         self.strict_imports.lock().unwrap().remove(session_id);
         entry.driver_handle_json = None;
+        entry.sample_origin = None;
         entry.turns.clear();
         entry.next_turn_seq = 0;
         entry.runtime.auto_paused = false;
@@ -4240,6 +4765,7 @@ impl SessionManager {
         Ok((entry.summary.clone(), entry.turns.clone()))
     }
 
+    #[cfg(test)]
     fn set_status(&self, session_id: &str, status: SessionStatus, last_error: Option<String>) {
         let summary = {
             let mut inner = self.inner.lock().unwrap();

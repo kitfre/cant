@@ -1,13 +1,13 @@
 //! Persistent interactive Pi RPC session runner (`pi --mode rpc --no-session`).
 
 use super::driver::{
-    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
-    ThoughtBurstTracker,
+    extract_wire_compaction_ceiling, json_u64_field, observe_model, DriverSessionHandle,
+    InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
 };
 use super::skills::SessionSkillLaunch;
 use crate::driver_io;
 use cant_protocol::daemon::{
-    ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
+    CompactionCeilingSource, ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
 };
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -91,6 +91,7 @@ pub struct PiRpcProcess {
     session_file: Option<std::path::PathBuf>,
     resumed_existing_file: bool,
     context_window: Option<u64>,
+    observed_model: Option<String>,
     supports_session_stats: bool,
     // Pi reads skill bodies on demand and re-scans the directory on reload.
     _skill_dir: Option<TempDir>,
@@ -198,6 +199,7 @@ impl PiRpcProcess {
             session_file,
             resumed_existing_file,
             context_window: None,
+            observed_model: None,
             supports_session_stats: false,
             _skill_dir: skill_dir,
         })
@@ -266,6 +268,7 @@ impl PiRpcProcess {
                     json_u64_field(&msg["data"]["model"], &["contextWindow", "context_window"])
                         .filter(|&w| w > 0);
                 let observed_model = extract_pi_observed_model(&msg["data"]["model"]);
+                self.observed_model = observed_model.clone();
                 self.supports_session_stats =
                     msg["data"].get("model").is_some_and(Value::is_object)
                         || msg["data"]
@@ -275,11 +278,22 @@ impl PiRpcProcess {
                 let reported_file = reported_file.or_else(|| self.session_file.clone());
                 let driver_handle =
                     reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
+                let driver_version = msg["data"]["version"]
+                    .as_str()
+                    .or_else(|| msg["data"]["piVersion"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let auto_compaction_enabled = msg["data"]["autoCompactionEnabled"]
+                    .as_bool()
+                    .or_else(|| msg["data"]["auto_compaction_enabled"].as_bool());
                 return Ok(InitOutcome {
                     driver_handle,
                     resumed_natively: self.resumed_existing_file,
                     observed_model,
                     observed_context_window: self.context_window,
+                    driver_version,
+                    auto_compaction_enabled,
                     ..Default::default()
                 });
             }
@@ -339,8 +353,7 @@ impl PiRpcProcess {
             turn_error: None,
             stop_reason: "end_turn".to_string(),
             cancelled_sent: false,
-            last_exact_tokens: None,
-            compacted: false,
+            last_exact: None,
             thoughts: ThoughtBurstTracker::new(turn_seq),
         };
 
@@ -410,15 +423,7 @@ impl PiRpcProcess {
                             let final_stop_reason = state.stop_reason;
                             let final_error = state.turn_error;
                             if self.supports_session_stats {
-                                match self
-                                    .query_session_stats(
-                                        turn_seq,
-                                        state.last_exact_tokens,
-                                        state.compacted,
-                                        stop,
-                                    )
-                                    .await
-                                {
+                                match self.query_session_stats(turn_seq, state.last_exact, stop, &mut on_event).await {
                                     PiStatsContextOutcome::Usage(usage) => {
                                         on_event(SessionEvent::ContextUsage(Some(usage)));
                                     }
@@ -526,22 +531,45 @@ impl PiRpcProcess {
                     {
                         state.turn_error = Some(err.to_string());
                     }
-                    let is_failed_stop =
-                        matches!(msg["stopReason"].as_str(), Some("aborted" | "error"));
-                    if !is_failed_stop {
-                        if let (Some(tokens), Some(window)) = (
-                            parse_pi_message_usage_tokens(&msg["usage"]),
-                            self.context_window,
-                        ) {
-                            state.last_exact_tokens = Some(tokens);
-                            state.compacted = false;
-                            if let Some(usage) = ContextUsage::new(
+                    // Even a failed overflow identifies the model whose context was compacted.
+                    if observe_model(
+                        &mut self.observed_model,
+                        &mut self.context_window,
+                        extract_pi_message_model(msg),
+                        on_event,
+                    ) {
+                        state.last_exact = None;
+                    }
+                    if !matches!(msg["stopReason"].as_str(), Some("aborted" | "error")) {
+                        if let Some(w) =
+                            json_u64_field(&msg["usage"], &["contextWindow", "context_window"])
+                                .or_else(|| {
+                                    json_u64_field(msg, &["contextWindow", "context_window"])
+                                })
+                                .filter(|&w| w > 0)
+                        {
+                            self.context_window = Some(w);
+                        }
+                        if let Some(tokens) = parse_pi_message_usage_tokens(&msg["usage"]) {
+                            let wire = extract_wire_compaction_ceiling(&[&msg["usage"], msg]);
+                            state.last_exact = Some(PiExact {
                                 tokens,
-                                window,
-                                ContextUsageSource::Exact,
-                                crate::now_ms(),
-                                Some(turn_seq),
-                            ) {
+                                window: self.context_window,
+                                wire,
+                            });
+                            if let Some(mut usage) = self.context_window.and_then(|window| {
+                                ContextUsage::new(
+                                    tokens,
+                                    window,
+                                    ContextUsageSource::Exact,
+                                    crate::now_ms(),
+                                    Some(turn_seq),
+                                )
+                            }) {
+                                usage.model.clone_from(&self.observed_model);
+                                usage.set_compaction_ceiling(
+                                    wire.map(|c| (c, CompactionCeilingSource::Wire)),
+                                );
                                 on_event(SessionEvent::ContextUsage(Some(usage)));
                             }
                         }
@@ -683,12 +711,11 @@ impl PiRpcProcess {
                     state.turn_error = Some(err.to_string());
                 }
             }
-            Some("compaction_end") | Some("auto_compaction_end")
-                if is_successful_compaction(rec) =>
-            {
-                state.compacted = true;
-                state.last_exact_tokens = None;
-                on_event(SessionEvent::ContextUsage(None));
+            Some("auto_compaction_end") | Some("compaction_end") => {
+                let will_retry = handle_compaction(rec, &mut state.last_exact, on_event);
+                if will_retry {
+                    state.turn_error = None;
+                }
             }
             _ => {}
         }
@@ -728,9 +755,9 @@ impl PiRpcProcess {
     async fn query_session_stats(
         &mut self,
         turn_seq: u64,
-        mut last_exact_tokens: Option<u64>,
-        mut compacted: bool,
+        mut last_exact: Option<PiExact>,
         stop: &CancellationToken,
+        on_event: &mut impl FnMut(SessionEvent),
     ) -> PiStatsContextOutcome {
         let stats_id = format!("stats-{}", self.next_req_id);
         self.next_req_id += 1;
@@ -746,45 +773,48 @@ impl PiRpcProcess {
             return PiStatsContextOutcome::Ignore;
         }
         let mut next_run_started = false;
-        let mut cleared_by_compaction = false;
-        let fallback = |cleared: bool| {
-            if cleared {
-                PiStatsContextOutcome::Clear
-            } else {
-                PiStatsContextOutcome::Ignore
-            }
-        };
         loop {
             let rec = tokio::select! {
                 biased;
-                _ = stop.cancelled() => return fallback(cleared_by_compaction),
+                _ = stop.cancelled() => return PiStatsContextOutcome::Ignore,
                 res = tokio::time::timeout_at(deadline, self.read_raw_record()) => {
                     match res {
                         Ok(Ok(rec)) => rec,
                         // Malformed JSON line was already cleared from `self.frame`; keep reading.
                         Ok(Err(err)) if err.starts_with("invalid pi RPC JSON record:") => continue,
                         // Timeout (partial read preserved in `self.frame`) or EOF/IO failure.
-                        _ => return fallback(cleared_by_compaction),
+                        _ => return PiStatsContextOutcome::Ignore,
                     }
                 }
             };
             if rec["type"] == "response" && rec["id"].as_str() == Some(stats_id.as_str()) {
                 if rec["success"] != true {
-                    return fallback(cleared_by_compaction);
+                    return PiStatsContextOutcome::Ignore;
                 }
-                let parsed = parse_pi_session_stats_usage(
-                    &rec["data"],
+                let data = &rec["data"];
+                let model = data
+                    .get("contextUsage")
+                    .or_else(|| data.get("context_usage"))
+                    .and_then(extract_pi_message_model)
+                    .or_else(|| extract_pi_message_model(data));
+                if observe_model(
+                    &mut self.observed_model,
                     &mut self.context_window,
-                    last_exact_tokens,
-                    compacted,
+                    model,
+                    on_event,
+                ) {
+                    last_exact = None;
+                }
+                let mut parsed = parse_pi_session_stats_usage(
+                    data,
+                    &mut self.context_window,
+                    last_exact,
                     turn_seq,
                 );
-                return match parsed {
-                    PiStatsContextOutcome::Ignore if cleared_by_compaction => {
-                        PiStatsContextOutcome::Clear
-                    }
-                    other => other,
-                };
+                if let PiStatsContextOutcome::Usage(usage) = &mut parsed {
+                    usage.model.clone_from(&self.observed_model);
+                }
+                return parsed;
             }
             match rec["type"].as_str() {
                 Some("agent_start") => {
@@ -808,15 +838,11 @@ impl PiRpcProcess {
                             )
                             .await
                     {
-                        return fallback(cleared_by_compaction);
+                        return PiStatsContextOutcome::Ignore;
                     }
                 }
-                Some("compaction_end") | Some("auto_compaction_end")
-                    if !next_run_started && is_successful_compaction(&rec) =>
-                {
-                    compacted = true;
-                    last_exact_tokens = None;
-                    cleared_by_compaction = true;
+                Some("auto_compaction_end") | Some("compaction_end") if !next_run_started => {
+                    handle_compaction(&rec, &mut last_exact, on_event);
                 }
                 // Deliberately ignore post-settle message/delta/error/tool events so
                 // deferred runs never corrupt or stream into the sealed reply.
@@ -851,17 +877,59 @@ fn extract_pi_observed_model(model: &Value) -> Option<String> {
     })
 }
 
+pub(super) fn extract_pi_message_model(container: &Value) -> Option<String> {
+    if !container.is_object() {
+        return None;
+    }
+    if let Some(m) = container.get("model") {
+        if m.is_object() {
+            return extract_pi_observed_model(m);
+        }
+        if let Some(id) = m.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let provider = container["provider"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return Some(match provider {
+                Some(p) => format!("{p}/{id}"),
+                None => id.to_string(),
+            });
+        }
+    }
+    None
+}
+
+/// Scoped to one turn and invalidated on every model change or compaction.
+/// Pi normally supplies the window separately, in get_session_stats.
+#[derive(Clone, Copy)]
+pub(super) struct PiExact {
+    tokens: u64,
+    window: Option<u64>,
+    wire: Option<std::num::NonZeroU64>,
+}
+
 struct PiTurnState {
     assistant_text: String,
     fallback_text: String,
     turn_error: Option<String>,
     stop_reason: String,
     cancelled_sent: bool,
-    last_exact_tokens: Option<u64>,
-    compacted: bool,
+    last_exact: Option<PiExact>,
     thoughts: ThoughtBurstTracker,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PiCompactionOutcome {
+    /// Confirmed harness auto-compaction (`auto_compaction_end` or `compaction_end` with
+    /// `reason == "threshold" | "overflow"`).
+    AutoCompacted { will_retry: bool },
+    /// Confirmed manual or unspecified-reason compaction: clear stale usage/peak only.
+    ManualOrUnknown,
+    /// Aborted, errored, missing/null result, or non-compaction record.
+    Ignored,
+}
+
+/// Requires positive success evidence (non-null `result` object, `aborted != true`, no error).
 pub(super) fn is_successful_compaction(rec: &Value) -> bool {
     if rec["aborted"].as_bool() == Some(true) {
         return false;
@@ -872,10 +940,33 @@ pub(super) fn is_successful_compaction(rec: &Value) -> bool {
     {
         return false;
     }
-    if rec.get("result").is_some_and(Value::is_null) {
+    if rec["error"].as_str().is_some_and(|s| !s.trim().is_empty()) {
         return false;
     }
-    true
+    rec.get("result").is_some_and(Value::is_object)
+}
+
+/// Shared classifier for both legacy `auto_compaction_end` and Pi 1.10+ `compaction_end` records.
+pub(super) fn classify_pi_compaction_end(rec: &Value) -> PiCompactionOutcome {
+    let kind = rec["type"].as_str();
+    if !matches!(kind, Some("auto_compaction_end" | "compaction_end")) {
+        return PiCompactionOutcome::Ignored;
+    }
+    if !is_successful_compaction(rec) {
+        return PiCompactionOutcome::Ignored;
+    }
+    let will_retry = rec["willRetry"].as_bool().unwrap_or(false);
+    if kind == Some("auto_compaction_end") {
+        return PiCompactionOutcome::AutoCompacted { will_retry };
+    }
+    match rec["reason"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("threshold" | "overflow") => PiCompactionOutcome::AutoCompacted { will_retry },
+        _ => PiCompactionOutcome::ManualOrUnknown,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -909,12 +1000,31 @@ pub(super) fn parse_pi_message_usage_tokens(usage: &Value) -> Option<u64> {
     (sum > 0).then_some(sum)
 }
 
+/// Publish in wire order, including events interleaved with the stats reply.
+/// Returns whether Pi will retry the failed request.
+fn handle_compaction(
+    rec: &Value,
+    last_exact: &mut Option<PiExact>,
+    on_event: &mut impl FnMut(SessionEvent),
+) -> bool {
+    let retry = match classify_pi_compaction_end(rec) {
+        PiCompactionOutcome::Ignored => return false,
+        PiCompactionOutcome::ManualOrUnknown => false,
+        PiCompactionOutcome::AutoCompacted { will_retry } => {
+            on_event(SessionEvent::HarnessAutoCompacted);
+            will_retry
+        }
+    };
+    *last_exact = None;
+    on_event(SessionEvent::ContextUsage(None));
+    retry
+}
+
 /// Parse Pi `get_session_stats` `data.contextUsage` (never cumulative `data.tokens`).
 pub(super) fn parse_pi_session_stats_usage(
     data: &Value,
     cached_window: &mut Option<u64>,
-    last_exact_tokens: Option<u64>,
-    compacted: bool,
+    last_exact: Option<PiExact>,
     turn_seq: u64,
 ) -> PiStatsContextOutcome {
     let Some(cu) = data
@@ -939,18 +1049,30 @@ pub(super) fn parse_pi_session_stats_usage(
     let Some(window) = *cached_window else {
         return PiStatsContextOutcome::Ignore;
     };
-    let Some(tokens) = json_u64_field(cu, &["tokens", "usedTokens", "used_tokens"]) else {
+    let Some(tokens) = json_u64_field(cu, &["tokens", "usedTokens", "used_tokens"])
+        .or_else(|| last_exact.filter(|s| s.window.is_none()).map(|s| s.tokens))
+    else {
         return PiStatsContextOutcome::Ignore;
     };
-    let source = if !compacted && last_exact_tokens == Some(tokens) {
+    let confirmed =
+        last_exact.filter(|s| s.tokens == tokens && s.window.is_none_or(|w| w == window));
+    let source = if confirmed.is_some() {
         ContextUsageSource::Exact
     } else {
         ContextUsageSource::Estimated
     };
-    match ContextUsage::new(tokens, window, source, crate::now_ms(), Some(turn_seq)) {
-        Some(usage) => PiStatsContextOutcome::Usage(usage),
-        None => PiStatsContextOutcome::Ignore,
+    let mut usage = match ContextUsage::new(tokens, window, source, crate::now_ms(), Some(turn_seq))
+    {
+        Some(usage) => usage,
+        None => return PiStatsContextOutcome::Ignore,
+    };
+    usage.model = extract_pi_message_model(cu).or_else(|| extract_pi_message_model(data));
+    if let Some(ceiling) = extract_wire_compaction_ceiling(&[cu, data])
+        .or_else(|| confirmed.and_then(|sample| sample.wire))
+    {
+        usage = usage.with_compaction_ceiling(ceiling, CompactionCeilingSource::Wire);
     }
+    PiStatsContextOutcome::Usage(usage)
 }
 
 fn summarize_pi_tool_start(
@@ -1006,6 +1128,46 @@ fn extract_pi_tool_result(result: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn only_identical_stats_inherit_wire_and_explicit_stats_win() {
+        let mut exact = Some(PiExact {
+            tokens: 100_000,
+            window: Some(200_000),
+            wire: std::num::NonZeroU64::new(120_000),
+        });
+        let ceiling = |cu: Value, exact| {
+            let PiStatsContextOutcome::Usage(u) =
+                parse_pi_session_stats_usage(&json!({"contextUsage":cu}), &mut None, exact, 1)
+            else {
+                panic!("expected usage")
+            };
+            u.compaction_ceiling.map(|v| v.get())
+        };
+        let matching = json!({"tokens":100000,"contextWindow":200000});
+        assert_eq!(ceiling(matching.clone(), exact), Some(120_000));
+        assert_eq!(
+            ceiling(
+                json!({"tokens":100000,"contextWindow":200000,"effectiveLimit":135000}),
+                exact
+            ),
+            Some(135_000)
+        );
+        assert_eq!(
+            ceiling(json!({"tokens":100001,"contextWindow":200000}), exact),
+            None
+        );
+        assert_eq!(
+            ceiling(json!({"tokens":100000,"contextWindow":300000}), exact),
+            None
+        );
+        handle_compaction(
+            &json!({"type":"compaction_end","reason":"threshold","result":{},"aborted":false,"willRetry":false}),
+            &mut exact,
+            &mut |_| {},
+        );
+        assert_eq!(ceiling(matching, exact), None);
+    }
 
     #[test]
     fn unmanaged_empty_skills_need_no_directory_or_arguments() {

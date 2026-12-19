@@ -1,12 +1,13 @@
 //! Interactive Antigravity ACP v1 session runner (multi-turn, interactive permissions).
 
 use super::driver::{
-    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SetModelError,
-    SetModelOutcome, ThoughtBurstTracker,
+    extract_wire_compaction_ceiling, json_u64_field, observe_model, DriverSessionHandle,
+    InitOutcome, InteractiveSpawnEnv, SetModelError, SetModelOutcome, ThoughtBurstTracker,
 };
 use crate::driver_io;
 use cant_protocol::daemon::{
-    ContextUsage, ContextUsageSource, ModelOption, PermissionOption, PermissionRequest,
+    CompactionCeilingSource, ContextUsage, ContextUsageSource, ModelOption, PermissionOption,
+    PermissionRequest,
 };
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -46,6 +47,7 @@ pub struct AgyInteractiveProcess {
     acp_session_id: Option<String>,
     next_rpc_id: u64,
     last_context_window: Option<u64>,
+    observed_model: Option<String>,
 }
 
 impl Drop for AgyInteractiveProcess {
@@ -105,6 +107,7 @@ impl AgyInteractiveProcess {
             acp_session_id: None,
             next_rpc_id: 10,
             last_context_window: None,
+            observed_model: None,
         })
     }
 
@@ -234,6 +237,11 @@ impl AgyInteractiveProcess {
             .ok_or_else(|| "agy ACP working directory must be UTF-8".to_string())?;
 
         let init = self.negotiate(stop).await?;
+        let driver_version = init["agentInfo"]["version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let supports_load = init["agentCapabilities"]["loadSession"]
             .as_bool()
             .unwrap_or(false);
@@ -363,6 +371,7 @@ impl AgyInteractiveProcess {
         }
 
         self.acp_session_id = Some(acp_sid.clone());
+        self.observed_model = active_model.clone();
         Ok(InitOutcome {
             driver_handle: Some(DriverSessionHandle::Agy {
                 acp_session_id: acp_sid,
@@ -370,6 +379,7 @@ impl AgyInteractiveProcess {
             }),
             resumed_natively,
             model: active_model,
+            driver_version,
             available_models,
             ..Default::default()
         })
@@ -400,6 +410,7 @@ impl AgyInteractiveProcess {
             )));
         }
         self.last_context_window = None;
+        self.observed_model = Some(model.to_string());
         Ok(SetModelOutcome {
             model: model.to_string(),
             available_models: extract_available_models(&res),
@@ -568,15 +579,11 @@ impl AgyInteractiveProcess {
                                         output: None,
                                     });
                                 }
-                                Some("usage_update") => {
-                                    if let Some(usage) = parse_acp_usage_update(
-                                        update,
-                                        &mut self.last_context_window,
-                                        turn_seq,
-                                    ) {
-                                        on_event(AcpEvent::ContextUsage(Some(usage)));
-                                    }
+                                Some("config_option_update") => {
+                                    observe_model(&mut self.observed_model, &mut self.last_context_window,
+                                        config_current_value(update, "model").map(str::to_owned), &mut on_event);
                                 }
+                                Some("usage_update") => self.emit_usage(update, turn_seq, &mut on_event),
                                 _ => {}
                             }
                         }
@@ -609,13 +616,7 @@ impl AgyInteractiveProcess {
                                 // Only update occupancy if `result.usage` carries explicit
                                 // active-context fields (`used`/`size`), never cumulative
                                 // billing totals (`totalTokens`/`inputTokens`).
-                                if let Some(usage) = parse_acp_usage_update(
-                                    &msg["result"]["usage"],
-                                    &mut self.last_context_window,
-                                    turn_seq,
-                                ) {
-                                    on_event(AcpEvent::ContextUsage(Some(usage)));
-                                }
+                                self.emit_usage(&msg["result"]["usage"], turn_seq, &mut on_event);
                                 let reason = msg["result"]["stopReason"]
                                     .as_str()
                                     .unwrap_or("end_turn")
@@ -631,6 +632,21 @@ impl AgyInteractiveProcess {
                     }
                 }
             }
+        }
+    }
+
+    fn emit_usage(&mut self, update: &Value, turn_seq: u64, on_event: &mut impl FnMut(AcpEvent)) {
+        observe_model(
+            &mut self.observed_model,
+            &mut self.last_context_window,
+            extract_acp_usage_model(update),
+            on_event,
+        );
+        if let Some(mut usage) =
+            parse_acp_usage_update(update, &mut self.last_context_window, turn_seq)
+        {
+            usage.model.clone_from(&self.observed_model);
+            on_event(AcpEvent::ContextUsage(Some(usage)));
         }
     }
 
@@ -689,13 +705,28 @@ pub(super) fn parse_acp_usage_update(
             "context_used",
         ],
     )?;
-    ContextUsage::new(
+    let mut usage = ContextUsage::new(
         used,
         window,
         ContextUsageSource::Exact,
         crate::now_ms(),
         Some(turn_seq),
-    )
+    )?;
+    usage.model = extract_acp_usage_model(update);
+    if let Some(ceiling) = extract_wire_compaction_ceiling(&[update]) {
+        usage = usage.with_compaction_ceiling(ceiling, CompactionCeilingSource::Wire);
+    }
+    Some(usage)
+}
+
+fn extract_acp_usage_model(update: &Value) -> Option<String> {
+    update["model"]
+        .as_str()
+        .or_else(|| update["modelId"].as_str())
+        .or_else(|| update["model_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn has_config_key(config: &Value, key: &str) -> bool {

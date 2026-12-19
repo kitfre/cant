@@ -8782,7 +8782,6 @@ done
                 &json!({"tokens": {"total": 500000}, "contextUsage": {"tokens": null, "contextWindow": 200000}}),
                 &mut pi_win,
                 None,
-                true,
                 2,
             ),
             PiStatsContextOutcome::Clear
@@ -8792,7 +8791,6 @@ done
                 &json!({"contextUsage": {"tokens": 5000, "contextWindow": 0}}),
                 &mut None,
                 None,
-                false,
                 2,
             ),
             PiStatsContextOutcome::Ignore
@@ -10120,6 +10118,10 @@ exec sleep 30
             &script_path,
             format!(
                 r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.10.0-mock"
+  exit 0
+fi
 sf=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--session" ]; then
@@ -11739,5 +11741,2177 @@ sleep 0.4
 
         mgr.shutdown_all();
         store.shutdown();
+    }
+
+    #[test]
+    fn wire_compaction_ceiling_parsers_attach_wire_source_and_clamp() {
+        use super::agy_acp::parse_acp_usage_update;
+        use super::codex_app::parse_codex_token_usage;
+        use super::pi_rpc::{parse_pi_session_stats_usage, PiStatsContextOutcome};
+        use cant_protocol::daemon::CompactionCeilingSource;
+
+        let mut agy_w = None;
+        let agy_u = parse_acp_usage_update(
+            &serde_json::json!({
+                "used": 100_000,
+                "size": 1_000_000,
+                "compactionCeiling": 250_000
+            }),
+            &mut agy_w,
+            1,
+        )
+        .expect("agy wire ceiling");
+        assert_eq!(agy_u.compaction_ceiling.unwrap().get(), 250_000);
+        assert_eq!(
+            agy_u.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert!((agy_u.percent() - 40.0).abs() < 1e-9);
+        assert!((agy_u.raw_window_percent() - 10.0).abs() < 1e-9);
+
+        // Over-window wire ceiling clamps to context_window.
+        let agy_clamped = parse_acp_usage_update(
+            &serde_json::json!({
+                "used": 100_000,
+                "size": 200_000,
+                "effectiveLimit": 500_000
+            }),
+            &mut agy_w,
+            2,
+        )
+        .expect("agy clamped wire ceiling");
+        assert_eq!(agy_clamped.compaction_ceiling.unwrap().get(), 200_000);
+        assert_eq!(
+            agy_clamped.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+
+        let mut codex_w = None;
+        let codex_u = parse_codex_token_usage(
+            &serde_json::json!({
+                "tokenUsage": {
+                    "modelContextWindow": 200_000,
+                    "autoCompactLimit": 175_000,
+                    "last": { "totalTokens": 70_000 }
+                }
+            }),
+            &mut codex_w,
+            1,
+        )
+        .expect("codex wire ceiling");
+        assert_eq!(codex_u.compaction_ceiling.unwrap().get(), 175_000);
+        assert_eq!(
+            codex_u.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert!((codex_u.percent() - 40.0).abs() < 1e-9);
+
+        let mut pi_w = None;
+        let PiStatsContextOutcome::Usage(pi_u) = parse_pi_session_stats_usage(
+            &serde_json::json!({
+                "contextUsage": {
+                    "tokens": 60_000,
+                    "contextWindow": 200_000,
+                    "compactionThreshold": 150_000
+                }
+            }),
+            &mut pi_w,
+            None,
+            1,
+        ) else {
+            panic!("expected PiStatsContextOutcome::Usage");
+        };
+        assert_eq!(pi_u.compaction_ceiling.unwrap().get(), 150_000);
+        assert_eq!(
+            pi_u.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert!((pi_u.percent() - 40.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn tier1_wire_and_tier2_config_ceilings_enrich_live_usage_and_precedence() {
+        use super::codex_app::CodexLaunchConfig;
+        use super::compaction::CompactionConfigRoots;
+        use super::pi_rpc::PiLaunchConfig;
+        use crate::store::CompactionCeilingRow;
+        use cant_protocol::daemon::CompactionCeilingSource;
+
+        // 1. Codex: ~/.codex/config.toml sets model_auto_compact_token_limit = 150_000 on 200k window.
+        // Turn 1 uses Tier 2 Config (150k). Turn 2 advertises Tier 1 Wire (140k) which wins.
+        let home = tempfile::tempdir().unwrap();
+        let codex_dir = home.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "model_auto_compact_token_limit = 150_000\n",
+        )
+        .unwrap();
+
+        let cwd = tempfile::tempdir().unwrap();
+        let codex_script = r#"
+read -r init
+echo '{"id":1,"result":{"userAgent":"codex-cli 0.99.0"}}'
+read -r initialized
+read -r thr
+echo '{"id":2,"result":{"thread":{"id":"thr-ceil-1","model":"codex-demo"}}}'
+read -r turn1
+echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-ceil-1","turnId":"turn-1","tokenUsage":{"last":{"totalTokens":75000},"modelContextWindow":200000}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thr-ceil-1","turnId":"turn-1","delta":"ok1"}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-ceil-1","turn":{"id":"turn-1","status":"completed"}}}'
+read -r turn2
+echo '{"id":4,"result":{"turn":{"id":"turn-2"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"thr-ceil-1","turnId":"turn-2","tokenUsage":{"last":{"totalTokens":70000},"modelContextWindow":200000,"autoCompactLimit":140000}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thr-ceil-1","turnId":"turn-2","delta":"ok2"}}'
+echo '{"method":"turn/completed","params":{"threadId":"thr-ceil-1","turn":{"id":"turn-2","status":"completed"}}}'
+exec sleep 30
+"#;
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                codex: CodexLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), codex_script.into()],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_compaction_config_roots(CompactionConfigRoots::from_home(home.path()));
+        mgr.set_context_config_override(Some(crate::config::ContextConfig {
+            auto_rotate_percent: None,
+            ..Default::default()
+        }));
+
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "codex".into(),
+                cwd: cwd.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        mgr.prompt(&sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let idle1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        let cu1 = idle1.context_usage.expect("codex t1 usage");
+        assert_eq!(cu1.compaction_ceiling.unwrap().get(), 150_000);
+        assert_eq!(
+            cu1.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Config)
+        );
+        assert!((cu1.percent() - 50.0).abs() < 1e-9);
+        assert!((cu1.raw_window_percent() - 37.5).abs() < 1e-9);
+
+        mgr.prompt(&sess.id, "t2".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let idle2 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        let cu2 = idle2.context_usage.expect("codex t2 wire usage");
+        assert_eq!(cu2.compaction_ceiling.unwrap().get(), 140_000);
+        assert_eq!(
+            cu2.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert!((cu2.percent() - 50.0).abs() < 1e-9);
+        mgr.shutdown_all();
+
+        // 2. Strict 3-tier precedence: Tier 2 Config (150k) beats stale global Observed (90k),
+        // preventing auto-rotation from firing prematurely at 75k (83% of stale 90k vs 50% of 150k).
+        store
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "codex".into(),
+                driver_version: "codex-cli 0.99.0".into(),
+                model: "codex-demo".into(),
+                context_window: 200_000,
+                ceiling_tokens: 90_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 1_000,
+            })
+            .unwrap();
+        let mgr2 = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                codex: CodexLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), codex_script.into()],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr2.set_compaction_config_roots(CompactionConfigRoots::from_home(home.path()));
+        mgr2.set_context_config_override(Some(crate::config::ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+        let mut ev2 = mgr2.subscribe_events();
+        let sess2 = mgr2
+            .start_session(StartSessionOpts {
+                driver: "codex".into(),
+                cwd: cwd.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev2, &sess2.id, SessionStatus::Idle).await;
+        mgr2.prompt(&sess2.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev2, &sess2.id, SessionStatus::Running).await;
+        let idle_cfg = wait_for_status(&mut ev2, &sess2.id, SessionStatus::Idle).await;
+        let cu_cfg = idle_cfg.context_usage.expect("codex strict tier2 config");
+        assert_eq!(cu_cfg.compaction_ceiling.unwrap().get(), 150_000);
+        assert_eq!(
+            cu_cfg.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Config)
+        );
+        assert_eq!(
+            idle_cfg.active_checkpoint_id, None,
+            "stale lower Observed row must not trigger premature rotation when Config is higher"
+        );
+        mgr2.shutdown_all();
+
+        // 3. Pi: project .pi/settings.json overrides global ~/.pi/agent/settings.json; enabled=false yields None.
+        let pi_global = home.path().join(".pi").join("agent");
+        std::fs::create_dir_all(&pi_global).unwrap();
+        std::fs::write(
+            pi_global.join("settings.json"),
+            r#"{"compaction":{"enabled":true,"reserveTokens":20000}}"#,
+        )
+        .unwrap();
+        let pi_cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pi_cwd.path().join(".pi")).unwrap();
+        std::fs::write(
+            pi_cwd.path().join(".pi").join("settings.json"),
+            r#"{"compaction":{"reserveTokens":30000}}"#,
+        )
+        .unwrap();
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-c1","model":{"id":"pi-demo","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":85000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":85000,"contextWindow":200000}}}'
+exec sleep 30
+"#;
+        let pi_mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), pi_script.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        pi_mgr.set_compaction_config_roots(CompactionConfigRoots::from_home(home.path()));
+        pi_mgr.set_context_config_override(Some(crate::config::ContextConfig {
+            auto_rotate_percent: None,
+            ..Default::default()
+        }));
+        let mut pi_ev = pi_mgr.subscribe_events();
+        let pi_sess = pi_mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: pi_cwd.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Idle).await;
+        pi_mgr.prompt(&pi_sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Running).await;
+        let pi_idle = wait_for_status(&mut pi_ev, &pi_sess.id, SessionStatus::Idle).await;
+        let pi_cu = pi_idle.context_usage.expect("pi config usage");
+        assert_eq!(pi_cu.compaction_ceiling.unwrap().get(), 170_000);
+        assert_eq!(
+            pi_cu.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Config)
+        );
+        assert!((pi_cu.percent() - 50.0).abs() < 1e-9);
+        pi_mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn agy_drop_calibration_persists_bumps_isolates_versions_and_triggers_rotation() {
+        use crate::config::ContextConfig;
+        use cant_protocol::daemon::CompactionCeilingSource;
+
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(db_dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+
+        // Boot 1: agy 1.6.1 ramps to 200k then drops mid-turn to 35k -> calibrates 200k in SQLite
+        // AND triggers post-calibration deferred rotation onto a curated ctx/checkpoint!
+        let agy_v161_drop = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.6.1"},"agentCapabilities":{"loadSession":false}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-cal-1","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    turn=$((turn + 1))
+    if [ "$turn" -eq 1 ]; then
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-1","update":{"sessionUpdate":"usage_update","used":120000,"size":1000000}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn 1 ok"}}}}'
+    else
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-1","update":{"sessionUpdate":"usage_update","used":200000,"size":1000000}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-1","update":{"sessionUpdate":"usage_update","used":35000,"size":1000000}}}'
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"turn 2 compacted"}}}}'
+    fi
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        {
+            let (store, _) = StateStore::open(&db_cfg).unwrap();
+            let store = Arc::new(store);
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(Arc::clone(&store))),
+                InteractiveLaunchConfig {
+                    agy: agy_v161_drop.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+            let mut ev = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_v161_drop.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+            // Turn 1: no ceiling known yet (120k / 1M = 12%).
+            mgr.prompt(&sess.id, "build feature".into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let t1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            let cu1 = t1.context_usage.expect("turn 1 usage");
+            assert_eq!(cu1.compaction_ceiling, None);
+            assert_eq!(cu1.compaction_ceiling_source, None);
+            assert!((cu1.percent() - 12.0).abs() < 1e-9);
+
+            // Turn 2: mid-turn drop 200k -> 35k calibrates 200k and triggers deferred rotation!
+            mgr.prompt(&sess.id, "continue work".into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let rotated = wait_for_status(&mut ev, &sess.id, SessionStatus::Hibernated).await;
+            assert!(
+                rotated.active_checkpoint_id.is_some(),
+                "calibration turn must trigger deferred rotation onto a curated checkpoint"
+            );
+
+            store.flush();
+            let rows = store.load_compaction_ceilings().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].driver, "agy");
+            assert_eq!(rows[0].driver_version, "1.6.1");
+            assert_eq!(rows[0].model, "demo-neon");
+            assert_eq!(rows[0].context_window, 1_000_000);
+            assert_eq!(rows[0].ceiling_tokens, 200_000);
+            assert_eq!(rows[0].source, CompactionCeilingSource::Observed);
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Boot 2: Same agy 1.6.1 hydrates persisted 200k ceiling, computes 160k/200k = 80%,
+        // and bumps stored ceiling upward to 240k when exact usage reaches 240k.
+        let agy_v161_bump = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.6.1"},"agentCapabilities":{"loadSession":false}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-cal-2","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    turn=$((turn + 1))
+    if [ "$turn" -eq 1 ]; then
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-2","update":{"sessionUpdate":"usage_update","used":160000,"size":1000000}}}'
+    else
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-2","update":{"sessionUpdate":"usage_update","used":240000,"size":1000000}}}'
+    fi
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        {
+            let (store, _) = StateStore::open(&db_cfg).unwrap();
+            let store = Arc::new(store);
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(Arc::clone(&store))),
+                InteractiveLaunchConfig {
+                    agy: agy_v161_bump.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: None,
+                ..Default::default()
+            }));
+            let mut ev = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_v161_bump.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+            mgr.prompt(&sess.id, "check hydrated".into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let idle1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            let cu1 = idle1.context_usage.expect("hydrated usage");
+            assert_eq!(cu1.compaction_ceiling.unwrap().get(), 200_000);
+            assert_eq!(
+                cu1.compaction_ceiling_source,
+                Some(CompactionCeilingSource::Observed)
+            );
+            assert!((cu1.percent() - 80.0).abs() < 1e-9);
+            assert!((cu1.raw_window_percent() - 16.0).abs() < 1e-9);
+
+            // Upward bump: 240k > 200k bumps stored observed ceiling to 240k!
+            mgr.prompt(&sess.id, "push higher".into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let idle2 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            let cu2 = idle2.context_usage.expect("bumped usage");
+            assert_eq!(cu2.compaction_ceiling.unwrap().get(), 240_000);
+            assert_eq!(
+                cu2.compaction_ceiling_source,
+                Some(CompactionCeilingSource::Observed)
+            );
+            assert!((cu2.percent() - 100.0).abs() < 1e-9);
+
+            store.flush();
+            let rows = store.load_compaction_ceilings().unwrap();
+            assert_eq!(rows[0].ceiling_tokens, 240_000);
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+
+        // Boot 3: Upgrading agy to 1.7.0 does NOT inherit 1.6.1's 240k ceiling!
+        let agy_v170 = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.7.0"},"agentCapabilities":{"loadSession":false}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-cal-3","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-cal-3","update":{"sessionUpdate":"usage_update","used":160000,"size":1000000}}}'
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        {
+            let (store, _) = StateStore::open(&db_cfg).unwrap();
+            let store = Arc::new(store);
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(Arc::clone(&store))),
+                InteractiveLaunchConfig {
+                    agy: agy_v170.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+            let mut ev = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_v170.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+            mgr.prompt(&sess.id, "upgraded version".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let idle = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            let cu = idle.context_usage.expect("v1.7.0 usage");
+            assert_eq!(
+                cu.compaction_ceiling, None,
+                "upgraded driver version must not inherit stale ceiling from 1.6.1"
+            );
+            assert!((cu.percent() - 16.0).abs() < 1e-9);
+
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_calibration_guards_manual_commands_model_change_small_drops_and_detects_cross_turn_drop(
+    ) {
+        use crate::config::ContextConfig;
+
+        let agy_fixture = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.6.1"},"agentCapabilities":{"loadSession":false}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-guard","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"},{"value":"demo-carbon","name":"Demo Carbon"}]}]}}'
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    case "$line" in
+      *session/set_config_option*)
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"demo-carbon\",\"options\":[{\"value\":\"demo-neon\",\"name\":\"Demo Neon\"},{\"value\":\"demo-carbon\",\"name\":\"Demo Carbon\"}]}]}}"
+        ;;
+      *)
+        turn=$((turn + 1))
+        case "$turn" in
+          1) used=200000 ;; # Ramp up
+          2) used=25000 ;;  # /compact manual turn -> MUST ignore!
+          3) used=30000 ;;  # Follow-up normal turn -> MUST NOT see stale peak!
+          4) used=200000 ;; # Ramp up again
+          5) used=15000 ;;  # /clear manual turn -> MUST ignore!
+          6) used=180000 ;; # Ramp up for small-drop test
+          7) used=130000 ;; # Small drop (<40%) -> MUST ignore!
+          8) used=200000 ;; # Ramp up before set_model
+          9) used=20000 ;;  # First turn after set_model -> MUST ignore!
+          10) used=190000 ;; # Ramp up on demo-carbon
+          11) used=40000 ;; # Genuine cross-turn drop on demo-carbon -> MUST calibrate 190k!
+          *) used=40000 ;;
+        esac
+        echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-guard\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":$used,\"size\":1000000}}}"
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+        ;;
+    esac
+  fi
+done
+"#,
+        );
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: None,
+            ..Default::default()
+        }));
+
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        let prompts_before_switch = [
+            "t1 ramp",
+            "/compact focus on tests",
+            "t3 normal after compact",
+            "t4 ramp",
+            "  /CLEAR",
+            "t6 ramp",
+            "t7 small drop",
+            "t8 ramp before model switch",
+        ];
+        for p in prompts_before_switch {
+            mgr.prompt(&sess.id, p.into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        }
+        store.flush();
+        assert!(
+            store.load_compaction_ceilings().unwrap().is_empty(),
+            "manual /compact, /clear, and small drops must never calibrate"
+        );
+
+        // Switch model in-place -> resets peak tracker so low usage on new model doesn't calibrate.
+        mgr.set_model(&sess.id, "demo-carbon".into()).await.unwrap();
+        mgr.prompt(&sess.id, "t9 after set_model".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        store.flush();
+        assert!(
+            store.load_compaction_ceilings().unwrap().is_empty(),
+            "model switch must reset peak tracker without false calibration"
+        );
+
+        // Cross-turn drop: t10 = 190k, t11 = 40k -> calibrates 190k for demo-carbon!
+        mgr.prompt(&sess.id, "t10 ramp carbon".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        mgr.prompt(&sess.id, "t11 cross-turn drop".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let idle11 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        let cu11 = idle11.context_usage.expect("t11 usage");
+        assert_eq!(cu11.compaction_ceiling.unwrap().get(), 190_000);
+
+        store.flush();
+        let rows = store.load_compaction_ceilings().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model, "demo-carbon");
+        assert_eq!(rows[0].ceiling_tokens, 190_000);
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pi_auto_compaction_end_calibrates_with_cli_version_probe_and_rotates() {
+        use super::pi_rpc::PiLaunchConfig;
+        use crate::config::ContextConfig;
+        use cant_protocol::daemon::CompactionCeilingSource;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Disable Pi Tier 2 config so Tier 3 Observed is isolated cleanly.
+        std::fs::create_dir_all(dir.path().join(".pi")).unwrap();
+        std::fs::write(
+            dir.path().join(".pi").join("settings.json"),
+            r#"{"compaction":{"enabled":false}}"#,
+        )
+        .unwrap();
+
+        let mock_pi = dir.path().join("mock-pi");
+        std::fs::write(
+            &mock_pi,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.10.0-mock"
+  exit 0
+fi
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-ac-1","model":{"provider":"demo","id":"pi-model","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":160000}}}'
+echo '{"type":"agent_settled"}'
+read -r s1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":160000,"contextWindow":200000}}}'
+read -r p2
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"compaction_end","result":{"summary":"manual compact"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":25000}}}'
+echo '{"type":"agent_settled"}'
+read -r s2
+echo '{"id":"stats-5","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":200000}}}'
+read -r p3
+echo '{"id":"prompt-6","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":175000}}}'
+echo '{"type":"agent_settled"}'
+read -r s3
+echo '{"id":"stats-7","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":175000,"contextWindow":200000}}}'
+read -r p4
+echo '{"id":"prompt-8","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"auto_compaction_end","result":{"summary":"harness auto compact"}}'
+echo '{"type":"agent_settled"}'
+read -r s4
+echo '{"id":"stats-9","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":200000}}}'
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_pi).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_pi, perms).unwrap();
+
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: mock_pi.into_os_string(),
+                    prefix_args: Vec::new(),
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(95),
+            ..Default::default()
+        }));
+
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        // Turn 1: 160k exact usage.
+        mgr.prompt(&sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let t1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(t1.context_usage.unwrap().compaction_ceiling, None);
+
+        // Turn 2: manual compaction_end -> clears usage & peak, MUST NOT calibrate or rotate!
+        mgr.prompt(&sess.id, "t2 manual event".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let t2 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(t2.active_checkpoint_id, None);
+        store.flush();
+        assert!(store.load_compaction_ceilings().unwrap().is_empty());
+
+        // Turn 3: 175k exact usage (87.5% < 95% auto_rotate_percent -> stays Idle).
+        mgr.prompt(&sess.id, "t3".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        // Turn 4: Pi auto_compaction_end -> emits HarnessAutoCompacted, records 175k under
+        // CLI-probed version "1.10.0-mock", AND triggers deferred rotation!
+        mgr.prompt(&sess.id, "t4 auto compact".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let rotated = wait_for_status(&mut ev, &sess.id, SessionStatus::Hibernated).await;
+        assert!(
+            rotated.active_checkpoint_id.is_some(),
+            "Pi auto_compaction_end must trigger deferred rotation onto curated checkpoint"
+        );
+
+        store.flush();
+        let rows = store.load_compaction_ceilings().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].driver, "pi");
+        assert_eq!(rows[0].driver_version, "1.10.0-mock");
+        assert_eq!(rows[0].model, "demo/pi-model");
+        assert_eq!(rows[0].context_window, 200_000);
+        assert_eq!(rows[0].ceiling_tokens, 175_000);
+        assert_eq!(rows[0].source, CompactionCeilingSource::Observed);
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pi_compaction_end_classifier_and_overflow_will_retry_regression() {
+        use super::pi_rpc::{
+            classify_pi_compaction_end, is_successful_compaction, PiCompactionOutcome,
+            PiLaunchConfig,
+        };
+        use crate::config::ContextConfig;
+        use cant_protocol::daemon::CompactionCeilingSource;
+        use serde_json::json;
+
+        // Exhaustive unit checks for Pi 1.10+ compaction_end and legacy auto_compaction_end.
+        assert_eq!(
+            classify_pi_compaction_end(
+                &json!({"type":"compaction_end","reason":"threshold","result":{"summary":"ok"}})
+            ),
+            PiCompactionOutcome::AutoCompacted { will_retry: false }
+        );
+        assert_eq!(
+            classify_pi_compaction_end(
+                &json!({"type":"compaction_end","reason":"overflow","willRetry":true,"result":{"summary":"ok"}})
+            ),
+            PiCompactionOutcome::AutoCompacted { will_retry: true }
+        );
+        assert_eq!(
+            classify_pi_compaction_end(
+                &json!({"type":"compaction_end","reason":"manual","result":{"summary":"ok"}})
+            ),
+            PiCompactionOutcome::ManualOrUnknown
+        );
+        assert_eq!(
+            classify_pi_compaction_end(
+                &json!({"type":"compaction_end","reason":"custom_unknown","result":{"summary":"ok"}})
+            ),
+            PiCompactionOutcome::ManualOrUnknown
+        );
+        assert_eq!(
+            classify_pi_compaction_end(
+                &json!({"type":"auto_compaction_end","result":{"summary":"legacy"}})
+            ),
+            PiCompactionOutcome::AutoCompacted { will_retry: false }
+        );
+        for invalid in [
+            json!({"type":"compaction_end","reason":"threshold","aborted":true,"result":{"summary":"x"}}),
+            json!({"type":"compaction_end","reason":"threshold","errorMessage":"boom","result":{"summary":"x"}}),
+            json!({"type":"compaction_end","reason":"threshold","error":"boom","result":{"summary":"x"}}),
+            json!({"type":"compaction_end","reason":"threshold","result":null}),
+            json!({"type":"compaction_end","reason":"threshold"}),
+            json!({"type":"auto_compaction_end"}),
+        ] {
+            assert!(
+                !is_successful_compaction(&invalid),
+                "expected invalid: {invalid}"
+            );
+            assert_eq!(
+                classify_pi_compaction_end(&invalid),
+                PiCompactionOutcome::Ignored
+            );
+        }
+
+        // Live Pi 1.10+ overflow compaction with willRetry: true must calibrate from pre-compaction
+        // peak, clear the prior overflow error on retry, settle cleanly, and rotate AFTER agent_settled.
+        let dir = tempfile::tempdir().unwrap();
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-ovf","version":"1.10.0","autoCompactionEnabled":false,"model":{"provider":"demo","id":"pi-model","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"stop","usage":{"totalTokens":175000}}}'
+echo '{"type":"agent_settled"}'
+read -r s1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":175000,"contextWindow":200000}}}'
+read -r p2
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"error","errorMessage":"context overflow"}}'
+echo '{"type":"compaction_end","reason":"overflow","willRetry":true,"result":{"summary":"auto overflow summary"}}'
+echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"retried ok"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-model","stopReason":"stop","usage":{"totalTokens":35000}}}'
+echo '{"type":"agent_settled"}'
+read -r s2
+echo '{"id":"stats-5","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":35000,"contextWindow":200000}}}'
+exec sleep 30
+"#;
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), pi_script.into()],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(95),
+            ..Default::default()
+        }));
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        // Turn 1: autoCompactionEnabled: false disables Tier 2 Config -> ceiling stays None.
+        mgr.prompt(&sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let idle1 = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(idle1.context_usage.unwrap().compaction_ceiling, None);
+
+        // Turn 2: overflow compaction_end (willRetry: true) -> settles retried reply AND rotates!
+        mgr.prompt(&sess.id, "t2 overflow".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let rotated = wait_for_status(&mut ev, &sess.id, SessionStatus::Hibernated).await;
+        assert!(rotated.active_checkpoint_id.is_some());
+        let (_, turns) = mgr.session_history(&sess.id).unwrap();
+        assert_eq!(
+            turns.last().unwrap().text,
+            "retried ok",
+            "overflow willRetry turn must settle retried reply before rotating"
+        );
+        store.flush();
+        let rows = store.load_compaction_ceilings().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].driver_version, "1.10.0");
+        assert_eq!(rows[0].ceiling_tokens, 175_000);
+        assert_eq!(rows[0].source, CompactionCeilingSource::Observed);
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn delayed_version_probe_cancelled_on_stop_and_reset_cannot_publish_stale_handle() {
+        use super::pi_rpc::PiLaunchConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe_started = dir.path().join("probe_started");
+        let mock_pi = dir.path().join("slow-version-pi");
+        std::fs::write(
+            &mock_pi,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  touch {probe_started:?}
+  sleep 0.35
+  echo "1.10.0-slow"
+  exit 0
+fi
+read -r init
+echo '{{"id":"init-1","type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi-slow","sessionFile":"/tmp/stale.jsonl","model":{{"id":"m1","contextWindow":200000}}}}}}'
+exec sleep 30
+"#,
+                probe_started = probe_started
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: mock_pi.into_os_string(),
+                    prefix_args: Vec::new(),
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Wait until initialize completed and the supervisor entered the delayed --version probe.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !probe_started.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for --version probe to start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Stop and reset while the old supervisor is mid-probe!
+        mgr.stop_session(&sess.id).unwrap();
+        let reset = mgr.reset_session(&sess.id).unwrap();
+        assert_eq!(reset.status, SessionStatus::Hibernated);
+
+        // Wait past the 350ms probe window: stale supervisor MUST NOT flip Hibernated -> Idle
+        // or write its stale native handle into memory or SQLite!
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        store.flush();
+        let (after, _) = mgr.session_history(&sess.id).unwrap();
+        assert_eq!(
+            after.status,
+            SessionStatus::Hibernated,
+            "stale init supervisor must not flip reset session back to Idle"
+        );
+        let snap = store.load_sessions_snapshot().unwrap();
+        let persisted = snap
+            .sessions
+            .into_iter()
+            .find(|s| s.row.summary.id == sess.id)
+            .unwrap();
+        assert_eq!(
+            persisted.row.driver_handle_json, None,
+            "stale init supervisor must not write driver_handle_json after reset"
+        );
+        while let Ok((_, event)) = events.try_recv() {
+            if let DaemonEvent::SessionUpdated { session } = event {
+                assert_ne!(session.status, SessionStatus::Idle, "late Idle after reset");
+            }
+        }
+        mgr.wake_session(&sess.id, false).await.unwrap();
+        let fresh = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert!(fresh.context_usage.is_none());
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn manual_compact_clear_new_with_precompact_sample_never_rearms_peak_across_turns() {
+        use crate::config::ContextConfig;
+
+        let agy_fixture = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.6.1"},"agentCapabilities":{"loadSession":false}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-man-rearm","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    turn=$((turn + 1))
+    case "$turn" in
+      1) used=180000 ;; # Normal ramp
+      2) used=180000 ;; # Manual /compact turn emits pre-compact 180k!
+      3) used=25000 ;;  # Next normal turn reports post-compact 25k -> MUST NOT calibrate!
+      4) used=185000 ;; # Normal ramp
+      5) used=185000 ;; # Manual /clear emits pre-clear 185k!
+      6) used=20000 ;;  # Next normal turn -> MUST NOT calibrate!
+      7) used=190000 ;; # Normal ramp
+      8) used=190000 ;; # Queued manual /new emits pre-new 190k!
+      9) used=15000 ;;  # Next normal turn -> MUST NOT calibrate!
+      *) used=15000 ;;
+    esac
+    echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-man-rearm\",\"update\":{\"sessionUpdate\":\"usage_update\",\"used\":$used,\"size\":1000000}}}"
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        for p in [
+            "ramp 1",
+            "  /compact focus on tests",
+            "after compact",
+            "ramp 2",
+            "\t/CLEAR",
+            "after clear",
+        ] {
+            mgr.prompt(&sess.id, p.into()).await.unwrap();
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let idle = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            assert_eq!(idle.active_checkpoint_id, None);
+        }
+
+        // Also test queued manual `/new` behind an active prompt!
+        mgr.prompt(&sess.id, "ramp 3".into()).await.unwrap();
+        mgr.prompt(&sess.id, "  /new fresh start".into())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+            let idle = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+            assert_eq!(idle.active_checkpoint_id, None);
+        }
+        mgr.prompt(&sess.id, "after queued new".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let final_idle = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(final_idle.active_checkpoint_id, None);
+
+        store.flush();
+        assert!(
+            store.load_compaction_ceilings().unwrap().is_empty(),
+            "pre-compact exact usage emitted during /compact, /clear, or /new must never arm cross-turn calibration"
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_compaction_ceiling_updates_stay_consistent_and_protect_single_lower_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig::default(),
+            Arc::clone(&store),
+        ));
+
+        // 1. Concurrent record + bump updates on the same key must keep memory and SQLite aligned.
+        let mut handles = Vec::new();
+        mgr.record_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000, 120_000, false);
+        for used in [140_000_u64, 180_000, 160_000, 210_000, 195_000] {
+            let m = Arc::clone(&mgr);
+            handles.push(tokio::spawn(async move {
+                m.maybe_bump_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000, used);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let mem_val = mgr
+            .lookup_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000)
+            .unwrap()
+            .get();
+        assert_eq!(mem_val, 210_000);
+
+        store.flush();
+        let db_rows = store.load_compaction_ceilings().unwrap();
+        assert_eq!(db_rows.len(), 1);
+        assert_eq!(db_rows[0].ceiling_tokens, mem_val);
+
+        // 2. Single noisy lower heuristic drop (110k < 210k) MUST NOT clobber proven 210k ceiling!
+        mgr.record_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000, 110_000, false);
+        assert_eq!(
+            mgr.lookup_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000)
+                .unwrap()
+                .get(),
+            210_000
+        );
+        store.flush();
+        assert_eq!(
+            store.load_compaction_ceilings().unwrap()[0].ceiling_tokens,
+            210_000
+        );
+
+        // Second confirming lower heuristic drop (115k < 210k) lowers persisted ceiling to max(110k, 115k)=115k!
+        mgr.record_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000, 115_000, false);
+        assert_eq!(
+            mgr.lookup_observed_ceiling("agy", "1.6.1", "demo-sync", 1_000_000)
+                .unwrap()
+                .get(),
+            115_000
+        );
+        store.flush();
+        mgr.shutdown_all();
+        store.shutdown();
+
+        // Rehydrate from disk and confirm persisted ceiling matches in-memory state.
+        let (store2, _) = StateStore::open(&cfg).unwrap();
+        let rehydrated = store2.load_compaction_ceilings().unwrap();
+        assert_eq!(rehydrated.len(), 1);
+        assert_eq!(rehydrated[0].ceiling_tokens, 115_000);
+        store2.shutdown();
+    }
+
+    struct UsageSession {
+        _dir: TempDir,
+        mgr: Arc<SessionManager>,
+        events: broadcast::Receiver<(String, DaemonEvent)>,
+        id: String,
+    }
+
+    impl UsageSession {
+        async fn start(driver: &str, script: &str, threshold: Option<u8>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut launch = InteractiveLaunchConfig::default();
+            let args = vec!["-c".into(), script.into()];
+            match driver {
+                "pi" => {
+                    launch.pi = pi_rpc::PiLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: args,
+                    }
+                }
+                "codex" => {
+                    launch.codex = codex_app::CodexLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: args,
+                    }
+                }
+                "agy" => {
+                    launch.agy = AgyLaunchConfig {
+                        program: "/bin/sh".into(),
+                        prefix_args: args,
+                    }
+                }
+                _ => unreachable!(),
+            }
+            Self::launch(driver, dir, launch, threshold).await
+        }
+
+        async fn launch(
+            driver: &str,
+            dir: TempDir,
+            launch: InteractiveLaunchConfig,
+            threshold: Option<u8>,
+        ) -> Self {
+            let store = Arc::new(StateStore::in_memory());
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(store.clone())),
+                launch,
+                store,
+            ));
+            mgr.set_compaction_config_roots(compaction::CompactionConfigRoots::from_home(
+                dir.path(),
+            ));
+            mgr.set_context_config_override(Some(crate::config::ContextConfig {
+                auto_rotate_percent: threshold,
+                ..Default::default()
+            }));
+            let mut events = mgr.subscribe_events();
+            let session = mgr
+                .start_session(StartSessionOpts {
+                    driver: driver.into(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+            Self {
+                _dir: dir,
+                mgr,
+                events,
+                id: session.id,
+            }
+        }
+
+        async fn wait(&mut self, status: SessionStatus) -> SessionSummary {
+            wait_for_status(&mut self.events, &self.id, status).await
+        }
+
+        async fn turn(&mut self) -> SessionSummary {
+            self.mgr.prompt(&self.id, "continue".into()).await.unwrap();
+            self.wait(SessionStatus::Running).await;
+            self.wait(SessionStatus::Idle).await
+        }
+
+        fn observations(&self) -> Vec<CompactionCeilingRow> {
+            let store = self.mgr.store.as_ref().unwrap();
+            store.flush();
+            store.load_compaction_ceilings().unwrap()
+        }
+    }
+
+    impl Drop for UsageSession {
+        fn drop(&mut self) {
+            self.mgr.shutdown_all();
+            self.mgr.store.as_ref().unwrap().shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn split_model_updates_reset_peak_and_stamp_model_less_usage() {
+        let acp = r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"1"}}}'
+read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"demo"}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"usage_update","model":"a","used":180000,"size":200000}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"b"}]}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"usage_update","used":25000,"size":200000}}}'
+echo '{"jsonrpc":"2.0","id":10,"result":{"stopReason":"end_turn","usage":{"used":26000}}}'
+read -r next
+echo '{"jsonrpc":"2.0","id":11,"result":{"stopReason":"end_turn","usage":{"model":"c","used":10000}}}'
+exec sleep 30
+"#;
+        let codex = r#"
+read -r init
+echo '{"id":1,"result":{"version":"1"}}'
+read -r initialized
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"demo"}}}'
+read -r prompt
+echo '{"id":3,"result":{"turn":{"id":"one"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"demo","turnId":"one","model":"a","tokenUsage":{"modelContextWindow":200000,"last":{"totalTokens":180000}}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"demo","turnId":"one","model":"b"}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"demo","turnId":"one","tokenUsage":{"modelContextWindow":200000,"last":{"totalTokens":26000}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"demo","turn":{"id":"one","status":"completed"}}}'
+exec sleep 30
+"#;
+        for (driver, script) in [("agy", acp), ("codex", codex)] {
+            let mut s = UsageSession::start(driver, script, Some(80)).await;
+            let usage = s.turn().await.context_usage.unwrap();
+            assert_eq!(usage.model.as_deref(), Some("b"), "{driver}");
+            assert_eq!(usage.used_tokens, 26_000);
+            assert!(s.observations().is_empty());
+            if driver == "agy" {
+                // A result-only model change cannot reuse the previous model's window.
+                assert!(s.turn().await.context_usage.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_estimated_stats_disarm_only_a_mismatched_window_before_overflow() {
+        for (window, tokens) in [(300_000, 100_000), (200_000, 101_000)] {
+            let script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","success":true,"data":{"version":"1","model":{"provider":"demo","id":"alpha","contextWindow":200000}}}'
+read -r prompt
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":100000,"effectiveLimit":120000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-3","success":true,"data":{"contextUsage":{"tokens":TOKENS,"contextWindow":WINDOW}}}'
+read -r prompt
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"alpha","stopReason":"error","errorMessage":"overflow"}}'
+echo '{"type":"compaction_end","reason":"overflow","aborted":false,"willRetry":true,"result":{"summary":"retry"}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-5","success":true,"data":{"contextUsage":{"tokens":null,"contextWindow":WINDOW}}}'
+read -r next
+echo '{"type":"response","id":"prompt-6","success":true,"data":{"disposition":"handled"}}'
+exec sleep 30
+"#.replace("TOKENS", &tokens.to_string()).replace("WINDOW", &window.to_string());
+            let mut s = UsageSession::start("pi", &script, Some(80)).await;
+            let usage = s.turn().await.context_usage.unwrap();
+            assert_eq!(usage.source, ContextUsageSource::Estimated);
+            assert_eq!(usage.context_window.get(), window);
+            assert_eq!(
+                usage.compaction_ceiling_source,
+                Some(CompactionCeilingSource::Config)
+            );
+            assert!(s.mgr.inner.lock().unwrap().sessions[&s.id]
+                .sample_origin
+                .is_none());
+            assert!(s.turn().await.context_usage.is_none());
+            let rows = s.observations();
+            if window == 300_000 {
+                assert!(rows.is_empty(), "neither stale nor estimated peaks qualify");
+                // A following prompt on this same handle passes the rotation boundary.
+                assert!(s.turn().await.active_checkpoint_id.is_none());
+            } else {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].context_window, 200_000);
+                assert_eq!(
+                    rows[0].ceiling_tokens, 100_000,
+                    "keep the exact peak, not the estimate"
+                );
+                assert!(s
+                    .wait(SessionStatus::Hibernated)
+                    .await
+                    .active_checkpoint_id
+                    .is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_native_resume_reprobes_version_once_per_launch_without_handshake_version() {
+        use std::os::unix::fs::PermissionsExt;
+        for upgrade in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let program = dir.path().join("mock-pi");
+            let version = dir.path().join("version");
+            fs::write(&version, "1\n").unwrap();
+            fs::write(&program, r#"#!/bin/sh
+if [ "$1" = --version ]; then
+    cat "${0%/*}/version" >> "${0%/*}/probes"
+    cat "${0%/*}/version"
+    exit 0
+fi
+read -r init
+echo '{"id":"init-1","type":"response","success":true,"data":{"sessionFile":"'"$PWD"'/demo.jsonl","model":{"provider":"demo","id":"alpha","contextWindow":200000}}}'
+read -r prompt
+if [ -f demo.jsonl ]; then
+    tokens=25000
+else
+    echo '{}' > demo.jsonl
+    tokens=100000
+fi
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":'"$tokens"',"effectiveLimit":190000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-3","success":true,"data":{"contextUsage":{"tokens":'"$tokens"',"contextWindow":200000}}}'
+read -r next
+if [ "$tokens" = 100000 ]; then exit 1; fi
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":110000}}}'
+echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":25000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-5","success":true,"data":{"contextUsage":{"tokens":25000,"contextWindow":200000}}}'
+exec sleep 30
+"#).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            let probes = dir.path().join("probes");
+            let launch = InteractiveLaunchConfig {
+                pi: pi_rpc::PiLaunchConfig {
+                    program: program.into_os_string(),
+                    prefix_args: Vec::new(),
+                },
+                ..Default::default()
+            };
+            let mut s = UsageSession::launch("pi", dir, launch, Some(80)).await;
+            let first = s.turn().await.context_usage.unwrap();
+            assert_eq!(
+                first.compaction_ceiling_source,
+                Some(CompactionCeilingSource::Wire)
+            );
+            s.mgr.prompt(&s.id, "disconnect".into()).await.unwrap();
+            s.wait(SessionStatus::Error).await;
+            if upgrade {
+                fs::write(&version, "2\n").unwrap();
+            }
+            s.mgr.wake_session(&s.id, false).await.unwrap();
+            let attached = s.wait(SessionStatus::Idle).await;
+            assert_eq!(attached.resume_mode, Some(ResumeMode::Native));
+            let preserved = attached.context_usage.unwrap();
+            assert_eq!(
+                preserved.compaction_ceiling_source,
+                Some(if upgrade {
+                    CompactionCeilingSource::Config
+                } else {
+                    CompactionCeilingSource::Wire
+                })
+            );
+            assert_eq!(s.turn().await.context_usage.unwrap().used_tokens, 25_000);
+            if upgrade {
+                assert!(
+                    s.observations().is_empty(),
+                    "upgraded runtime inherited the old peak"
+                );
+                // Only a fresh drop in the upgraded process may calibrate or rotate it.
+                assert!(s.turn().await.active_checkpoint_id.is_none());
+            }
+            let rows = s.observations();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].driver_version, if upgrade { "2" } else { "1" });
+            assert_eq!(
+                rows[0].ceiling_tokens,
+                if upgrade { 110_000 } else { 100_000 }
+            );
+            assert!(s
+                .wait(SessionStatus::Hibernated)
+                .await
+                .active_checkpoint_id
+                .is_some());
+            assert_eq!(
+                fs::read_to_string(probes).unwrap(),
+                if upgrade { "1\n2\n" } else { "1\n1\n" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_confirmed_stats_preserve_message_wire_for_rotation() {
+        let mut s = UsageSession::start("pi", r#"
+read -r init
+echo '{"id":"init-1","type":"response","success":true,"data":{"version":"1","model":{"provider":"demo","id":"alpha","contextWindow":200000}}}'
+read -r prompt
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"alpha","stopReason":"stop","usage":{"totalTokens":100000,"autoCompactLimit":120000}}}'
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-3","success":true,"data":{"contextUsage":{"tokens":100000,"contextWindow":200000}}}'
+exec sleep 30
+"#, Some(80)).await;
+        let u = s.turn().await.context_usage.unwrap();
+        assert_eq!(
+            u.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert_eq!(u.effective_window().get(), 120_000);
+        assert!(u.percent() > 80.0 && u.raw_window_percent() < 80.0);
+        assert!(s
+            .wait(SessionStatus::Hibernated)
+            .await
+            .active_checkpoint_id
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_lower_drop_waits_for_confirmation_before_rotation() {
+        let mut s = UsageSession::start("agy", r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"1"}}}'
+read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"demo"}}'
+for id in 10 11; do
+    read -r prompt
+    peak=110000
+    if [ "$id" = 11 ]; then peak=115000; fi
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"usage_update","model":"alpha","used":'"$peak"',"size":200000}}}'
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"demo","update":{"sessionUpdate":"usage_update","used":25000,"size":200000}}}'
+    echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"stopReason":"end_turn"}}'
+done
+exec sleep 30
+"#, Some(80)).await;
+        assert!(s
+            .mgr
+            .record_observed_ceiling("agy", "1", "alpha", 200_000, 180_000, true));
+        assert_eq!(
+            s.turn()
+                .await
+                .context_usage
+                .unwrap()
+                .effective_window()
+                .get(),
+            180_000
+        );
+        assert_eq!(s.observations()[0].ceiling_tokens, 180_000);
+        let second = s.turn().await;
+        assert!(second.active_checkpoint_id.is_none());
+        assert_eq!(
+            second.context_usage.unwrap().effective_window().get(),
+            115_000
+        );
+        assert!(s
+            .wait(SessionStatus::Hibernated)
+            .await
+            .active_checkpoint_id
+            .is_some());
+        assert_eq!(s.observations()[0].ceiling_tokens, 115_000);
+    }
+
+    #[tokio::test]
+    async fn native_reattach_without_samples_cannot_upgrade_wire_or_peak_provenance() {
+        // A disconnected process leaves its native file intact. The first upgraded
+        // process also disconnects without supplying any occupancy of its own.
+        let mut s = UsageSession::start("pi", r#"
+read -r init
+if [ ! -f demo.jsonl ]; then
+    echo '{}' > demo.jsonl
+    version=1
+else
+    version=2
+fi
+echo '{"id":"init-1","type":"response","success":true,"data":{"sessionFile":"'"$PWD"'/demo.jsonl","version":"'"$version"'","model":{"provider":"demo","id":"alpha","contextWindow":200000}}}'
+read -r prompt
+if [ "$version" = 1 ]; then
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":180000,"effectiveLimit":190000}}}'
+    tokens=180000
+elif [ ! -f attached ]; then
+    touch attached
+    exit 1
+else
+    echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","usage":{"totalTokens":25000}}}'
+    tokens=25000
+fi
+echo '{"type":"agent_settled"}'
+read -r stats
+echo '{"type":"response","id":"stats-3","success":true,"data":{"contextUsage":{"tokens":'"$tokens"',"contextWindow":200000}}}'
+read -r disconnect
+exit 1
+"#, None).await;
+        let first = s.turn().await.context_usage.unwrap();
+        assert_eq!(
+            first.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        for _ in 0..2 {
+            s.mgr.prompt(&s.id, "disconnect".into()).await.unwrap();
+            s.wait(SessionStatus::Error).await;
+            s.mgr.wake_session(&s.id, false).await.unwrap();
+            let attached = s.wait(SessionStatus::Idle).await;
+            assert_eq!(attached.resume_mode, Some(ResumeMode::Native));
+            let usage = attached.context_usage.unwrap();
+            assert_eq!(usage.used_tokens, 180_000);
+            assert_eq!(
+                usage.compaction_ceiling_source,
+                Some(CompactionCeilingSource::Config)
+            );
+            assert_eq!(usage.effective_window().get(), 183_616);
+        }
+        assert_eq!(s.turn().await.context_usage.unwrap().used_tokens, 25_000);
+        assert!(s.observations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observation_and_publication_share_the_active_turn_fence() {
+        let world = World::new(false, false);
+        let mgr = world.boot();
+        let _inbox = attach(&mgr, CHILD);
+        let mut events = mgr.subscribe_events();
+        let set_phase = |phase| {
+            let mut inner = mgr.inner.lock().unwrap();
+            let runtime = &mut inner.sessions.get_mut(CHILD).unwrap().runtime;
+            runtime.turn = TurnState::RecoveryOnly {
+                parked: InterruptedTurn {
+                    seq: 1,
+                    audience: TurnAudience::Coordination,
+                },
+                phase,
+            };
+            stamp(runtime.generation, 2)
+        };
+        let stale = set_phase(RecoveryPhase::Starting);
+        mgr.with_active_turn(CHILD, stale, |_| panic!("not running"));
+        set_phase(RecoveryPhase::Running(3));
+        mgr.with_active_turn(CHILD, stale, |_| panic!("wrong sequence"));
+        set_phase(RecoveryPhase::Running(2));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                mgr.stop_session(CHILD).unwrap();
+                mgr.reset_session(CHILD).unwrap();
+            });
+            mgr.with_active_turn(CHILD, stale, |entry| {
+                // Stop is released after the ownership check but before publication.
+                barrier.wait();
+                assert!(mgr.inner.try_lock().is_err());
+                assert!(mgr.record_observed_ceiling("agy", "1", "alpha", 200_000, 120_000, true));
+                mgr.publish_summary(entry);
+            });
+        });
+        let mut statuses = Vec::new();
+        while let Ok((id, event)) = events.try_recv() {
+            if id == CHILD {
+                if let DaemonEvent::SessionUpdated { session }
+                | DaemonEvent::SessionReset { session } = event
+                {
+                    statuses.push(session.status);
+                }
+            }
+        }
+        assert_eq!(
+            statuses,
+            [
+                SessionStatus::Idle,
+                SessionStatus::Stopped,
+                SessionStatus::Hibernated
+            ]
+        );
+        let _new = attach(&mgr, CHILD);
+        set_phase(RecoveryPhase::Running(2));
+        assert!(mgr.record_observed_ceiling("agy", "1", "alpha", 200_000, 180_000, true));
+        mgr.with_active_turn(CHILD, stale, |_| panic!("wrong generation"));
+        let store = mgr.store.as_ref().unwrap();
+        store.flush();
+        assert_eq!(
+            store.load_compaction_ceilings().unwrap()[0].ceiling_tokens,
+            180_000
+        );
+        world.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn driver_originated_model_change_and_same_handle_version_upgrade_do_not_bleed() {
+        use crate::config::ContextConfig;
+        use cant_protocol::daemon::CompactionCeilingSource;
+
+        // No contextWindow on message_end and no model on stats, including after overflow.
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-mchg","version":"1.10.0","autoCompactionEnabled":false,"model":{"provider":"demo","id":"model-a","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"model-a","stopReason":"stop","usage":{"totalTokens":180000}}}'
+echo '{"type":"agent_settled"}'
+read -r s1
+echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":180000,"contextWindow":200000}}}'
+read -r p2
+echo '{"id":"prompt-4","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"vendor/name","stopReason":"stop","usage":{"totalTokens":25000,"effectiveLimit":120000}}}'
+echo '{"type":"agent_settled"}'
+read -r s2
+echo '{"id":"stats-5","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":25000,"contextWindow":200000}}}'
+read -r p3
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"vendor/name","stopReason":"stop","usage":{"totalTokens":180000}}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"model-b","stopReason":"error","errorMessage":"context overflow"}}'
+echo '{"type":"compaction_end","reason":"overflow","aborted":false,"willRetry":true,"result":{"summary":"retry"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"model-b","stopReason":"stop","usage":{"totalTokens":25000}}}'
+echo '{"type":"agent_settled"}'
+read -r s3
+echo '{"id":"stats-7","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":25000,"contextWindow":200000}}}'
+exec sleep 30
+"#;
+        let mut pi = UsageSession::start("pi", pi_script, None).await;
+        assert_eq!(
+            pi.turn().await.context_usage.unwrap().model.as_deref(),
+            Some("demo/model-a")
+        );
+        let usage = pi.turn().await.context_usage.unwrap();
+        assert_eq!(usage.model.as_deref(), Some("demo/vendor/name"));
+        assert_eq!(
+            usage.source,
+            cant_protocol::daemon::ContextUsageSource::Exact
+        );
+        assert_eq!(usage.effective_window().get(), 120_000);
+        let usage = pi.turn().await.context_usage.unwrap();
+        assert_eq!(usage.model.as_deref(), Some("demo/model-b"));
+        assert_eq!(
+            usage.source,
+            cant_protocol::daemon::ContextUsageSource::Exact
+        );
+        assert_eq!(usage.compaction_ceiling, None);
+        assert!(
+            pi.observations().is_empty(),
+            "model change must reset the peak before overflow"
+        );
+        drop(pi);
+
+        // Same-handle native resume across a driver upgrade (1.6.1 -> 1.7.0) must
+        // recompute preserved ceiling to None AND must not inherit 1.6.1's peak for drop calibration.
+        let db_dir = tempfile::tempdir().unwrap();
+        let db_cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(db_dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let agy_v161 = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.6.1"},"agentCapabilities":{"loadSession":true}}}'
+read -r new_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-same-1","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-same-1","update":{"sessionUpdate":"usage_update","used":180000,"size":1000000}}}'
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        let session_id = {
+            let (store, _) = StateStore::open(&db_cfg).unwrap();
+            let store = Arc::new(store);
+            store
+                .upsert_compaction_ceiling(crate::store::CompactionCeilingRow {
+                    driver: "agy".into(),
+                    driver_version: "1.6.1".into(),
+                    model: "demo-neon".into(),
+                    context_window: 1_000_000,
+                    ceiling_tokens: 200_000,
+                    source: CompactionCeilingSource::Observed,
+                    observed_at_ms: 1_000,
+                })
+                .unwrap();
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(Arc::clone(&store))),
+                InteractiveLaunchConfig {
+                    agy: agy_v161.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: None,
+                ..Default::default()
+            }));
+            let mut ev = mgr.subscribe_events();
+            let s = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_v161.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            mgr.prompt(&s.id, "boot1".into()).await.unwrap();
+            wait_for_status(&mut ev, &s.id, SessionStatus::Running).await;
+            let idle = wait_for_status(&mut ev, &s.id, SessionStatus::Idle).await;
+            assert_eq!(
+                idle.context_usage
+                    .unwrap()
+                    .compaction_ceiling
+                    .unwrap()
+                    .get(),
+                200_000
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+            s.id
+        };
+
+        // Boot 2: Upgrade agy to 1.7.0, natively resuming the EXACT SAME handle `acp-same-1`.
+        let agy_v170 = MockAcpFixture::new(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-agy","version":"1.7.0"},"agentCapabilities":{"loadSession":true}}}'
+read -r load_sess
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp-same-1","configOptions":[{"id":"model","category":"model","currentValue":"demo-neon","options":[{"value":"demo-neon","name":"Demo Neon"}]}]}}'
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-same-1","update":{"sessionUpdate":"usage_update","used":25000,"size":1000000}}}'
+    echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+  fi
+done
+"#,
+        );
+        {
+            let (store, _) = StateStore::open(&db_cfg).unwrap();
+            let store = Arc::new(store);
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::new(CommsHub::with_store(Arc::clone(&store))),
+                InteractiveLaunchConfig {
+                    agy: agy_v170.launch_config(),
+                    ..Default::default()
+                },
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: None,
+                ..Default::default()
+            }));
+            let mut ev = mgr.subscribe_events();
+            mgr.wake_session(&session_id, false).await.unwrap();
+            let resumed = wait_for_status(&mut ev, &session_id, SessionStatus::Idle).await;
+            // Preserved context_usage must drop 1.6.1's stale ceiling immediately on 1.7.0!
+            assert_eq!(
+                resumed.context_usage.unwrap().compaction_ceiling,
+                None,
+                "same-handle native resume on upgraded driver version must recompute preserved ceiling"
+            );
+
+            // Turn reporting 25k must NOT calibrate 180k from 1.6.1's pre-upgrade peak!
+            mgr.prompt(&session_id, "boot2 low".into()).await.unwrap();
+            wait_for_status(&mut ev, &session_id, SessionStatus::Running).await;
+            wait_for_status(&mut ev, &session_id, SessionStatus::Idle).await;
+            store.flush();
+            let rows = store.load_compaction_ceilings().unwrap();
+            assert!(
+                rows.iter().all(|r| r.driver_version != "1.7.0"),
+                "upgraded 1.7.0 handle must not inherit 1.6.1 peak into false drop calibration: {rows:?}"
+            );
+            mgr.shutdown_all();
+            store.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_wire_window_is_skipped_without_rolling_back_unrelated_store_writes() {
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig::default(),
+            Arc::clone(&store),
+        ));
+
+        // Attempt to record an oversized window (> i64::MAX) alongside an unrelated valid ceiling write.
+        mgr.record_observed_ceiling("agy", "1.6.1", "demo-big", u64::MAX, 200_000, false);
+        mgr.record_observed_ceiling("agy", "1.6.1", "demo-valid", 1_000_000, 200_000, false);
+        store.flush();
+
+        let rows = store.load_compaction_ceilings().unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "oversized window must be skipped without rolling back valid sibling writes"
+        );
+        assert_eq!(rows[0].model, "demo-valid");
+        assert_eq!(rows[0].ceiling_tokens, 200_000);
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn idle_boundary_manual_rotate_is_not_discarded_by_auto_rotation() {
+        use crate::config::ContextConfig;
+        use crate::store::context::{CheckpointTrigger, CreateCheckpointRequest};
+
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":900000,"size":1000000}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#
+        ));
+        let store = Arc::new(StateStore::in_memory());
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::new(CommsHub::with_store(Arc::clone(&store))),
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let mut ev = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        // Create an explicit manual checkpoint beforehand.
+        let manual_cp = store
+            .create_context_checkpoint(CreateCheckpointRequest {
+                session_id: sess.id.clone(),
+                channel_id: None,
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "explicit manual target".into(),
+                recent_full_frames: 4,
+                max_seed_tokens: 4000,
+                pins: serde_json::Map::new(),
+                digest_rev: None,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: 1_000,
+            })
+            .unwrap();
+
+        // Delay auto-checkpoint creation so the Idle listener deterministically enqueues a manual
+        // SessionCommand::Rotate BEFORE perform_deferred_rotation commits!
+        mgr.auto_checkpoint_delay_ms
+            .store(150, std::sync::atomic::Ordering::SeqCst);
+
+        // Spawn a watcher that calls schedule_rotation(manual_cp) the instant Idle is broadcast.
+        let mut race_ev = mgr.subscribe_events();
+        let mgr_racer = Arc::clone(&mgr);
+        let sid_racer = sess.id.clone();
+        let manual_id = manual_cp.id.clone();
+        let racer = tokio::spawn(async move {
+            wait_for_status(&mut race_ev, &sid_racer, SessionStatus::Running).await;
+            wait_for_status(&mut race_ev, &sid_racer, SessionStatus::Idle).await;
+            mgr_racer
+                .schedule_rotation(&sid_racer, manual_id)
+                .expect("schedule manual rotation on Idle");
+        });
+
+        mgr.prompt(&sess.id, "trigger 90% auto-rotate".into())
+            .await
+            .unwrap();
+        let rotated = wait_for_status(&mut ev, &sess.id, SessionStatus::Hibernated).await;
+        racer.await.unwrap();
+
+        assert_eq!(
+            rotated.active_checkpoint_id.as_deref(),
+            Some(manual_cp.id.as_str()),
+            "auto-rotation must yield to a queued idle-boundary manual Rotate instead of discarding it"
+        );
+
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn unified_wire_aliases_and_pi_message_end_wire_without_stats() {
+        use super::agy_acp::parse_acp_usage_update;
+        use super::codex_app::parse_codex_token_usage;
+        use super::pi_rpc::{parse_pi_session_stats_usage, PiLaunchConfig, PiStatsContextOutcome};
+        use cant_protocol::daemon::CompactionCeilingSource;
+        use serde_json::json;
+
+        // Zero nested alias must NEVER mask a later positive alias or outer field!
+        let mut cw = None;
+        let codex_u = parse_codex_token_usage(
+            &json!({
+                "effectiveLimit": 155_000,
+                "tokenUsage": {
+                    "modelContextWindow": 200_000,
+                    "compactionCeiling": 0,
+                    "autoCompactLimit": 0,
+                    "compactionThreshold": 165_000,
+                    "last": { "totalTokens": 50_000 }
+                }
+            }),
+            &mut cw,
+            1,
+        )
+        .expect("codex positive alias");
+        assert_eq!(codex_u.compaction_ceiling.unwrap().get(), 165_000);
+        assert_eq!(
+            codex_u.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+
+        // Zero on all nested tokenUsage aliases falls through to positive outer params field.
+        let codex_outer = parse_codex_token_usage(
+            &json!({
+                "effective_limit": 145_000,
+                "tokenUsage": {
+                    "modelContextWindow": 200_000,
+                    "compaction_ceiling": 0,
+                    "last": { "totalTokens": 50_000 }
+                }
+            }),
+            &mut cw,
+            2,
+        )
+        .expect("codex outer fallback");
+        assert_eq!(codex_outer.compaction_ceiling.unwrap().get(), 145_000);
+
+        // Agy zero earlier alias falls through to later positive snake_case alias.
+        let mut aw = None;
+        let agy_u = parse_acp_usage_update(
+            &json!({
+                "used": 60_000,
+                "size": 200_000,
+                "compactionCeiling": 0,
+                "auto_compact_limit": 150_000
+            }),
+            &mut aw,
+            1,
+        )
+        .expect("agy zero-skip");
+        assert_eq!(agy_u.compaction_ceiling.unwrap().get(), 150_000);
+
+        // Pi stats zero nested falls through to outer data field.
+        let mut pw = None;
+        let PiStatsContextOutcome::Usage(pi_outer) = parse_pi_session_stats_usage(
+            &json!({
+                "effectiveLimit": 140_000,
+                "contextUsage": {
+                    "tokens": 70_000,
+                    "contextWindow": 200_000,
+                    "compactionCeiling": 0
+                }
+            }),
+            &mut pw,
+            None,
+            1,
+        ) else {
+            panic!("expected Pi usage");
+        };
+        assert_eq!(pi_outer.compaction_ceiling.unwrap().get(), 140_000);
+
+        // Live Pi message_end wire ceiling when get_session_stats is NOT supported / omitted.
+        let dir = tempfile::tempdir().unwrap();
+        let pi_script = r#"
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"model":{"provider":"demo","id":"pi-wire","contextWindow":200000}}}'
+read -r p1
+echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+echo '{"type":"message_end","message":{"role":"assistant","provider":"demo","model":"pi-wire","stopReason":"stop","usage":{"totalTokens":60000,"compactionCeiling":0,"auto_compact_limit":120000}}}'
+echo '{"type":"agent_settled"}'
+# Exit immediately before answering get_session_stats -> message_end wire ceiling must survive!
+exit 0
+"#;
+        let pi_mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec!["-c".into(), pi_script.into()],
+                },
+                ..Default::default()
+            },
+        ));
+        let mut ev = pi_mgr.subscribe_events();
+        let sess = pi_mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+
+        pi_mgr.prompt(&sess.id, "t1".into()).await.unwrap();
+        wait_for_status(&mut ev, &sess.id, SessionStatus::Running).await;
+        let idle = wait_for_status(&mut ev, &sess.id, SessionStatus::Idle).await;
+        let cu = idle.context_usage.expect("pi message_end wire usage");
+        assert_eq!(cu.compaction_ceiling.unwrap().get(), 120_000);
+        assert_eq!(
+            cu.compaction_ceiling_source,
+            Some(CompactionCeilingSource::Wire)
+        );
+        assert!((cu.percent() - 50.0).abs() < 1e-9);
+        pi_mgr.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn version_probe_retries_after_transient_failure_and_skips_handshake_versions() {
+        use super::driver::InteractiveDriver;
+        use super::pi_rpc::PiLaunchConfig;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls_log = dir.path().join("calls.log");
+        let fail_once = dir.path().join("failed_once");
+        let mock_bin = dir.path().join("flaky-pi");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/bin/sh
+echo "call" >> {calls_log:?}
+if [ ! -f {fail_once:?} ]; then
+  touch {fail_once:?}
+  exit 1
+fi
+echo "2.3.4-mock"
+"#,
+                calls_log = calls_log,
+                fail_once = fail_once
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            Arc::new(CommsHub::new()),
+            InteractiveLaunchConfig {
+                pi: PiLaunchConfig {
+                    program: mock_bin.into_os_string(),
+                    prefix_args: Vec::new(),
+                },
+                ..Default::default()
+            },
+        ));
+        let stop = CancellationToken::new();
+
+        // A failed probe describes only this launch.
+        let v1 = mgr
+            .resolve_driver_version(InteractiveDriver::Pi, None, &stop)
+            .await;
+        assert_eq!(v1.as_deref(), Some("unknown"));
+
+        let retried = mgr
+            .resolve_driver_version(InteractiveDriver::Pi, None, &stop)
+            .await;
+        assert_eq!(retried.as_deref(), Some("2.3.4-mock"));
+        let handshake = mgr
+            .resolve_driver_version(InteractiveDriver::Pi, Some("3.0".into()), &stop)
+            .await;
+        assert_eq!(handshake.as_deref(), Some("3.0"));
+        assert_eq!(fs::read_to_string(calls_log).unwrap().lines().count(), 2);
     }
 }

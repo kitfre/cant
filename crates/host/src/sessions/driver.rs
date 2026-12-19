@@ -216,6 +216,10 @@ pub struct InitOutcome {
     pub observed_model: Option<String>,
     /// Effective context window reported by the driver on attach, if known.
     pub observed_context_window: Option<u64>,
+    /// Driver version reported during handshake, if available.
+    pub driver_version: Option<String>,
+    /// Whether the driver explicitly reported auto-compaction enabled/disabled on attach.
+    pub auto_compaction_enabled: Option<bool>,
     pub available_models: Vec<ModelOption>,
 }
 
@@ -262,12 +266,33 @@ pub enum SessionEvent {
         rpc_id: Value,
         request: PermissionRequest,
     },
+    /// Driver identity changed, even if no occupancy sample is available yet.
+    ObservedModel(String),
     ContextUsage(Option<cant_protocol::daemon::ContextUsage>),
+    /// The harness reported an automatic context compaction event (e.g. Pi `auto_compaction_end`).
+    HarnessAutoCompacted,
     TurnComplete {
         assistant_text: String,
         stop_reason: String,
         error: Option<String>,
     },
+}
+
+/// A model-only notification must invalidate the previous window and peak before
+/// any following usage or compaction notification, including on failed turns.
+pub(super) fn observe_model(
+    current: &mut Option<String>,
+    window: &mut Option<u64>,
+    reported: Option<String>,
+    on_event: &mut impl FnMut(SessionEvent),
+) -> bool {
+    let Some(model) = reported.filter(|m| !m.is_empty() && Some(m) != current.as_ref()) else {
+        return false;
+    };
+    *window = None;
+    *current = Some(model.clone());
+    on_event(SessionEvent::ObservedModel(model));
+    true
 }
 
 pub enum InteractiveBackend {
@@ -502,6 +527,41 @@ pub(super) fn json_u64(v: &Value) -> Option<u64> {
 pub(super) fn json_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
     let map = obj.as_object()?;
     keys.iter().find_map(|k| map.get(*k).and_then(json_u64))
+}
+
+/// Supported wire compaction-ceiling aliases across drivers in explicit priority order.
+pub(super) const WIRE_COMPACTION_CEILING_KEYS: &[&str] = &[
+    "compactionCeiling",
+    "compaction_ceiling",
+    "autoCompactLimit",
+    "auto_compact_limit",
+    "autoCompactTokenLimit",
+    "auto_compact_token_limit",
+    "compactionThreshold",
+    "compaction_threshold",
+    "effectiveLimit",
+    "effective_limit",
+];
+
+/// Extract the first positive (`> 0`) wire compaction ceiling across candidate JSON objects in
+/// priority order. A `0` value in an earlier key or nested object never shadows a later positive
+/// alias or outer field.
+pub(super) fn extract_wire_compaction_ceiling(objects: &[&Value]) -> Option<std::num::NonZeroU64> {
+    for obj in objects {
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+        for key in WIRE_COMPACTION_CEILING_KEYS {
+            if let Some(val) = map
+                .get(*key)
+                .and_then(json_u64)
+                .and_then(std::num::NonZeroU64::new)
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn enrich_error(err: String, stderr: &str) -> String {

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -543,6 +543,19 @@ CREATE TRIGGER delete_session_context AFTER DELETE ON sessions BEGIN
 END;
 "#;
 
+const MIGRATION_V21: &str = r#"
+CREATE TABLE IF NOT EXISTS context_compaction_ceilings (
+    driver TEXT NOT NULL,
+    driver_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    context_window INTEGER NOT NULL CHECK (context_window > 0),
+    ceiling_tokens INTEGER NOT NULL CHECK (ceiling_tokens > 0 AND ceiling_tokens <= context_window),
+    source TEXT NOT NULL CHECK (source IN ('wire', 'config', 'observed')),
+    observed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (driver, driver_version, model, context_window)
+);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -790,6 +803,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v20", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v20 migration", e))?;
+    }
+    if version < 21 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v21 migration", e))?;
+        tx.execute_batch(MIGRATION_V21)
+            .map_err(|e| classify_migration_error("apply v21 migration", e))?;
+        tx.pragma_update(None, "user_version", 21u32)
+            .map_err(|e| classify_migration_error("set user_version v21", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v21 migration", e))?;
     }
     Ok(())
 }

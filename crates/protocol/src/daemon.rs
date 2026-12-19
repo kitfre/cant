@@ -744,6 +744,36 @@ pub enum ContextUsageSource {
     Estimated,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionCeilingSource {
+    /// Explicitly advertised by the harness over its wire protocol.
+    Wire,
+    /// Derived from the harness's native configuration or documented formula.
+    Config,
+    /// Calibrated automatically from an observed harness auto-compaction drop.
+    Observed,
+}
+
+impl CompactionCeilingSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wire => "wire",
+            Self::Config => "config",
+            Self::Observed => "observed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "wire" => Some(Self::Wire),
+            "config" => Some(Self::Config),
+            "observed" => Some(Self::Observed),
+            _ => None,
+        }
+    }
+}
+
 /// Context-window occupancy as reported by a session's harness. The window is
 /// nonzero by construction, so the percentage is always finite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -759,6 +789,12 @@ pub struct ContextUsage {
     /// configured user alias in `SessionSummary::model`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Effective compaction ceiling (tokens) when lower than or equal to `context_window`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_ceiling: Option<std::num::NonZeroU64>,
+    /// Provenance of `compaction_ceiling`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_ceiling_source: Option<CompactionCeilingSource>,
 }
 
 impl ContextUsage {
@@ -777,11 +813,51 @@ impl ContextUsage {
             updated_at_ms,
             turn_seq,
             model: None,
+            compaction_ceiling: None,
+            compaction_ceiling_source: None,
         })
     }
 
-    /// Share of the window in use. May exceed 100 when a harness overruns its window.
+    /// Attach a compaction ceiling and source, clamping the ceiling to `context_window`.
+    pub fn with_compaction_ceiling(
+        mut self,
+        ceiling: std::num::NonZeroU64,
+        source: CompactionCeilingSource,
+    ) -> Self {
+        self.set_compaction_ceiling(Some((ceiling, source)));
+        self
+    }
+
+    /// Set or clear the compaction ceiling and source, clamping any ceiling to `context_window`.
+    pub fn set_compaction_ceiling(
+        &mut self,
+        ceiling: Option<(std::num::NonZeroU64, CompactionCeilingSource)>,
+    ) {
+        match ceiling {
+            Some((c, src)) => {
+                self.compaction_ceiling = Some(c.min(self.context_window));
+                self.compaction_ceiling_source = Some(src);
+            }
+            None => {
+                self.compaction_ceiling = None;
+                self.compaction_ceiling_source = None;
+            }
+        }
+    }
+
+    /// Effective context budget (clamped compaction ceiling if present, otherwise `context_window`).
+    pub fn effective_window(&self) -> std::num::NonZeroU64 {
+        self.compaction_ceiling
+            .map_or(self.context_window, |c| c.min(self.context_window))
+    }
+
+    /// Share of the effective window in use. May exceed 100 when a harness overruns its ceiling/window.
     pub fn percent(&self) -> f64 {
+        self.used_tokens as f64 * 100.0 / self.effective_window().get() as f64
+    }
+
+    /// Share of the raw model `context_window` in use.
+    pub fn raw_window_percent(&self) -> f64 {
         self.used_tokens as f64 * 100.0 / self.context_window.get() as f64
     }
 }
@@ -2251,5 +2327,82 @@ mod tests {
             .unwrap()
             .get("requestedAtMs")
             .is_none());
+    }
+
+    #[test]
+    fn context_usage_effective_window_percents_and_serde_compat() {
+        use super::{CompactionCeilingSource, ContextUsage, ContextUsageSource};
+        use std::num::NonZeroU64;
+
+        // Legacy payload without compaction ceiling fields deserializes cleanly.
+        let legacy: ContextUsage = serde_json::from_value(serde_json::json!({
+            "usedTokens": 100_000,
+            "contextWindow": 1_000_000,
+            "source": "exact",
+            "updatedAtMs": 1_700_000_000_000_u64,
+            "turnSeq": 4,
+            "model": "demo-model"
+        }))
+        .unwrap();
+        assert_eq!(legacy.compaction_ceiling, None);
+        assert_eq!(legacy.compaction_ceiling_source, None);
+        assert_eq!(legacy.effective_window().get(), 1_000_000);
+        assert!((legacy.percent() - 10.0).abs() < 1e-9);
+        assert!((legacy.raw_window_percent() - 10.0).abs() < 1e-9);
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("compactionCeiling").is_none());
+        assert!(serialized_legacy.get("compactionCeilingSource").is_none());
+
+        // With ceiling < context_window: percent() uses effective_window, raw_window_percent() uses context_window.
+        let with_ceiling = ContextUsage::new(
+            160_000,
+            1_000_000,
+            ContextUsageSource::Exact,
+            1_700_000_000_123,
+            Some(5),
+        )
+        .unwrap()
+        .with_compaction_ceiling(
+            NonZeroU64::new(200_000).unwrap(),
+            CompactionCeilingSource::Observed,
+        );
+        assert_eq!(with_ceiling.effective_window().get(), 200_000);
+        assert!((with_ceiling.percent() - 80.0).abs() < 1e-9);
+        assert!((with_ceiling.raw_window_percent() - 16.0).abs() < 1e-9);
+        let json = serde_json::to_value(&with_ceiling).unwrap();
+        assert_eq!(json["compactionCeiling"], 200_000);
+        assert_eq!(json["compactionCeilingSource"], "observed");
+        let round_trip: ContextUsage = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, with_ceiling);
+
+        // Ceiling larger than context_window is clamped to context_window.
+        let clamped = ContextUsage::new(
+            100_000,
+            200_000,
+            ContextUsageSource::Exact,
+            1_700_000_000_456,
+            None,
+        )
+        .unwrap()
+        .with_compaction_ceiling(
+            NonZeroU64::new(500_000).unwrap(),
+            CompactionCeilingSource::Wire,
+        );
+        assert_eq!(clamped.compaction_ceiling.unwrap().get(), 200_000);
+        assert_eq!(clamped.effective_window().get(), 200_000);
+        assert!((clamped.percent() - 50.0).abs() < 1e-9);
+
+        // Even if deserialized with an unclamped ceiling > context_window, effective_window clamps.
+        let unclamped: ContextUsage = serde_json::from_value(serde_json::json!({
+            "usedTokens": 100_000,
+            "contextWindow": 200_000,
+            "source": "exact",
+            "updatedAtMs": 1_700_000_000_789_u64,
+            "compactionCeiling": 400_000,
+            "compactionCeilingSource": "config"
+        }))
+        .unwrap();
+        assert_eq!(unclamped.effective_window().get(), 200_000);
+        assert!((unclamped.percent() - 50.0).abs() < 1e-9);
     }
 }

@@ -1,12 +1,12 @@
 //! Persistent interactive Codex app-server session runner (`codex app-server`).
 
 use super::driver::{
-    json_u64_field, DriverSessionHandle, InitOutcome, InteractiveSpawnEnv, SessionEvent,
-    ThoughtBurstTracker,
+    extract_wire_compaction_ceiling, json_u64_field, observe_model, DriverSessionHandle,
+    InitOutcome, InteractiveSpawnEnv, SessionEvent, ThoughtBurstTracker,
 };
 use crate::driver_io;
 use cant_protocol::daemon::{
-    ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
+    CompactionCeilingSource, ContextUsage, ContextUsageSource, PermissionOption, PermissionRequest,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -44,6 +44,7 @@ pub struct CodexAppProcess {
     thread_id: Option<String>,
     next_rpc_id: u64,
     last_context_window: Option<u64>,
+    observed_model: Option<String>,
 }
 
 impl Drop for CodexAppProcess {
@@ -103,6 +104,7 @@ impl CodexAppProcess {
             thread_id: None,
             next_rpc_id: 1,
             last_context_window: None,
+            observed_model: None,
         })
     }
 
@@ -166,22 +168,23 @@ impl CodexAppProcess {
         }
     }
 
-    async fn negotiate(&mut self, stop: &CancellationToken) -> Result<(), String> {
+    async fn negotiate(&mut self, stop: &CancellationToken) -> Result<Value, String> {
         let mut early = VecDeque::new();
         let client = json!({
             "name": "cant",
             "title": "Cant",
             "version": env!("CARGO_PKG_VERSION"),
         });
-        self.request_with_early(
-            "initialize",
-            json!({"clientInfo": client, "capabilities": {"experimentalApi": true}}),
-            stop,
-            &mut early,
-        )
-        .await?;
+        let init = self
+            .request_with_early(
+                "initialize",
+                json!({"clientInfo": client, "capabilities": {"experimentalApi": true}}),
+                stop,
+                &mut early,
+            )
+            .await?;
         self.send(json!({"method": "initialized"})).await?;
-        Ok(())
+        Ok(init)
     }
 
     pub async fn initialize(
@@ -196,7 +199,8 @@ impl CodexAppProcess {
             .to_str()
             .ok_or_else(|| "codex working directory must be UTF-8".to_string())?;
 
-        self.negotiate(stop).await?;
+        let init = self.negotiate(stop).await?;
+        let driver_version = extract_codex_driver_version(&init);
         let mut early = VecDeque::new();
         let mut thread_params = json!({
             "cwd": cwd_str,
@@ -244,12 +248,14 @@ impl CodexAppProcess {
                 if let Some(w) = observed_context_window {
                     self.last_context_window = Some(w);
                 }
+                self.observed_model = observed_model.clone();
                 self.thread_id = Some(tid.clone());
                 return Ok(InitOutcome {
                     driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
                     resumed_natively: true,
                     observed_model,
                     observed_context_window,
+                    driver_version,
                     ..Default::default()
                 });
             }
@@ -270,12 +276,14 @@ impl CodexAppProcess {
         if let Some(w) = observed_context_window {
             self.last_context_window = Some(w);
         }
+        self.observed_model = observed_model.clone();
         self.thread_id = Some(tid.clone());
         Ok(InitOutcome {
             driver_handle: Some(DriverSessionHandle::Codex { thread_id: tid }),
             resumed_natively: false,
             observed_model,
             observed_context_window,
+            driver_version,
             ..Default::default()
         })
     }
@@ -499,11 +507,18 @@ impl CodexAppProcess {
                                 .or_else(|| params["turn_id"].as_str())
                                 == Some(turn_id.as_str());
                             if matches_thread && matches_turn {
-                                if let Some(usage) = parse_codex_token_usage(
+                                observe_model(
+                                    &mut self.observed_model,
+                                    &mut self.last_context_window,
+                                    extract_codex_params_model(params),
+                                    &mut on_event,
+                                );
+                                if let Some(mut usage) = parse_codex_token_usage(
                                     params,
                                     &mut self.last_context_window,
                                     turn_seq,
                                 ) {
+                                    usage.model.clone_from(&self.observed_model);
                                     on_event(SessionEvent::ContextUsage(Some(usage)));
                                 }
                             }
@@ -633,13 +648,52 @@ pub(super) fn parse_codex_token_usage(
         (None, Some(i)) => i.saturating_add(output),
         (None, None) => return None,
     };
-    ContextUsage::new(
+    let mut usage = ContextUsage::new(
         used,
         window,
         ContextUsageSource::Exact,
         crate::now_ms(),
         Some(turn_seq),
-    )
+    )?;
+    usage.model = extract_codex_usage_model(params, token_usage, last);
+    if let Some(ceiling) = extract_wire_compaction_ceiling(&[token_usage, last, params]) {
+        usage = usage.with_compaction_ceiling(ceiling, CompactionCeilingSource::Wire);
+    }
+    Some(usage)
+}
+
+fn extract_codex_usage_model(params: &Value, token_usage: &Value, last: &Value) -> Option<String> {
+    token_usage["model"]
+        .as_str()
+        .or_else(|| last["model"].as_str())
+        .or_else(|| params["model"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_codex_params_model(params: &Value) -> Option<String> {
+    let token_usage = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))
+        .unwrap_or(&Value::Null);
+    let last = token_usage
+        .get("last")
+        .or_else(|| token_usage.get("last_token_usage"))
+        .unwrap_or(&Value::Null);
+    extract_codex_usage_model(params, token_usage, last)
+}
+
+fn extract_codex_driver_version(init: &Value) -> Option<String> {
+    init["version"]
+        .as_str()
+        .or_else(|| init["serverInfo"]["version"].as_str())
+        .or_else(|| init["agentInfo"]["version"].as_str())
+        .or_else(|| init["userAgent"].as_str())
+        .or_else(|| init["user_agent"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn parse_codex_approval(

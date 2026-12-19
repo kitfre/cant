@@ -478,6 +478,7 @@ impl SessionManager {
         prompt: &str,
         audience: TurnAudience,
     ) -> Result<Option<u64>, String> {
+        let policy = self.context_config_policy();
         let mut guard = self.gate();
         if !self.continuing(&mut guard) {
             return Err("Daemon stopping".into());
@@ -502,7 +503,7 @@ impl SessionManager {
         };
         self.commit_claim(id, &turn, audience, None, None)?;
         entry.summary.interrupted_turn_seq = None;
-        self.publish_claim(entry, turn);
+        self.publish_claim(entry, turn, &policy);
         Ok(Some(seq))
     }
 
@@ -536,7 +537,12 @@ impl SessionManager {
     }
 
     // Do not leave an Idle/resettable gap between the SQLite claim and driver I/O.
-    fn publish_claim(&self, entry: &mut SessionEntry, turn: SessionTurn) {
+    fn publish_claim(
+        &self,
+        entry: &mut SessionEntry,
+        turn: SessionTurn,
+        policy: &crate::config::CantConfig,
+    ) {
         let seq = turn.seq;
         self.record_turn_context_frame(
             &entry.summary.id,
@@ -556,12 +562,8 @@ impl SessionManager {
         }
         entry.summary.status = SessionStatus::Running;
         entry.summary.last_error = None;
-        self.emit(
-            &entry.summary.id,
-            DaemonEvent::SessionUpdated {
-                session: entry.summary.clone(),
-            },
-        );
+        Self::enrich_summary_with(policy, &mut entry.summary, entry.imported_through.is_some());
+        self.publish_summary(entry);
     }
 
     /// A room post is an external effect. Keep the claim until the assistant
@@ -573,6 +575,7 @@ impl SessionManager {
         end: TurnEnd,
         post: impl FnOnce(&str, Recipients<'_>) -> Vec<DeliveryReport>,
     ) -> Result<(), String> {
+        let policy = self.context_config_policy();
         let mut guard = self.gate();
         if !self.continuing(&mut guard) {
             return Err("Daemon stopping".into());
@@ -671,12 +674,12 @@ impl SessionManager {
             );
             if !entry.runtime.recovering() {
                 entry.summary.status = SessionStatus::Idle;
-                self.emit(
-                    id,
-                    DaemonEvent::SessionUpdated {
-                        session: entry.summary.clone(),
-                    },
+                Self::enrich_summary_with(
+                    &policy,
+                    &mut entry.summary,
+                    entry.imported_through.is_some(),
                 );
+                self.publish_summary(entry);
             }
         }
         Ok(())
@@ -687,6 +690,7 @@ impl SessionManager {
         key: &NoticeKey,
         generation: u64,
     ) -> Result<Option<NoticeClaim>, String> {
+        let policy = self.context_config_policy();
         let mut guard = self.gate();
         if !self.continuing(&mut guard) {
             return Err("Daemon stopping".into());
@@ -803,7 +807,7 @@ impl SessionManager {
         };
         let entry = inner.sessions.get_mut(id).unwrap();
         let prompt = turn.text.clone();
-        self.publish_claim(entry, turn);
+        self.publish_claim(entry, turn, &policy);
         Ok(Some(NoticeClaim { prompt, seq, kind }))
     }
 

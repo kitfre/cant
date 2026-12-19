@@ -23,9 +23,9 @@ use crate::config::PersistenceConfig;
 use crate::now_ms;
 use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
-    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace, ContextUsage,
-    ModelOption, ResumeMode, RoomBinding, RoomBindingKind, RoomChangeOp, RoomEnvChange,
-    RoomPrompts, SessionStatus, SessionSummary, SessionTurn,
+    AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace,
+    CompactionCeilingSource, ContextUsage, ModelOption, ResumeMode, RoomBinding, RoomBindingKind,
+    RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary, SessionTurn,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -136,6 +136,36 @@ pub struct PersistedSession {
 #[derive(Debug, Clone, Default)]
 pub struct SessionsSnapshot {
     pub sessions: Vec<PersistedSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompactionCeilingKey {
+    pub driver: String,
+    pub driver_version: String,
+    pub model: String,
+    pub context_window: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionCeilingRow {
+    pub driver: String,
+    pub driver_version: String,
+    pub model: String,
+    pub context_window: u64,
+    pub ceiling_tokens: u64,
+    pub source: CompactionCeilingSource,
+    pub observed_at_ms: u64,
+}
+
+impl CompactionCeilingRow {
+    pub fn key(&self) -> CompactionCeilingKey {
+        CompactionCeilingKey {
+            driver: self.driver.clone(),
+            driver_version: self.driver_version.clone(),
+            model: self.model.clone(),
+            context_window: self.context_window,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -254,6 +284,7 @@ pub enum StoreOp {
     DeleteSessionContext {
         session_id: String,
     },
+    UpsertCompactionCeiling(CompactionCeilingRow),
     SetChannelArchived {
         hub: bool,
         channel_id: String,
@@ -293,6 +324,7 @@ enum StoreCmd {
     LoadPreludes(Sender<Result<Vec<MountedPrelude>, String>>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
+    LoadCompactionCeilings(Sender<Result<Vec<CompactionCeilingRow>, String>>),
     LoadActivities {
         session_id: String,
         limit: usize,
@@ -523,6 +555,14 @@ impl StateStore {
 
     pub fn load_sessions_snapshot(&self) -> Result<SessionsSnapshot, String> {
         self.ask(StoreCmd::LoadSessions)
+    }
+
+    pub fn load_compaction_ceilings(&self) -> Result<Vec<CompactionCeilingRow>, String> {
+        self.ask(StoreCmd::LoadCompactionCeilings)
+    }
+
+    pub fn upsert_compaction_ceiling(&self, row: CompactionCeilingRow) -> Result<(), String> {
+        self.commit(StoreOp::UpsertCompactionCeiling(row))
     }
 
     pub fn load_session_activities(
@@ -913,6 +953,10 @@ fn handle_control(
         }
         StoreCmd::LoadSessions(reply) => {
             let _ = reply.send(load_sessions(conn, blobs));
+            false
+        }
+        StoreCmd::LoadCompactionCeilings(reply) => {
+            let _ = reply.send(load_compaction_ceilings(conn));
             false
         }
         StoreCmd::LoadActivities {
@@ -1875,6 +1919,9 @@ fn apply_op(
             )
             .map_err(|e| format!("delete session context checkpoints {session_id}: {e}"))?;
         }
+        StoreOp::UpsertCompactionCeiling(row) => {
+            upsert_compaction_ceiling_row(conn, row)?;
+        }
         StoreOp::SetChannelArchived {
             hub,
             channel_id,
@@ -2387,6 +2434,128 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         });
     }
     Ok(SessionsSnapshot { sessions })
+}
+
+pub(crate) fn validate_compaction_ceiling_row(
+    row: &CompactionCeilingRow,
+) -> Result<(String, String, String, i64, i64, i64), String> {
+    let driver = row.driver.trim().to_ascii_lowercase();
+    if driver.is_empty() {
+        return Err("compaction ceiling driver must be non-empty".into());
+    }
+    let driver_version = row.driver_version.trim().to_string();
+    if driver_version.is_empty() {
+        return Err("compaction ceiling driver_version must be non-empty".into());
+    }
+    let model = row.model.trim().to_string();
+    if model.is_empty() {
+        return Err("compaction ceiling model must be non-empty".into());
+    }
+    if row.context_window == 0 {
+        return Err("compaction ceiling context_window must be > 0".into());
+    }
+    if row.ceiling_tokens == 0 {
+        return Err("compaction ceiling ceiling_tokens must be > 0".into());
+    }
+    if row.ceiling_tokens > row.context_window {
+        return Err(format!(
+            "compaction ceiling {} exceeds context_window {}",
+            row.ceiling_tokens, row.context_window
+        ));
+    }
+    let context_window = i64::try_from(row.context_window)
+        .map_err(|_| "compaction ceiling context_window out of SQLite integer range".to_string())?;
+    let ceiling_tokens = i64::try_from(row.ceiling_tokens)
+        .map_err(|_| "compaction ceiling ceiling_tokens out of SQLite integer range".to_string())?;
+    let observed_at_ms = i64::try_from(row.observed_at_ms)
+        .map_err(|_| "compaction ceiling observed_at_ms out of SQLite integer range".to_string())?;
+    Ok((
+        driver,
+        driver_version,
+        model,
+        context_window,
+        ceiling_tokens,
+        observed_at_ms,
+    ))
+}
+
+fn upsert_compaction_ceiling_row(
+    conn: &Connection,
+    row: &CompactionCeilingRow,
+) -> Result<(), String> {
+    let (driver, driver_version, model, context_window, ceiling_tokens, observed_at_ms) =
+        validate_compaction_ceiling_row(row)?;
+    conn.execute(
+        "INSERT INTO context_compaction_ceilings (
+            driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(driver, driver_version, model, context_window) DO UPDATE SET
+            ceiling_tokens = excluded.ceiling_tokens,
+            source = excluded.source,
+            observed_at_ms = excluded.observed_at_ms
+         WHERE excluded.observed_at_ms >= context_compaction_ceilings.observed_at_ms",
+        params![
+            driver,
+            driver_version,
+            model,
+            context_window,
+            ceiling_tokens,
+            row.source.as_str(),
+            observed_at_ms,
+        ],
+    )
+    .map_err(|e| format!("upsert compaction ceiling: {e}"))?;
+    Ok(())
+}
+
+fn load_compaction_ceilings(conn: &Connection) -> Result<Vec<CompactionCeilingRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT driver, driver_version, model, context_window, ceiling_tokens, source, observed_at_ms
+             FROM context_compaction_ceilings",
+        )
+        .map_err(|e| format!("prepare load compaction ceilings: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })
+        .map_err(|e| format!("query compaction ceilings: {e}"))?;
+    let mut out = Vec::new();
+    for item in rows {
+        let (driver, driver_version, model, cw, ceil, src, observed) =
+            item.map_err(|e| format!("read compaction ceiling row: {e}"))?;
+        let Some(source) = CompactionCeilingSource::parse(&src) else {
+            continue;
+        };
+        let (Ok(context_window), Ok(ceiling_tokens), Ok(observed_at_ms)) = (
+            u64::try_from(cw),
+            u64::try_from(ceil),
+            u64::try_from(observed),
+        ) else {
+            continue;
+        };
+        let row = CompactionCeilingRow {
+            driver: driver.trim().to_ascii_lowercase(),
+            driver_version: driver_version.trim().to_string(),
+            model: model.trim().to_string(),
+            context_window,
+            ceiling_tokens,
+            source,
+            observed_at_ms,
+        };
+        if validate_compaction_ceiling_row(&row).is_ok() {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 fn load_activities(
@@ -3162,5 +3331,189 @@ mod tests {
         let snap = store.load_comms_snapshot().expect("fresh db works");
         assert!(snap.channels.is_empty());
         store.shutdown();
+    }
+
+    #[test]
+    fn v20_to_v21_migration_and_compaction_ceiling_round_trip_and_version_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cant.db");
+
+        // Build a real v20 schema database by creating a v21 store, dropping v21 table, and setting user_version = 20.
+        {
+            let cfg = PersistenceConfig {
+                enabled: true,
+                data_dir: Some(dir.path().to_path_buf()),
+                ..PersistenceConfig::default()
+            };
+            let (store0, notice0) = StateStore::open(&cfg).expect("open fresh store");
+            assert!(notice0.is_none());
+            store0.shutdown();
+
+            let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch("DROP TABLE context_compaction_ceilings; PRAGMA user_version = 20;")
+                .expect("downgrade to v20");
+            let uv: u32 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(uv, 20);
+        }
+
+        // Reopen with StateStore::open: must migrate cleanly v20 -> v21 without data loss or notice.
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("migrate v20 -> v21");
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        assert!(store.load_compaction_ceilings().unwrap().is_empty());
+
+        // Validation rejects invalid rows.
+        for bad in [
+            CompactionCeilingRow {
+                driver: "   ".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 0,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 0,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "   ".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: (i64::MAX as u64) + 1,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+            CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 200_000,
+                ceiling_tokens: 250_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 100,
+            },
+        ] {
+            assert!(
+                store.upsert_compaction_ceiling(bad.clone()).is_err(),
+                "expected validation error for {bad:?}"
+            );
+        }
+
+        // Insert 1.6.1 ceiling, update it in place, verify older timestamp cannot overwrite newer,
+        // and verify 1.7.0 stays isolated.
+        store
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 200_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 1_000,
+            })
+            .expect("insert 1.6.1");
+        store
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 220_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 2_000,
+            })
+            .expect("update 1.6.1");
+        // Older observed_at_ms MUST NOT clobber the newer 220_000@2000 row.
+        store
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.6.1".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 90_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 1_500,
+            })
+            .expect("stale write safely ignored");
+        store
+            .upsert_compaction_ceiling(CompactionCeilingRow {
+                driver: "agy".into(),
+                driver_version: "1.7.0".into(),
+                model: "demo-model".into(),
+                context_window: 1_000_000,
+                ceiling_tokens: 400_000,
+                source: CompactionCeilingSource::Observed,
+                observed_at_ms: 3_000,
+            })
+            .expect("insert 1.7.0");
+        store.shutdown();
+
+        // Reopen and verify persistence + schema version 21 + version isolation.
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        let uv: u32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, 21);
+        drop(conn);
+
+        let (store2, notice2) = StateStore::open(&cfg).expect("reopen v21");
+        assert!(notice2.is_none());
+        let rows = store2.load_compaction_ceilings().expect("load ceilings");
+        assert_eq!(rows.len(), 2);
+        let r161 = rows
+            .iter()
+            .find(|r| r.driver_version == "1.6.1")
+            .expect("1.6.1 row");
+        assert_eq!(r161.ceiling_tokens, 220_000);
+        assert_eq!(r161.observed_at_ms, 2_000);
+        assert_eq!(r161.source, CompactionCeilingSource::Observed);
+        let r170 = rows
+            .iter()
+            .find(|r| r.driver_version == "1.7.0")
+            .expect("1.7.0 row");
+        assert_eq!(r170.ceiling_tokens, 400_000);
+        assert_eq!(r170.observed_at_ms, 3_000);
+        store2.shutdown();
     }
 }
