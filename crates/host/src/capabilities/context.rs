@@ -8,8 +8,8 @@ use crate::capability::{
 use crate::comms::SessionAdmission;
 use crate::sessions::StartSessionOpts;
 use crate::store::context::{
-    CheckpointTrigger, ContextCheckpoint, ContextFrame, CreateCheckpointRequest, FrameKind,
-    SliceOptions,
+    CheckpointFrameRef, CheckpointTrigger, ContextCheckpoint, ContextFrame,
+    CreateCheckpointRequest, FrameKind, SliceOptions,
 };
 use crate::store::StateStore;
 use async_trait::async_trait;
@@ -554,6 +554,50 @@ async fn handle_checkpoints(ctx: &CallContext, args: Value) -> Result<Value, Cap
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectOrder {
+    PinnedFirst,
+    Recent,
+    Chronological,
+}
+
+impl InspectOrder {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pinned_first" => Some(Self::PinnedFirst),
+            "recent" => Some(Self::Recent),
+            "chronological" => Some(Self::Chronological),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PinnedFirst => "pinned_first",
+            Self::Recent => "recent",
+            Self::Chronological => "chronological",
+        }
+    }
+}
+
+fn parse_inspect_order(args: &Value) -> Result<InspectOrder, CapabilityError> {
+    match args.get("order") {
+        None => Ok(InspectOrder::PinnedFirst),
+        Some(Value::String(raw)) => InspectOrder::parse(raw).ok_or_else(|| {
+            CapabilityError::invalid_args(
+                "ctx/inspect",
+                format!(
+                    "invalid 'order' '{raw}': expected 'pinned_first', 'recent', or 'chronological'"
+                ),
+            )
+        }),
+        Some(_) => Err(CapabilityError::invalid_args(
+            "ctx/inspect",
+            "'order' must be 'pinned_first', 'recent', or 'chronological'",
+        )),
+    }
+}
+
 async fn handle_inspect(ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
     let store = require_store(ctx)?;
     let caller_sid = caller_session_id(ctx);
@@ -562,6 +606,7 @@ async fn handle_inspect(ctx: &CallContext, args: Value) -> Result<Value, Capabil
     let limit = opt_usize(&args, "limit", "ctx/inspect")?
         .unwrap_or(200)
         .clamp(1, 500);
+    let order = parse_inspect_order(&args)?;
     let id_q = id.clone();
     let cp = run_store(store, move |st| st.get_context_checkpoint(&id_q))
         .await?
@@ -578,10 +623,22 @@ async fn handle_inspect(ctx: &CallContext, args: Value) -> Result<Value, Capabil
         ));
     }
     let (full_count, stub_count, folded_count) = cp.counts();
+    let pinned_count = cp.frame_refs.iter().filter(|f| f.pinned).count();
     let total_frames = cp.frame_refs.len();
+    let ordered: Vec<&CheckpointFrameRef> = match order {
+        InspectOrder::PinnedFirst => cp
+            .frame_refs
+            .iter()
+            .rev()
+            .filter(|f| f.pinned)
+            .chain(cp.frame_refs.iter().rev().filter(|f| !f.pinned))
+            .collect(),
+        InspectOrder::Recent => cp.frame_refs.iter().rev().collect(),
+        InspectOrder::Chronological => cp.frame_refs.iter().collect(),
+    };
     let start = offset.min(total_frames);
     let end = start.saturating_add(limit).min(total_frames);
-    let paged_frames = &cp.frame_refs[start..end];
+    let paged_frames = &ordered[start..end];
     let out = json!({
         "id": cp.id,
         "sessionId": cp.session_id,
@@ -592,10 +649,12 @@ async fn handle_inspect(ctx: &CallContext, args: Value) -> Result<Value, Capabil
         "digestRev": cp.digest_rev,
         "totalApproxTokens": cp.total_approx_tokens,
         "pinsCount": cp.pins_count(),
+        "pinnedCount": pinned_count,
         "fullCount": full_count,
         "stubCount": stub_count,
         "foldedCount": folded_count,
         "totalFrames": total_frames,
+        "order": order.as_str(),
         "offset": start,
         "truncated": end < total_frames,
         "createdAtMs": cp.created_at_ms,
@@ -1029,12 +1088,17 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "properties": {
                         "id": { "type": "string", "description": "Checkpoint ID (cp-...)." },
                         "offset": { "type": "integer", "description": "Frame index offset for paging (default 0)." },
-                        "limit": { "type": "integer", "description": "Max frame references to return (default 200, max 500)." }
+                        "limit": { "type": "integer", "description": "Max frame references to return (default 200, max 500)." },
+                        "order": {
+                            "type": "string",
+                            "enum": ["pinned_first", "recent", "chronological"],
+                            "description": "Frame ordering: 'pinned_first' (default: pinned newest-first, then remaining newest-first), 'recent' (all newest-first), or 'chronological' (oldest-first)."
+                        }
                     }
                 }),
                 result_schema: json!({
                     "type": "object",
-                    "required": ["id", "sessionId", "brief", "trigger", "totalApproxTokens", "pinsCount", "fullCount", "stubCount", "foldedCount", "totalFrames", "offset", "truncated", "createdAtMs", "frames"],
+                    "required": ["id", "sessionId", "brief", "trigger", "totalApproxTokens", "pinsCount", "pinnedCount", "fullCount", "stubCount", "foldedCount", "totalFrames", "order", "offset", "truncated", "createdAtMs", "frames"],
                     "properties": {
                         "id": { "type": "string" },
                         "sessionId": { "type": "string" },
@@ -1045,10 +1109,12 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "digestRev": { "type": ["integer", "null"] },
                         "totalApproxTokens": { "type": "integer" },
                         "pinsCount": { "type": "integer" },
+                        "pinnedCount": { "type": "integer" },
                         "fullCount": { "type": "integer" },
                         "stubCount": { "type": "integer" },
                         "foldedCount": { "type": "integer" },
                         "totalFrames": { "type": "integer" },
+                        "order": { "type": "string", "enum": ["pinned_first", "recent", "chronological"] },
                         "offset": { "type": "integer" },
                         "truncated": { "type": "boolean" },
                         "createdAtMs": { "type": "integer" },
@@ -1081,7 +1147,12 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "prompt": { "type": "string", "description": "Optional opening prompt to enqueue immediately." },
                         "workspace": {
                             "type": "object",
-                            "description": "Optional pooled workspace acquire options ({repo, baseRef?, task?, ttlMs?})."
+                            "additionalProperties": false,
+                            "description": "Optional pooled workspace options ({baseRef?, task?}); repo is derived from cwd.",
+                            "properties": {
+                                "baseRef": { "type": "string", "description": "Optional base revision or branch." },
+                                "task": { "type": "string", "description": "Optional short task label for the workspace lease." }
+                            }
                         }
                     }
                 }),
@@ -2101,5 +2172,231 @@ done
         assert_eq!(p["offset"], 1);
         assert_eq!(p["truncated"], true);
         assert_eq!(p["frames"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ctx_inspect_orders_pinned_first_recent_chronological_and_rejects_invalid_order() {
+        let env = TestEnv::new();
+        let pins = Arc::new(crate::capabilities::workspace::Pins::default());
+        pins.set_for_test("pin_a", json!(1));
+        pins.set_for_test("pin_b", json!(2));
+        let ctx = env.call_ctx("sess_inspect_order", Arc::clone(&pins));
+
+        let mut ids = Vec::with_capacity(56);
+        for seq in 1..=56u64 {
+            let f = env
+                .store
+                .append_context_frame(NewContextFrame {
+                    session_id: "sess_inspect_order".into(),
+                    channel_id: None,
+                    kind: FrameKind::User,
+                    summary: Some(format!("frame-{seq}")),
+                    body: format!("body for frame {seq}"),
+                    pinned: seq == 54,
+                    refs: None,
+                    created_at_ms: 1_000 + seq,
+                })
+                .unwrap();
+            ids.push(f.id);
+        }
+
+        let cp = env
+            .invoke(
+                &ctx,
+                "checkpoint",
+                json!({ "brief": "56 frames with pin at 54", "rotate": false }),
+            )
+            .await
+            .unwrap();
+        let cp_id = cp["id"].as_str().unwrap().to_owned();
+
+        // Default order is pinned_first: seq 54 appears first on page 1, followed by newest unpinned.
+        let page1 = env
+            .invoke(
+                &ctx,
+                "inspect",
+                json!({ "id": cp_id, "offset": 0, "limit": 20 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1["order"], "pinned_first");
+        assert_eq!(page1["pinnedCount"], 1);
+        assert_eq!(page1["pinsCount"], 2);
+        assert_eq!(page1["totalFrames"], 56);
+        assert_eq!(page1["offset"], 0);
+        assert_eq!(page1["truncated"], true);
+        let frames = page1["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 20);
+        assert_eq!(frames[0]["id"], ids[53]); // seq 54 (pinned)
+        assert_eq!(frames[0]["pinned"], true);
+        assert_eq!(frames[1]["id"], ids[55]); // seq 56
+        assert_eq!(frames[2]["id"], ids[54]); // seq 55
+        assert_eq!(frames[3]["id"], ids[52]); // seq 53
+
+        // Explicit "recent": all frames newest-first.
+        let recent = env
+            .invoke(
+                &ctx,
+                "inspect",
+                json!({ "id": cp_id, "limit": 5, "order": "recent" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recent["order"], "recent");
+        assert_eq!(recent["pinnedCount"], 1);
+        let recent_ids: Vec<&str> = recent["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            recent_ids,
+            vec![
+                ids[55].as_str(),
+                ids[54].as_str(),
+                ids[53].as_str(),
+                ids[52].as_str(),
+                ids[51].as_str(),
+            ]
+        );
+
+        // Explicit "chronological": original oldest-first order preserved.
+        let chrono = env
+            .invoke(
+                &ctx,
+                "inspect",
+                json!({ "id": cp_id, "limit": 20, "order": "chronological" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chrono["order"], "chronological");
+        assert_eq!(chrono["pinnedCount"], 1);
+        let chrono_frames = chrono["frames"].as_array().unwrap();
+        assert_eq!(chrono_frames.len(), 20);
+        assert_eq!(chrono_frames[0]["id"], ids[0]); // seq 1
+        assert_eq!(chrono_frames[19]["id"], ids[19]); // seq 20
+
+        // Multiple pinned frames sort newest-first ahead of remaining unpinned frames.
+        env.invoke(&ctx, "pin", json!({ "id": ids[9] }))
+            .await
+            .unwrap();
+        let cp2 = env
+            .invoke(
+                &ctx,
+                "checkpoint",
+                json!({ "brief": "Two pins", "rotate": false }),
+            )
+            .await
+            .unwrap();
+        let multi = env
+            .invoke(
+                &ctx,
+                "inspect",
+                json!({ "id": cp2["id"].as_str().unwrap(), "limit": 5 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi["pinnedCount"], 2);
+        let multi_ids: Vec<&str> = multi["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            multi_ids,
+            vec![
+                ids[53].as_str(), // seq 54 (newer pin)
+                ids[9].as_str(),  // seq 10 (older pin)
+                ids[55].as_str(), // seq 56 (newest unpinned)
+                ids[54].as_str(), // seq 55
+                ids[52].as_str(), // seq 53
+            ]
+        );
+
+        // Unknown, null, whitespace-padded, or non-string #:order values fail with InvalidArgs (no silent fallback).
+        for bad_order in [
+            json!("oldest"),
+            json!(""),
+            json!(" recent "),
+            json!(null),
+            json!(123),
+        ] {
+            let err = env
+                .invoke(&ctx, "inspect", json!({ "id": cp_id, "order": bad_order }))
+                .await
+                .expect_err("invalid #:order must be rejected");
+            assert!(
+                matches!(err, CapabilityError::InvalidArgs { .. }),
+                "expected InvalidArgs, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ctx_branch_workspace_schema_matches_workspace_options_and_rejects_unknown_fields() {
+        let env = TestEnv::new();
+        let branch = env
+            .catalog
+            .get_by_api_path(&["ctx".into(), "branch".into()])
+            .expect("ctx/branch registered");
+        let ws_schema = &branch.meta().params_schema["properties"]["workspace"];
+        assert_eq!(ws_schema["type"], "object");
+        assert_eq!(ws_schema["additionalProperties"], false);
+        let props = ws_schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("baseRef"));
+        assert!(props.contains_key("task"));
+        assert!(!props.contains_key("repo"));
+        assert!(!props.contains_key("ttlMs"));
+        let desc = ws_schema["description"].as_str().unwrap();
+        assert!(
+            desc.contains("cwd"),
+            "description should mention cwd: {desc}"
+        );
+        assert!(
+            !desc.contains("ttlMs"),
+            "description must not advertise unsupported ttlMs: {desc}"
+        );
+
+        // Unknown workspace keys (e.g. repo / ttlMs) fail with InvalidArgs.
+        let pins = Arc::new(crate::capabilities::workspace::Pins::default());
+        env.store
+            .append_context_frame(NewContextFrame {
+                session_id: "sess_branch_schema".into(),
+                channel_id: None,
+                kind: FrameKind::User,
+                summary: None,
+                body: "checkpoint seed".into(),
+                pinned: false,
+                refs: None,
+                created_at_ms: 100,
+            })
+            .unwrap();
+        let ctx = env.call_ctx("sess_branch_schema", Arc::clone(&pins));
+        let cp = env
+            .invoke(
+                &ctx,
+                "checkpoint",
+                json!({ "brief": "Seed", "rotate": false }),
+            )
+            .await
+            .unwrap();
+        let cp_id = cp["id"].as_str().unwrap();
+        let err = env
+            .invoke(
+                &ctx,
+                "branch",
+                json!({
+                    "id": cp_id,
+                    "workspace": { "repo": "/workspace/demo", "ttlMs": 1000 }
+                }),
+            )
+            .await
+            .expect_err("ctx/branch must reject unsupported repo/ttlMs workspace keys");
+        assert!(
+            matches!(err, CapabilityError::InvalidArgs { .. }),
+            "expected InvalidArgs, got {err:?}"
+        );
     }
 }

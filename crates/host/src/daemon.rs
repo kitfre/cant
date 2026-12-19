@@ -1055,7 +1055,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 DaemonResponse::ModelsList { models }
             }
             DaemonRequest::SessionStop { session_id } => {
-                match manager.sessions().stop_session(&session_id) {
+                match manager.sessions().stop_session_settled(&session_id).await {
                     Ok(()) => DaemonResponse::Ok,
                     Err(message) => DaemonResponse::Error { message },
                 }

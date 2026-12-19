@@ -1620,3 +1620,553 @@ done
     ));
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn sessions_stop_settles_pooled_slot_before_immediate_refresh_and_land() {
+    let (f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("stop-settle".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+
+    // Start a pooled worker bound to a git slot and commit a change inside its slot.
+    let worker = call(
+        &ctx,
+        "sessions_start",
+        json!({
+            "driver": "pi",
+            "cwd": r,
+            "channel": room,
+            "handle": "worker",
+            "workspace": { "task": "settled stop test" }
+        }),
+    )
+    .await;
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    let worker_cwd = PathBuf::from(worker["cwd"].as_str().unwrap());
+    wait_for_status(&mut events, &worker_id, SessionStatus::Idle).await;
+
+    put(&worker_cwd, "base", "settled-commit");
+    cmd(&worker_cwd, "git add base");
+    cmd(&worker_cwd, "git commit -m settled");
+
+    let list = call(&ctx, "workspaces_list", json!({})).await;
+    let slot_id = list["repos"][0]["slots"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Immediate sessions/stop -> workspaces/refresh -> workspaces/land with ZERO sleep/retry.
+    let stopped = call(&ctx, "sessions_stop", json!({ "sessionId": worker_id })).await;
+    assert_eq!(stopped["stopped"], true);
+
+    let refreshed = call(&ctx, "workspaces_refresh", json!({ "slotId": slot_id })).await;
+    assert_eq!(refreshed["busy"], false);
+    assert_eq!(refreshed["state"]["kind"], "ready_to_land");
+    let expected_version = refreshed["version"].as_u64().unwrap();
+
+    let landed = call(
+        &ctx,
+        "workspaces_land",
+        json!({
+            "slotId": slot_id,
+            "sessionId": worker_id,
+            "expectedVersion": expected_version
+        }),
+    )
+    .await;
+    assert_eq!(landed["state"]["kind"], "idle");
+    assert_eq!(get(&r, "base"), "settled-commit");
+
+    // Non-pooled session settles immediately with zero pool wait.
+    let plain = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room),
+            handle: Some("plain".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &plain.id, SessionStatus::Idle).await;
+    let plain_stopped = call(&ctx, "sessions_stop", json!({ "sessionId": plain.id })).await;
+    assert_eq!(plain_stopped["stopped"], true);
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_session_stop_settles_pooled_slot_before_immediate_refresh() {
+    let (f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    let socket = f.dir.path().join("daemon.sock");
+    let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
+    let server = tokio::spawn(run_daemon_with_guard(guard, mgr.clone()));
+    let mut events = mgr.sessions().subscribe_events();
+
+    let request = serde_json::from_value(json!({
+        "type": "session_start_pooled",
+        "driver": "pi",
+        "cwd": r,
+        "workspace": { "task": "daemon stop test" }
+    }))
+    .unwrap();
+    let reply = send_daemon_request_if_running(&socket, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    let DaemonResponse::SessionStarted { session } = reply else {
+        panic!("pooled start failed: {reply:?}")
+    };
+    wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+
+    put(Path::new(&session.cwd), "base", "daemon-settled");
+    cmd(Path::new(&session.cwd), "git add base");
+    cmd(Path::new(&session.cwd), "git commit -m daemon-settled");
+
+    let slot_id = mgr.sessions().pool().subscribe().unwrap().borrow().repos[0].slots[0]
+        .id
+        .clone();
+
+    let stop_reply = send_daemon_request_if_running(
+        &socket,
+        &cant_protocol::daemon::DaemonRequest::SessionStop {
+            session_id: session.id.clone(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(stop_reply, DaemonResponse::Ok));
+
+    // Immediately refresh + land over daemon socket with no wait/retry.
+    let PoolReply::Updated { slot } =
+        rpc(&socket, json!({ "op": "refresh", "slotId": slot_id })).await
+    else {
+        panic!("expected immediate refresh to succeed after DaemonRequest::SessionStop");
+    };
+    assert!(!slot.busy);
+    let PoolReply::Updated { slot } = rpc(
+        &socket,
+        json!({
+            "op": "land",
+            "slotId": slot.id,
+            "expectedVersion": slot.version,
+            "sessionId": session.id
+        }),
+    )
+    .await
+    else {
+        panic!("expected immediate land to succeed after DaemonRequest::SessionStop");
+    };
+    assert_eq!(slot.state, SlotState::Idle);
+    assert_eq!(get(&r, "base"), "daemon-settled");
+
+    crate::daemon::shutdown_daemon(&socket).await.unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn sessions_stop_settled_reports_timeout_while_background_cleanup_continues() {
+    let (f, r) = init("git");
+    let (mgr, _) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let s = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("blocked release timeout".into()),
+                ..Default::default()
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &s.id, SessionStatus::Idle).await;
+
+    // Hold a live writer token so release drain blocks past the settlement deadline.
+    let writer = sessions
+        .pool()
+        .writer(&s.id, Path::new(&s.cwd), true, &mut Default::default())
+        .unwrap();
+    let err = sessions
+        .stop_session_settled_with_timeout(&s.id, Duration::from_millis(100))
+        .await
+        .expect_err("blocked release past deadline must report timeout error");
+    assert!(
+        err.contains("Session stopped") && err.contains("timed out"),
+        "expected stop-with-timeout error, got: {err}"
+    );
+    assert_eq!(
+        sessions.session_history(&s.id).unwrap().0.status,
+        SessionStatus::Stopped
+    );
+
+    // Dropping the blocked writer lets background cleanup finish cleanly.
+    drop(writer);
+    let slot = released(&mgr).await;
+    assert_eq!(slot.state, SlotState::Idle);
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn sessions_stop_settled_propagates_actor_release_error() {
+    let (f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("release-err".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+
+    let worker = call(
+        &ctx,
+        "sessions_start",
+        json!({
+            "driver": "pi",
+            "cwd": r,
+            "channel": room,
+            "handle": "broken-worker",
+            "workspace": { "task": "release error test" }
+        }),
+    )
+    .await;
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    let worker_cwd = PathBuf::from(worker["cwd"].as_str().unwrap());
+    wait_for_status(&mut events, &worker_id, SessionStatus::Idle).await;
+
+    // Corrupt slot worktree metadata so the real pool actor returns RecoveryRequired on Release.
+    fs::remove_file(worker_cwd.join(".git")).unwrap();
+
+    let stop_cap = ctx
+        .catalog
+        .get_by_tool_name("__cant_sessions_stop")
+        .unwrap();
+    let err = stop_cap
+        .call(&ctx, json!({ "sessionId": worker_id }))
+        .await
+        .expect_err("actor release error must propagate from sessions/stop");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Session stopped") && msg.contains("release failed"),
+        "expected propagated release failure, got: {msg}"
+    );
+    assert_eq!(
+        sessions.session_history(&worker_id).unwrap().0.status,
+        SessionStatus::Stopped
+    );
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_rebind_and_stop_fences_late_register_and_waits_for_rollback() {
+    let (mut f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("rebind-fence".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+
+    let worker = call(
+        &ctx,
+        "sessions_start",
+        json!({
+            "driver": "pi",
+            "cwd": r,
+            "channel": room,
+            "handle": "worker",
+            "workspace": { "task": "rebind race test" }
+        }),
+    )
+    .await;
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    let worker_cwd = PathBuf::from(worker["cwd"].as_str().unwrap());
+    wait_for_status(&mut events, &worker_id, SessionStatus::Idle).await;
+    put(&worker_cwd, "base", "rebind-wip");
+    mgr.shutdown().await;
+
+    // Reopen daemon: worker is Hibernated with a Dirty(Edits) bound slot requiring rebind on wake.
+    f.store = Arc::new(StateStore::open(&f.config.persistence).unwrap().0);
+    let (mgr, mut ctx) = manager(&f);
+    mgr.sessions().pool().boot(&mgr, &f.config).await.unwrap();
+    let dirty = released(&mgr).await;
+    let slot_id = dirty.id.clone();
+    assert!(matches!(
+        dirty.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+
+    // Wake steward so it can call workspaces/refresh after stop_session_settled.
+    let mut events = mgr.sessions().subscribe_events();
+    mgr.sessions()
+        .wake_session(&steward.id, false)
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    ctx.session_id = steward.id.clone();
+    ctx.cwd = r.clone();
+
+    // Pause rebind right after manager.reacquire returns Ok(grant) and before register locks state.
+    let reacquired = Arc::new(tokio::sync::Notify::new());
+    let proceed = Arc::new(tokio::sync::Notify::new());
+    let reacquired_sig = Arc::clone(&reacquired);
+    let proceed_wait = Arc::clone(&proceed);
+    mgr.sessions()
+        .pool()
+        .set_after_reacquire_hook(Some(Arc::new(move || {
+            let reacquired_sig = Arc::clone(&reacquired_sig);
+            let proceed_wait = Arc::clone(&proceed_wait);
+            Box::pin(async move {
+                reacquired_sig.notify_one();
+                proceed_wait.notified().await;
+            })
+        })));
+
+    let wake_sessions = Arc::clone(mgr.sessions());
+    let wake_id = worker_id.clone();
+    let wake_task = tokio::spawn(async move { wake_sessions.wake_session(&wake_id, false).await });
+
+    // Wait until manager.reacquire has actually granted the lease and hit the barrier.
+    timeout(Duration::from_secs(5), reacquired.notified())
+        .await
+        .expect("reacquire barrier was not reached");
+
+    let stop_sessions = Arc::clone(mgr.sessions());
+    let stop_id = worker_id.clone();
+    let mut stop_task =
+        tokio::spawn(async move { stop_sessions.stop_session_settled(&stop_id).await });
+
+    // stop_session_settled must wait for the in-flight rebind + rollback rather than returning early.
+    assert!(
+        timeout(Duration::from_millis(80), &mut stop_task)
+            .await
+            .is_err(),
+        "stop_session_settled returned before paused rebind rolled back"
+    );
+
+    // Release barrier: rebind sees the incremented close epoch, fences late register, and rolls back.
+    proceed.notify_one();
+    stop_task
+        .await
+        .unwrap()
+        .expect("stop_session_settled should succeed once rollback finishes");
+    assert!(
+        wake_task.await.unwrap().is_err(),
+        "fenced wake_session must fail after concurrent stop"
+    );
+    assert_eq!(
+        mgr.sessions().session_history(&worker_id).unwrap().0.status,
+        SessionStatus::Stopped
+    );
+
+    // Immediate workspaces/refresh sees the settled dirty slot on the very first call (not Leased/Busy).
+    let refreshed = call(&ctx, "workspaces_refresh", json!({ "slotId": slot_id })).await;
+    assert_eq!(refreshed["busy"], false);
+    assert_eq!(refreshed["state"]["kind"], "dirty");
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn sessions_stop_settles_standalone_acquired_lease_and_plain_session_has_zero_wait() {
+    let (f, r) = init("git");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("standalone-settle".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let peer = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("standalone-peer".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+    wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+    // Plain (non-bound) peer acquires a standalone (bound = false) lease via workspaces/acquire.
+    ctx.session_id = peer.id.clone();
+    ctx.cwd = r.clone();
+    let grant = call(
+        &ctx,
+        "workspaces_acquire",
+        json!({ "repo": r, "task": "standalone lease" }),
+    )
+    .await;
+    let slot_id = grant["slotId"].as_str().unwrap().to_string();
+
+    // Steward stops peer: stop_session_settled awaits the standalone lease release too.
+    ctx.session_id = steward.id.clone();
+    let stopped = call(&ctx, "sessions_stop", json!({ "sessionId": peer.id })).await;
+    assert_eq!(stopped["stopped"], true);
+
+    // Immediate workspaces/list shows the standalone slot cleanly settled to Idle (not Leased/Busy).
+    let list = call(&ctx, "workspaces_list", json!({})).await;
+    let slot = list["repos"][0]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == slot_id)
+        .unwrap();
+    assert_eq!(slot["busy"], false);
+    assert_eq!(slot["state"]["kind"], "idle");
+
+    // Plain session owning no leases settles immediately with zero pool wait.
+    let plain = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room),
+            handle: Some("plain-zero-wait".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &plain.id, SessionStatus::Idle).await;
+    assert!(sessions.pool().close_session_waiters(&plain.id).is_empty());
+    let plain_stopped = call(&ctx, "sessions_stop", json!({ "sessionId": plain.id })).await;
+    assert_eq!(plain_stopped["stopped"], true);
+
+    mgr.shutdown().await;
+}

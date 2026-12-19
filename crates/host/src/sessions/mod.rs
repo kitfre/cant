@@ -36,7 +36,7 @@ use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
 use crate::now_ms;
-use crate::pool::runtime::{redact, PoolRuntime};
+use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
 use crate::store::{SessionRow, StateStore, StoreOp};
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelMessage, ChannelSummary, DaemonEvent, HarnessKind, ModelOption,
@@ -1949,7 +1949,7 @@ impl SessionManager {
         intent: WakeIntent<'_>,
     ) -> Result<bool, String> {
         drop(self.admit()?);
-        let cwd_path = {
+        let rebind = {
             let inner = self.inner.lock().unwrap();
             let entry = inner
                 .sessions
@@ -1969,12 +1969,16 @@ impl SessionManager {
             ) {
                 return Ok(false);
             }
-            PathBuf::from(&entry.summary.cwd)
+            let cwd_path = PathBuf::from(&entry.summary.cwd);
+            // Register pending rebind while still holding `inner` (canonical lock
+            // order: `inner` -> `pool.state`) so a concurrent `stop_session_settled`
+            // either observes `Stopped` first or fences and awaits rollback.
+            self.pool.begin_rebind(session_id, &cwd_path)?
         };
-        if !self.pool.needs_rebind(session_id, &cwd_path) {
+        let Some(handle) = rebind else {
             return Ok(false);
-        }
-        match self.pool.rebind_session_slot(session_id, &cwd_path).await {
+        };
+        match handle.complete().await {
             Ok(reacquired) => Ok(reacquired),
             Err(err) => {
                 let live_non_recovering = self
@@ -3730,10 +3734,10 @@ impl SessionManager {
         }
     }
 
-    pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+    fn stop_session_inner(&self, session_id: &str) -> Result<Vec<SettlementRx>, String> {
         // Do not let a concurrent wake republish this session after revocation.
         let _wake = self.gate();
-        let (stop, resolved_perms, updated_summary) = {
+        let (stop, pool_waiters, resolved_perms, updated_summary) = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.sessions.contains_key(session_id) {
                 return Err(format!("Unknown session '{session_id}'."));
@@ -3751,9 +3755,9 @@ impl SessionManager {
             };
             entry.runtime.turn = TurnState::Idle;
             entry.runtime.rotating_handoff = None;
-            self.pool.close_session(session_id);
+            let pool_waiters = self.pool.close_session_waiters(session_id);
             let stop = entry.runtime.live.take().map(|live| live.stop);
-            (stop, resolved, updated)
+            (stop, pool_waiters, resolved, updated)
         };
 
         if let Some(stop) = stop {
@@ -3764,7 +3768,34 @@ impl SessionManager {
         if let Some(summary) = updated_summary {
             self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
         }
-        Ok(())
+        Ok(pool_waiters)
+    }
+
+    pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+        self.stop_session_inner(session_id).map(|_| ())
+    }
+
+    /// Stop `session_id` and wait (bounded) for all pooled workspace leases owned by
+    /// `session_id` — both bound session workspaces (`bound = true`) and standalone
+    /// `workspaces/acquire` leases (`bound = false`), plus any concurrent rebind
+    /// rollbacks — to settle before returning.
+    ///
+    /// Never holds `self.inner` or `self.gate()` across `.await`. Sessions owning no
+    /// active, closing, or pending-rebind leases return immediately with zero delay.
+    /// Propagates an error if a release fails or times out (while background cleanup
+    /// continues running).
+    pub async fn stop_session_settled(&self, session_id: &str) -> Result<(), String> {
+        self.stop_session_settled_with_timeout(session_id, STOP_SETTLE_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn stop_session_settled_with_timeout(
+        &self,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let pool_waiters = self.stop_session_inner(session_id)?;
+        PoolRuntime::wait_settled(pool_waiters, timeout).await
     }
 
     pub(crate) fn delete_channel(

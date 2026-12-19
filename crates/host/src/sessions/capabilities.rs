@@ -211,9 +211,21 @@ impl Capability for SessionsStop {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let session_id = req_str(&args, "sessionId", "sessions/stop")?;
         authorize(ctx, session_id)?;
-        ctx.sessions
-            .stop_session(session_id)
-            .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        let caller_pool_sid = ctx.sessions.resolve_live_codex_session(&ctx.session_id);
+        let is_self_stop =
+            ctx.session_id == session_id || caller_pool_sid.as_deref() == Some(session_id);
+        if is_self_stop {
+            // Avoid self-deadlock: the caller's own REPL eval holds both its
+            // workspace lock and pooled writer token until this call returns.
+            ctx.sessions
+                .stop_session(session_id)
+                .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        } else {
+            ctx.sessions
+                .stop_session_settled(session_id)
+                .await
+                .map_err(|e| CapabilityError::exec("SessionError", e))?;
+        }
         Ok(json!({ "stopped": true, "sessionId": session_id }))
     }
 }

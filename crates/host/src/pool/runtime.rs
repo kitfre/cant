@@ -16,6 +16,15 @@ use tokio_util::{
 };
 
 type Latest = watch::Receiver<Arc<PoolSnapshot>>;
+pub(crate) type SettlementOutcome = std::result::Result<(), String>;
+pub(crate) type SettlementRx = watch::Receiver<Option<SettlementOutcome>>;
+type SettlementTx = watch::Sender<Option<SettlementOutcome>>;
+/// Bounded wait for `stop_session_settled` covering the 10s writer/REPL drain plus
+/// the 60s VCS command timeout with headroom.
+pub(crate) const STOP_SETTLE_TIMEOUT: Duration = Duration::from_secs(75);
+#[cfg(test)]
+pub(crate) type AfterReacquireHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct PoolRuntime {
@@ -38,7 +47,130 @@ struct State {
     active: HashMap<SlotId, Arc<Lease>>,
     // A timed-out drain can leave writer tokens alive after quarantine.
     draining: HashMap<SlotId, TaskTracker>,
+    // Monotonic IDs for in-flight release and rebind tracking.
+    next_op_id: u64,
+    closing: HashMap<u64, (String, SettlementRx)>,
+    // Per-session monotonic close epoch fencing concurrent reacquire/rebind against late register.
+    close_epochs: HashMap<String, u64>,
+    pending_rebinds: HashMap<u64, PendingRebind>,
     aliases: HashMap<SlotId, (String, LeaseId, LeaseId)>,
+    #[cfg(test)]
+    after_reacquire_hook: Option<AfterReacquireHook>,
+}
+
+struct PendingRebind {
+    sid: String,
+    slot_id: SlotId,
+    rx: SettlementRx,
+}
+
+pub(crate) struct PendingRebindHandle {
+    pool: Arc<PoolRuntime>,
+    sid: String,
+    slot_id: SlotId,
+    admission: Admission,
+    rebind_id: u64,
+    start_epoch: u64,
+    tx: Option<SettlementTx>,
+}
+
+impl PendingRebindHandle {
+    fn finish_early(&mut self, outcome: SettlementOutcome) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut state) = self.pool.state.lock() {
+                state.pending_rebinds.remove(&self.rebind_id);
+            }
+            let _ = tx.send(Some(outcome));
+        }
+    }
+
+    pub(crate) async fn complete(mut self) -> std::result::Result<bool, String> {
+        let grant = match self
+            .admission
+            .reacquire(self.slot_id.clone(), self.sid.clone())
+            .await
+        {
+            Ok(grant) => grant,
+            Err(err) => {
+                self.finish_early(Ok(()));
+                return Err(err.to_string());
+            }
+        };
+        #[cfg(test)]
+        {
+            let hook = self.pool.state.lock().unwrap().after_reacquire_hook.clone();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+        let mut state = self.pool.state.lock().unwrap();
+        state.pending_rebinds.remove(&self.rebind_id);
+        let tx = self.tx.take().expect("rebind tx still present");
+        let fenced = state.stopped
+            || state.close_epochs.get(&self.sid).copied().unwrap_or(0) != self.start_epoch;
+        if fenced {
+            let lease = Arc::new(Lease {
+                sid: self.sid.clone(),
+                grant,
+                bound: true,
+                writers: TaskTracker::new(),
+                stop: CancellationToken::new(),
+                unknown: AtomicBool::new(false),
+            });
+            state
+                .active
+                .insert(lease.grant.slot_id.clone(), lease.clone());
+            drop(
+                self.pool
+                    .begin_close_with_extra(&mut state, &lease, Some(tx)),
+            );
+            return Err(PoolError::Busy.to_string());
+        }
+        self.pool
+            .register_locked(&mut state, &self.sid, grant, true, Some(tx))
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+impl Drop for PendingRebindHandle {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.finish_early(Err(
+                "pooled workspace rebind cancelled before settlement".into()
+            ));
+        }
+    }
+}
+
+struct SettleGuard {
+    pool: Arc<PoolRuntime>,
+    close_id: u64,
+    tx: SettlementTx,
+    extra_tx: Option<SettlementTx>,
+    outcome: Option<SettlementOutcome>,
+}
+
+impl SettleGuard {
+    fn finish(mut self, outcome: SettlementOutcome) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| Err("pooled workspace release task ended unexpectedly".into()));
+        if let Ok(mut state) = self.pool.state.lock() {
+            state.closing.remove(&self.close_id);
+        }
+        let _ = self.tx.send(Some(outcome.clone()));
+        if let Some(extra) = self.extra_tx.take() {
+            let _ = extra.send(Some(outcome));
+        }
+    }
 }
 
 struct Lease {
@@ -205,75 +337,104 @@ impl PoolRuntime {
         }
     }
 
-    pub(crate) fn needs_rebind(&self, sid: &str, cwd: &Path) -> bool {
-        let path = resolved(cwd);
-        let state = self.state.lock().unwrap();
-        state.bindings.contains_key(sid) && state.check(sid, &path, true).is_err()
-    }
-
-    /// Re-lease and rebind `sid`'s own pooled slot at `cwd` when its in-memory
-    /// lease was lost (e.g. across daemon restart). Returns `Ok(true)` if this
-    /// call freshly reacquired and registered the slot, `Ok(false)` if `cwd` is
-    /// non-pooled or already actively bound to `sid`, or `Err` if `cwd` is a
-    /// bare, foreign, reused, busy, or quarantined pooled path.
-    pub(crate) async fn rebind_session_slot(
+    /// Synchronously validate and register a pending rebind for `sid`'s bound pooled
+    /// slot at `cwd` BEFORE dropping `SessionManager`'s lock.
+    ///
+    /// Returns `Ok(None)` when `sid` has no bound slot or already holds a live lease,
+    /// `Ok(Some(handle))` when the caller should await `handle.complete().await`
+    /// without holding any `SessionManager` lock, or `Err` if rebind cannot proceed.
+    pub(crate) fn begin_rebind(
         self: &Arc<Self>,
         sid: &str,
         cwd: &Path,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<Option<PendingRebindHandle>, String> {
         let path = resolved(cwd);
-        let (manager, slot_id) = {
-            let mut state = self.state.lock().unwrap();
-            match state.check(sid, &path, true) {
-                Ok(_) => return Ok(false),
-                Err(PoolError::StaleLease) => {}
-                Err(e) => return Err(e.to_string()),
-            }
-            if state.stopped {
-                return Err(PoolError::Busy.to_string());
-            }
-            let Some((slot_id, _)) = state.bindings.get(sid).cloned() else {
-                return Err("Pooled working directory: use pooled sessions/start instead".into());
-            };
-            state.draining.retain(|_, writers| !writers.is_empty());
-            if state.active.contains_key(&slot_id) || state.draining.contains_key(&slot_id) {
-                return Err(PoolError::StaleLease.to_string());
-            }
-            let manager = state
-                .manager
-                .clone()
-                .ok_or_else(|| PoolError::StaleLease.to_string())?;
-            let matches_path = manager
-                .snapshot()
-                .repos
-                .iter()
-                .flat_map(|r| &r.slots)
-                .any(|s| s.id == slot_id && resolved(&s.path) == path);
-            if !matches_path {
-                return Err(PoolError::StaleLease.to_string());
-            }
-            let admission = Admission {
-                manager,
-                _request: self.requests.token(),
-            };
-            (admission, slot_id)
+        let mut state = self.state.lock().unwrap();
+        if !state.bindings.contains_key(sid) {
+            return Ok(None);
+        }
+        match state.check(sid, &path, true) {
+            Ok(_) => return Ok(None),
+            Err(PoolError::StaleLease) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if state.stopped {
+            return Err(PoolError::Busy.to_string());
+        }
+        let Some((slot_id, _)) = state.bindings.get(sid).cloned() else {
+            return Err("Pooled working directory: use pooled sessions/start instead".into());
         };
-        let grant = manager
-            .reacquire(slot_id, sid.to_owned())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.register(sid, grant, true).map_err(|e| e.to_string())?;
-        Ok(true)
+        state.draining.retain(|_, writers| !writers.is_empty());
+        if state.active.contains_key(&slot_id)
+            || state.draining.contains_key(&slot_id)
+            || state.pending_rebinds.values().any(|p| p.slot_id == slot_id)
+        {
+            return Err(PoolError::StaleLease.to_string());
+        }
+        let manager = state
+            .manager
+            .clone()
+            .ok_or_else(|| PoolError::StaleLease.to_string())?;
+        let matches_path = manager
+            .snapshot()
+            .repos
+            .iter()
+            .flat_map(|r| &r.slots)
+            .any(|s| s.id == slot_id && resolved(&s.path) == path);
+        if !matches_path {
+            return Err(PoolError::StaleLease.to_string());
+        }
+        let start_epoch = state.close_epochs.get(sid).copied().unwrap_or(0);
+        let rebind_id = state.next_op_id;
+        state.next_op_id = state.next_op_id.wrapping_add(1);
+        let (tx, rx) = watch::channel(None);
+        state.pending_rebinds.insert(
+            rebind_id,
+            PendingRebind {
+                sid: sid.to_owned(),
+                slot_id: slot_id.clone(),
+                rx,
+            },
+        );
+        let admission = Admission {
+            manager,
+            _request: self.requests.token(),
+        };
+        Ok(Some(PendingRebindHandle {
+            pool: self.clone(),
+            sid: sid.to_owned(),
+            slot_id,
+            admission,
+            rebind_id,
+            start_epoch,
+            tx: Some(tx),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_reacquire_hook(&self, hook: Option<AfterReacquireHook>) {
+        self.state.lock().unwrap().after_reacquire_hook = hook;
     }
 
     /// No await between accepting the actor's grant and installing its supervisor.
     pub(crate) fn register(
         self: &Arc<Self>,
         sid: &str,
-        mut grant: LeaseGrant,
+        grant: LeaseGrant,
         bound: bool,
     ) -> Result<LeaseGrant> {
         let mut state = self.state.lock().unwrap();
+        self.register_locked(&mut state, sid, grant, bound, None)
+    }
+
+    fn register_locked(
+        self: &Arc<Self>,
+        state: &mut State,
+        sid: &str,
+        mut grant: LeaseGrant,
+        bound: bool,
+        rebind_tx: Option<SettlementTx>,
+    ) -> Result<LeaseGrant> {
         let slot = grant.slot_id.clone();
         let lease = Arc::new(Lease {
             sid: sid.to_owned(),
@@ -294,7 +455,7 @@ impl PoolRuntime {
         });
         state.active.insert(slot.clone(), lease.clone());
         let Some(version) = version.filter(|_| !state.stopped) else {
-            drop(self.begin_close(&lease));
+            drop(self.begin_close_with_extra(state, &lease, rebind_tx));
             return Err(PoolError::Busy);
         };
         if bound {
@@ -305,6 +466,9 @@ impl PoolRuntime {
                 .aliases
                 .insert(slot, (sid.to_owned(), alias.clone(), grant.lease_id));
             grant.lease_id = alias;
+        }
+        if let Some(tx) = rebind_tx {
+            let _ = tx.send(Some(Ok(())));
         }
         Ok(grant)
     }
@@ -524,44 +688,73 @@ impl PoolRuntime {
 
     fn begin_close(
         self: &Arc<Self>,
+        state: &mut State,
         lease: &Arc<Lease>,
+    ) -> tokio::task::JoinHandle<Result<SlotSummary>> {
+        self.begin_close_with_extra(state, lease, None)
+    }
+
+    fn begin_close_with_extra(
+        self: &Arc<Self>,
+        state: &mut State,
+        lease: &Arc<Lease>,
+        extra_tx: Option<SettlementTx>,
     ) -> tokio::task::JoinHandle<Result<SlotSummary>> {
         lease.stop.cancel();
         lease.writers.close();
+        let (tx, rx) = watch::channel(None);
+        let close_id = state.next_op_id;
+        state.next_op_id = state.next_op_id.wrapping_add(1);
+        state.closing.insert(close_id, (lease.sid.clone(), rx));
         let lease = lease.clone();
         let pool = self.clone();
         self.releases.spawn(async move {
-            let drained = tokio::time::timeout(Duration::from_secs(10), async {
-                lease.writers.wait().await;
-                if lease.bound {
-                    if let Some(mgr) = pool.repl.get().and_then(Weak::upgrade) {
-                        mgr.drain_session(&lease.sid).await;
+            let settle = SettleGuard {
+                pool: pool.clone(),
+                close_id,
+                tx,
+                extra_tx,
+                outcome: None,
+            };
+            let result: Result<SlotSummary> = async {
+                let drained = tokio::time::timeout(Duration::from_secs(10), async {
+                    lease.writers.wait().await;
+                    if lease.bound {
+                        if let Some(mgr) = pool.repl.get().and_then(Weak::upgrade) {
+                            mgr.drain_session(&lease.sid).await;
+                        }
                     }
-                }
-            })
-            .await
-            .is_ok();
-            let status = if drained && !lease.unknown.load(Ordering::Acquire) {
-                WriterStatus::Quiescent
-            } else {
-                WriterStatus::Unverified
-            };
-            let slot = &lease.grant.slot_id;
-            // Remove only this generation, before the actor can grant a replacement.
-            let manager = {
-                let mut state = pool.state.lock().unwrap();
-                state.active.remove(slot);
-                if !lease.writers.is_empty() {
-                    state.draining.insert(slot.clone(), lease.writers.clone());
-                }
-                state.manager.clone().ok_or(PoolError::Busy)?
-            };
-            let result = manager
-                .release(slot.clone(), lease.grant.lease_id.clone(), status)
-                .await;
+                })
+                .await
+                .is_ok();
+                let status = if drained && !lease.unknown.load(Ordering::Acquire) {
+                    WriterStatus::Quiescent
+                } else {
+                    WriterStatus::Unverified
+                };
+                let slot = &lease.grant.slot_id;
+                // Remove only this generation, before the actor can grant a replacement.
+                let manager = {
+                    let mut state = pool.state.lock().unwrap();
+                    state.active.remove(slot);
+                    if !lease.writers.is_empty() {
+                        state.draining.insert(slot.clone(), lease.writers.clone());
+                    }
+                    state.manager.clone().ok_or(PoolError::Busy)?
+                };
+                let slot = manager
+                    .release(slot.clone(), lease.grant.lease_id.clone(), status)
+                    .await?;
+                pool.prune_idle_alias(&slot);
+                Ok(slot)
+            }
+            .await;
             match &result {
-                Ok(slot) => pool.prune_idle_alias(slot),
-                Err(error) => eprintln!("[cantd] workspace release failed: {error}"),
+                Ok(_) => settle.finish(Ok(())),
+                Err(error) => {
+                    eprintln!("[cantd] workspace release failed: {error}");
+                    settle.finish(Err(error.to_string()));
+                }
             }
             result
         })
@@ -575,13 +768,14 @@ impl PoolRuntime {
     ) -> Result<SlotSummary> {
         let raw = self.credential(sid, slot, alias)?;
         let task = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             let lease = state
                 .active
                 .get(slot)
                 .filter(|l| !l.bound && !l.stop.is_cancelled() && l.grant.lease_id == raw)
+                .cloned()
                 .ok_or(PoolError::StaleLease)?;
-            self.begin_close(lease)
+            self.begin_close(&mut state, &lease)
         };
         task.await.map_err(|_| PoolError::RecoveryRequired)?
     }
@@ -596,26 +790,93 @@ impl PoolRuntime {
                 });
             }
         } else if let Ok(raw) = self.credential(sid, &grant.slot_id, &grant.lease_id) {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if let Some(lease) = state
                 .active
                 .get(&grant.slot_id)
                 .filter(|l| l.grant.lease_id == raw && !l.stop.is_cancelled())
+                .cloned()
             {
-                drop(self.begin_close(lease));
+                drop(self.begin_close(&mut state, &lease));
             }
         }
     }
 
     pub(crate) fn close_session(self: &Arc<Self>, sid: &str) {
+        drop(self.close_session_waiters(sid));
+    }
+
+    /// Initiate release for all leases owned by `sid` — both bound session workspaces
+    /// (`bound = true`) and standalone `workspaces/acquire` leases (`bound = false`) —
+    /// advance `sid`'s close epoch to fence any concurrent `reacquire`/`rebind`, and
+    /// return settlement waiters covering newly initiated closes, already in-flight
+    /// closes, and pending rebind rollbacks.
+    ///
+    /// Returns an empty `Vec` (zero wait) when `sid` owns no active, closing, or
+    /// pending-rebind leases.
+    pub(crate) fn close_session_waiters(self: &Arc<Self>, sid: &str) -> Vec<SettlementRx> {
         let mut state = self.state.lock().unwrap();
+        *state.close_epochs.entry(sid.to_owned()).or_insert(0) += 1;
         state.aliases.retain(|_, (owner, _, _)| owner != sid);
-        for lease in state
+        let to_close: Vec<Arc<Lease>> = state
             .active
             .values()
             .filter(|l| l.sid == sid && !l.stop.is_cancelled())
-        {
-            drop(self.begin_close(lease));
+            .cloned()
+            .collect();
+        for lease in &to_close {
+            drop(self.begin_close(&mut state, lease));
+        }
+        let mut waiters: Vec<SettlementRx> = state
+            .closing
+            .values()
+            .filter(|(owner, _)| owner == sid)
+            .map(|(_, rx)| rx.clone())
+            .collect();
+        waiters.extend(
+            state
+                .pending_rebinds
+                .values()
+                .filter(|p| p.sid == sid)
+                .map(|p| p.rx.clone()),
+        );
+        waiters
+    }
+
+    pub(crate) async fn wait_settled(
+        waiters: Vec<SettlementRx>,
+        timeout: Duration,
+    ) -> SettlementOutcome {
+        if waiters.is_empty() {
+            return Ok(());
+        }
+        let waited = tokio::time::timeout(timeout, async move {
+            let mut first_err: Option<String> = None;
+            for mut rx in waiters {
+                let outcome = rx
+                    .wait_for(|v| v.is_some())
+                    .await
+                    .map(|v| v.clone().unwrap())
+                    .unwrap_or_else(|_| {
+                        Err("pooled workspace release task ended unexpectedly".into())
+                    });
+                if let Err(err) = outcome {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            first_err
+        })
+        .await;
+        match waited {
+            Ok(None) => Ok(()),
+            Ok(Some(err)) => Err(format!(
+                "Session stopped, but pooled workspace release failed: {err}"
+            )),
+            Err(_) => Err(
+                "Session stopped, but timed out waiting for pooled workspace release to settle (cleanup continues in background)".into(),
+            ),
         }
     }
 
@@ -626,9 +887,15 @@ impl PoolRuntime {
     }
 
     pub(crate) fn revoke_active(self: &Arc<Self>) {
-        let state = self.state.lock().unwrap();
-        for lease in state.active.values().filter(|l| !l.stop.is_cancelled()) {
-            drop(self.begin_close(lease));
+        let mut state = self.state.lock().unwrap();
+        let to_close: Vec<Arc<Lease>> = state
+            .active
+            .values()
+            .filter(|l| !l.stop.is_cancelled())
+            .cloned()
+            .collect();
+        for lease in &to_close {
+            drop(self.begin_close(&mut state, lease));
         }
     }
 
