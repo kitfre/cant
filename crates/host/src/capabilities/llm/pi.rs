@@ -241,6 +241,21 @@ mod tests {
     use std::{fs, time::Duration};
 
     #[test]
+    fn structured_reply_preserves_validated_numbers() {
+        // Rounding either value here can violate bounds already checked by Pi.
+        let text = r#"{"fraction":0.9999999999999999,"integer":9007199254740991.0}"#;
+        let bytes = json!({"status":"ok", "structured":true, "text":text}).to_string();
+        let reply = finish(bytes.as_bytes(), ExitStatus::default(), true, &mut None).unwrap();
+        let Reply::Structured { value, .. } = reply else {
+            panic!("expected structured output");
+        };
+        assert_eq!(
+            (value["fraction"].as_f64(), value["integer"].as_f64()),
+            (Some(0.9999999999999999), Some(9_007_199_254_740_991.0))
+        );
+    }
+
+    #[test]
     fn resolve_only_known_install_layouts() {
         let dir = tempfile::tempdir().unwrap();
         let install = dir.path().join("install");
