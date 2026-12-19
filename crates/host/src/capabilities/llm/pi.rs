@@ -2,6 +2,7 @@
 //! session, a workspace module or a CLI model pattern (which may match fuzzily).
 use super::{child_env, path_flag, Reply, StreamReadError, TurnError, Usage};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -23,6 +24,33 @@ pub(super) fn valid_model(model: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
+}
+
+// Check the strict object contract once, including for an empty map. Compilation
+// and validation of untrusted schemas stay in the time-limited helper.
+pub(super) fn validate_schema(model: &str, schema: &Value) -> Result<(), &'static str> {
+    if !model.starts_with("openai-codex/") {
+        return Err("Pi 'schema' requires an openai-codex model.");
+    }
+    let closed =
+        "Pi 'schema' requires type object, additionalProperties false and all properties required.";
+    let (Some(properties), Some(required)) = (
+        schema["properties"].as_object(),
+        schema["required"].as_array(),
+    ) else {
+        return Err(closed);
+    };
+    if schema["type"] != "object"
+        || schema["additionalProperties"] != false
+        || schema.get("anyOf").is_some()
+        || properties.len() != required.len()
+        || !properties
+            .keys()
+            .all(|key| required.iter().any(|name| name == key))
+    {
+        return Err(closed);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -139,7 +167,15 @@ pub(super) async fn read(
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum Response {
-    Ok { text: String, usage: Option<Usage> },
+    Ok {
+        text: String,
+        usage: Option<Usage>,
+        structured: bool,
+    },
+    Schema,
+    Mismatch {
+        usage: Option<Usage>,
+    },
     Model,
     Auth,
     Length,
@@ -149,6 +185,7 @@ enum Response {
 pub(super) fn finish(
     bytes: &[u8],
     status: ExitStatus,
+    structured: bool,
     usage: &mut Option<Usage>,
 ) -> Result<Reply, TurnError> {
     if !status.success() {
@@ -162,9 +199,30 @@ pub(super) fn finish(
         Response::Ok {
             text,
             usage: tokens,
+            structured: checked,
         } => {
             *usage = tokens;
-            Ok(Reply::Text(text.trim_end().to_owned()))
+            if structured != checked {
+                return Err(TurnError::Protocol("unexpected Pi output mode".into()));
+            }
+            let text = text.trim_end().to_owned();
+            if structured {
+                // Parse the original, validated JSON, not a JS re-serialization.
+                let value = serde_json::from_str(&text)
+                    .map_err(|_| TurnError::PiSchema("invalid JSON response"))?;
+                Ok(Reply::Structured { value, text })
+            } else {
+                Ok(Reply::Text(text))
+            }
+        }
+        Response::Schema => Err(TurnError::PiSchema(
+            "unsupported or invalid response schema",
+        )),
+        Response::Mismatch { usage: tokens } => {
+            *usage = tokens;
+            Err(TurnError::PiSchema(
+                "response did not match the requested schema",
+            ))
         }
         Response::Model => Err(TurnError::PiStatus("unknown built-in provider/model")),
         Response::Auth => Err(TurnError::PiStatus(
@@ -225,10 +283,12 @@ export class ModelRuntime {
         assert(!process.permission.has('fs.write',process.argv[2]));
         assert(!process.permission.has('fs.read',join(dirname(process.argv[2]),'settings.json')));
         const compat = Object.freeze({retain:true,allowedFallbackModels:[{model:'alternate'}]});
-        const catalog = Object.freeze({provider:'openai-codex',id:'gpt-6-luna',compat});
+        const wrong = process.argv[3] === 'openai-codex/wrong-api';
+        const catalog = Object.freeze({provider:'openai-codex',id:wrong?'wrong-api':'gpt-6-luna',compat,
+            api:wrong?'other':'openai-codex-responses'});
         return {
             getModel: () => catalog,
-            async completeSimple(model, ctx) {
+            async completeSimple(model, ctx, options) {
                 assert.equal(catalog.compat.allowedFallbackModels.length,1);
                 assert(!model.compat.allowedFallbackModels?.length);
                 assert(model.compat.retain);
@@ -236,9 +296,26 @@ export class ModelRuntime {
                 assert.equal(ctx.messages.length,1);
                 assert.equal(ctx.messages[0].role,'user');
                 assert(!ctx.tools);
-                const text = ctx.messages[0].content;
+                let text = ctx.messages[0].content;
                 assert(!process.argv.includes(text));
                 const item = text.split('\n').at(-2);
+                if (text.startsWith('BLUE\n')) {
+                    assert.equal(model.api,'openai-codex-responses');
+                    assert.equal(text,`BLUE\n\n<input>\n${item}\n</input>`);
+                    assert.equal(ctx.systemPrompt,'Answer the request directly and only from the provided input.');
+                    assert.equal(options.maxRetries,0);
+                    assert.equal(options.transport,'sse');
+                    if (item !== 'ignored') {
+                        const body = {keep:true,text:{verbosity:'low'}};
+                        const payload = await options.onPayload(body,model);
+                        const schema = {type:'object',properties:{ticket:{type:'integer',minimum:400}},
+                            additionalProperties:false,required:['ticket']};
+                        assert.deepEqual(payload,{keep:true,text:{verbosity:'low',format:{
+                            type:'json_schema',name:'cant_output',strict:true,schema}}});
+                        assert(!process.argv.some(arg => arg.includes('ticket')));
+                    }
+                    text = item.startsWith('{') ? item : '{ "ticket": 427 }\n';
+                } else assert.equal(options,undefined);
                 if (item === 'slow') await new Promise(r=>setTimeout(r,100));
                 if (item === 'fail') throw new Error('sensitive');
                 if (item === 'refresh') await credentials.modify(model.provider, () => { throw Error('unexpected'); });
@@ -262,8 +339,7 @@ export class ModelRuntime {
 }
 "#;
 
-    #[tokio::test]
-    async fn isolated_sdk_exact_literal_prompts_ordered_failures_and_bounds() {
+    fn fixture() -> Option<(tempfile::TempDir, Backend, PathBuf)> {
         let Some(node) = on_path("node").filter(|node| {
             std::process::Command::new(node)
                 .env_clear()
@@ -272,7 +348,7 @@ export class ModelRuntime {
                 .is_ok_and(|r| r.status.success())
         }) else {
             eprintln!("skipping Pi SDK fixture: requires Node with --permission");
-            return;
+            return None;
         };
         let dir = tempfile::tempdir().unwrap();
         let modules = dir.path().join("node_modules");
@@ -285,7 +361,7 @@ export class ModelRuntime {
         )
         .unwrap();
         let auth = dir.path().join("auth.json");
-        let mut backend = Backend::from_config(&LlmConfig {
+        let backend = Backend::from_config(&LlmConfig {
             default_driver: Some(LlmDriver::Pi),
             binary: Some(dir.path().join("no-agy")),
             ..Default::default()
@@ -298,6 +374,99 @@ export class ModelRuntime {
                 auth: auth.clone(),
             }))
             .unwrap();
+        Some((dir, backend, auth))
+    }
+
+    #[tokio::test]
+    async fn strict_native_schema_and_isolated_item_errors() {
+        let Some((dir, mut backend, auth)) = fixture() else {
+            return;
+        };
+        fs::write(&auth, "oauth").unwrap();
+        let schema = json!({
+            "type":"object", "properties":{"ticket":{"type":"integer","minimum":400}},
+            "required":["ticket"], "additionalProperties":false
+        });
+        let args = json!({"prompt":"BLUE", "input":"final", "schema":schema});
+        // Missing validator must fail closed, never degrade to a plain call.
+        let result = ask(&backend, &args).await.unwrap();
+        assert_eq!(result["error"]["kind"], "schema", "{result}");
+        let validator = dir
+            .path()
+            .join("node_modules/@earendil-works/pi-schema/dist/index.js");
+        fs::create_dir_all(validator.parent().unwrap()).unwrap();
+        fs::write(
+            validator.with_file_name("package.json"),
+            r#"{"type":"module"}"#,
+        )
+        .unwrap();
+        fs::write(
+            validator,
+            r#"
+export function compile(shape, options) {
+    if (options || shape.properties.ticket.pattern) throw Error('sensitive');
+    return {check: value => Object.keys(value).length === 1 && Number.isInteger(value.ticket)
+        && value.ticket >= shape.properties.ticket.minimum};
+}
+"#,
+        )
+        .unwrap();
+        let result = ask(&backend, &args).await.unwrap();
+        assert_eq!(result["value"], json!({"ticket":427}), "{result}");
+        assert_eq!(result["text"], "{ \"ticket\": 427 }");
+        assert_eq!(result["structured"], true);
+        assert_eq!(result["usage"]["thinkingTokens"], 2);
+        let result = map(&backend, &json!({
+            "prompt":"BLUE", "schema":schema,
+            "items":["slow", "ignored", "{sensitive", "{}", "{\"ticket\":\"427\"}",
+                "{\"ticket\":427,\"extra\":true}", "{\"ticket\":1}", "{\"ticket\":9007199254740993}",
+                "{\"ticket\":427.00000000000000001}", "fallback", "tool", "fail", "{\"ticket\":428}"]
+        })).await.unwrap();
+        assert_eq!(result["succeeded"], 2, "{result}");
+        assert!(!result.to_string().contains("sensitive"));
+        let rows = &result["results"];
+        assert_eq!(rows[0]["value"], json!({"ticket":427}));
+        assert_eq!(rows[12]["value"], json!({"ticket":428}));
+        for i in 1..12 {
+            assert_eq!(
+                rows[i]["error"]["kind"],
+                if i < 9 { "schema" } else { "status" }
+            );
+            assert!(rows[i]["value"].is_null() && rows[i]["text"].is_null());
+        }
+        assert_eq!(rows[2]["usage"]["thinkingTokens"], 2);
+        for child in [
+            json!({"type":"string","pattern":"["}),
+            json!({"type":"invalid"}),
+            json!({"type":"integer","enum":42}),
+            json!({"$ref":"https://example.com/demo"}),
+            json!({"type":"object"}),
+            json!({"type":"integer","minimum":9007199254740993_u64}),
+        ] {
+            let mut invalid = args.clone();
+            invalid["schema"]["properties"]["ticket"] = child;
+            let result = ask(&backend, &invalid).await.unwrap();
+            assert_eq!(result["error"]["kind"], "schema", "{result}");
+            assert!(!result.to_string().contains("sensitive"));
+        }
+        backend.max_reply_bytes_override = Some(1024);
+        let mut padded = args.clone();
+        padded["input"] = json!(format!("{{{}\"ticket\":427}}", " ".repeat(2048)));
+        let compact = ask(&backend, &padded).await.unwrap();
+        assert_eq!(compact["value"], json!({"ticket":427}));
+        assert!(compact["text"].is_null());
+
+        let mut wrong = args;
+        wrong["model"] = json!("openai-codex/wrong-api");
+        let result = ask(&backend, &wrong).await.unwrap();
+        assert_eq!(result["error"]["kind"], "schema", "{result}");
+    }
+
+    #[tokio::test]
+    async fn isolated_sdk_exact_literal_prompts_ordered_failures_and_bounds() {
+        let Some((_dir, mut backend, auth)) = fixture() else {
+            return;
+        };
         for kind in ["missing", "expired", "api_key"] {
             fs::write(&auth, kind).unwrap();
             let no_login = ask(&backend, &json!({"prompt":"test"})).await.unwrap();

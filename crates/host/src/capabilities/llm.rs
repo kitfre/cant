@@ -213,20 +213,18 @@ impl Turn {
         {
             return Err(invalid(tool, "Invalid model ID."));
         }
-        if driver == LlmDriver::Pi {
-            if !pi::valid_model(&model) {
-                return Err(invalid(tool, "Pi requires an exact provider/model ID."));
-            }
-            if args.get("schema").is_some_and(|s| !s.is_null()) {
-                return Err(invalid(
-                    tool,
-                    "Pi does not support 'schema'; select driver 'agy' for structured output.",
-                ));
-            }
+        if driver == LlmDriver::Pi && !pi::valid_model(&model) {
+            return Err(invalid(tool, "Pi requires an exact provider/model ID."));
         }
         let schema = match args.get("schema") {
             None | Some(Value::Null) => None,
-            Some(schema) => Some(validate_schema(tool, schema)?),
+            Some(schema) => {
+                let text = validate_schema(tool, schema)?;
+                if driver == LlmDriver::Pi {
+                    pi::validate_schema(&model, schema).map_err(|msg| invalid(tool, msg))?;
+                }
+                Some(text)
+            }
         };
         let timeout_secs = opt_u64(tool, args, "timeoutSeconds")?
             .unwrap_or(backend.default_timeout_secs)
@@ -610,6 +608,8 @@ enum TurnError {
     Protocol(String),
     #[error("a schema was requested but agy returned no structured_output")]
     Unstructured,
+    #[error("Pi: {0}")]
+    PiSchema(&'static str),
 }
 
 impl TurnError {
@@ -620,7 +620,7 @@ impl TurnError {
             Self::Timeout(_) => "timeout",
             Self::Status { .. } | Self::PiStatus(_) => "status",
             Self::Protocol(_) => "protocol",
-            Self::Unstructured => "schema",
+            Self::Unstructured | Self::PiSchema(_) => "schema",
         }
     }
 }
@@ -885,7 +885,10 @@ async fn execute(
     // `supervise_group` kills the whole group before reaping the leader.
     child.supervise_group(&Default::default(), None);
 
-    let event = json!({ "event": "user", "message": { "content": content } });
+    let mut event = json!({ "event": "user", "message": { "content": content } });
+    if let (LlmDriver::Pi, Some(schema)) = (turn.driver, &turn.schema) {
+        event["schema"] = json!(schema);
+    }
     let line = format!("{event}\n");
     let feed_task = AbortOnDropHandle::new(tokio::spawn(async move {
         let _ = stdin.write_all(line.as_bytes()).await;
@@ -927,7 +930,14 @@ async fn execute(
     };
 
     let envelope = match envelope {
-        Ok(Output::Pi(bytes)) => return pi::finish(&bytes, status.map_err(TurnError::Io)?, usage),
+        Ok(Output::Pi(bytes)) => {
+            return pi::finish(
+                &bytes,
+                status.map_err(TurnError::Io)?,
+                turn.schema.is_some(),
+                usage,
+            )
+        }
         Ok(Output::Agy(Some(env))) => env,
         Ok(Output::Agy(None)) => {
             let exit = status.map_or_else(|e| e.to_string(), |s| s.to_string());
@@ -1282,7 +1292,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_ask".into(),
         api_path: vec!["llm".into(), "ask".into()],
         description: format!(
-            "One pure sub-LM turn. #:driver overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). #:model wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with #:schema (agy only), structured_output. Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
+            "One pure sub-LM turn. #:driver overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). #:model wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with #:schema, a structured value (agy or Pi openai-codex; Pi requires a strict closed object with all properties required). Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
             MAX_REPLY_BYTES / 1024, pi_model = pi::DEFAULT_MODEL
         ),
         params_schema: json!({
@@ -1309,7 +1319,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_map".into(),
         api_path: vec!["llm".into(), "map".into()],
         description: format!(
-            "Run one pure sub-LM turn per item (same #:driver and #:model rules as llm/ask; #:schema is agy-only), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `max-items` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate Steel request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
+            "Run one pure sub-LM turn per item (same #:driver, #:model and #:schema rules as llm/ask), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `max-items` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate Steel request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
             MAX_REPLY_BYTES / 1024
         ),
         params_schema: json!({
@@ -1542,6 +1552,15 @@ mod tests {
             json!({"driver":{"pi":null}}),
             json!({"driver":null}),
             json!({"driver":"pi", "schema":{"type":"object"}}),
+            json!({"driver":"pi", "model":"other/demo", "schema":{
+                "type":"object", "properties":{}, "additionalProperties":false, "required":[]
+            }}),
+            json!({"driver":"pi", "schema":{
+                "type":"object", "properties":{}, "additionalProperties":true, "required":[]
+            }}),
+            json!({"driver":"pi", "schema":{
+                "type":"object", "properties":{"id":{"type":"string"}}, "additionalProperties":false, "required":[]
+            }}),
         ] {
             args["prompt"] = json!("test");
             args["items"] = json!([]);
