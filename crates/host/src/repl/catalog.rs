@@ -67,7 +67,7 @@ impl GenerationContracts {
     ) -> bool {
         self.exports
             .extend(export_globals(language, mounts).map(str::to_owned));
-        self.exports.len() <= MAX_BINDINGS
+        self.exports.len() <= crate::language::MAX_MOUNT_GLOBALS
             && self
                 .paths
                 .values()

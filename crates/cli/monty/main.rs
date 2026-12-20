@@ -105,15 +105,8 @@ fn run(wire: &mut Wire) -> io::Result<()> {
                     records: registry.records(),
                     routes: &registry.routes,
                 };
-                vm.eval(&program.source, bridge)?.map(|value| {
-                    results.reply(value, submission_id, registry.records(), |kind| {
-                        registry
-                            .mounts
-                            .iter()
-                            .flat_map(|p| &p.preview_kinds)
-                            .any(|k| k == kind)
-                    })
-                })
+                vm.eval(&program.source, bridge)?
+                    .map(|value| results.reply(value, submission_id, registry.records()))
             }
             _ => metadata::inspect(&mut vm, &registry, op).map_err(vm::error),
         };

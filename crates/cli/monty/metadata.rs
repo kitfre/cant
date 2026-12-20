@@ -6,6 +6,7 @@ use crate::{
     values::bounded,
     vm::Vm,
 };
+use cant_host::language::MountNames;
 use cant_lang_monty::BUILTINS;
 use cant_protocol::runner::{ReplOrigin, RunnerReplOp};
 use monty_types::{MontyObject, MontyType, NamedValues};
@@ -18,12 +19,14 @@ struct Item<'a> {
     capability: bool,
     shadows: bool,
     namespace: bool,
+    // Only exact alias lookups have a key different from their public name.
+    canonical: Option<&'a str>,
     signature: Option<&'a str>,
     doc: Option<&'a str>,
 }
 
 impl Registry {
-    fn items(&self, vm: &mut Vm) -> io::Result<BTreeMap<String, Item<'_>>> {
+    fn items(&self, vm: &mut Vm, describe: Option<&str>) -> io::Result<BTreeMap<String, Item<'_>>> {
         let mut items = BTreeMap::<String, Item>::new();
         for name in BUILTINS {
             items.insert(name.to_string(), Item::default());
@@ -39,9 +42,6 @@ impl Registry {
         for (name, signature, capability) in helpers.chain(routes) {
             let root = name.split('.').next().unwrap();
             if !self.owns(root, &current) {
-                if current.contains_key(root) {
-                    items.entry(root.into()).or_default(); // mark user shadow below
-                }
                 continue;
             }
             for (dot, _) in name.match_indices('.') {
@@ -54,14 +54,47 @@ impl Registry {
             item.capability = capability;
             item.signature = Some(signature);
         }
+        let members = self.mounted_members(vm)?;
         for e in self.mounts.iter().flat_map(|m| &m.exports) {
-            let item = items.entry(e.name.clone()).or_default();
-            item.signature = Some(&e.signature);
-            item.doc = e.doc.as_deref();
+            let mut slots = MountNames::Qualified.globals(&e.name);
+            let root = slots.next().unwrap();
+            let mut visible = self.owns(root, &current);
+            if visible {
+                items.entry(root.into()).or_default().namespace = true;
+            }
+            let mut key = e.name.as_str();
+            if let Some(child) = slots.next() {
+                // A prebound child and the module slot can be shadowed
+                // independently. Only resolve the alias for exact help;
+                // enumeration never returns a duplicate or a stale path.
+                let (namespace, _) = e.name.rsplit_once('.').unwrap();
+                visible &= members.contains(namespace);
+                let alias = describe.filter(|_| self.owns(child, &current));
+                if alias == Some(child) {
+                    let item = items.entry(child.into()).or_default();
+                    item.namespace = true;
+                    item.canonical = Some(namespace);
+                } else if visible {
+                    items.entry(namespace.into()).or_default().namespace = true;
+                }
+                let short = &e.name[root.len() + 1..];
+                if alias == Some(short) {
+                    key = short;
+                    visible = true;
+                }
+            }
+            // The checked leaf is on the original, pinned child, not on a
+            // possibly replaced module attribute or a guest-supplied path.
+            if visible && members.contains(&e.name) {
+                let item = items.entry(key.into()).or_default();
+                item.canonical = Some(&e.name);
+                item.signature = Some(&e.signature);
+                item.doc = e.doc.as_deref();
+            }
         }
         for (name, id) in current {
             if self.baseline.get(&name) != Some(&id) {
-                let shadows = items.contains_key(&name);
+                let shadows = items.contains_key(&name) || self.baseline.contains_key(&name);
                 items.insert(
                     name,
                     Item {
@@ -77,6 +110,7 @@ impl Registry {
 }
 
 pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result<Value> {
+    let describe = matches!(op, RunnerReplOp::Describe { .. });
     let (name, query, origin, offset, limit) = match op {
         RunnerReplOp::Describe { name } => (Some(name), None, ReplOrigin::All, None, None),
         RunnerReplOp::Inspect {
@@ -113,7 +147,7 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         return Err(io::Error::other("Invalid name/query (4096-byte limit)"));
     }
     let query = query.unwrap_or_default().to_lowercase();
-    let mut matched = registry.items(vm)?;
+    let mut matched = registry.items(vm, name.as_deref().filter(|_| describe))?;
     matched.retain(|key, item| {
         if let Some(target) = &name {
             return target == key;
@@ -149,8 +183,9 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         } else {
             "function"
         };
+        let public = item.canonical.unwrap_or(&key);
         let mut row = json!({
-            "name": bounded(&key,256).0, "nameTruncated":key.len()>256,
+            "name": bounded(public,256).0, "nameTruncated":public.len()>256,
             "kind":"binding", "type":kind, "initialized":true,
             "origin":if item.user {"user"} else {"builtin"}, "shadowsBuiltin":item.shadows,
         });
@@ -304,10 +339,103 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
     };
     assert_eq!(registry.sync(&mut vm, empty, vec![]).unwrap(), None);
     assert!(!registry
-        .items(&mut vm)
+        .items(&mut vm, None)
         .unwrap()
         .keys()
         .any(|name| name == "files" || name.starts_with("files.")));
+}
+
+#[test]
+fn mounted_help_checks_each_slot_without_following_guest_replacements() {
+    use cant_protocol::runner::{Bindings, MountedPrelude};
+    let mount: MountedPrelude = serde_json::from_value(json!({
+        "name":"demo", "language":"monty", "sha256":"fixture",
+        "source":"def _demo__card(): return 42\ndef _demo__panel__draw(x): return x\n",
+        "exports":[
+            {"name":"demo.card", "signature":"demo.card()"},
+            {"name":"demo.panel.draw", "signature":"demo.panel.draw(x)", "doc":"Draw a sample"},
+        ],
+    }))
+    .unwrap();
+    let bindings = Bindings {
+        api_paths: vec![],
+        spread_api_paths: vec![],
+        language_bindings: json!([]),
+    };
+    let mut registry = Registry::default();
+    let mut vm = Vm::new();
+    assert_eq!(registry.sync(&mut vm, bindings, vec![mount]).unwrap(), None);
+    let describe = |vm: &mut Vm, name: &str| {
+        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+    };
+    let search = |vm: &mut Vm| {
+        inspect(
+            vm,
+            &registry,
+            RunnerReplOp::Search {
+                query: Some("panel.draw".into()),
+                origin: None,
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+    };
+    vm.isolated(
+        r#"import demo
+from demo import panel
+assert panel is demo.panel and panel.draw(9) == 9 and demo.card() == 42
+seen = []
+class Replacement:
+    def __getattr__(self, name):
+        seen.append(name)
+    def __repr__(self):
+        seen.append('repr')
+        return 'replacement'"#,
+        NamedValues::new(),
+    )
+    .unwrap();
+    let draw = describe(&mut vm, "demo.panel.draw");
+    assert_eq!(draw["name"], "demo.panel.draw");
+    assert_eq!(draw["signature"], "demo.panel.draw(x)");
+    assert_eq!(draw["documentation"]["text"], "Draw a sample");
+    assert_eq!(describe(&mut vm, "panel.draw"), draw);
+    assert_eq!(describe(&mut vm, "panel")["name"], "demo.panel");
+    assert_eq!(search(&mut vm)["items"], json!([draw]));
+    for hidden in ["_demo__panel__draw", "panel.draw(seen.append(1))", "draw"] {
+        assert_eq!(describe(&mut vm, hidden)["kind"], "missing");
+    }
+    vm.isolated("panel = Replacement()", NamedValues::new())
+        .unwrap();
+    assert_eq!(describe(&mut vm, "panel")["shadowsBuiltin"], true);
+    assert_eq!(describe(&mut vm, "panel.draw")["kind"], "missing");
+    assert_eq!(describe(&mut vm, "demo.panel.draw"), draw);
+    vm.isolated(
+        "from demo import panel\ndemo = Replacement()",
+        NamedValues::new(),
+    )
+    .unwrap();
+    assert_eq!(describe(&mut vm, "demo")["shadowsBuiltin"], true);
+    assert_eq!(describe(&mut vm, "demo.panel.draw")["kind"], "missing");
+    assert_eq!(search(&mut vm)["total"], 0);
+    assert_eq!(describe(&mut vm, "panel.draw"), draw);
+    vm.isolated(
+        "import demo\ndemo.card = demo.panel = Replacement()",
+        NamedValues::new(),
+    )
+    .unwrap();
+    for stale in ["demo.card", "demo.panel", "demo.panel.draw"] {
+        assert_eq!(describe(&mut vm, stale)["kind"], "missing");
+    }
+    assert_eq!(describe(&mut vm, "panel.draw"), draw);
+    vm.isolated(
+        "demo.panel = panel\nobject.__setattr__(panel, 'draw', 7)",
+        NamedValues::new(),
+    )
+    .unwrap();
+    assert_eq!(describe(&mut vm, "panel.draw")["kind"], "missing");
+    assert_eq!(search(&mut vm)["total"], 0);
+    vm.isolated("assert not seen", NamedValues::new()).unwrap();
 }
 
 #[test]

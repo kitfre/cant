@@ -1,7 +1,10 @@
-//! A workspace uses one immutable prelude snapshot. The host changes
-//! generations before sending an updated set, never replaying guest code.
+//! One immutable set per VM. Validate the complete set before serving one
+//! cached in-memory module per root. No imports are resolved during user eval.
+mod module;
+
 use crate::{
     bindings::reserved,
+    records::Records,
     values::{python, Budget},
     vm::Vm,
 };
@@ -9,10 +12,11 @@ use cant_protocol::runner::{
     MountedPrelude, PreludeCheck, RoomComputation, DEFAULT_MAX_PROTOCOL_BYTES,
     MAX_PRELUDE_SOURCE_BYTES, MAX_SOURCE_BYTES,
 };
-use monty_types::NamedValues;
-use ruff_python_ast::{Expr, Stmt};
+use module::Module;
+use monty_types::{BuiltinsFunctions, MontyObject, NamedValues};
+use ruff_python_ast::Expr;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
 };
@@ -21,58 +25,79 @@ pub fn install(
     vm: &mut Vm,
     mounts: &[MountedPrelude],
     mut taken: BTreeSet<String>,
+    records: &mut Records,
+    pin: Option<&str>,
 ) -> io::Result<()> {
+    if mounts.is_empty() {
+        return Ok(());
+    }
     taken.extend(reserved());
+    taken.extend(monty::builtin_module_names().into_iter().map(String::from));
+    let mut modules = BTreeMap::<&str, Module>::new();
     for mount in mounts {
-        if mount.language != "monty" || mount.source.len() > MAX_PRELUDE_SOURCE_BYTES {
+        if mount.language != "monty"
+            || mount.source.len() > MAX_PRELUDE_SOURCE_BYTES
+            || mount.exports.len() > 128
+        {
             return Err(io::Error::other("Invalid Monty prelude"));
         }
-        // No top-level effects, including decorators and computed defaults.
-        let ast = ruff_python_parser::parse_module(&mount.source).map_err(io::Error::other)?;
-        let mut names = BTreeSet::new();
-        for stmt in &ast.syntax().body {
-            let Stmt::FunctionDef(def) = stmt else {
-                return Err(io::Error::other("Expected Monty function definitions"));
-            };
-            if !def.decorator_list.is_empty()
-                || def.type_params.is_some()
-                || def.returns.is_some()
-                || def.parameters.iter().any(|p| p.annotation().is_some())
-                || def
-                    .parameters
-                    .iter_non_variadic_params()
-                    .any(|p| p.default().is_some_and(|d| !d.is_literal_expr()))
-            {
-                return Err(io::Error::other(
-                    "Expected plain definitions with literal defaults",
-                ));
-            }
-            let name = def.name.as_str();
-            // The host reserves public exports before projecting adapters. Private
-            // definitions must live outside both native and escaped spellings.
-            if !mount.exports.iter().any(|e| e.name == name)
-                && (!name.starts_with('_') || name.starts_with("_cap_"))
-            {
-                return Err(io::Error::other(
-                    "Private Monty definitions need an underscore prefix",
-                ));
-            }
-            if !taken.insert(name.to_string()) {
-                return Err(io::Error::other("Reserved or duplicate prelude name"));
-            }
-            names.insert(name);
-        }
-        if names.is_empty()
-            || mount
-                .exports
-                .iter()
-                .any(|e| !names.contains(e.name.as_str()))
-        {
-            return Err(io::Error::other("Missing Monty prelude definition"));
-        }
-        vm.isolated(&mount.source, NamedValues::new())?;
+        let root = mount
+            .exports
+            .first()
+            .and_then(|e| e.name.split_once('.'))
+            .map(|(root, _)| root)
+            .ok_or_else(|| {
+                io::Error::other("Republish with qualified Monty exports, e.g. demo.card")
+            })?;
+        modules.entry(root).or_default().add(root, mount)?;
     }
+    for (root, module) in &modules {
+        for name in std::iter::once(*root).chain(module.children.keys().copied()) {
+            if !taken.insert(name.to_owned()) {
+                return Err(io::Error::other(format!(
+                    "Reserved or conflicting prelude global: {name}"
+                )));
+            }
+        }
+    }
+    // Charge and compile the exact same generated modules in --check-prelude,
+    // --room-compute and interactive workspaces. Only the latter keeps the
+    // class and callable roots pinned after bootstrap for recall and metadata.
+    let setup = match pin {
+        Some(pin) => {
+            format!("import {pin} as _cant_pin\n_cant_bank = _cant_pin._members\n_cant_pin = None")
+        }
+        None => "_cant_bank = []\n_cant_restore = None".to_owned(),
+    };
+    vm.isolated(&setup, NamedValues::new())?;
+    let mut remaining = DEFAULT_MAX_PROTOCOL_BYTES;
+    for (root, module) in modules {
+        module.publish(vm, root, records, &mut remaining)?;
+    }
+    vm.isolated("_cant_bank = _cant_check = None", NamedValues::new())?;
     Ok(())
+}
+
+/// Probe the pinned module and original namespace objects only. In particular,
+/// a user replacement for a child is never the receiver of a lookup here.
+pub fn owned(vm: &mut Vm, pin: &str) -> io::Result<BTreeSet<String>> {
+    let mut args = NamedValues::new();
+    args.push(
+        "_cant_getattr",
+        MontyObject::builtin_function(BuiltinsFunctions::Getattr),
+    );
+    let names=vm.isolated(&format!(r#"import {pin} as _cant_pin
+_cant_check = [path for path, parent, name, original in _cant_pin._members if _cant_getattr(parent, name, None) is original]
+_cant_pin = None
+_cant_check"#),args)?;
+    let invalid = || io::Error::other("Invalid mounted ownership probe");
+    names
+        .as_ref()
+        .items()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|item| item.as_str().map(String::from).ok_or_else(invalid))
+        .collect()
 }
 
 pub fn one_shot(input: File, mut output: File, check: bool) -> io::Result<()> {
@@ -84,11 +109,18 @@ pub fn one_shot(input: File, mut output: File, check: bool) -> io::Result<()> {
         return Err(io::Error::other("Oversized computation"));
     }
     let mut vm = Vm::new();
+    let mut records = Records::default();
     if check {
         let request: PreludeCheck = serde_json::from_slice(&bytes)?;
         let mut mounts = vec![request.candidate];
         mounts.extend(request.siblings);
-        install(&mut vm, &mounts, request.reserved.into_iter().collect())?;
+        install(
+            &mut vm,
+            &mounts,
+            request.reserved.into_iter().collect(),
+            &mut records,
+            None,
+        )?;
         return output.write_all(b"true");
     }
     let RoomComputation {
@@ -107,11 +139,11 @@ pub fn one_shot(input: File, mut output: File, check: bool) -> io::Result<()> {
     if !matches!(parsed.syntax().body.as_ref(), Expr::Lambda(_)) {
         return Err(io::Error::other("Expected one lambda"));
     }
-    install(&mut vm, &preludes, BTreeSet::new())?;
+    install(&mut vm, &preludes, BTreeSet::new(), &mut records, None)?;
     let mut input = NamedValues::new();
     input.push("__cant_state", python(state));
     let result = vm.isolated(&format!("(\n{source}\n)(__cant_state)"), input)?;
-    let data = Budget::new()
+    let data = Budget::with_records(&records)
         .json(result.as_ref())
         .map_err(io::Error::other)?;
     let bytes = serde_json::to_vec(&data)?;

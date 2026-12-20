@@ -91,6 +91,18 @@ impl Bridge<'_> {
 
     fn helper(&self, name: &str, args: &CallArgs) -> Result<MontyObject, String> {
         match (name, args.args().len(), args.kwargs().len()) {
+            // Mounted closures resolve only the currently enabled static SDK
+            // entry. The returned serial is checked again by the normal call
+            // path, including argument encoding and result validation.
+            ("mounted", 1, 0) => {
+                // Never fall back to a dotted tool name, alias or adapter.
+                let name = args.arg(0).unwrap().as_str().ok_or("Expected SDK name")?;
+                self.routes
+                    .iter()
+                    .find(|(_, binding)| binding.incarnation == 0 && binding.name == name)
+                    .map(|(route, _)| MontyObject::function(route, None))
+                    .ok_or_else(|| format!("Unavailable SDK function: {name}"))
+            }
             ("result", 1, 0) => {
                 let id = args
                     .arg(0)

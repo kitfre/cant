@@ -2,7 +2,7 @@
 use super::{compute, SessionManager, StateStore, StoreOp};
 use crate::{
     capability::CapabilityCatalog,
-    language::{GuestLanguage, Language, MountNames},
+    language::{GuestLanguage, Language, MountNames, MAX_MOUNT_GLOBALS},
 };
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
@@ -25,7 +25,14 @@ impl Registry {
             match store.load_preludes(language.id) {
                 Ok(rows) => {
                     for row in rows {
-                        if validate(&row, language).is_ok_and(|hash| hash == row.sha256) {
+                        let hash = match validate(&row, language) {
+                            Ok(hash) => hash,
+                            Err(reason) => {
+                                eprintln!("cant: ignoring invalid stored prelude: {reason}");
+                                continue;
+                            }
+                        };
+                        if hash == row.sha256 {
                             active.push(row);
                             if validate_set(&active, language.mount_names()).is_ok() {
                                 continue;
@@ -119,6 +126,31 @@ fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
     {
         return Err("Invalid prelude exports.".into());
     }
+    let policy = language.mount_names();
+    if policy == MountNames::Qualified {
+        // A historical flat mount (including one with only private defs) must
+        // never enter the active set, even if its stored hash still matches.
+        let root = p
+            .exports
+            .first()
+            .and_then(|e| policy.globals(&e.name).next());
+        if root.is_none()
+            || p.exports
+                .iter()
+                .any(|e| !policy.valid_export(&e.name) || policy.globals(&e.name).next() != root)
+        {
+            return Err(format!(
+                "Republish Monty prelude '{}' with qualified exports under one module, \
+                 e.g. demo.card (def _demo__card) or demo.panel.draw (def _demo__panel__draw). \
+                 Flat exports are no longer supported.",
+                p.name
+            ));
+        }
+    }
+    content_hash(p)
+}
+
+fn content_hash(p: &MountedPrelude) -> Result<String, String> {
     let bytes = serde_json::to_vec(&(&p.language, &p.preview_kinds, &p.source, &p.exports))
         .map_err(|e| e.to_string())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -155,6 +187,13 @@ fn validate_set(next: &[MountedPrelude], policy: MountNames) -> Result<(), Strin
                     return Err(format!("Conflicting prelude global: {global}"));
                 }
             }
+        }
+        // An export can occupy two slots. Never publish a snapshot that
+        // would fail the reservation check even in a fresh generation.
+        if owners.len() > MAX_MOUNT_GLOBALS {
+            return Err(format!(
+                "Expected at most {MAX_MOUNT_GLOBALS} mounted globals."
+            ));
         }
     }
 
@@ -259,6 +298,62 @@ mod tests {
     use crate::config::PersistenceConfig;
     use cant_protocol::runner::PreludeExport;
 
+    fn export(name: &str) -> PreludeExport {
+        PreludeExport {
+            name: name.into(),
+            signature: format!("{name}()"),
+            doc: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_monty_hash_cannot_authorize_hydration_or_an_unchanged_mount() {
+        use crate::language::{StubLang, TEST_MONTY};
+        let store = StateStore::in_memory();
+        let mut old = MountedPrelude {
+            name: "demo".into(),
+            language: "monty".into(),
+            source: "def demo_card(): return 1".into(),
+            exports: vec![export("demo_card")],
+            preview_kinds: vec!["demo.card/v1".into()],
+            sha256: String::new(),
+        };
+        old.sha256 = content_hash(&old).unwrap();
+        store.commit(StoreOp::MountPrelude(old.clone())).unwrap();
+        let loaded = Registry::new(Some(&store), TEST_MONTY);
+        assert!(loaded.snapshot().is_empty());
+        assert!(!loaded.accepts("demo.card/v1"));
+        assert_eq!(store.load_preludes("monty").unwrap(), [old.clone()]);
+
+        // Even a matching in-memory entry must not trigger the no-op fast path.
+        let mut mgr = SessionManager::new(std::sync::Arc::new(crate::comms::CommsHub::new()));
+        mgr.language = TEST_MONTY;
+        mgr.preludes.active.write().unwrap().push(old.clone());
+        let err = mgr
+            .mount_prelude(&StubLang, &CapabilityCatalog::new(), old.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Republish") && err.contains("demo.card"),
+            "{err}"
+        );
+
+        for names in [
+            vec![],
+            vec!["demo.card", "flat"],
+            vec!["demo.card", "other.name"],
+            vec!["demo.a.b.c"],
+            vec!["demo.__card"],
+            vec!["demo.c__d"],
+            vec!["demo..card"],
+            vec!["demo.0"],
+            vec!["demo.card-label"],
+        ] {
+            old.exports = names.iter().map(|n| export(n)).collect();
+            assert!(validate(&old, TEST_MONTY).is_err(), "{names:?}");
+        }
+    }
+
     #[test]
     fn qualified_mounts_share_modules_but_not_competing_aliases() {
         let mount = |name: &str| MountedPrelude {
@@ -293,6 +388,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn qualified_globals_must_fit_the_generation_ledger() {
+        // 32 roots with 127 distinct child aliases each, and one direct
+        // export per root. Changing only one alias exceeds the slot budget.
+        let mounts = |extra: bool| {
+            (0..32)
+                .map(|i| {
+                    let root = format!("r{i}");
+                    let mut row = MountedPrelude {
+                        name: root.clone(),
+                        language: "monty".into(),
+                        source: String::new(),
+                        exports: vec![],
+                        preview_kinds: vec![],
+                        sha256: String::new(),
+                    };
+                    for j in 0..128 {
+                        let path = if j == 0 && !(extra && i == 0) {
+                            format!("{root}.f")
+                        } else {
+                            format!("{root}.c{i}_{j}.f")
+                        };
+                        row.source
+                            .push_str(&format!("def _{}(): pass\n", path.replace('.', "__")));
+                        row.exports.push(export(&path));
+                    }
+                    row.sha256 = validate(&row, crate::language::TEST_MONTY).unwrap();
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        validate_set(&mounts(false), MountNames::Qualified).unwrap();
+        let err = validate_set(&mounts(true), MountNames::Qualified).unwrap_err();
+        assert!(err.contains("4096 mounted globals"), "{err}");
+    }
+
     #[tokio::test]
     async fn mounted_names_survive_guest_switch_and_unmount_independently() {
         use crate::language::{STEEL, TEST_MONTY};
@@ -302,14 +433,22 @@ mod tests {
             data_dir: Some(dir.path().into()),
             ..Default::default()
         };
-        for (lang, source) in [(STEEL, "(define n 1)"), (TEST_MONTY, "def n(): return 2")] {
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+        for (lang, source, exports) in [
+            (STEEL, "(define n 1)", vec![]),
+            (
+                TEST_MONTY,
+                "def _demo__n(): return 2",
+                vec![export("demo.n")],
+            ),
+        ] {
             let store = StateStore::open(&cfg).unwrap().0;
             let mut p = MountedPrelude {
                 name: "common".into(),
                 language: lang.id.into(),
                 source: source.into(),
                 preview_kinds: vec![],
-                exports: vec![],
+                exports,
                 sha256: String::new(),
             };
             p.sha256 = validate(&p, lang).unwrap();
@@ -324,7 +463,10 @@ mod tests {
             std::sync::Arc::new(crate::jobs::JobManager::new(Default::default())),
             TEST_MONTY,
         );
-        assert_eq!(mgr.preludes.snapshot()[0].source, "def n(): return 2");
+        assert_eq!(
+            mgr.preludes.snapshot()[0].source,
+            "def _demo__n(): return 2"
+        );
         mgr.unmount_prelude("common".into()).await.unwrap();
         assert!(Registry::new(Some(&store), TEST_MONTY)
             .snapshot()
@@ -379,9 +521,9 @@ mod tests {
         mgr.preludes.active.write().unwrap().push(MountedPrelude {
             name: "demo".into(),
             language: "monty".into(),
-            source: "def n(): return 1".into(),
+            source: "def _demo__n(): return 1".into(),
             preview_kinds: vec![],
-            exports: vec![],
+            exports: vec![export("demo.n")],
             sha256: "first".into(),
         });
         assert!(matches!(
@@ -427,6 +569,7 @@ mod tests {
             data_dir: Some(dir.path().into()),
             ..Default::default()
         };
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         let store = StateStore::open(&cfg).unwrap().0;
         for (name, binding) in [
             ("a", "demo/a"),

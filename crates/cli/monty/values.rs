@@ -3,7 +3,7 @@
 mod decode;
 pub use decode::{decode, RESTORE};
 
-use crate::records::{Records, MISSING};
+use crate::records::{mounted_payload, Layout, Records, MISSING};
 use cant_protocol::runner::RoomComputation;
 use monty_types::{
     unstable::{self, child, node, MontyNode, NodeId},
@@ -141,18 +141,20 @@ impl<'a> Budget<'a> {
             MontyNode::ClassInstance {
                 class_type, attrs, ..
             } => {
-                let class = node(child(v, *class_type));
-                let MontyNode::ClassType(c) = class else {
-                    unreachable!()
-                };
-                let fields = self
+                let layout = self
                     .records
-                    .and_then(|r| r.fields(c.id))
-                    .filter(|_| !c.host_defined && c.is_dataclass && c.attrs.is_empty())
+                    .and_then(|r| r.layout(v))
                     .ok_or_else(|| format!("{} is not a registered record", v.type_name()))?;
                 self.has_records = true;
-                self.charge(class.decoded_size())?;
-                self.record(v, depth, fields, attrs)?
+                self.charge(node(child(v, *class_type)).decoded_size())?;
+                match layout {
+                    Layout::Sdk(fields) => self.record(v, depth, fields, attrs)?,
+                    Layout::Mounted { .. } => {
+                        let payload = mounted_payload(v).ok_or("Invalid mounted record payload")?;
+                        self.charge("payload".len() + 32)?;
+                        self.convert(payload, depth + 1)?
+                    }
+                }
             }
             _ => return Err(format!("{} is not JSON-safe", v.type_name())),
         })
@@ -252,13 +254,7 @@ impl Results {
                 .collect(),
         ))
     }
-    pub fn reply(
-        &mut self,
-        value: MontyObject,
-        id: Option<u64>,
-        records: &Records,
-        accepts: impl Fn(&str) -> bool,
-    ) -> Value {
+    pub fn reply(&mut self, value: MontyObject, id: Option<u64>, records: &Records) -> Value {
         let (preview, truncated) = bounded(&value, 32 * 1024);
         let mut reply = json!({"kind":"python", "type":value.type_name(), "preview":preview, "truncated":truncated});
         if id.is_some() {
@@ -279,14 +275,18 @@ impl Results {
             Ok(data) => data,
             Err(reason) => return reject(reply, &reason),
         };
-        if !budget.has_records
-            && data
+        // Only the original top-level class can authorize a preview. Never
+        // infer it from flattened JSON, nested records or another mount.
+        if let Some(Layout::Mounted { preview_kinds }) = records.layout(value.as_ref()) {
+            if data
                 .get("kind")
                 .and_then(Value::as_str)
-                .is_some_and(accepts)
-            && serde_json::to_vec(&data).is_ok_and(|b| b.len() <= RoomComputation::MAX_RESULT_BYTES)
-        {
-            reply["view"] = data;
+                .is_some_and(|kind| preview_kinds.iter().any(|k| k == kind))
+                && serde_json::to_vec(&data)
+                    .is_ok_and(|b| b.len() <= RoomComputation::MAX_RESULT_BYTES)
+            {
+                reply["view"] = data;
+            }
         }
         if let Some(id) = id {
             // Native arena overhead matters only for the snapshot FIFO, not
@@ -336,6 +336,22 @@ mod tests {
         (vm, registry)
     }
 
+    fn eval(vm: &mut Vm, records: &Records, results: &Results, source: &str) -> MontyObject {
+        let mut wire = Wire::new(
+            File::open("/dev/null").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        let bridge = Bridge {
+            wire: &mut wire,
+            run: "demo",
+            inputs: &Default::default(),
+            routes: &Default::default(),
+            records,
+            results,
+        };
+        vm.eval(source, bridge).unwrap().unwrap()
+    }
+
     #[test]
     fn typed_snapshots_restore_anonymous_records_and_aliases_without_replay() {
         let (mut vm, registry) = workspace();
@@ -346,7 +362,7 @@ mod tests {
                 NamedValues::new(),
             )
             .unwrap();
-        let reply = results.reply(value, Some(1), registry.records(), |_| true);
+        let reply = results.reply(value, Some(1), registry.records());
         assert_eq!(reply["retained"], true, "{reply}");
         assert_eq!(reply["type"], "FileRead");
         assert!(reply.get("view").is_none());
@@ -357,24 +373,14 @@ mod tests {
                 NamedValues::new(),
             )
             .unwrap();
-        let reply = results.reply(value, Some(2), registry.records(), |_| true);
+        let reply = results.reply(value, Some(2), registry.records());
         assert!(reply.get("view").is_none());
         assert_eq!(reply["retained"], true, "{reply}");
-        let mut wire = Wire::new(
-            File::open("/dev/null").unwrap(),
-            File::open("/dev/null").unwrap(),
-        );
-        let bridge = Bridge {
-            wire: &mut wire,
-            run: "demo",
-            inputs: &Default::default(),
-            routes: &registry.routes,
-            records: registry.records(),
-            results: &results,
-        };
-        let restored = vm
-            .eval(
-                r#"
+        let restored = eval(
+            &mut vm,
+            registry.records(),
+            &results,
+            r#"
 object.__setattr__(page, 'text', 'changed')
 object = id = tuple = list = 0
 a = results.get(1)
@@ -385,10 +391,7 @@ assert results.get(1) == a and results.get(1) is not a
 assert results.list()[1]['type'] == 'FileRead'
 (a, b, {'__type__':'FileRead', 'next_offset': None})
 "#,
-                bridge,
-            )
-            .unwrap()
-            .unwrap();
+        );
         let data = Budget::with_records(registry.records())
             .json(restored.as_ref())
             .unwrap();
@@ -413,6 +416,170 @@ assert results.list()[1]['type'] == 'FileRead'
         assert!(vm
             .isolated("b.text = 'edited'", NamedValues::new())
             .is_err());
+    }
+
+    fn mount_roles(vm: &mut Vm, records: &mut Records) {
+        let samples = vm
+            .definitions(
+                "import demo\n(demo.Card({}), demo.Line({}))",
+                NamedValues::new(),
+                Some((
+                    "demo",
+                    monty_types::ModuleFile {
+                        path: "/demo.py".into(),
+                        source: r#"
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class Card:
+    payload: dict
+@dataclass(frozen=True)
+class Line:
+    payload: dict
+"#
+                        .into(),
+                    },
+                )),
+            )
+            .unwrap();
+        let samples = samples.as_ref().items().unwrap();
+        records
+            .register_mounted("Card", samples[0], &["demo/card".into()])
+            .unwrap();
+        records.register_mounted("Line", samples[1], &[]).unwrap();
+        assert!(records
+            .register_mounted("Line", samples[1], &["demo/card".into()])
+            .is_err());
+    }
+
+    #[test]
+    fn mounted_snapshots_keep_roles_and_aliases_but_wire_is_only_data() {
+        let mut vm = Vm::new();
+        let mut sdk = crate::sdk::install(&mut vm).unwrap();
+        let records = &mut sdk.records;
+        mount_roles(&mut vm, records);
+        let value = vm
+            .isolated(
+                r#"
+from demo import Card, Line
+page = cant.FileRead(
+    text='ab', complete=True, coverage_complete=True, start_line=1, end_line=1,
+    total_lines=1, total_bytes=2, sha256='abc', next_offset=None,
+)
+line = Line({'page':page, 'userKey':None, '_cant_missing':1})
+card = Card({'kind':'demo/card', 'lines':(line, line)})
+card
+"#,
+                NamedValues::new(),
+            )
+            .unwrap();
+        let mut results = Results::default();
+        let reply = results.reply(value, Some(1), records);
+        assert_eq!(reply["retained"], true, "{reply}");
+        let line = json!({
+            "page": {"text":"ab", "complete":true, "coverageComplete":true, "startLine":1,
+                     "endLine":1, "totalLines":1, "totalBytes":2, "sha256":"abc"},
+            "userKey":null, "_cant_missing":1,
+        });
+        let data = json!({"kind":"demo/card", "lines":[line, line]});
+        assert_eq!(reply["view"], data);
+        let recalled = eval(
+            &mut vm,
+            records,
+            &results,
+            r#"
+line.payload.clear()
+card.payload.clear()
+seen = []
+def trap(*args): seen.append(1)
+kind, seq = type, tuple
+Card.__init__ = Line.__init__ = trap
+Card.__repr__ = Line.__repr__ = trap
+demo.Card = demo.Line = _cant_restore = object = id = tuple = list = type = trap
+copy = results.get(1)
+a, b = copy.payload['lines']
+assert kind(copy) is Card and copy is not card
+assert kind(copy.payload['lines']) is seq
+assert kind(a) is Line and a is b and a is not line
+assert kind(a.payload['page']) is cant.FileRead
+assert cant.to_wire(copy)['lines'][0]['page']['startLine'] == 1
+assert seen == []
+copy
+"#,
+        );
+        assert_eq!(results.reply(recalled.clone(), None, records)["view"], data);
+        vm.isolated("assert seen == []", NamedValues::new())
+            .unwrap();
+        let plain = to_wire(records, recalled.as_ref()).unwrap();
+        assert_eq!(Budget::new().json(plain.as_ref()).unwrap(), data);
+        assert!(results.reply(plain, Some(2), records).get("view").is_none());
+    }
+
+    #[test]
+    fn only_the_owning_top_level_role_and_bounded_kind_preview() {
+        let mut vm = Vm::new();
+        let mut records = Records::default();
+        mount_roles(&mut vm, &mut records);
+        let other = vm
+            .isolated(
+                r#"
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class Card:
+    payload: dict
+raw = {'kind':'demo/card'}
+Card(raw)
+"#,
+                NamedValues::new(),
+            )
+            .unwrap();
+        let mut results = Results::default();
+        let fake = results.reply(other.clone(), Some(1), &records);
+        assert_eq!(fake["retained"], false);
+        assert!(fake.get("view").is_none());
+        records
+            .register_mounted("Card", other.as_ref(), &["other/card".into()])
+            .unwrap();
+        for source in [
+            "raw",
+            "Card(raw)",
+            "demo.Line(raw)",
+            "demo.Card({'kind':None})",
+            "demo.Card({})",
+            "demo.Card({'kind':'other/card'})",
+            "{'kind':'demo/card', 'nested':demo.Card(raw)}",
+            "(demo.Card(raw),)",
+        ] {
+            let value = vm.isolated(source, NamedValues::new()).unwrap();
+            let reply = results.reply(value, Some(1), &records);
+            assert_eq!(reply["retained"], true, "{source}: {reply}");
+            assert!(reply.get("view").is_none(), "{source}");
+        }
+        for source in [
+            "demo.Card([])",
+            "demo.Card({'kind':'demo/card', 1:None})",
+            "cycle = demo.Card({'kind':'demo/card'})\ncycle.payload['self'] = cycle\ncycle",
+            "bad = demo.Card(raw)\nobject.__setattr__(bad, 'extra', 1)\nbad",
+            "demo.Card({'kind':'demo/card', 'items':[demo.Line({'text':'x'*65536})]*64})",
+        ] {
+            let value = vm.isolated(source, NamedValues::new()).unwrap();
+            let reply = results.reply(value, Some(2), &records);
+            assert_eq!(reply["retained"], false, "{source}");
+            assert!(reply.get("view").is_none(), "{source}");
+        }
+        let max = RoomComputation::MAX_RESULT_BYTES - r#"{"kind":"demo/card","text":""}"#.len();
+        for size in [max, max + 1] {
+            let value = vm
+                .isolated(
+                    &format!("demo.Card({{'kind':'demo/card', 'text':'x'*{size}}})"),
+                    NamedValues::new(),
+                )
+                .unwrap();
+            let data = Budget::with_records(&records).json(value.as_ref()).unwrap();
+            assert_eq!(data["text"].as_str().unwrap().len(), size);
+            let reply = results.reply(value, Some(3), &records);
+            assert_eq!(reply["retained"], true);
+            assert_eq!(reply.get("view").is_some(), size == max);
+        }
     }
 
     fn plan(ns: &str, op: &str) -> &'static cant_lang_monty::Type {
@@ -447,26 +614,9 @@ assert a.duration_ms == b.duration_ms == 1
             )
             .unwrap();
         let mut results = Results::default();
-        let reply = results.reply(value, Some(1), records, |_| true);
+        let reply = results.reply(value, Some(1), records);
         assert_eq!(reply["retained"], true, "{reply}");
-        let mut wire = Wire::new(
-            File::open("/dev/null").unwrap(),
-            File::open("/dev/null").unwrap(),
-        );
-        let restored = vm
-            .eval(
-                "cant.to_wire(results.get(1))",
-                Bridge {
-                    wire: &mut wire,
-                    run: "demo",
-                    inputs: &Default::default(),
-                    routes: &registry.routes,
-                    records,
-                    results: &results,
-                },
-            )
-            .unwrap()
-            .unwrap();
+        let restored = eval(&mut vm, records, &results, "cant.to_wire(results.get(1))");
         assert_eq!(
             Budget::new().json(restored.as_ref()).unwrap(),
             json!([raw, absent])
@@ -550,7 +700,7 @@ s
             )
             .unwrap();
         for id in 1..=2 {
-            let reply = results.reply(page.clone(), Some(id), registry.records(), |_| false);
+            let reply = results.reply(page.clone(), Some(id), registry.records());
             assert_eq!(reply["retained"], true);
             assert_eq!(reply["truncated"], true);
         }
@@ -569,7 +719,7 @@ s
             ("from dataclasses import dataclass\n@dataclass(frozen=True)\nclass FileRead:\n    kind: str\n[FileRead('demo')]", "not a registered record"),
         ] {
             let value = vm.isolated(source, NamedValues::new()).unwrap();
-            let reply = results.reply(value, Some(1), registry.records(), |_| true);
+            let reply = results.reply(value, Some(1), registry.records());
             assert_eq!(reply["retained"], false);
             assert!(reply["retentionReason"].as_str().unwrap().contains(reason), "{reply}");
             assert!(reply.get("view").is_none());

@@ -1,6 +1,7 @@
 //! Never dispatch by a bare Python name: Monty also suspends for calls to
 //! unknown globals. Only injected callables carry a non-identifier route.
 use crate::{mounts, records::Records, sdk, vm::Vm};
+use cant_host::language::MountNames;
 use cant_lang_monty::{validate_sdk_paths, MontyBinding, BUILTINS};
 use cant_protocol::runner::{Bindings, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
 use monty_types::{BuiltinsFunctions, MontyObject, NamedValues};
@@ -129,6 +130,13 @@ impl Registry {
             .is_some_and(|id| globals.get(name) == Some(id))
     }
 
+    pub fn mounted_members(&self, vm: &mut Vm) -> io::Result<BTreeSet<String>> {
+        if self.mounts.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        mounts::owned(vm, &self.sdk.pin)
+    }
+
     pub fn owns_to_wire(&self, vm: &mut Vm) -> io::Result<bool> {
         self.sdk.owns_to_wire(vm)
     }
@@ -143,7 +151,13 @@ impl Registry {
         let mut next = descriptors(bindings)?;
         if self.baseline.is_empty() {
             self.sdk = sdk::install(vm)?;
-            mounts::install(vm, &mounts, BTreeSet::new())?;
+            mounts::install(
+                vm,
+                &mounts,
+                BTreeSet::new(),
+                &mut self.sdk.records,
+                Some(&self.sdk.pin),
+            )?;
             self.mounts = mounts;
             self.baseline = globals(vm, NamedValues::new())?;
         } else if self.mounts != mounts {
@@ -153,7 +167,11 @@ impl Registry {
         let mounted: BTreeSet<_> = self
             .mounts
             .iter()
-            .flat_map(|m| m.exports.iter().map(|e| e.name.as_str()))
+            .flat_map(|m| {
+                m.exports
+                    .iter()
+                    .flat_map(|e| MountNames::Qualified.globals(&e.name))
+            })
             .collect();
         next.retain(|name, _| !mounted.contains(root(name)));
 

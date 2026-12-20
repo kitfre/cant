@@ -625,8 +625,8 @@ fn readding_a_name_never_reactivates_an_old_route() {
 fn mounted_definitions_win_on_startup_and_late_attachment() {
     let with_mount = |mut frame: Value| {
         let mut mount = prelude();
-        mount["source"] = json!("def _helper(): return 42\ndef demo(): return _helper()");
-        mount["exports"] = json!([{"name":"demo", "signature":"demo()"}]);
+        mount["source"] = json!("def _helper(): return 42\ndef _demo__answer(): return _helper()");
+        mount["exports"] = json!([{"name":"demo.answer", "signature":"demo.answer()"}]);
         frame["preludes"] = json!([mount]);
         frame
     };
@@ -634,14 +634,16 @@ fn mounted_definitions_win_on_startup_and_late_attachment() {
         let frames = stream(
             vec![
                 with_mount(first),
-                with_mount(native(eval(2, "demo()"))),
-                with_mount(native(metadata(json!({"op":"describe","name":"demo"})))),
+                with_mount(native(eval(2, "demo.answer()"))),
+                with_mount(native(metadata(
+                    json!({"op":"describe","name":"demo.answer"}),
+                ))),
             ],
             true,
         );
         assert_eq!(frames[0]["value"]["preview"], "2");
         assert_eq!(frames[1]["value"]["preview"], "42");
-        assert_eq!(frames[2]["value"]["signature"], "demo()");
+        assert_eq!(frames[2]["value"]["signature"], "demo.answer()");
         assert!(frames[2]["value"].get("provenance").is_none());
     }
     // Private declarations are disjoint from both native and escaped adapters.
@@ -652,7 +654,9 @@ fn mounted_definitions_win_on_startup_and_late_attachment() {
         "_cant_inputs",
     ] {
         let mut mount = prelude();
-        mount["source"] = json!(format!("def {private}(): return 1\ndef card(): return 2"));
+        mount["source"] = json!(format!(
+            "def {private}(): return 1\ndef _art__panel__card(): return 2"
+        ));
         assert!(!run(&["--check-prelude"], mount.to_string().as_bytes())
             .status
             .success());
@@ -684,15 +688,35 @@ fn outgoing_limit_includes_the_newline_and_is_recoverable() {
 }
 
 #[test]
-fn mounted_helpers_can_use_hosts_only_in_interactive_eval() {
-    let mut prelude = prelude();
-    prelude["source"] = json!("def card(text): return demo.save(text)");
-    let mut request = native(eval(1, "card('hello')"));
-    request["preludes"] = json!([prelude]);
-    let frames = stream(vec![request, answer(json!(123))], true);
-    assert_eq!(frames[0]["request"]["args"], json!({"record":"hello"}));
-    assert_eq!(frames[1]["value"]["preview"], "123");
-    let input = json!({"language":"monty","source":"lambda state: card('hello')", "state":{}, "preludes":[prelude]});
+fn mounted_helpers_resolve_only_current_builtins_at_call_time() {
+    let mut p = prelude();
+    p["source"] =
+        json!("def _art__panel__card(path): return _host('files.read', path, limit=2).text");
+    let mount = |mut frame: Value| {
+        frame["preludes"] = json!([p]);
+        frame
+    };
+    let mut reply = answer(page());
+    reply["callId"] = json!("call_1"); // lookup is local; only the opaque callable dispatches
+    let mut dynamic = sdk(eval(3, "saved('sample')"));
+    dynamic["bindings"]["languageBindings"][0]["incarnation"] = json!(7);
+    let frames=stream(vec![
+        mount(sdk(eval(1,"saved = panel.card\ncant.files = files = _host = _cant_restore = _cant_calls = 7\nsaved('sample')"))),reply.clone(),
+        mount(eval(2,"saved('sample')")),mount(dynamic),
+        mount(sdk(eval(4,"saved('sample')"))),reply,
+    ],true);
+    assert_eq!(frames.len(), 6);
+    for i in [0, 4] {
+        assert_eq!(
+            frames[i]["request"],
+            json!({"kind":"path","path":["files","read"],"args":{"path":"sample","limit":2}})
+        );
+        assert_eq!(frames[i + 1]["value"]["preview"], "one\ntwo");
+    }
+    for i in [2, 3] {
+        assert_eq!(frames[i]["error"]["name"], "RuntimeError");
+    }
+    let input = json!({"language":"monty","source":"lambda state: panel.card('sample')", "state":{}, "preludes":[p]});
     let out = run(&["--room-compute"], input.to_string().as_bytes());
     assert!(!out.status.success() && out.stdout.is_empty());
 }
@@ -745,7 +769,9 @@ fn inputs_are_per_submission_and_results_are_bounded_snapshots() {
 }
 
 fn prelude() -> Value {
-    json!({"name":"demo", "language":"monty","preview_kinds":["sample/card"],"source":"def card(text, *, title=None):\n    return {'kind':'sample/card', 'text':text, 'title':title}\n", "exports":[{"name":"card","signature":"card(text, *, title=None)","doc":"Display a greeting"}],"sha256":"demo"})
+    json!({"name":"art.panel", "language":"monty","preview_kinds":["sample/card"],
+        "source":"def _art__panel__card(text, *, title=None) -> 'preview:Card':\n    return Card({'kind':'sample/card', 'text':text, 'title':title})\n",
+        "exports":[{"name":"art.panel.card","signature":"art.panel.card(text, *, title=None)","doc":"Display a greeting"}],"sha256":"demo"})
 }
 fn mounted(mut frame: Value) -> Value {
     frame["preludes"] = json!([prelude()]);
@@ -753,9 +779,9 @@ fn mounted(mut frame: Value) -> Value {
 }
 
 #[test]
-fn plain_view_authorization_is_independent_of_native_snapshot_size() {
+fn typed_view_authorization_is_independent_of_native_snapshot_size() {
     // Small JSON, but 60k individual Monty nodes exceed the FIFO byte limit.
-    let view = "{'kind': 'sample/card', 'data': [0] * 60000}";
+    let view = "panel.Card({'kind': 'sample/card', 'data': [0] * 60000})";
     let mut unnumbered = mounted(eval(2, view));
     unnumbered["program"]["repl"]["submissionId"] = Value::Null;
     let frames = stream(
@@ -763,7 +789,10 @@ fn plain_view_authorization_is_independent_of_native_snapshot_size() {
             mounted(eval(1, view)),
             unnumbered,
             mounted(eval(3, "results.list()")),
-            mounted(eval(4, "{'kind': 'other', 'data': [0] * 60000}")),
+            mounted(eval(
+                4,
+                "panel.Card({'kind': 'other', 'data': [0] * 60000})",
+            )),
         ],
         true,
     );
@@ -784,13 +813,13 @@ fn plain_view_authorization_is_independent_of_native_snapshot_size() {
 fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries() {
     let frames = stream(
         vec![
-            mounted(eval(1, "id = 2; locals = 3; card('hello')")),
+            mounted(eval(1, "id = 2; locals = 3; panel.card('hello')")),
             mounted(metadata(json!({"op":"search","query":"greeting"}))),
             mounted(metadata(json!({"op":"inspect","limit":1}))),
             mounted(metadata(json!({"op":"describe","name":"len"}))),
             mounted(metadata(json!({"op":"describe","name":"no_such_name()"}))),
-            mounted(eval(2, "card=9; {'kind':'other','text':'hello'}")),
-            mounted(metadata(json!({"op":"describe","name":"card"}))),
+            mounted(eval(2, "art=9; {'kind':'sample/card','text':'hello'}")),
+            mounted(metadata(json!({"op":"describe","name":"art"}))),
             eval(3, "42"),
         ],
         false,
@@ -799,7 +828,7 @@ fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries(
         frames[0]["value"]["view"],
         json!({"kind":"sample/card","text":"hello","title":null})
     );
-    assert_eq!(frames[1]["value"]["items"][0]["name"], "card");
+    assert_eq!(frames[1]["value"]["items"][0]["name"], "art.panel.card");
     assert_eq!(frames[2]["value"]["total"], 2);
     assert_eq!(frames[2]["value"]["nextOffset"], 1);
     assert_eq!(frames[3]["value"]["origin"], "builtin");
@@ -808,6 +837,134 @@ fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries(
     assert_eq!(frames[6]["value"]["preview"], "9");
     assert_eq!(frames[6]["value"]["shadowsBuiltin"], true);
     assert_eq!(frames[7]["type"], "fatal");
+}
+
+#[test]
+fn mounted_roles_share_one_module_and_recall_survives_shadowing() {
+    let mut helper = prelude();
+    helper["name"] = json!("art.helpers");
+    helper["source"]=json!("def _art__make(value): return _art__panel__card(_art__panel__line(value))\ndef _art__panel__line(value) -> 'data:Line': return Line({'kind':'sample/card', 'rawKey': value})");
+    helper["exports"] = json!([{"name":"art.make","signature":"art.make(value)"},{"name":"art.panel.line","signature":"art.panel.line(value)"}]);
+    helper["preview_kinds"] = json!([]);
+    let expected =
+        json!({"kind":"sample/card","text":{"kind":"sample/card","rawKey":"ok"},"title":null});
+    for mounts in [[prelude(), helper.clone()], [helper.clone(), prelude()]] {
+        let mut check = mounts[0].clone();
+        check["siblings"] = json!([mounts[1]]);
+        assert_eq!(
+            run(&["--check-prelude"], check.to_string().as_bytes()).stdout,
+            b"true"
+        );
+        let input = json!({"language":"monty","source":"lambda state: art.make(state['text'])","state":{"text":"ok"},"preludes":mounts});
+        let output = run(&["--room-compute"], input.to_string().as_bytes());
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+        let submit = |id, source| {
+            let mut frame = eval(id, source);
+            frame["preludes"] = json!(mounts);
+            frame
+        };
+        let frames=stream(vec![
+            submit(1,r#"import art
+from art import panel as p
+assert p is panel and panel is art.panel
+assert '_art__make' not in locals() and not hasattr(art, '_art__make')
+a = art.make('ok')
+assert type(a) is panel.Card and type(a.payload['text']) is p.Line
+a"#),
+            submit(2,"a.payload['text']"),
+            submit(3,"assert cant.to_wire(a)['text']['rawKey'] == 'ok'\ncant.to_wire(a)"),
+            submit(4,"[a]"),
+            submit(5,"a.payload['text'].payload['rawKey'] = 3\nresults.get(1)"),
+            submit(6,"a.payload = {}"),
+            submit(7,"object.__setattr__(panel, 'Card', 0)\nobject.__setattr__(panel, 'Line', 0)\nobject.__setattr__(panel, 'card', 0)\nobject.__setattr__(panel, 'line', 0)\nart.make = art.panel = p = panel = a = _cant_check = None\nresults.get(1)"),
+        ],true);
+        for i in [0, 4, 6] {
+            assert_eq!(frames[i]["value"]["view"], expected, "{:?}", frames[i]);
+        }
+        for frame in &frames[1..4] {
+            assert_eq!(frame["value"]["retained"], true);
+            assert!(frame["value"].get("view").is_none());
+        }
+        assert_eq!(frames[5]["ok"], false);
+    }
+}
+
+#[test]
+fn mounted_wide_namespaces_allow_one_role_per_export() {
+    for prefix in ["art", "art.panel"] {
+        let mut source = String::new();
+        let mut exports = vec![];
+        for i in 0..128 {
+            let name = format!("{prefix}.f{i}");
+            let local = name.replace('.', "__");
+            source += &format!("def _{local}() -> 'data:Item{i}': return Item{i}({{}})\n");
+            exports.push(json!({"name":name,"signature":format!("{name}()")}));
+        }
+        let p = json!({"name":"wide", "language":"monty","source":source,"exports":exports,"sha256":"wide"});
+        assert_eq!(
+            run(&["--check-prelude"], p.to_string().as_bytes()).stdout,
+            b"true"
+        );
+        let mut frame = eval(1, &format!("type({prefix}.f127()) is {prefix}.Item127"));
+        frame["preludes"] = json!([p]);
+        assert_eq!(stream(vec![frame], true)[0]["value"]["preview"], "True");
+    }
+}
+
+#[test]
+fn mounted_declarations_reject_effects_forged_roles_and_alias_collisions() {
+    let reject = |p: Value| {
+        let out = run(&["--check-prelude"], p.to_string().as_bytes());
+        assert!(!out.status.success() && out.stdout.is_empty(), "{p}");
+    };
+    for source in [
+        "def _art__panel__card(): return 1\nprint('bad')",
+        "@print\ndef _art__panel__card(): return 1",
+        "def _art__panel__card(x: print('bad')): return 1",
+        "def _art__panel__card() -> print('bad'): return 1",
+        "def _art__panel__card() -> 'data:Card()': return 1",
+        "def _art__panel__card() -> 'data:True': return 1",
+        "def _art__panel__card(a=print('bad')): return a",
+        "def _art__panel__card(): return 1\ndef _host(name): return 2",
+        "def _art__panel__card(): return 1\nclass Card: pass",
+    ] {
+        let mut p = prelude();
+        p["source"] = json!(source);
+        reject(p);
+    }
+    for path in [
+        "card",
+        "art.f..x",
+        "art.if.x",
+        "art.panel.__call__",
+        "math.panel.x",
+        "cant.panel.x",
+        "art.print.x",
+        "art.panel.x.y",
+    ] {
+        let mut p = prelude();
+        p["exports"] = json!([{"name":path,"signature":format!("{path}()")}]);
+        p["source"] = json!(format!("def _{}(): return 1", path.replace('.', "__")));
+        reject(p);
+    }
+    for path in [
+        "art.panel",
+        "alt.panel.draw",
+        "panel.draw",
+        "art.panel.Card",
+    ] {
+        let mut other = prelude();
+        other["name"] = json!("extra");
+        other["exports"] = json!([{"name":path,"signature":format!("{path}()")}]);
+        other["source"] = json!(format!("def _{}(): return 1", path.replace('.', "__")));
+        let mut p = prelude();
+        p["siblings"] = json!([other]);
+        reject(p);
+    }
 }
 
 #[test]
@@ -837,7 +994,7 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     assert_eq!(check(prelude()).stdout, b"true");
     for source in [
         "demo.save(1)",
-        "def card(a=demo.save(1)): return a",
+        "def _art__panel__card(a=demo.save(1)): return a",
         "def wrong(): return 3",
     ] {
         let mut mount = prelude();
@@ -849,7 +1006,7 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     duplicate["siblings"] = json!([prelude()]);
     assert!(!check(duplicate).status.success());
     let mut reserved = prelude();
-    reserved["reserved"] = json!(["card"]);
+    reserved["reserved"] = json!(["panel"]);
     assert!(!check(reserved).status.success());
     let compute = |source: &str| {
         run(
@@ -859,7 +1016,7 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
                 .as_bytes(),
         )
     };
-    let ok = compute("lambda state: card(state['message'])");
+    let ok = compute("lambda state: panel.card(state['message'])");
     assert!(ok.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&ok.stdout).unwrap()["text"],

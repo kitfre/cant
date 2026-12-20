@@ -2294,17 +2294,101 @@ fn monty_visibility_refresh_preserves_state_but_not_dormant_methods() {
 
     let mount = |name: &str| {
         exchange(&socket, json!({"type":"mount_prelude","language":"monty","name":"demo",
-        "source":format!("def {name}(): return 42"),"exports":[{"name":name,"signature":format!("{name}()")}]})).0
+        "source":format!("def _{}(): return 42", name.replace('.', "__")),"exports":[{"name":name,"signature":format!("{name}()")}]})).0
     };
-    assert_eq!(mount("files")["type"], "error");
+    for name in ["files.demo", "other.files.demo", "other.background.demo"] {
+        assert_eq!(mount(name)["type"], "error", "{name}");
+    }
     assert_eval(run(&[], "keep"), 1, "41");
-    assert_eq!(mount("demo_value")["updated"], true);
+    assert_eq!(mount("demo.card")["updated"], true);
     let stopped = run(&[], "keep = 0");
     assert_eq!(stopped["status"], "lost", "{stopped}");
     assert!(stopped.get("submissionId").is_none());
     assert_eq!(stopped["generation"], 2);
-    assert_eval(run(&[], "demo_value()"), 2, "42");
+    assert_eval(run(&[], "demo.card()"), 2, "42");
     assert_eq!(pids().lines().count(), 2);
+}
+
+#[test]
+fn monty_flat_mounts_stay_inert_until_an_atomic_qualified_replacement() {
+    use cant_host::{
+        config::PersistenceConfig,
+        store::{StateStore, StoreOp},
+    };
+    let dir = TestDir::new("monty-migration");
+    let socket = dir.0.join("cant.sock");
+    std::fs::write(dir.0.join("config.toml"), r#"{"language":"monty"}"#).unwrap();
+    let cfg = PersistenceConfig {
+        data_dir: Some(dir.0.join("data")),
+        ..Default::default()
+    };
+    assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+    let store = StateStore::open(&cfg).unwrap().0;
+    // Valid pre-upgrade content hashes, not arbitrary corrupt rows. One ID
+    // will be republished with both operations, one left untouched on disk.
+    let legacy = |name: &str, export: &str, hash: &str| {
+        json!({
+        "type":"mount_prelude", "language":"monty", "name":name,"sha256":hash,
+        "source":format!("def {export}(): return 1"),
+        "exports":[{"name":export,"signature":format!("{export}()")}]})
+    };
+    let old = legacy(
+        "demo.main",
+        "demo_card",
+        "ebeebfbfe017f2aa0ba161f26ad20b1c556daa26bd73ab62b4c6b870d656d8db",
+    );
+    let other = legacy(
+        "demo.extra",
+        "demo_badge",
+        "60ec4aba9141a141b79842d35d82ef8b24fc1d01ee294c4b40cfe61cc9c9b4de",
+    );
+    for row in [old.clone(), other] {
+        store.send(StoreOp::MountPrelude(serde_json::from_value(row).unwrap()));
+    }
+    store.shutdown();
+    cli(&socket, "ping");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let list = || rpc(json!({"type":"list_preludes"}))["preludes"].clone();
+    assert_eq!(list(), json!([]));
+    let error = rpc(old.clone());
+    assert_eq!(error["type"], "error", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("demo.card"));
+    let combined = json!({
+        "type":"mount_prelude", "language":"monty", "name":"demo.main", "sha256":old["sha256"],
+        "source":"def _demo__card(): return 40\ndef _demo__panel__badge(): return 2",
+        "exports":[{"name":"demo.card","signature":"demo.card()"},
+                   {"name":"demo.panel.badge","signature":"demo.panel.badge()"}]});
+    let mut incomplete = combined.clone();
+    incomplete["source"] = json!("def _demo__card(): return 99");
+    assert_eq!(rpc(incomplete.clone())["type"], "error");
+    assert_eq!(list(), json!([]));
+    let mounted = rpc(combined.clone());
+    assert_eq!(mounted["updated"], true, "{mounted}");
+    assert_ne!(mounted["sha256"], old["sha256"]);
+    assert_eq!(rpc(combined.clone())["updated"], false);
+    let snapshot = list();
+    assert_eq!(snapshot.as_array().unwrap().len(), 1);
+    assert_eq!(snapshot[0]["exports"], combined["exports"]);
+    let run = |id| {
+        monty_eval(
+            &socket,
+            id,
+            &[],
+            "from demo import panel\ndemo.card() + panel.badge()",
+        )
+    };
+    assert_eval(run("first"), 1, "42");
+    assert_eq!(rpc(incomplete)["type"], "error");
+    assert_eq!(rpc(old)["type"], "error");
+    assert_eq!(list(), snapshot);
+    assert_eval(run("first"), 1, "42");
+    cli(&socket, "restart");
+    assert_eq!(list(), snapshot);
+    assert_eval(run("fresh"), 1, "42");
+    for name in ["demo_card", "demo_badge"] {
+        let missing = monty_eval(&socket, "fresh", &[], name);
+        assert_eq!(missing["status"], "error", "{missing}");
+    }
 }
 
 #[test]
@@ -2313,7 +2397,7 @@ fn monty_dynamic_names_respect_builtin_mount_and_retired_prefixes() {
     let mounted = exchange(
         &socket,
         json!({"type":"mount_prelude","language":"monty","name":"demo",
-        "source":"def banner(): return 42", "exports":[{"name":"banner","signature":"banner()"}]}),
+        "source":"def _demo__banner__card(): return 42", "exports":[{"name":"demo.banner.card","signature":"demo.banner.card()"}]}),
     )
     .0;
     assert_eq!(mounted["updated"], true, "{mounted}");
@@ -2333,6 +2417,7 @@ fn monty_dynamic_names_respect_builtin_mount_and_retired_prefixes() {
         op("fixture/two", &["fixture", "branch"]),
         op("fixture/three", &["files", "read", "op"]),
         op("fixture/four", &["banner", "op"]),
+        op("fixture/five", &["demo", "op"]),
         op("system.run", &["fixture", "decoy"]),
         op("fixture.other_tool", &["fixture", "readURL"]),
         // Dormant provider owns both its exact name and its normalized SDK leaf.
@@ -2347,7 +2432,7 @@ fn monty_dynamic_names_respect_builtin_mount_and_retired_prefixes() {
         1,
         "['fixture.read_url']",
     );
-    assert_eval(run("all(capabilities.describe(n) is None for n in ['system.run', 'files.read.op', 'banner.op'])"), 1, "True");
+    assert_eval(run("all(capabilities.describe(n) is None for n in ['system.run', 'files.read.op', 'banner.op', 'demo.op'])"), 1, "True");
     assert_eval(
         run("capabilities.describe('same.read_url').binding"),
         1,

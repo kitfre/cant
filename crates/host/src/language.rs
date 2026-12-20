@@ -15,6 +15,9 @@ pub enum MountPolicy {
     Frozen,
 }
 
+/// A fresh VM must be able to reserve every mounted global in its ledger.
+pub(crate) const MAX_MOUNT_GLOBALS: usize = 4096;
+
 /// Global slots owned by a mounted export. A qualified `demo.panel.draw`
 /// occupies both `demo` and the prebound `panel`; `demo.draw` only `demo`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,6 +27,21 @@ pub enum MountNames {
 }
 
 impl MountNames {
+    /// Check the public shape before trusting a stored or unchanged mount.
+    /// The runner additionally checks language keywords, globals and definitions.
+    pub fn valid_export(self, name: &str) -> bool {
+        if self == Self::Exact {
+            return true;
+        }
+        name.len() <= 128
+            && !name.contains("__")
+            && matches!(name.split('.').count(), 2 | 3)
+            && name.split('.').all(|part| {
+                part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+    }
+
     pub fn globals(self, export: &str) -> impl Iterator<Item = &str> {
         let (root, child) = match (self, export.split_once('.')) {
             (Self::Qualified, Some((root, tail))) => {

@@ -39,7 +39,7 @@ _cant_calls = None
 #[derive(Default)]
 pub struct Sdk {
     pub records: Records,
-    pin: String,
+    pub(crate) pin: String,
 }
 
 pub fn install(vm: &mut Vm) -> io::Result<Sdk> {
@@ -98,7 +98,7 @@ pub fn install(vm: &mut Vm) -> io::Result<Sdk> {
             ModuleFile {
                 path: "/_cant_pin.py".into(),
                 source:
-                    "from _cant_records import _roots\nfrom cant import inputs, results, to_wire"
+                    "from _cant_records import _roots\nfrom cant import inputs, results, to_wire\n_members = []"
                         .into(),
             },
         )),
