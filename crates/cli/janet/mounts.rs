@@ -1,5 +1,5 @@
-//! The first Execute fixes the entire manifest, even for discovery or an
-//! empty set. Only the separate host binding projection may change thereafter.
+//! Admission (or the first Execute without an image channel) freezes the
+//! entire manifest, even for discovery or an empty set. Only tools may change.
 use cant_host::sessions::validate_mounts;
 use cant_janet_vm::{Export, Mode, Mount, Vm};
 use cant_lang_janet::{CheckedBinding, JANET};
@@ -11,20 +11,32 @@ use std::{
     io::{self, Read, Write},
 };
 
-#[derive(Default)]
 pub struct Frozen {
     records: Vec<MountedPrelude>,
     exports: BTreeMap<String, (usize, usize)>,
 }
 
 impl Frozen {
-    pub fn install(vm: &mut Vm, records: Vec<MountedPrelude>, mode: Mode) -> io::Result<Self> {
+    pub fn new(records: Vec<MountedPrelude>) -> io::Result<Self> {
         validate_mounts(JANET, &records).map_err(io::Error::other)?;
         let mut exports = BTreeMap::new();
-        let mut docs = BTreeMap::new();
         for (i, mount) in records.iter().enumerate() {
             for (j, e) in mount.exports.iter().enumerate() {
                 exports.insert(e.name.clone(), (i, j));
+            }
+        }
+        Ok(Self { records, exports })
+    }
+
+    pub fn records(&self) -> &[MountedPrelude] {
+        &self.records
+    }
+
+    pub fn install(&self, vm: &mut Vm, mode: Mode) -> io::Result<()> {
+        let records = self.records();
+        let mut docs = BTreeMap::new();
+        for mount in records {
+            for e in &mount.exports {
                 let mut text = e.signature.clone();
                 if let Some(doc) = &e.doc {
                     text.push('\n');
@@ -53,9 +65,7 @@ impl Frozen {
                 exports,
             })
             .collect();
-        vm.install_mounts(&modules, mode)
-            .map_err(io::Error::other)?;
-        Ok(Self { records, exports })
+        vm.install_mounts(&modules, mode).map_err(io::Error::other)
     }
 
     pub fn for_execute<'a>(
@@ -69,7 +79,11 @@ impl Frozen {
                 return Err(io::Error::other("Changed Janet prelude snapshot"))
             }
             Some(frozen) => frozen,
-            None => slot.insert(Self::install(vm, records, Mode::Live)?),
+            None => {
+                let frozen = Self::new(records)?;
+                frozen.install(vm, Mode::Live)?;
+                slot.insert(frozen)
+            }
         };
         if !frozen.exports.is_empty()
             && bindings.iter().any(|b| {
@@ -106,16 +120,16 @@ pub fn check(input: impl Read, mut output: impl Write) -> io::Result<()> {
         reserved,
     } = serde_json::from_slice(&bytes)?;
     let compile = |records| {
-        // The VM owns a thread-local slot. Drop it between independent checks.
-        let mut vm = Vm::new().map_err(io::Error::other)?;
-        let frozen = Frozen::install(&mut vm, records, Mode::Pure)?;
+        let frozen = Frozen::new(records)?;
         if reserved
             .iter()
             .any(|name| frozen.exports.contains_key(name))
         {
             return Err(io::Error::other("Reserved Janet prelude export"));
         }
-        Ok(())
+        // The VM owns a thread-local slot. Drop it between independent checks.
+        let mut vm = Vm::new().map_err(io::Error::other)?;
+        frozen.install(&mut vm, Mode::Pure)
     };
     if !siblings.is_empty() {
         compile(vec![candidate.clone()])?;
@@ -182,8 +196,10 @@ mod tests {
     #[test]
     fn preseeded_empty_set_never_installs_after_admission() {
         let mut vm = Vm::new().unwrap();
+        let frozen = Frozen::new(vec![]).unwrap();
+        frozen.install(&mut vm, Mode::Live).unwrap();
         vm.install(&[]).unwrap();
-        let mut slot = Some(Frozen::default());
+        let mut slot = Some(frozen);
         Frozen::for_execute(&mut slot, &mut vm, vec![], &[]).unwrap();
         assert!(Frozen::for_execute(&mut slot, &mut vm, vec![card()], &[]).is_err());
     }

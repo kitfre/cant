@@ -4,6 +4,8 @@ use crate::{
     capability::CapabilityCatalog,
     language::{GuestLanguage, Language, MountNames, MAX_MOUNT_GLOBALS},
 };
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+use cant_protocol::runner::janet::{MountId, MAX_MOUNTS};
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
 use std::{
@@ -165,6 +167,22 @@ pub fn validate_mounts(language: Language, mounts: &[MountedPrelude]) -> Result<
     Ok(())
 }
 
+/// Encode an already validated snapshot for the private Janet image socket.
+/// Hash the exact ordered bytes sent to the worker, including an empty array.
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub fn encode_janet_mounts(rows: &[MountedPrelude]) -> Result<(MountId, Vec<u8>), String> {
+    let mut bytes = vec![0; MAX_MOUNTS];
+    let mut out = std::io::Cursor::new(&mut bytes[..]);
+    serde_json::to_writer(&mut out, rows).map_err(|e| e.to_string())?;
+    let len = out.position() as usize;
+    bytes.truncate(len);
+    bytes.shrink_to_fit();
+    let mut hash = Sha256::new();
+    hash.update(b"cant/janet/mounts/v1\0");
+    hash.update(&bytes);
+    Ok((MountId(hash.finalize().into()), bytes))
+}
+
 fn content_hash(p: &MountedPrelude) -> Result<String, String> {
     let bytes = serde_json::to_vec(&(&p.language, &p.preview_kinds, &p.source, &p.exports))
         .map_err(|e| e.to_string())?;
@@ -319,6 +337,34 @@ mod tests {
             signature: format!("{name}()"),
             doc: None,
         }
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[test]
+    fn janet_mount_bytes_are_domain_bound_and_bounded() {
+        let (empty, bytes) = encode_janet_mounts(&[]).unwrap();
+        assert_eq!(bytes, b"[]");
+        assert_eq!(
+            empty.0,
+            <[u8; 32]>::from(Sha256::digest(b"cant/janet/mounts/v1\0[]"))
+        );
+        let mut rows = [MountedPrelude {
+            name: "demo".into(),
+            language: "janet".into(),
+            preview_kinds: vec![],
+            source: String::new(),
+            exports: vec![export("demo/card")],
+            sha256: String::new(),
+        }];
+        // Exercise the wire boundary independently of single-source policy.
+        let overhead = serde_json::to_vec(&rows).unwrap().len();
+        rows[0].source = "a".repeat(MAX_MOUNTS - overhead);
+        let (id, bytes) = encode_janet_mounts(&rows).unwrap();
+        assert_eq!(bytes.len(), MAX_MOUNTS);
+        assert_eq!(bytes, serde_json::to_vec(&rows).unwrap());
+        assert!(id != empty);
+        rows[0].source.push('a');
+        assert!(encode_janet_mounts(&rows).is_err());
     }
 
     #[test]

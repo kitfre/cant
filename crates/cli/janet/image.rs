@@ -1,9 +1,11 @@
 //! Private, one-shot admission from the trusted direct launcher only. The
 //! image socket is never a Janet port or part of the execution protocol.
-use crate::bindings::Registry;
-use cant_janet_vm::{SaveIssue, Snapshot, Vm, MAX_IMAGE_BYTES};
+use crate::{bindings::Registry, mounts::Frozen};
+use cant_host::sessions::encode_janet_mounts;
+use cant_janet_vm::{Mode, SaveIssue, Snapshot, Vm, MAX_IMAGE_BYTES};
 use cant_protocol::runner::janet::{
-    Accepted, Admission, Frontier, Issue, Offer, Outcome, Report, Start, Transfer, FD_ARG, MAX_BODY,
+    Accepted, Admission, Frontier, Issue, Offer, Outcome, Report, Start, Transfer, FD_ARG,
+    MAX_BODY, MAX_MOUNTS, VERSION,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -109,7 +111,7 @@ fn offer() -> io::Result<Offer> {
         .finalize()
         .into();
     Ok(Offer {
-        version: 1,
+        version: VERSION,
         executable,
         stamp,
     })
@@ -122,10 +124,14 @@ pub struct Channel {
     run: u64,
 }
 
-fn receive_start(wire: &mut Transfer<'_>, identity: Offer) -> io::Result<(Accepted, Vec<u8>)> {
+fn receive_start(
+    wire: &mut Transfer<'_>,
+    identity: Offer,
+) -> io::Result<(Accepted, Frozen, Vec<u8>)> {
     let admission: Admission = wire.receive()?;
     let launch = admission.launch;
-    if launch == 0 || admission.offer != identity {
+    let mounts_len = admission.mounts_len as usize;
+    if launch == 0 || admission.offer != identity || !(2..=MAX_MOUNTS).contains(&mounts_len) {
         return Err(invalid());
     }
     let (frontier, length) = match admission.start {
@@ -139,13 +145,29 @@ fn receive_start(wire: &mut Transfer<'_>, identity: Offer) -> io::Result<(Accept
         }
         _ => return Err(invalid()),
     };
+    let mut preamble = vec![0; mounts_len];
+    wire.read_exact(&mut preamble)?;
     let mut body = vec![0; length];
     wire.read_exact(&mut body)?;
     // Require the parent to close its write half BEFORE native entry.
     if wire.read(&mut [0])? != 0 {
         return Err(invalid());
     }
-    Ok((Accepted { launch, frontier }, body))
+    let records = serde_json::from_slice(&preamble).map_err(|_| invalid())?;
+    let frozen = Frozen::new(records).map_err(|_| invalid())?;
+    let (mounts, canonical) = encode_janet_mounts(frozen.records()).map_err(|_| invalid())?;
+    if canonical != preamble || mounts != admission.mounts {
+        return Err(invalid());
+    }
+    Ok((
+        Accepted {
+            launch,
+            frontier,
+            mounts,
+        },
+        frozen,
+        body,
+    ))
 }
 
 impl Inherited {
@@ -154,27 +176,34 @@ impl Inherited {
         vm: &mut Vm,
         registry: &mut Registry,
         submission: &mut u64,
-    ) -> io::Result<Channel> {
+    ) -> io::Result<(Channel, Frozen)> {
         let mut wire = Transfer::new(&self.0, Instant::now() + Duration::from_secs(30));
         let identity = offer()?;
         wire.send(&identity)?;
-        let (accepted, body) = receive_start(&mut wire, identity)?;
-        let Accepted { launch, frontier } = accepted;
+        let (accepted, frozen, body) = receive_start(&mut wire, identity)?;
+        let Accepted {
+            launch, frontier, ..
+        } = accepted;
+        frozen.install(vm, Mode::Live)?;
         if !body.is_empty() {
-            // SAFETY: only our trusted direct launcher supplies complete original
-            // snapshots from a matching worker. No source other than this verified
-            // inherited port is accepted. The VM has only run its bootstrap.
+            // SAFETY: only the trusted direct launcher supplies complete original
+            // images and their matching ordered mount identity from this exact
+            // executable and ABI. We checked the canonical manifest against that
+            // identity and installed it Live on the pristine VM before decoding.
             unsafe { vm.restore_verified(&body) }.map_err(|_| invalid())?;
         }
         registry.reseed(vm, frontier.serial)?;
         *submission = frontier.submission;
         wire.send(&accepted)?;
-        Ok(Channel {
-            socket: self.0,
-            launch,
-            attempt: frontier.attempt,
-            run: 0,
-        })
+        Ok((
+            Channel {
+                socket: self.0,
+                launch,
+                attempt: frontier.attempt,
+                run: 0,
+            },
+            frozen,
+        ))
     }
 }
 
@@ -224,16 +253,32 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cant_protocol::runner::janet::MAX_HEADER;
+    use cant_protocol::runner::{
+        janet::{MountId, MAX_HEADER},
+        MountedPrelude, PreludeExport,
+    };
     use std::net::Shutdown;
 
     const ID: Offer = Offer {
-        version: 1,
+        version: VERSION,
         executable: [1; 32],
         stamp: [2; 32],
     };
 
-    fn rejected(send: impl FnOnce(&mut Transfer<'_>), eof: bool) -> io::ErrorKind {
+    fn fresh(bytes: &[u8]) -> Admission {
+        let hash = Sha256::new()
+            .chain_update(b"cant/janet/mounts/v1\0")
+            .chain_update(bytes);
+        Admission {
+            launch: 1,
+            offer: ID,
+            mounts_len: bytes.len() as u32,
+            mounts: MountId(hash.finalize().into()),
+            start: Start::Fresh,
+        }
+    }
+
+    fn receive(send: impl FnOnce(&mut Transfer<'_>), eof: bool) -> io::Result<Accepted> {
         let (tx, rx) = UnixStream::pair().unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         send(&mut Transfer::new(&tx, until));
@@ -243,10 +288,88 @@ mod tests {
         } else {
             Instant::now() + Duration::from_millis(100)
         };
-        receive_start(&mut Transfer::new(&rx, deadline), ID)
+        receive_start(&mut Transfer::new(&rx, deadline), ID).map(|(accepted, _, _)| accepted)
+    }
+
+    fn frame(msg: &Admission, bytes: &[u8]) -> io::Result<Accepted> {
+        receive(
+            |w| {
+                w.send(msg).unwrap();
+                w.write_all(bytes).unwrap();
+            },
+            true,
+        )
+    }
+
+    fn rejected(send: impl FnOnce(&mut Transfer<'_>), eof: bool) -> io::ErrorKind {
+        receive(send, eof)
             .err()
             .expect("bad admission accepted")
             .kind()
+    }
+
+    #[test]
+    fn fresh_requires_exact_canonical_preamble_and_digest() {
+        use io::ErrorKind::{InvalidData, UnexpectedEof};
+        let msg = fresh(b"[]");
+        assert!(frame(&msg, b"[]").unwrap().mounts == msg.mounts);
+        for len in [0, 1, MAX_MOUNTS + 1, u32::MAX as usize] {
+            let bad = Admission {
+                mounts_len: len as u32,
+                ..fresh(b"[]")
+            };
+            assert_eq!(frame(&bad, b"").err().unwrap().kind(), InvalidData);
+        }
+        for (payload, expected) in [
+            (b"".as_slice(), UnexpectedEof),
+            (b"[", UnexpectedEof),
+            (b"[]!", InvalidData),
+            (b"{}", InvalidData),
+        ] {
+            assert_eq!(frame(&msg, payload).err().unwrap().kind(), expected);
+        }
+        let mut bad = fresh(b"[]");
+        bad.mounts.0[0] ^= 1;
+        assert!(frame(&bad, b"[]").is_err());
+        // Neither the raw nor the canonical digest permits alternate encodings.
+        let spaced = b"[ ]";
+        assert!(frame(&fresh(spaced), spaced).is_err());
+        bad = fresh(spaced);
+        bad.mounts = msg.mounts;
+        assert!(frame(&bad, spaced).is_err());
+    }
+
+    #[test]
+    fn matching_wire_digest_cannot_bless_invalid_or_unordered_rows() {
+        let module = |name: &str| {
+            let source = format!("(defn demo/{name} [] nil)");
+            let exports = vec![PreludeExport {
+                name: format!("demo/{name}"),
+                signature: format!("(demo/{name})"),
+                doc: None,
+            }];
+            let bytes =
+                serde_json::to_vec(&("janet", Vec::<String>::new(), &source, &exports)).unwrap();
+            MountedPrelude {
+                name: name.into(),
+                language: "janet".into(),
+                preview_kinds: vec![],
+                source,
+                exports,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let mut rows = [module("alpha"), module("beta")];
+        let accept = |rows: &[MountedPrelude]| {
+            let bytes = serde_json::to_vec(rows).unwrap();
+            frame(&fresh(&bytes), &bytes).is_ok()
+        };
+        assert!(accept(&rows));
+        rows.reverse();
+        assert!(!accept(&rows));
+        rows.reverse();
+        rows[1].exports[0].doc = Some("changed".into());
+        assert!(!accept(&rows));
     }
 
     #[test]
@@ -266,11 +389,10 @@ mod tests {
             };
             let start = Start::Restore { frontier, length };
             let msg = Admission {
-                launch: 1,
-                offer: ID,
                 start,
+                ..fresh(b"[]")
             };
-            assert_eq!(rejected(|w| w.send(&msg).unwrap(), true), expected);
+            assert_eq!(frame(&msg, b"[]").err().unwrap().kind(), expected);
         }
         assert_eq!(rejected(|_| {}, true), UnexpectedEof);
         assert_eq!(
@@ -279,25 +401,17 @@ mod tests {
         );
         let over = (MAX_HEADER as u16 - 1).to_be_bytes();
         assert_eq!(rejected(|w| w.write_all(&over).unwrap(), true), InvalidData);
-        let fresh = Admission {
-            launch: 1,
-            offer: ID,
-            start: Start::Fresh,
-        };
+        let fresh = fresh(b"[]");
         assert!(matches!(
-            rejected(|w| w.send(&fresh).unwrap(), false),
-            TimedOut | WouldBlock
-        ));
-        assert_eq!(
             rejected(
                 |w| {
                     w.send(&fresh).unwrap();
-                    w.send(&fresh).unwrap()
+                    w.write_all(b"[]").unwrap();
                 },
-                true
+                false
             ),
-            InvalidData
-        );
+            TimedOut | WouldBlock
+        ));
         let mut extra = serde_json::to_value(fresh).unwrap();
         extra["unexpected"] = "sentinel".into();
         assert_eq!(rejected(|w| w.send(&extra).unwrap(), true), InvalidData);

@@ -1,7 +1,9 @@
 //! Isolated direct parent. Only a matching child can produce an Image. Never
 //! send native data through the scripted stdio tracer, a path or a diagnostic.
 use super::{answer, execute, numbered, workflow, WORKER};
-use cant_protocol::runner::{janet::*, DEFAULT_MAX_PROTOCOL_BYTES};
+use cant_host::sessions::{encode_janet_mounts, validate_mounts};
+use cant_lang_janet::JANET;
+use cant_protocol::runner::{janet::*, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +22,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+
+#[path = "images/mounts.rs"]
+mod mounts;
 
 const STARTUP: Duration = Duration::from_secs(30);
 const EXCHANGE: Duration = Duration::from_secs(5);
@@ -46,6 +51,16 @@ enum Port {
     Missing,
     Pipe,
     WrongPeer,
+}
+
+fn mount_id(bytes: &[u8]) -> MountId {
+    MountId(
+        Sha256::new()
+            .chain_update(b"cant/janet/mounts/v1\0")
+            .chain_update(bytes)
+            .finalize()
+            .into(),
+    )
 }
 
 fn digest(mut exe: File) -> [u8; 32] {
@@ -145,7 +160,7 @@ impl Worker {
         let ready = frame(&mut BufReader::new(Transfer::new(&worker.stdio, deadline)));
         assert!(
             ready
-                == json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":false}})
+                == json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
         );
         let running = File::open(format!("/proc/{}/exe", worker.child.id())).unwrap();
         let identity = |f: &File| {
@@ -156,17 +171,26 @@ impl Worker {
         let expected = digest(pinned);
         assert!(digest(running) == expected);
         let offer: Offer = Transfer::new(&worker.side, deadline).receive().unwrap();
-        assert!(offer.version == 1 && offer.executable == expected);
+        assert!(offer.version == VERSION && offer.executable == expected);
         (worker, offer)
     }
 }
 
+// A restore takes no caller-supplied manifest. Only the exact ordered set
+// acknowledged by the worker that emitted the body travels with that body.
+enum Boot {
+    Fresh(Vec<MountedPrelude>),
+    Restore(Image),
+}
+
 struct Image {
+    rows: Vec<MountedPrelude>,
     offer: Offer,
     frontier: Frontier,
     body: Vec<u8>,
 }
 struct Parent {
+    rows: Vec<MountedPrelude>,
     worker: Worker,
     offer: Offer,
     launch: u64,
@@ -176,36 +200,46 @@ struct Parent {
 }
 
 impl Parent {
-    fn open(saved: Option<Image>) -> Self {
+    fn open(boot: Boot) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let launch = NEXT.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + STARTUP;
         let (worker, offer) = Worker::offered(deadline);
         let mut wire = Transfer::new(&worker.side, deadline);
-        let (start, frontier, body) = if let Some(image) = saved {
-            assert!(offer == image.offer && (1..=MAX_BODY).contains(&image.body.len()));
-            (
-                Start::Restore {
-                    frontier: image.frontier,
-                    length: image.body.len() as u32,
-                },
-                image.frontier,
-                image.body,
-            )
-        } else {
-            (Start::Fresh, Frontier::default(), Vec::new())
+        let (start, frontier, body, rows) = match boot {
+            Boot::Fresh(rows) => (Start::Fresh, Frontier::default(), Vec::new(), rows),
+            Boot::Restore(image) => {
+                assert!(offer == image.offer && (1..=MAX_BODY).contains(&image.body.len()));
+                (
+                    Start::Restore {
+                        frontier: image.frontier,
+                        length: image.body.len() as u32,
+                    },
+                    image.frontier,
+                    image.body,
+                    image.rows,
+                )
+            }
         };
+        validate_mounts(JANET, &rows).unwrap();
+        let (mounts, bytes) = encode_janet_mounts(&rows).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&rows).unwrap());
+        assert!(mounts == mount_id(&bytes));
         wire.send(&Admission {
             launch,
             offer,
             start,
+            mounts,
+            mounts_len: bytes.len() as u32,
         })
         .unwrap();
+        wire.write_all(&bytes).unwrap();
         wire.write_all(&body).unwrap();
         worker.side.shutdown(Shutdown::Write).unwrap();
         let ack: Accepted = wire.receive().unwrap();
-        assert!(ack.launch == launch && ack.frontier == frontier);
+        assert!(ack.launch == launch && ack.frontier == frontier && ack.mounts == mounts);
         Self {
+            rows,
             worker,
             offer,
             launch,
@@ -218,15 +252,19 @@ impl Parent {
     fn restart(self) -> Self {
         let image = self.image.expect("last save unavailable");
         drop(self.worker);
-        Self::open(Some(image))
+        Self::open(Boot::Restore(image))
     }
 
-    fn rejected_call(self, run: &str, submission: u64) {
+    fn rejected_call(self, run: &str, submission: u64, rows: &[MountedPrelude]) {
         let mut request = numbered(workflow(r#"(room/get "room/stale")"#), submission);
         request["runId"] = run.into();
-        let mut wire = Transfer::new(&self.worker.stdio, Instant::now() + EXCHANGE);
-        writeln!(wire, "{request}").unwrap();
-        assert_eq!(frame(&mut BufReader::new(wire))["type"], "fatal");
+        request["preludes"] = json!(rows);
+        let deadline = Instant::now() + EXCHANGE;
+        let mut wire = BufReader::new(Transfer::new(&self.worker.stdio, deadline));
+        writeln!(wire.get_mut(), "{request}").unwrap();
+        assert_eq!(frame(&mut wire)["type"], "fatal"); // no ToolCall
+        expect_eof(wire);
+        expect_eof(Transfer::new(&self.worker.side, deadline)); // no Report
     }
 
     fn execute(&mut self, mut request: Value, effect: Option<&str>) -> Value {
@@ -234,6 +272,7 @@ impl Parent {
         self.run += 1;
         let run_id = format!("r{}", self.run);
         request["runId"] = run_id.clone().into();
+        request["preludes"] = json!(self.rows);
         let deadline = Instant::now() + EXCHANGE;
         let mut io = BufReader::new(Transfer::new(&self.worker.stdio, deadline));
         writeln!(io.get_mut(), "{request}").unwrap();
@@ -269,6 +308,7 @@ impl Parent {
                 let mut body = vec![0; length as usize];
                 wire.read_exact(&mut body).unwrap();
                 self.image = Some(Image {
+                    rows: self.rows.clone(),
                     offer: self.offer,
                     frontier: self.frontier,
                     body,
@@ -283,7 +323,7 @@ impl Parent {
 
 #[test]
 fn closures_and_retired_calls_across_three_workers() {
-    let mut first = Parent::open(None);
+    let mut first = Parent::open(Boot::Fresh(vec![]));
     let mut setup = numbered(
         workflow(
             r#"
@@ -359,12 +399,12 @@ fn closures_and_retired_calls_across_three_workers() {
         "3"
     );
     // Repeated launch-local run ID must fail before a call.
-    third.rejected_call("r4", 10);
+    third.rejected_call("r4", 10, &[]);
 }
 
 #[test]
 fn refusal_keeps_the_completion_and_the_live_worker() {
-    let mut parent = Parent::open(None);
+    let mut parent = Parent::open(Boot::Fresh(vec![]));
     let large = numbered(
         workflow(r#"(room/get "room/once") (var data (range 100000)) 7"#),
         1,
@@ -378,12 +418,12 @@ fn refusal_keeps_the_completion_and_the_live_worker() {
     );
     assert_eq!(parent.execute(next, None)["value"]["preview"], "100000");
     // With no new evaluations, a repeated saved ID must already be refused.
-    parent.restart().rejected_call("r1", 2);
+    parent.restart().rejected_call("r1", 2, &[]);
 }
 
 #[test]
 fn lost_save_does_not_replay_an_accepted_call() {
-    let parent = Parent::open(None);
+    let parent = Parent::open(Boot::Fresh(vec![]));
     let mut run = numbered(workflow(r#"(room/get "room/once") 7"#), 1);
     run["runId"] = "r1".into();
     let mut io = BufReader::new(Transfer::new(
@@ -448,9 +488,11 @@ fn admission_rejects_wrong_identity() {
                 launch: 1,
                 offer,
                 start: Start::Fresh,
+                mounts: mount_id(b"[]"),
+                mounts_len: 2,
             })
             .unwrap();
-        w.side.shutdown(Shutdown::Write).unwrap();
+        // Invalid identity must fail on the header alone, before reading mounts.
         let failed = frame(&mut BufReader::new(Transfer::new(&w.stdio, deadline)));
         assert!(
             failed["type"] == "fatal"

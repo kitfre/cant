@@ -19,6 +19,8 @@ use drain::{Drain, Phase, Ticket};
 pub mod driver;
 pub mod pi_rpc;
 mod preludes;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub use preludes::encode_janet_mounts;
 pub use preludes::validate_mounts;
 mod previews;
 pub(crate) mod reply_routes;

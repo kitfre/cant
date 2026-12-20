@@ -172,13 +172,7 @@ impl Wire {
         let mut vm = Vm::new().map_err(io::Error::other)?;
         let mut registry = Registry::default();
         let mut last_submission = 0;
-        // Image admission does not yet carry a manifest. Lock those workers
-        // to the empty set without trying to install after a restore.
-        #[cfg(target_os = "linux")]
-        let mounted_preludes = self.inherited.is_none();
-        #[cfg(not(target_os = "linux"))]
-        let mounted_preludes = true;
-        let mut frozen = (!mounted_preludes).then(Frozen::default);
+        let mut frozen = None;
         self.send(&Child::Ready {
             protocol_version: RUNNER_PROTOCOL_VERSION,
             runner: RunnerIdentity {
@@ -186,18 +180,19 @@ impl Wire {
                 program_format: JANET.program_format.into(),
                 submission_ids: true,
                 additive_bindings: true,
-                mounted_preludes,
+                mounted_preludes: true,
             },
         })?;
         #[cfg(target_os = "linux")]
-        let mut images = self
-            .inherited
-            .take()
-            .map(|port| {
-                port.admit(&mut vm, &mut registry, &mut last_submission)
-                    .map_err(|_| io::Error::other("Janet image admission failed"))
-            })
-            .transpose()?;
+        let mut images = if let Some(port) = self.inherited.take() {
+            let (channel, mounts) = port
+                .admit(&mut vm, &mut registry, &mut last_submission)
+                .map_err(|_| io::Error::other("Janet image admission failed"))?;
+            frozen = Some(mounts);
+            Some(channel)
+        } else {
+            None
+        };
         loop {
             let frame = self.read()?;
             let Parent::Execute {

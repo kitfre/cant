@@ -24,6 +24,38 @@ pub(super) struct Link {
     offer: Offer,
 }
 
+impl Link {
+    fn admit(self, frontier: Frontier, body: &[u8], deadline: Instant) -> io::Result<Self> {
+        let mut wire = Transfer::new(&self.socket, deadline.into_std());
+        // Only the empty snapshot is eligible until checkpoints bind reservations to mounts.
+        let (mounts, bytes) =
+            crate::sessions::encode_janet_mounts(&[]).map_err(|_| io::ErrorKind::InvalidData)?;
+        let start = if body.is_empty() {
+            Start::Fresh
+        } else {
+            Start::Restore {
+                frontier,
+                length: body.len() as u32,
+            }
+        };
+        wire.send(&Admission {
+            launch: self.launch,
+            offer: self.offer,
+            mounts_len: bytes.len() as u32,
+            mounts,
+            start,
+        })?;
+        wire.write_all(&bytes)?;
+        wire.write_all(body)?;
+        self.socket.shutdown(Shutdown::Write)?;
+        let ack: Accepted = wire.receive()?;
+        if ack.launch != self.launch || ack.frontier != frontier || ack.mounts != mounts {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sequence(u32);
 impl Sequence {
@@ -64,7 +96,7 @@ fn identify(pinned: File, pid: u32, socket: &UnixStream, deadline: Instant) -> i
         return Err(io::ErrorKind::InvalidData.into());
     }
     let offer: Offer = Transfer::new(socket, deadline.into_std()).receive()?;
-    if offer.version != 1
+    if offer.version != VERSION
         || offer.executable != digest(pinned)?
         || offer.executable != digest(running)?
     {
@@ -112,7 +144,7 @@ impl RunnerExecutor {
                 || id.program_format != "janet"
                 || !id.submission_ids
                 || !id.additive_bindings
-                || id.mounted_preludes
+                || !id.mounted_preludes
             {
                 return None;
             }
@@ -147,30 +179,12 @@ impl RunnerExecutor {
                 return None;
             }
             child.link = Some(
-                tokio::task::spawn_blocking(move || {
-                    let mut wire = Transfer::new(&link.socket, deadline.into_std());
-                    let start = if !body.is_empty() {
-                        Start::Restore {
-                            frontier,
-                            length: body.len() as u32,
-                        }
-                    } else {
-                        Start::Fresh
-                    };
-                    wire.send(&Admission {
-                        launch,
-                        offer: link.offer,
-                        start,
-                    })
-                    .ok()?;
-                    wire.write_all(&body).ok()?;
-                    link.socket.shutdown(Shutdown::Write).ok()?;
-                    let ack: Accepted = wire.receive().ok()?;
-                    (ack.launch == launch && ack.frontier == frontier).then_some(link)
-                })
-                .await
-                .ok()??,
+                tokio::task::spawn_blocking(move || link.admit(frontier, &body, deadline))
+                    .await
+                    .ok()?
+                    .ok()?,
             );
+            child.frozen_mounts = Some(Vec::new());
             let mut executor = Self::new(command);
             executor.child = Some(child);
             Some(Ok(Opened {
@@ -265,5 +279,61 @@ impl RunnerExecutor {
         .ok()??;
         child.link = Some(link);
         Some(snapshot)
+    }
+}
+
+#[test]
+fn admission_sends_empty_array_and_requires_exact_ack() {
+    let (mounts, _) = crate::sessions::encode_janet_mounts(&[]).unwrap();
+    let frontier = Frontier::default();
+    let launch = 7;
+    let offer = Offer {
+        version: VERSION,
+        executable: [1; 32],
+        stamp: [2; 32],
+    };
+    let exchange = |ack: Accepted| {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut wire = Transfer::new(&peer, deadline.into_std());
+        wire.send(&ack).unwrap();
+        let link = Link {
+            socket,
+            launch,
+            offer,
+        };
+        let result = link.admit(frontier, &[], deadline);
+        let admission: Admission = wire.receive().unwrap();
+        assert!(matches!(admission.start, Start::Fresh));
+        assert!(admission.mounts == mounts && admission.mounts_len == 2);
+        let mut bytes = Vec::new();
+        wire.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"[]");
+        result
+    };
+    let ack = || Accepted {
+        launch,
+        mounts,
+        frontier,
+    };
+    assert!(exchange(ack()).is_ok());
+    for bad in [
+        Accepted {
+            launch: launch + 1,
+            ..ack()
+        },
+        Accepted {
+            mounts: MountId([0; 32]),
+            ..ack()
+        },
+        Accepted {
+            frontier: Frontier {
+                serial: 1,
+                ..frontier
+            },
+            ..ack()
+        },
+    ] {
+        assert!(matches!(exchange(bad), Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
 }

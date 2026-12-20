@@ -536,7 +536,13 @@ impl ReplWorkspace {
             &self.catalog,
             self.language.as_ref(),
             self.adapters.scoped_registrations(Some(&self.session_id)),
-            self.sessions.preludes.snapshot(),
+            // Durable Janet admitted exactly [] before restore. A mount racing the
+            // handshake must not change the catalog or the first Execute.
+            if self.durable() {
+                Vec::new()
+            } else {
+                self.sessions.preludes.snapshot()
+            },
             reply,
             &self.disabled_namespaces,
             std::slice::from_mut(&mut contracts),

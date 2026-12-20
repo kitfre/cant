@@ -1,5 +1,6 @@
 //! Private Janet image socket only. These are not runner NDJSON messages.
-//! The native body follows its header verbatim and is never a serde field.
+//! Admission is followed by the canonical mounts array (even `[]`), then
+//! the optional native body. Neither payload is embedded in the header.
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
@@ -7,10 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const VERSION: u32 = 2;
 pub const FD_ARG: &str = "--janet-image-fd=";
 /// Includes the big-endian u16 length prefix.
 pub const MAX_HEADER: usize = 1024;
 pub const MAX_BODY: usize = 1 << 20;
+pub const MAX_MOUNTS: usize = 512 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountId(pub [u8; 32]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +39,8 @@ pub struct Frontier {
 pub struct Admission {
     pub launch: u64,
     pub offer: Offer,
+    pub mounts_len: u32,
+    pub mounts: MountId,
     pub start: Start,
 }
 
@@ -47,6 +55,7 @@ pub enum Start {
 #[serde(deny_unknown_fields)]
 pub struct Accepted {
     pub launch: u64,
+    pub mounts: MountId,
     pub frontier: Frontier,
 }
 
@@ -131,5 +140,37 @@ impl Write for Transfer<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[test]
+fn maximum_admission_and_ack_fit_the_header_budget() {
+    let frontier = Frontier {
+        attempt: u64::MAX,
+        submission: u64::MAX,
+        serial: u32::MAX,
+    };
+    let mounts = MountId([255; 32]);
+    let admission = Admission {
+        launch: u64::MAX,
+        offer: Offer {
+            version: VERSION,
+            executable: [255; 32],
+            stamp: [255; 32],
+        },
+        mounts_len: MAX_MOUNTS as u32,
+        mounts,
+        start: Start::Restore {
+            frontier,
+            length: MAX_BODY as u32,
+        },
+    };
+    let ack = Accepted {
+        launch: u64::MAX,
+        mounts,
+        frontier,
+    };
+    for header in [serde_json::to_vec(&admission), serde_json::to_vec(&ack)] {
+        assert!(header.unwrap().len() + 2 <= MAX_HEADER);
     }
 }
