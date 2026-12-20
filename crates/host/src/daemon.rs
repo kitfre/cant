@@ -21,24 +21,16 @@ use tokio_util::sync::CancellationToken;
 
 fn describe_repl_request(
     request: &cant_protocol::daemon::ReplRequest,
-    language: &str,
     installed: crate::language::Language,
 ) -> (String, String, Option<String>, Option<String>) {
     use cant_protocol::daemon::ReplRequest;
     match request {
-        ReplRequest::Eval { code, .. } => {
-            let lang = if language.eq_ignore_ascii_case(installed.id) || language.is_empty() {
-                installed.program_format.to_string()
-            } else {
-                language.to_string()
-            };
-            (
-                "repl eval".into(),
-                "repl eval".into(),
-                Some(code.clone()),
-                Some(lang),
-            )
-        }
+        ReplRequest::Eval { code, .. } => (
+            "repl eval".into(),
+            "repl eval".into(),
+            Some(code.clone()),
+            Some(installed.program_format.to_string()),
+        ),
         ReplRequest::Inspect { name, .. } => {
             let detail = match name {
                 Some(n) => format!("repl inspect {n}"),
@@ -531,18 +523,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
-                let track_sid = manager
-                    .sessions()
-                    .has_session(&key.session_id)
-                    .then(|| key.session_id.clone());
-                let call_meta = track_sid.as_ref().map(|sid| {
+                let run = manager.run_target(key, request, attached, |sid, request| {
+                    if !manager.sessions().has_session(sid) {
+                        return None;
+                    }
                     let call_id =
                         format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-                    let (tool_name, summary, code, lang) = describe_repl_request(
-                        &request,
-                        &key.language,
-                        manager.language().identity(),
-                    );
+                    let (tool_name, summary, code, lang) =
+                        describe_repl_request(request, manager.language().identity());
                     manager.sessions().emit_repl_activity(
                         sid,
                         call_id.clone(),
@@ -553,14 +541,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         lang.clone(),
                         None,
                     );
-                    (sid.clone(), call_id, tool_name, summary, code, lang)
+                    Some((sid.to_owned(), call_id, tool_name, summary, code, lang))
                 });
                 let result = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), manager.run_target(key, request, attached)) => result,
+                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), run) => result,
                 };
                 match result {
-                    Ok(reply) => {
+                    Ok((reply, call_meta)) => {
                         if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
                             // The existing completion event signals Kea to refresh its previews.
                             if is_eval {
@@ -583,21 +571,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                         }
                         DaemonResponse::Repl(reply)
                     }
-                    Err(message) => {
-                        if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
-                            manager.sessions().emit_repl_activity(
-                                &sid,
-                                call_id,
-                                tool_name,
-                                format!("{summary} (error)"),
-                                false,
-                                code,
-                                lang,
-                                Some(message.clone()),
-                            );
-                        }
-                        DaemonResponse::Error { message }
-                    }
+                    Err(message) => DaemonResponse::Error { message },
                 }
             }
             DaemonRequest::ListWorkspaces => DaemonResponse::Workspaces {
@@ -4070,11 +4044,12 @@ pub(crate) mod tests {
     async fn guest_boundary_rejected_eval_does_not_touch_restored_session() {
         let (_dir, manager) = restored_session();
         let sessions = manager.sessions();
-        let events = sessions.subscribe_events();
-        let key: cant_protocol::daemon::WorkspaceKey = serde_json::from_value(serde_json::json!({
-            "sessionId": "sess_dead", "cwd": "/workspace/demo", "language": "monty"
-        }))
-        .unwrap();
+        let mut events = sessions.subscribe_events();
+        let mut key: cant_protocol::daemon::WorkspaceKey =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "sess_dead", "cwd": "/workspace/demo", "language": "monty"
+            }))
+            .unwrap();
         let request = cant_protocol::daemon::ReplRequest::Eval {
             code: "answer = 42".into(),
             inputs: Default::default(),
@@ -4085,23 +4060,105 @@ pub(crate) mod tests {
                 request: request.clone(),
             },
             DaemonRequest::ReplAttached {
-                key,
-                request,
+                key: key.clone(),
+                request: request.clone(),
                 workspace_id: "old-workspace".into(),
             },
         ] {
             assert!(matches!(rpc(&manager, &call).await,
                 DaemonResponse::Error { message } if message.contains("Requested REPL language")));
         }
+        assert!(manager.list_workspaces().await.is_empty());
+
+        // The session ID and language survive a restart, but the workspace ID does not.
+        key.language = "steel".into();
+        key.disabled_namespaces = vec!["files".into()];
+        let history = cant_protocol::daemon::ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
+        };
+        let workspace_id = manager
+            .run(key.clone(), history.clone())
+            .await
+            .unwrap()
+            .workspace_id;
+        for (id, disabled, expected) in [
+            (
+                uuid::Uuid::new_v4().to_string(),
+                "files",
+                "no longer exists",
+            ),
+            (
+                workspace_id.clone(),
+                "system",
+                "incompatible disabled namespaces",
+            ),
+        ] {
+            let mut attached = key.clone();
+            attached.disabled_namespaces = vec![disabled.into()];
+            let call = DaemonRequest::ReplAttached {
+                key: attached,
+                request: request.clone(),
+                workspace_id: id,
+            };
+            assert!(matches!(rpc(&manager, &call).await,
+                DaemonResponse::Error { message } if message.contains(expected)));
+        }
         manager.store().flush();
         let rows = sessions.session_activities("sess_dead", 10).unwrap();
-        assert!(manager.list_workspaces().await.is_empty());
         assert!(
             events.is_empty() && rows.is_empty(),
             "events: {}, records: {}",
             events.len(),
             rows.len()
         );
+
+        // A compatible attachment inherits the workspace restrictions. Both RPCs
+        // emit exactly one start and one persisted completion, with matching IDs.
+        let mut attached = key.clone();
+        attached.disabled_namespaces.clear();
+        for call in [
+            DaemonRequest::Repl {
+                key,
+                request: history.clone(),
+            },
+            DaemonRequest::ReplAttached {
+                key: attached,
+                request: history,
+                workspace_id,
+            },
+        ] {
+            assert!(
+                matches!(rpc(&manager, &call).await, DaemonResponse::Repl(reply) if !reply.is_error)
+            );
+            let mut activity = |running| {
+                let (
+                    _,
+                    DaemonEvent::SessionActivity {
+                        active,
+                        call_id: Some(call_id),
+                        ..
+                    },
+                ) = events.try_recv().unwrap()
+                else {
+                    panic!("expected REPL activity");
+                };
+                assert_eq!(active, running);
+                call_id
+            };
+            let id = activity(true);
+            assert_eq!(activity(false), id);
+            assert!(events.is_empty());
+            manager.store().flush();
+            let rows = sessions.session_activities("sess_dead", 10).unwrap();
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.call_id.as_ref() == Some(&id))
+                    .count(),
+                1
+            );
+        }
         manager.store().shutdown();
     }
 

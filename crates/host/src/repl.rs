@@ -1064,15 +1064,20 @@ impl ReplManager {
         key: WorkspaceKey,
         request: ReplRequest,
     ) -> Result<ReplToolResponse, String> {
-        self.run_target(key, request, None).await
+        self.run_target(key, request, None, |_, _| ())
+            .await
+            .map(|(reply, ())| reply)
     }
 
-    pub(crate) async fn run_target(
+    /// Rejections return before `on_admitted`. Once admitted under the workspace
+    /// lock, even a guest error returns a reply paired with the caller's receipt.
+    pub(crate) async fn run_target<T>(
         &self,
         mut key: WorkspaceKey,
         request: ReplRequest,
         attached: Option<&str>,
-    ) -> Result<ReplToolResponse, String> {
+        on_admitted: impl FnOnce(&str, &ReplRequest) -> T,
+    ) -> Result<(ReplToolResponse, T), String> {
         self.require_language(&key.language)?;
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
@@ -1138,6 +1143,7 @@ impl ReplManager {
             ws.disabled_namespaces = disabled_namespaces;
             ws.worker_driver = driver;
         }
+        let receipt = on_admitted(&sid, &request);
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         if !is_close {
             self.sessions.register_pins(&frame_sid, &ws.pins);
@@ -1208,7 +1214,7 @@ impl ReplManager {
                 resp.text.push_str(&block);
             }
         }
-        Ok(resp)
+        Ok((resp, receipt))
     }
 
     #[cfg(test)]
