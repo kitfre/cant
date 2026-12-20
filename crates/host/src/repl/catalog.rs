@@ -36,17 +36,10 @@ pub(super) struct GenerationContracts {
 // Reserve both directions, including tools.foo.bar, so an absent tool can't
 // silently fall through to a different procedure (or vice versa).
 fn names(meta: &CapabilityMeta, language: &dyn GuestLanguage) -> [String; 3] {
-    let tool = meta
-        .tool_name
-        .strip_prefix("tools.")
-        .unwrap_or(&meta.tool_name);
     [
         meta.api_path.join("/"),
         language.binding_key(&meta.api_path),
-        tool.split(['.', '/'])
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("/"),
+        crate::capability::tool_path(&meta.tool_name).join("/"),
     ]
 }
 
@@ -101,10 +94,24 @@ pub(super) struct WorkspaceCatalog {
 pub(super) struct CallCatalog {
     pub(super) installed: WorkspaceCatalog,
     pub(super) extra: Vec<Arc<dyn Capability>>,
+    pub(super) exact_tools: HashSet<String>,
     pub(super) metas: Vec<CapabilityMeta>,
 }
 
 impl CallCatalog {
+    pub(super) fn bindings(&self, language: &dyn GuestLanguage) -> Bindings {
+        Bindings {
+            api_paths: self.metas.iter().map(|m| m.api_path.clone()).collect(),
+            spread_api_paths: self
+                .metas
+                .iter()
+                .filter(|m| m.argument_mode == ArgumentMode::Spread)
+                .map(|m| m.api_path.clone())
+                .collect(),
+            language_bindings: language.project_bindings(&self.metas),
+        }
+    }
+
     // Plan on private copies. Session-only discovery intersects the plans for
     // every cwd; only bind_catalog commits a plan to a live generation.
     pub(super) fn plan(
@@ -131,7 +138,14 @@ impl CallCatalog {
         // Don't let their ordering choose a native winner. A previously
         // reserved path can still return without changing its spelling.
         let mut spellings = HashMap::new();
+        let mut claimed = HashSet::new();
         for (_, cap) in &adapters {
+            // Exact tools precede path fallback, even when policy, the ledger
+            // or a later filter withholds that tool. Replies name their own path.
+            let fallback = crate::capability::tool_path(&cap.meta().tool_name);
+            if fallback != cap.meta().api_path {
+                claimed.insert(fallback);
+            }
             *spellings
                 .entry(language.binding_key(&cap.meta().api_path))
                 .or_insert(0) += 1;
@@ -149,6 +163,8 @@ impl CallCatalog {
             // Don't promote a losing reply when the winning adapter is hidden.
             if !paths.insert(path.clone())
                 || !tools.insert(m.tool_name.clone())
+                || claimed.contains(&m.api_path)
+                || (m.api_path.len() > 1 && m.api_path[0] == "tools")
                 || is_path_disabled(&m.api_path, disabled)
                 || keys.iter().any(|k| fixed.contains(k))
             {
@@ -168,6 +184,7 @@ impl CallCatalog {
         Self {
             installed,
             extra,
+            exact_tools: tools,
             metas,
         }
     }

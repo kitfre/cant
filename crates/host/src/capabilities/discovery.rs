@@ -161,12 +161,7 @@ impl Capability for CapabilitiesDescribe {
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let metas = ctx.visible_metas();
         let describe_one = |name: &str| -> Value {
-            let trimmed = name.strip_prefix("tools.").unwrap_or(name);
-            let path: Vec<String> = trimmed
-                .split(['.', '/'])
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect();
+            let path = crate::capability::tool_path(name);
             let found = metas.iter().find(|m| {
                 m.api_path == path
                     || m.tool_name == name

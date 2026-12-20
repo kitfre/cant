@@ -213,20 +213,27 @@ impl Capability for ExternalAdapterCapability {
         let hub = adapter.hub.upgrade().ok_or_else(unavailable)?;
         let (tx, rx) = oneshot::channel();
         {
-            // Wait for capacity without locks. Recheck the exact registration (not
-            // just its name or socket) and enqueue under the same read lock.
-            let permit = adapter
-                .outbound
-                .reserve()
-                .await
-                .map_err(|_| unavailable())?;
+            // Recheck identity and exact-tool precedence through enqueue.
+            // Never wait for a replaced or stalled connection to drain.
             let guard = hub.read().unwrap();
-            if !guard
-                .winners(Some(&ctx.session_id))
-                .any(|(_, cap)| std::ptr::eq(cap.as_ref(), self))
-            {
+            let mut current = false;
+            for (_, cap) in guard.winners(Some(&ctx.session_id)) {
+                if std::ptr::eq(cap.as_ref(), self) {
+                    current = true;
+                } else if crate::capability::tool_path(&cap.meta.tool_name) == self.meta.api_path {
+                    return Err(unavailable());
+                }
+            }
+            if !current {
                 return Err(unavailable());
             }
+            let permit = adapter.outbound.try_reserve().map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => CapabilityError::exec(
+                    "AdapterBusyError",
+                    "Adapter queue is full; call not sent.",
+                ),
+                mpsc::error::TrySendError::Closed(_) => unavailable(),
+            })?;
             let call_id = format!("extc_{}", Uuid::new_v4().simple());
             adapter
                 .pending_caps

@@ -1,6 +1,6 @@
 //! Persistent runner process executor over NDJSON stdio.
 
-use crate::capability::{CallContext, CapabilityCatalog, CapabilityError};
+use crate::capability::{CallContext, CapabilityError};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
     BudgetExceeded, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution,
@@ -62,6 +62,40 @@ struct RunningChild {
     identity: cant_protocol::runner::RunnerIdentity,
     /// Last usage this process reported; a fresh process has reported none.
     usage: Option<RunnerUsage>,
+}
+
+pub(crate) struct Dispatch {
+    pub ctx: CallContext,
+    // Includes withheld winners. Exact tool lookup must not silently fall
+    // through to a different path, even one reserved for a builtin.
+    pub exact_tools: std::collections::HashSet<String>,
+}
+
+pub(crate) struct PreparedRun {
+    run_id: String,
+    frame: String,
+}
+
+pub(crate) enum PrepareError {
+    Startup(ExecutorError),
+    Frame(String),
+}
+
+pub(crate) fn encode_execution(
+    run_id: &str,
+    execution: RunnerExecution,
+    preludes: Vec<cant_protocol::runner::MountedPrelude>,
+) -> Result<String, String> {
+    cant_protocol::runner::encode_frame(
+        &ParentMessage::Execute {
+            run_id: run_id.into(),
+            program: execution.program,
+            inputs: execution.inputs,
+            bindings: execution.bindings,
+            preludes,
+        },
+        DEFAULT_MAX_PROTOCOL_BYTES,
+    )
 }
 
 pub struct RunnerExecutor {
@@ -234,43 +268,70 @@ impl RunnerExecutor {
 
     pub async fn execute(
         &mut self,
-        mut execution: RunnerExecution,
+        execution: RunnerExecution,
         ctx: CallContext,
     ) -> Result<ExecutionOutput, ExecutorError> {
-        self.next_run_id += 1;
-        let run_id = format!("r{}", self.next_run_id);
+        let prepared = self
+            .prepare(execution, &ctx.sessions)
+            .await
+            .map_err(|err| match err {
+                PrepareError::Startup(error) => error,
+                PrepareError::Frame(message) => ExecutorError::Guest {
+                    name: "ReplPreparationError".into(),
+                    message,
+                    console: vec![],
+                },
+            })?;
+        self.execute_prepared(
+            prepared,
+            Dispatch {
+                ctx,
+                exact_tools: Default::default(),
+            },
+        )
+        .await
+    }
 
-        let (guest, wall) = (self.guest_timeout, self.wall_timeout);
-        let child = self.ensure_started().await?;
+    /// Encode exactly once, with the negotiated runner features and current
+    /// preludes. Nothing has been submitted if this frame doesn't fit.
+    pub(crate) async fn prepare(
+        &mut self,
+        mut execution: RunnerExecution,
+        sessions: &crate::sessions::SessionManager,
+    ) -> Result<PreparedRun, PrepareError> {
+        let run_id = format!("r{}", self.next_run_id + 1);
+        let child = self.ensure_started().await.map_err(PrepareError::Startup)?;
         if !child.identity.submission_ids {
             if let Some(RunnerReplOp::Eval { submission_id }) = &mut execution.program.repl {
                 *submission_id = None;
             }
         }
-        let frame = cant_protocol::runner::encode_frame(
-            &ParentMessage::Execute {
-                run_id: run_id.clone(),
-                program: execution.program,
-                inputs: execution.inputs,
-                bindings: execution.bindings,
-                preludes: if child.identity.mounted_preludes
-                    && child.identity.program_format == "scheme"
-                {
-                    ctx.sessions.preludes.snapshot()
-                } else {
-                    Vec::new()
-                },
-            },
-            DEFAULT_MAX_PROTOCOL_BYTES,
-        )
-        .map_err(|msg| ExecutorError::Runtime {
-            name: "ProtocolError".into(),
-            message: msg,
-            console: vec![],
-        })?;
+        let preludes =
+            if child.identity.mounted_preludes && child.identity.program_format == "scheme" {
+                sessions.preludes.snapshot()
+            } else {
+                Vec::new()
+            };
+        let frame = encode_execution(&run_id, execution, preludes).map_err(PrepareError::Frame)?;
+        Ok(PreparedRun { run_id, frame })
+    }
 
-        let result =
-            Self::run_frame(child, &run_id, &frame, ctx, RunBudget::new(guest, wall)).await;
+    pub(crate) async fn execute_prepared(
+        &mut self,
+        PreparedRun { run_id, frame }: PreparedRun,
+        dispatch: Dispatch,
+    ) -> Result<ExecutionOutput, ExecutorError> {
+        self.next_run_id += 1;
+        let (guest, wall) = (self.guest_timeout, self.wall_timeout);
+        let child = self.child.as_mut().expect("prepared runner");
+        let result = Self::run_frame(
+            child,
+            &run_id,
+            &frame,
+            Arc::new(dispatch),
+            RunBudget::new(guest, wall),
+        )
+        .await;
         if matches!(
             result,
             Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. })
@@ -288,7 +349,7 @@ impl RunnerExecutor {
         child: &mut RunningChild,
         run_id: &str,
         frame: &str,
-        ctx: CallContext,
+        dispatch: Arc<Dispatch>,
         mut budget: RunBudget,
     ) -> Result<ExecutionOutput, ExecutorError> {
         let mut console = Vec::new();
@@ -384,11 +445,11 @@ impl RunnerExecutor {
                         }
                         ChildMessage::ToolCall { run_id: rid, call_id, request } if rid == run_id => {
                             budget.pause(Instant::now());
-                            let ctx_clone = ctx.clone();
+                            let dispatch = Arc::clone(&dispatch);
                             // JoinSet tasks do not inherit the originating REPL's task locals.
                             let response = crate::sessions::REPL_RESPONSE.try_with(Clone::clone).unwrap_or_default();
                             calls.spawn(crate::sessions::REPL_RESPONSE.scope(response, async move {
-                                let (value, error, pending) = match dispatch_host_call(&ctx_clone, request).await {
+                                let (value, error, pending) = match dispatch_host_call(&dispatch, request).await {
                                     Ok((value, pending)) => (Some(value), None, pending),
                                     Err(err) => (None, Some(SerializedError {
                                         name: err.name().to_string(),
@@ -553,9 +614,10 @@ impl Drop for PendingDelivery {
 }
 
 async fn dispatch_host_call(
-    ctx: &CallContext,
+    dispatch: &Dispatch,
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
+    let ctx = &dispatch.ctx;
     let (capability, args, raw) = match request {
         HostCallRequest::Path { path, args } => {
             if crate::capability::is_path_disabled(&path, &ctx.disabled_namespaces) {
@@ -574,20 +636,17 @@ async fn dispatch_host_call(
             (cap, args, false)
         }
         HostCallRequest::Tool { name, args } => {
-            let cap = resolve_by_name(&ctx.catalog, &ctx.extra_capabilities, &name)?;
-            if crate::capability::is_path_disabled(&cap.meta().api_path, &ctx.disabled_namespaces) {
-                return Err(CapabilityError::Disabled(cap.meta().public_name()));
-            }
+            let cap = resolve_by_name(dispatch, &name)?;
             (cap, args, false)
         }
         HostCallRequest::Raw { name, args } => {
-            let cap = resolve_by_name(&ctx.catalog, &ctx.extra_capabilities, &name)?;
-            if crate::capability::is_path_disabled(&cap.meta().api_path, &ctx.disabled_namespaces) {
-                return Err(CapabilityError::Disabled(cap.meta().public_name()));
-            }
+            let cap = resolve_by_name(dispatch, &name)?;
             (cap, args, true)
         }
     };
+    if crate::capability::is_path_disabled(&capability.meta().api_path, &ctx.disabled_namespaces) {
+        return Err(CapabilityError::Disabled(capability.meta().public_name()));
+    }
     let result = capability.call(ctx, args).await?;
     let pending = PendingDelivery(capability.delivery_rollback(ctx, &result));
     let result = if raw {
@@ -603,22 +662,21 @@ async fn dispatch_host_call(
 }
 
 fn resolve_by_name(
-    catalog: &CapabilityCatalog,
-    extras: &[Arc<dyn crate::capability::Capability>],
+    dispatch: &Dispatch,
     name: &str,
 ) -> Result<Arc<dyn crate::capability::Capability>, CapabilityError> {
+    let catalog = &dispatch.ctx.catalog;
+    let extras = &dispatch.ctx.extra_capabilities;
     if let Some(cap) = catalog.get_by_tool_name(name) {
         return Ok(cap);
     }
     if let Some(cap) = extras.iter().find(|c| c.meta().tool_name == name) {
         return Ok(Arc::clone(cap));
     }
-    let trimmed = name.strip_prefix("tools.").unwrap_or(name);
-    let path: Vec<String> = trimmed
-        .split(['.', '/'])
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    if dispatch.exact_tools.contains(name) {
+        return Err(CapabilityError::NotFound(name.to_string()));
+    }
+    let path = crate::capability::tool_path(name);
     if let Some(cap) = catalog.get_by_api_path(&path) {
         return Ok(cap);
     }

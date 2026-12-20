@@ -6,7 +6,9 @@ use crate::capability::{
     ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
 };
 use crate::comms::CommsHub;
-use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
+use crate::executor::{
+    encode_execution, ConsoleEntry, Dispatch, ExecutorError, PrepareError, RunnerExecutor,
+};
 use crate::jobs::JobManager;
 use crate::language::GuestLanguage;
 use crate::sessions::driver::InteractiveLaunchConfig;
@@ -502,23 +504,16 @@ impl ReplWorkspace {
         &mut self,
         catalog: CallCatalog,
         contracts: GenerationContracts,
-    ) -> (Vec<CapabilityMeta>, Bindings, CallContext) {
+    ) -> (Vec<CapabilityMeta>, Dispatch) {
         let CallCatalog {
             installed,
             extra: extra_capabilities,
+            exact_tools,
             metas,
         } = catalog;
         self.installed_catalog = Some(installed);
         *self.meta.contracts.lock().unwrap() = contracts;
         self.sync_meta();
-
-        let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
-        let spread_api_paths: Vec<Vec<String>> = metas
-            .iter()
-            .filter(|m| m.argument_mode == ArgumentMode::Spread)
-            .map(|m| m.api_path.clone())
-            .collect();
-        let language_bindings = self.language.project_bindings(&metas);
 
         let ctx = CallContext {
             cwd: self.cwd.clone(),
@@ -538,15 +533,7 @@ impl ReplWorkspace {
             sessions: Arc::clone(&self.sessions),
         };
 
-        (
-            metas,
-            Bindings {
-                api_paths,
-                spread_api_paths,
-                language_bindings,
-            },
-            ctx,
-        )
+        (metas, Dispatch { ctx, exact_tools })
     }
 
     async fn execute(
@@ -583,9 +570,8 @@ impl ReplWorkspace {
                     );
                 }
                 source = code;
-                self.next_submission += 1;
                 RunnerReplOp::Eval {
-                    submission_id: Some(self.next_submission),
+                    submission_id: Some(self.next_submission + 1),
                 }
             }
             ReplRequest::Inspect {
@@ -623,13 +609,11 @@ impl ReplWorkspace {
         if self.executor.is_none() {
             let command = match self.language.runner_command() {
                 Ok(p) => p,
-                Err(msg) => {
-                    return self.error_reply(submission_id, "RunnerLaunchError", &msg, None)
-                }
+                Err(msg) => return self.error_reply(None, "RunnerLaunchError", &msg, None),
             };
             self.executor = Some(RunnerExecutor::new(command));
         }
-        let (metas, bindings, ctx) = self.bind_catalog(catalog, contracts);
+        let bindings = catalog.bindings(self.language.as_ref());
         let execution = RunnerExecution {
             program: Program {
                 format: "scheme".into(),
@@ -639,21 +623,41 @@ impl ReplWorkspace {
             inputs,
             bindings,
         };
-
+        let source =
+            submission_id.map(|_| crate::pool::runtime::redact(execution.program.source.clone()));
+        let prepared = match self
+            .executor
+            .as_mut()
+            .unwrap()
+            .prepare(execution, &self.sessions)
+            .await
+        {
+            Err(PrepareError::Frame(message)) => {
+                self.sync_meta();
+                return self.error_reply(None, "ReplPreparationError", &message, None);
+            }
+            Err(PrepareError::Startup(error)) => Err(error),
+            Ok(prepared) => Ok(prepared),
+        };
+        let (metas, dispatch) = self.bind_catalog(catalog, contracts);
         // Record only source, never the separate literal inputs. If this future is
         // cancelled, the runner is killed on drop and the attempt stays marked lost.
-        if let Some(id) = submission_id {
+        if let (Some(id), Some(source)) = (submission_id, source) {
+            self.next_submission = id;
             self.remember(Submission {
                 id,
                 generation: self.generation,
-                source: crate::pool::runtime::redact(execution.program.source.clone()),
+                source,
                 status: "lost",
                 duration_ms: 0,
             });
         }
         let started = Instant::now();
         let mut executor = self.executor.take().unwrap();
-        let exec_res = executor.execute(execution, ctx).await;
+        let exec_res = match prepared {
+            Ok(run) => executor.execute_prepared(run, dispatch).await,
+            Err(error) => Err(error),
+        };
         if !executor.additive_bindings() {
             self.meta.contracts.lock().unwrap().sealed = true;
         }
@@ -1199,7 +1203,7 @@ impl ReplManager {
         if contracts.is_empty() {
             contracts.push(Default::default());
         }
-        let metas = CallCatalog::plan(
+        let plan = CallCatalog::plan(
             &self.catalog,
             lang,
             &self.adapters,
@@ -1207,8 +1211,27 @@ impl ReplManager {
             &reply,
             disabled_namespaces,
             &mut contracts,
-        )
-        .metas;
+        );
+        // No source or runner handshake is available here. Don't advertise an
+        // external projection that cannot fit even an empty Steel evaluation.
+        if !plan.extra.is_empty() {
+            encode_execution(
+                "r1",
+                RunnerExecution {
+                    program: Program {
+                        format: "scheme".into(),
+                        source: String::new(),
+                        repl: Some(RunnerReplOp::Eval {
+                            submission_id: Some(1),
+                        }),
+                    },
+                    inputs: BTreeMap::new(),
+                    bindings: plan.bindings(lang),
+                },
+                self.sessions.preludes.snapshot(),
+            )?;
+        }
+        let metas = plan.metas;
         let description = lang.tool_description(&metas);
         let schema = json!({
             "type": "object",
@@ -1406,7 +1429,7 @@ mod tests {
         };
         let mut bind = || {
             let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
-            ws.bind_catalog(plan, contracts).2
+            ws.bind_catalog(plan, contracts).1.ctx
         };
         async fn denied(ctx: &CallContext) {
             let call = ctx.extra_capabilities[0].call(ctx, json!({}));
@@ -1425,10 +1448,27 @@ mod tests {
         original.set_capabilities(vec![spec.clone()]);
         denied(&stale).await;
         let stale = bind();
+        // Saturate the old queue and leave it undrained through replacement.
+        tx.try_send(cant_protocol::daemon::DaemonResponse::Ok)
+            .unwrap();
+        let busy = tokio::time::timeout(
+            Duration::from_secs(1),
+            stale.extra_capabilities[0].call(&stale, json!({})),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(busy.name(), "AdapterBusyError");
+        assert!(original.pending_caps.lock().unwrap().is_empty());
         let replacement = attach("client", AdapterScope::Session);
         original.set_capabilities(vec![]);
         hub.detach(&original);
         denied(&stale).await;
+        assert!(original.pending_caps.lock().unwrap().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(cant_protocol::daemon::DaemonResponse::Ok)
+        ));
         let current = bind();
         assert_eq!(current.extra_capabilities.len(), 1);
         hub.detach(&replacement);
@@ -1442,7 +1482,7 @@ mod tests {
         other.adapters = hub.clone();
         other.executor = Some(runner("exit 1"));
         let (plan, contracts) = other.snapshot_catalog(&Default::default()).ok().unwrap();
-        let ctx = other.bind_catalog(plan, contracts).2;
+        let ctx = other.bind_catalog(plan, contracts).1.ctx;
         let _local = attach("local", AdapterScope::Session);
         denied(&ctx).await; // still attached but no longer the live winner
         let (plan, _) = other.snapshot_catalog(&Default::default()).ok().unwrap();

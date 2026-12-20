@@ -80,6 +80,16 @@ impl CapabilityMeta {
     }
 }
 
+/// Path fallback shared by name-based calls, discovery and catalog admission.
+pub(crate) fn tool_path(name: &str) -> Vec<String> {
+    name.strip_prefix("tools.")
+        .unwrap_or(name)
+        .split(['.', '/'])
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 pub fn is_path_disabled(api_path: &[String], disabled: &[String]) -> bool {
     if disabled.is_empty() {
         return false;

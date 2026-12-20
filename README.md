@@ -204,9 +204,13 @@ A room client can advertise up to 16 `reply_capabilities` on `channel_send` and 
 
 ## Live capability changes
 
-A matching Steel runner adds adapter and reply procedures without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. `bound?` can stay true after removal. Check `capabilities/describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked.
+A matching Steel runner adds adapter and reply procedures without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. `bound?` can stay true after removal. Check `capabilities/describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
 
 Within one generation, each path reserves its tool and normalized Steel name, owner (session adapter, global adapter or reply), input schema and argument hints. A compatible return can revive a saved procedure. If two new adapter paths normalize to the same Steel name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. User bindings and macros win name conflicts. Disabled namespaces still apply on every request.
+
+Exact tool names take precedence over dotted or slash path fallbacks, independent of registration order. If an exact target is disabled or incompatible, its competing external path is withheld too. External paths beginning with the literal `tools.` namespace are withheld because that prefix already addresses dotted bindings.
+
+The entire runner request (including projected bindings, preludes, source and inputs) must fit in 2 MiB. Oversize requests fail before submission without consuming an ID, reserving names or resetting Steel. If even an empty evaluation would exceed the limit, `tool_info` returns an error instead of advertising that projection.
 
 The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Older runners only get initial names. A change to built-ins or which built-ins are visible still restarts the workspace before submission. Nothing is replayed.
 

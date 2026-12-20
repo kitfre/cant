@@ -1826,6 +1826,175 @@ fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnc
 }
 
 #[test]
+fn adapter_exact_tools_precede_paths_in_both_orders_and_across_policy_changes() {
+    let dir = TestDir::new("catalog-precedence");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let mut exact = fixture_cap("echo");
+    exact["apiPath"] = json!(["local", "run"]);
+    let mut fallback = fixture_cap("echo");
+    fallback["toolName"] = json!("fallback");
+    let tool = r#"(tool-call "fixture/echo" (obj (value 41)))"#;
+    let raw = r#"(get (tool-raw "fixture/echo" (obj (value 41))) 'details)"#;
+    for (session, caps) in [
+        ("forward", json!([exact, fallback])),
+        ("reverse", json!([fallback, exact])),
+    ] {
+        let mut client = attach(&socket, session, session, caps);
+        let run = |code: &str| eval_for(&socket, session, code);
+        assert_eval(
+            run(
+                r#"(and (not (bound? 'fixture/echo)) (get (capabilities/describe "fixture/echo") 'apiPath))"#,
+            ),
+            1,
+            "local.run",
+        );
+        for code in [tool, raw] {
+            answer_once(&mut client, "fixture/echo", || {
+                assert_eval(run(code), 1, "42")
+            });
+        }
+        detach(client);
+    }
+
+    let (ack, global) = exchange(
+        &socket,
+        json!({"type":"attach_adapter","adapter_id":"global","session_id":"provider",
+        "scope":"global", "capabilities":[fallback, fixture_cap("other")]}),
+    );
+    assert_eq!(ack["type"], "adapter_attached");
+    let mut hidden = exact.clone();
+    hidden["apiPath"] = json!(["ignored", "run"]);
+    let mut builtin_alias = fixture_cap("read");
+    builtin_alias["toolName"] = json!("files/read");
+    builtin_alias["apiPath"] = json!(["ignored", "read"]);
+    let local = attach(
+        &socket,
+        "session-a",
+        "local",
+        json!([hidden, builtin_alias]),
+    );
+    let run = |code: &str| eval(&socket, code);
+    let denied = || {
+        for code in [tool, raw] {
+            assert_denied(run(code));
+        }
+        assert_eval(
+            run(
+                r#"(and (procedure? fixture/other) (equal? (capabilities/describe "fixture/echo") json-null))"#,
+            ),
+            1,
+            "#t",
+        );
+        let info = exchange(
+            &socket,
+            json!({"type":"tool_info","session_id":"session-a","disabled_namespaces":["ignored"]}),
+        )
+        .0;
+        let description = info["description"].as_str().unwrap();
+        assert!(
+            description.contains("fixture/other")
+                && !description.contains("fixture/echo")
+                && !description.contains("local/run")
+        );
+    };
+    denied(); // the disabled exact route must not promote the global fallback
+              // A hidden exact name can't fall through to a builtin path either.
+    assert_denied(run(r#"(tool-raw "files/read" (obj))"#));
+    assert_eval(run("(procedure? files/read)"), 1, "#t");
+    detach(local);
+    assert_eval(
+        run("(define saved fixture/echo) (procedure? saved)"),
+        1,
+        "#t",
+    );
+    let local = attach(&socket, "session-a", "local", json!([exact]));
+    denied(); // existing path reservation blocks the new exact route, too
+    assert_denied(run("(saved 41)"));
+    detach(local);
+    detach(global);
+}
+
+#[test]
+fn adapter_literal_tools_path_cannot_shadow_builtin_discovery() {
+    let dir = TestDir::new("catalog-tools");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code: &str| eval(&socket, code);
+    assert_eval(
+        run("(define key 'tools/files/read) (procedure? files/read)"),
+        1,
+        "#t",
+    );
+    let mut literal = fixture_cap("read");
+    literal["apiPath"] = json!(["tools", "files", "read"]);
+    literal["toolName"] = json!("tools/files/read");
+    let client = attach(&socket, "session-a", "literal", json!([literal]));
+    let check = || {
+        let unknown = run("(capabilities/describe key)");
+        assert_eq!(unknown["status"], "error");
+        assert!(unknown["text"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown capability symbol tools/files/read"));
+        assert_eval(
+            run(
+                r#"(and (not (bound? key)) (not (bound? 'tools.tools.files.read))
+              (equal? (capabilities/describe "tools/files/read") json-null)
+              (get (capabilities/describe 'files/read) 'toolName))"#,
+            ),
+            1,
+            "read",
+        );
+    };
+    check();
+    assert_denied(run(r#"(tool-raw "tools/files/read" (obj))"#));
+    detach(client);
+    check();
+}
+
+#[test]
+fn oversized_adapter_projection_is_not_submitted_or_reserved() {
+    let dir = TestDir::new("catalog-frame");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code: &str| eval(&socket, code);
+    assert_eval(run("(define retained 41) retained"), 1, "41");
+    let fields: serde_json::Map<_, _> = (0..30)
+        .map(|i| (format!("value{i}"), json!({"type":"integer"})))
+        .collect();
+    let caps: Vec<_> = (0..1400)
+        .map(|i| {
+            json!({"apiPath":["fixture",format!("op{i}")], "toolName":format!("fixture/op{i}"),
+                   "description":"Demo", "paramsSchema":{"type":"object","properties":fields}})
+        })
+        .collect();
+    let client = attach(&socket, "session-a", "large", Value::Array(caps));
+    let info = exchange(
+        &socket,
+        json!({"type":"tool_info","session_id":"session-a"}),
+    )
+    .0;
+    assert_eq!(info["type"], "error");
+    assert!(info["message"].as_str().unwrap().contains("frame exceeds"));
+    let error = run("(define retained 0) (fixture/op0)");
+    assert_eq!(error["status"], "error", "{error}");
+    assert!(error["text"]
+        .as_str()
+        .unwrap()
+        .contains("ReplPreparationError"));
+    assert!(error.get("submissionId").is_none());
+    detach(client);
+    let after = run("(+ retained (result 1))");
+    assert_eq!(after["submissionId"], 2);
+    assert_eval(after, 1, "82");
+    // Different input schema: the rejected plan must not have pinned op0.
+    let small = attach(&socket, "session-a", "small", json!([fixture_cap("op0")]));
+    assert_eval(run("(procedure? fixture/op0)"), 1, "#t");
+    detach(small);
+}
+
+#[test]
 fn workspace_hot_swaps_adapters_and_rechecks_namespace_policy() {
     let dir = TestDir::new("catalog-visible");
     let socket = dir.0.join("cant.sock");
