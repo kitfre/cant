@@ -13664,7 +13664,7 @@ done
         );
 
         // Switch model in-place -> resets peak tracker so low usage on new model doesn't calibrate.
-        mgr.set_model(&sess.id, "demo-carbon".into()).await.unwrap();
+        mgr.set_model(&sess.id, "demo-carbon").await.unwrap();
         mgr.prompt(&sess.id, "t9 after set_model".into())
             .await
             .unwrap();

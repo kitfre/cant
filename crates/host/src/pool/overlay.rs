@@ -935,6 +935,7 @@ fn hash_external_path(dest: &File, path: &Path, h: &mut blake3::Hasher) -> Resul
         match at::FileType::from_raw_mode(st.st_mode) {
             at::FileType::Symlink => {
                 h.update(&[1]);
+                #[allow(clippy::useless_conversion, reason = "mode_t is narrower on macOS")]
                 h.update(&u32::from(st.st_mode).to_le_bytes());
                 let target = safe(at::readlinkat(&dir, name, Vec::new()))?;
                 hash_field(h, target.as_bytes());
