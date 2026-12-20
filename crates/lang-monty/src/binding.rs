@@ -1,3 +1,4 @@
+use crate::{ArgumentError, Type};
 use cant_host::capability::{CallShape, CapabilityMeta};
 use cant_protocol::runner::is_valid_api_path;
 use serde::{Deserialize, Serialize};
@@ -11,14 +12,16 @@ pub struct MontyBinding {
     pub name: String,
     pub path: Vec<String>,
     pub signature: String,
-    call: Call,
+    pub call: Call,
+    result_key: String,
+    pub result: Type,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
-enum Call {
+pub enum Call {
     Single {
-        types: Vec<JsonType>,
+        ty: Type,
     },
     Spread {},
     // The first `positional` fields can also be supplied by position.
@@ -30,53 +33,11 @@ enum Call {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Parameter {
-    keyword: String,
-    field: String,
-    required: bool,
-    types: Vec<JsonType>,
-}
-
-// Check declared top-level types without coercion. Compound constraints and
-// nested data remain the capability's responsibility, not a second schema engine.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum JsonType {
-    Null,
-    Boolean,
-    Integer,
-    Number,
-    String,
-    Array,
-    Object,
-}
-
-fn types(schema: &Value) -> Vec<JsonType> {
-    match &schema["type"] {
-        Value::String(s) => serde_json::from_value(Value::String(s.clone()))
-            .into_iter()
-            .collect(),
-        Value::Array(a) => serde_json::from_value(Value::Array(a.clone())).unwrap_or_default(),
-        _ => vec![],
-    }
-}
-
-fn check_type(name: &str, value: &Value, types: &[JsonType]) -> Result<(), String> {
-    if types.is_empty()
-        || types.iter().any(|ty| match ty {
-            JsonType::Null => value.is_null(),
-            JsonType::Boolean => value.is_boolean(),
-            JsonType::Integer => value.is_i64() || value.is_u64(),
-            JsonType::Number => value.is_number(),
-            JsonType::String => value.is_string(),
-            JsonType::Array => value.is_array(),
-            JsonType::Object => value.is_object(),
-        })
-    {
-        Ok(())
-    } else {
-        Err(format!("Invalid type for {name}; expected {types:?}"))
-    }
+pub struct Parameter {
+    pub keyword: String,
+    pub field: String,
+    pub required: bool,
+    pub ty: Type,
 }
 
 const KEYWORDS: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield";
@@ -125,7 +86,7 @@ fn snake(value: &str) -> String {
         }
         out.push(b.to_ascii_lowercase() as char);
     }
-    if KEYWORDS.split_ascii_whitespace().any(|k| k == out) {
+    if out == "self" || KEYWORDS.split_ascii_whitespace().any(|k| k == out) {
         out.push('_');
     }
     out
@@ -172,10 +133,24 @@ pub(super) fn project(metas: &[CapabilityMeta]) -> Vec<MontyBinding> {
             } else {
                 escaped(&path)
             };
-            let call = Call::project(meta);
+            let mut call = Call::project(meta);
+            // Call layout must not depend on unrelated operations. Strip only
+            // optional refinements first; aggregate overflow belongs to the
+            // Execute frame preflight, never a catalog-wide mode switch.
+            if !meta.has_builtin_path() && !call.fits(MAX_EXTERNAL_DETAIL_BYTES) {
+                call.simplify_types();
+            }
+            if !call.fits(MAX_CALL_BYTES) {
+                call = Call::Single {
+                    ty: meta.shallow_type(),
+                };
+            }
+            let result_key = meta.result_key();
             MontyBinding {
                 signature: call.signature(&name),
                 name,
+                result: Type::result(&path, &result_key).clone(),
+                result_key,
                 path,
                 call,
             }
@@ -184,11 +159,33 @@ pub(super) fn project(metas: &[CapabilityMeta]) -> Vec<MontyBinding> {
 }
 
 const MAX_FIELDS: usize = 1024;
+const MAX_CALL_BYTES: usize = 64 * 1024;
+const MAX_EXTERNAL_DETAIL_BYTES: usize = 4 * 1024;
 
 impl Call {
+    fn fits(&self, limit: usize) -> bool {
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= limit)
+    }
+
+    fn simplify_types(&mut self) {
+        fn shallow(ty: &mut Type) {
+            match ty {
+                Type::Choice { .. } => *ty = Type::String,
+                Type::List { item, .. } | Type::Map(item) => **item = Type::Json,
+                Type::Union(variants) => variants.iter_mut().for_each(shallow),
+                _ => (),
+            }
+        }
+        match self {
+            Self::Single { ty } => shallow(ty),
+            Self::Object { fields, .. } => fields.iter_mut().for_each(|p| shallow(&mut p.ty)),
+            Self::Spread {} => (),
+        }
+    }
+
     fn project(meta: &CapabilityMeta) -> Self {
         let single = || Self::Single {
-            types: types(&meta.params_schema),
+            ty: meta.single_type(),
         };
         match meta.call_shape() {
             CallShape::Single => single(),
@@ -203,7 +200,7 @@ impl Call {
                         keyword: snake(field.keyword.unwrap_or(field.name)),
                         field: field.name.to_owned(),
                         required: field.required,
-                        types: types(field.schema),
+                        ty: meta.parameter_type(&field),
                     })
                     .collect();
                 let order: HashMap<_, _> =
@@ -223,6 +220,9 @@ impl Call {
     }
 
     fn valid(&self) -> bool {
+        if let Self::Single { ty } = self {
+            return ty.valid_parameter();
+        }
         let Self::Object { positional, fields } = self else {
             return true;
         };
@@ -231,7 +231,8 @@ impl Call {
         *positional <= fields.len()
             && fields.len() <= MAX_FIELDS
             && fields.iter().enumerate().all(|(i, p)| {
-                p.field.len() <= 4096
+                p.ty.valid_parameter()
+                    && p.field.len() <= 4096
                     && wires.insert(&p.field)
                     && p.keyword.len() <= 256
                     && p.keyword
@@ -244,7 +245,7 @@ impl Call {
             })
     }
 
-    fn signature(&self, name: &str) -> String {
+    pub fn signature(&self, name: &str) -> String {
         match self {
             Self::Single { .. } => format!("{name}(value, /)"),
             Self::Spread {} => format!("{name}(*args)"),
@@ -274,6 +275,10 @@ impl MontyBinding {
             || (name(&self.path) != self.name && escaped(&self.path) != self.name)
             || matches!(self.call, Call::Spread {}) != spread
             || !self.call.valid()
+            || !self.call.fits(MAX_CALL_BYTES)
+            || self.result_key.len() != 64
+            || !self.result_key.bytes().all(|b| b.is_ascii_hexdigit())
+            || Type::result(&self.path, &self.result_key) != &self.result
             || self.call.signature(&self.name) != self.signature
         {
             return Err("Invalid Monty binding descriptor".into());
@@ -283,22 +288,26 @@ impl MontyBinding {
 
     /// Preserve kwargs as pairs until duplicate checking. Return exactly the
     /// args payload for HostCallRequest::Path, without translating nested keys.
-    pub fn encode(
+    pub fn encode(&self, args: Vec<Value>, kwargs: Vec<(String, Value)>) -> Result<Value, String> {
+        self.try_encode(args, kwargs).map_err(|e| e.to_string())
+    }
+
+    pub fn try_encode(
         &self,
         mut args: Vec<Value>,
         kwargs: Vec<(String, Value)>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, ArgumentError> {
         let Self { name, call, .. } = self;
         let (positional, fields) = match call {
-            Call::Single { types } if args.len() == 1 && kwargs.is_empty() => {
-                check_type(name, &args[0], types)?;
+            Call::Single { ty } if args.len() == 1 && kwargs.is_empty() => {
+                ty.check_at(&args[0], name)?;
                 return Ok(args.remove(0));
             }
             Call::Spread {} if kwargs.is_empty() => return Ok(Value::Array(args)),
             Call::Object { positional, fields } if args.len() <= *positional => {
                 (positional, fields)
             }
-            _ => return Err(format!("Expected {}", self.signature)),
+            _ => return Err(format!("Expected {}", self.signature).into()),
         };
         let mut out = Map::new();
         for (p, v) in fields.iter().take(*positional).zip(args) {
@@ -306,19 +315,58 @@ impl MontyBinding {
         }
         for (key, v) in kwargs {
             let Some(p) = fields.iter().find(|p| p.keyword == key) else {
-                return Err(format!("{name}: unexpected keyword {key:?}"));
+                return Err(format!("{name}: unexpected keyword {key:?}").into());
             };
             if out.insert(p.field.clone(), v).is_some() {
-                return Err(format!("{name}: multiple values for {key}"));
+                return Err(format!("{name}: multiple values for {key}").into());
             }
         }
         for p in fields {
             if let Some(v) = out.get(&p.field) {
-                check_type(&p.keyword, v, &p.types)?;
+                p.ty.check_at(v, &p.keyword)?;
             } else if p.required {
-                return Err(format!("{name}: missing argument {}", p.keyword));
+                return Err(format!("{name}: missing argument {}", p.keyword).into());
             }
         }
         Ok(Value::Object(out))
     }
+}
+
+/// Only the returned identifier may be used in guest declarations. Original
+/// wire field strings are always passed as data, never source fragments.
+pub fn identifier(wire: &str) -> Option<String> {
+    let ident = snake(wire);
+    (ident.len() <= 256 && ident.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
+        .then_some(ident)
+}
+
+/// Unlike the legacy flat key, normalize each namespace independently. A
+/// reserved root cannot shadow a builtin, a helper, or the SDK module itself.
+pub fn sdk_path(path: &[String]) -> Vec<String> {
+    path.iter()
+        .enumerate()
+        .map(|(i, part)| {
+            identifier(part)
+                .filter(|s| {
+                    i != 0
+                        || (!BUILTINS.contains(&s.as_str())
+                            && !RESERVED.split_ascii_whitespace().any(|k| k == s)
+                            && !matches!(s.as_str(), "cant" | "inputs" | "to_wire"))
+                })
+                .unwrap_or_else(|| escaped(std::slice::from_ref(part)))
+        })
+        .collect()
+}
+
+/// Don't choose a winner by registration order, even between a leaf and a
+/// package. Adapters with conflicting paths must be withheld before install.
+pub fn validate_sdk_paths(bindings: &[MontyBinding]) -> Result<(), String> {
+    let mut paths: Vec<_> = bindings.iter().map(|b| sdk_path(&b.path)).collect();
+    paths.sort_unstable();
+    for pair in paths.windows(2) {
+        if pair[1].starts_with(&pair[0]) {
+            return Err(format!("Ambiguous SDK path: {}", pair[0].join(".")));
+        }
+    }
+    Ok(())
 }

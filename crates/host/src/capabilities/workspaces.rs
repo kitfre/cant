@@ -408,6 +408,38 @@ pub fn register(catalog: &CapabilityCatalog) {
     }
 }
 
+// Internally tagged pool variants retain snake_case fields even though the
+// surrounding SlotSummary is camelCase. Nullable owner fields are never omitted.
+fn slot_state_schema() -> Value {
+    fn variant(kind: &str, mut properties: Value) -> Value {
+        properties["kind"] = json!({"type": "string", "enum": [kind]});
+        let required: Vec<_> = properties.as_object().unwrap().keys().collect();
+        json!({"type": "object", "properties": properties, "required": required})
+    }
+    let text = json!({"type": "string"});
+    let nullable = json!({"type": ["string", "null"]});
+    let count = json!({"type": "integer", "minimum": 0});
+    let owner = json!({"oneOf": [
+        variant("session", json!({"session_id": text, "handle": nullable, "channel_id": nullable})),
+        variant("external", json!({"client": text, "run_id": text, "expires_at_ms": count})),
+    ]});
+    json!({"oneOf": [
+        variant("idle", json!({})),
+        variant("leased", json!({
+            "owner": owner, "task": text, "base_ref": text, "base_rev": text, "leased_at_ms": count,
+        })),
+        variant("ready_to_land", json!({
+            "last_owner": owner, "task": text, "base_ref": text, "head_rev": text, "commit_count": count,
+        })),
+        variant("dirty", json!({
+            "last_owner": owner, "task": text,
+            "reason": {"type": "string", "enum": [
+                "edits", "conflict", "drift", "writer_unverified", "missing", "incomplete", "unsafe"
+            ]},
+        })),
+    ]})
+}
+
 fn slot_summary_schema() -> Value {
     json!({
         "type": "object",
@@ -416,13 +448,7 @@ fn slot_summary_schema() -> Value {
             "id": { "type": "string" },
             "path": { "type": "string" },
             "version": { "type": "integer" },
-            "state": {
-                "type": "object",
-                "required": ["kind"],
-                "properties": {
-                    "kind": { "type": "string", "enum": ["idle", "leased", "ready_to_land", "dirty"] }
-                }
-            },
+            "state": slot_state_schema(),
             "baseRev": { "type": ["string", "null"] },
             "headRev": { "type": ["string", "null"] },
             "headSubject": { "type": "string" },
@@ -477,4 +503,93 @@ fn lease_grant_schema() -> Value {
             "expiresAtMs": { "type": ["integer", "null"] }
         }
     })
+}
+
+#[test]
+fn slot_schemas_match_pool_replies() {
+    use crate::capability::semantic::Type;
+    let catalog = CapabilityCatalog::new();
+    register(&catalog);
+    let result = |op: &str| {
+        let cap = catalog
+            .get_by_api_path(&["workspaces".into(), op.into()])
+            .unwrap();
+        let meta = cap.meta();
+        Type::result(&meta.api_path, &meta.result_key())
+    };
+    let owner = LeaseOwner::Session {
+        session_id: "session-demo".into(),
+        handle: None,
+        channel_id: None,
+    };
+    let slots = [
+        SlotState::Idle,
+        SlotState::Leased {
+            owner: owner.clone(),
+            task: "review".into(),
+            base_ref: "main".into(),
+            base_rev: Revision("abc".into()),
+            leased_at_ms: 10,
+        },
+        SlotState::ReadyToLand {
+            last_owner: LeaseOwner::External {
+                client: "demo".into(),
+                run_id: "run-demo".into(),
+                expires_at_ms: 20,
+            },
+            task: "review".into(),
+            base_ref: "main".into(),
+            head_rev: Revision("def".into()),
+            commit_count: 2,
+        },
+        SlotState::Dirty {
+            last_owner: owner,
+            task: "review".into(),
+            reason: DirtyReason::WriterUnverified,
+        },
+    ]
+    .map(|state| SlotSummary {
+        id: SlotId("slot-demo".into()),
+        path: "/workspace/demo".into(),
+        version: SlotVersion(1),
+        state,
+        base_rev: None,
+        head_rev: None,
+        head_subject: None,
+        head_label: None,
+        ahead: None,
+        observed_at_ms: None,
+        busy: false,
+        sccache: SccacheStatus::Off,
+    });
+    for op in ["renew", "release", "refresh", "land", "discard"] {
+        for slot in &slots {
+            result(op).check(&json!(slot)).unwrap();
+        }
+    }
+    let mut leased = json!(slots[1]);
+    leased["state"]["owner"]
+        .as_object_mut()
+        .unwrap()
+        .remove("handle");
+    assert!(result("release").check(&leased).is_err());
+    let snapshot = PoolSnapshot {
+        epoch: "epoch-demo".into(),
+        rev: 1,
+        repos: vec![RepoSummary {
+            id: RepoId("repo-demo".into()),
+            repo: "/workspace/demo".into(),
+            vcs: Vcs::Git,
+            limit: 4,
+            base_ref: None,
+            sccache: None,
+            overlay: vec![],
+            run_cmd: None,
+            slots: slots.into(),
+        }],
+    };
+    let mut wire = json!(snapshot);
+    result("list").check(&wire).unwrap();
+    wire["repos"][0]["slots"][1]["state"]["kind"] = json!("idle");
+    assert!(result("list").check(&wire).is_err());
 }

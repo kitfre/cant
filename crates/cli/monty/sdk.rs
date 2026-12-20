@@ -46,46 +46,34 @@ pub fn install(vm: &mut Vm) -> io::Result<MontyObject> {
     }
 }
 
-// The current binding descriptor carries types but not numeric bounds. A
-// negative integer would otherwise look like an omitted option to the host.
-pub fn check_read(args: &serde_json::Value) -> Result<(), &'static str> {
-    if args
-        .get("offset")
-        .is_some_and(|n| n.as_u64().unwrap_or(0) < 1)
-    {
-        return Err("offset must be >= 1");
-    }
-    if args
-        .get("limit")
-        .is_some_and(|n| !(1..=2000).contains(&n.as_u64().unwrap_or(0)))
-    {
-        return Err("limit must be between 1 and 2000");
-    }
-    Ok(())
+fn signature(default: &str) -> String {
+    format!("read(self, path: str, *, limit: int = {default}, offset: int = {default})")
 }
-
-const READ: &str = "read(self, path: str, *, limit: int = ..., offset: int = ...)";
 
 // Each bound method closes over the route it was issued, not a global the
 // user or the next catalog can rebind. Never call a guest-supplied factory.
 pub fn bind(vm: &mut Vm, route: &str, prebind: bool) -> io::Result<()> {
     let mut args = NamedValues::new();
     args.push("_cant_read", MontyObject::function(route, None));
+    // Each factory call closes over a fresh sentinel. object() is unavailable
+    // in Monty; a list literal gives us unique identity without guest lookups.
+    let read = signature("missing");
     let mut source = format!(
         r#"import cant as _cant_sdk
 from dataclasses import dataclass as _cant_dataclass
-@_cant_dataclass(frozen=True)
-class _cant_Files:
-    _call: object
-    _record: object
-    def {READ} -> _cant_sdk.FileRead:
-        options = {{}}
-        if limit is not ...:
-            options['limit'] = limit
-        if offset is not ...:
-            options['offset'] = offset
-        data = self._call(path, **options)
-        return self._record(
+def _cant_Files(missing):
+    @_cant_dataclass(frozen=True)
+    class Files:
+        _call: object
+        _record: object
+        def {read} -> _cant_sdk.FileRead:
+            options = {{}}
+            if limit is not missing:
+                options['limit'] = limit
+            if offset is not missing:
+                options['offset'] = offset
+            data = self._call(path, **options)
+            return self._record(
 "#
     );
     for (_, key, _) in FILE_READ {
@@ -94,9 +82,9 @@ class _cant_Files:
         } else {
             format!("data['{key}']")
         };
-        source.push_str(&format!("            {expr},\n"));
+        source.push_str(&format!("                {expr},\n"));
     }
-    source.push_str("        )\n_cant_sdk.files = _cant_Files(_cant_read, _cant_sdk.FileRead)\n");
+    source.push_str("            )\n    return Files(_cant_read, _cant_sdk.FileRead)\n_cant_sdk.files = _cant_Files([])\n");
     if prebind {
         source.push_str("files = _cant_sdk.files\n");
     }
@@ -109,8 +97,9 @@ fn stub_and_runtime_share_the_record_and_method_declarations() {
     let stub = monty_types::ModuleStub::new(
         "cant",
         format!(
-            "{}\nclass _Files:\n    def {READ} -> FileRead: ...\nfiles: _Files\n",
-            record()
+            "{}\nclass _Files:\n    def {} -> FileRead: ...\nfiles: _Files\n",
+            record(),
+            signature("...")
         ),
     )
     .unwrap();

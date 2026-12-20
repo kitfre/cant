@@ -3,7 +3,12 @@
 mod binding;
 #[cfg(test)]
 mod tests;
-pub use binding::{MontyBinding, BUILTINS};
+pub use binding::{
+    identifier, sdk_path, validate_sdk_paths, Call, MontyBinding, Parameter, BUILTINS,
+};
+pub use cant_host::capability::semantic::{
+    ArgumentError, Bounds, ErrorKind, Id, RecordField, Type,
+};
 
 use cant_host::capability::{format_result_shape, CapabilityMeta};
 use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};

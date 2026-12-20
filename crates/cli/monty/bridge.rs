@@ -1,7 +1,7 @@
 //! Synchronous request/reply, one outstanding suspension. Transport errors
 //! terminate the workspace; only ordinary capability errors resume the guest.
 use crate::values::{python, Budget, Results};
-use cant_lang_monty::MontyBinding;
+use cant_lang_monty::{ArgumentError, MontyBinding, Type};
 use cant_protocol::runner::{
     encode_frame, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage,
     DEFAULT_MAX_PROTOCOL_BYTES,
@@ -127,18 +127,23 @@ impl Bridge<'_> {
             return Ok(ExtFunctionResult::NotFound(name.clone()));
         };
         let read = binding.path == ["files", "read"];
+        // The M1 Python wrapper expects a trusted FileRead, not an open
+        // JSON fallback produced by a different result schema at this path.
+        if read && !matches!(&binding.result, Type::Record { name, .. } if name == "FileRead") {
+            return Ok(
+                MontyException::runtime_error("files.read: incompatible result schema").into(),
+            );
+        }
         let args = match encode(binding, &call.args) {
             Ok(args) => args,
-            Err(message) if read => {
-                return Ok(MontyException::new(ExcType::TypeError, Some(message)).into())
+            Err(e) => {
+                let (kind, message) = match e {
+                    ArgumentError::Type(message) => (ExcType::TypeError, message),
+                    ArgumentError::Value(message) => (ExcType::ValueError, message),
+                };
+                return Ok(MontyException::new(kind, Some(message)).into());
             }
-            Err(message) => return Ok(MontyException::runtime_error(message).into()),
         };
-        if read {
-            if let Err(message) = crate::sdk::check_read(&args) {
-                return Ok(MontyException::new(ExcType::ValueError, Some(message.into())).into());
-            }
-        }
         let call_id = format!("call_{index}");
         let request = HostCallRequest::Path {
             path: binding.path.clone(),
@@ -162,7 +167,18 @@ impl Bridge<'_> {
                 value,
                 error,
             } if run_id == self.run && id == call_id => match (ok, error) {
-                (true, None) => Ok(python(value.unwrap_or_default()).into()),
+                (true, None) => {
+                    let value = value.unwrap_or_default();
+                    if read {
+                        if let Err(reason) = binding.result.check(&value) {
+                            return Ok(MontyException::runtime_error(format!(
+                                "files.read: {reason}"
+                            ))
+                            .into());
+                        }
+                    }
+                    Ok(python(value).into())
+                }
                 (false, Some(e)) => {
                     let kind = match e.name.as_str() {
                         "FileReadError" | "FileTooLargeError" if read => ExcType::OSError,
@@ -180,7 +196,7 @@ impl Bridge<'_> {
     }
 }
 
-fn encode(binding: &MontyBinding, args: &CallArgs) -> Result<Value, String> {
+fn encode(binding: &MontyBinding, args: &CallArgs) -> Result<Value, ArgumentError> {
     let mut budget = Budget::new();
     let positional = args
         .args()
@@ -189,9 +205,11 @@ fn encode(binding: &MontyBinding, args: &CallArgs) -> Result<Value, String> {
     let mut keywords = Vec::new();
     for (key, value) in args.kwargs() {
         keywords.push((
-            key.as_str().ok_or("expected keyword name")?.to_owned(),
+            key.as_str()
+                .ok_or_else(|| "expected keyword name".to_owned())?
+                .to_owned(),
             budget.json(value)?,
         ));
     }
-    binding.encode(positional, keywords)
+    binding.try_encode(positional, keywords)
 }

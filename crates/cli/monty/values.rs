@@ -93,15 +93,6 @@ impl Budget {
         self.convert(value, 0)
     }
 
-    fn snapshot(&mut self, value: &MontyObject) -> Result<Value, String> {
-        let data = self.json(value.as_ref())?;
-        // Bound both repeated conversion work and the native arena retained
-        // for replay-free recall (including class metadata and child vectors).
-        let stored = unstable::graph_parts(value).0.decoded_size();
-        self.bytes = self.bytes.min(BYTES.checked_sub(stored).ok_or(TOO_LARGE)?);
-        Ok(data)
-    }
-
     fn charge(&mut self, n: usize) -> Result<(), String> {
         self.bytes = self.bytes.checked_sub(n).ok_or(TOO_LARGE)?;
         Ok(())
@@ -303,40 +294,46 @@ impl Results {
             return reply;
         }
         let mut budget = Budget::new();
-        match budget.snapshot(&value) {
-            Ok(data) => {
-                if !budget.has_records
-                    && data
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .is_some_and(accepts)
-                    && serde_json::to_vec(&data)
-                        .is_ok_and(|b| b.len() <= RoomComputation::MAX_RESULT_BYTES)
-                {
-                    reply["view"] = data;
-                }
-                if let Some(id) = id {
-                    let bytes = BYTES - budget.bytes;
-                    while self.0.len() >= 16
-                        || bytes + self.0.iter().map(|s| s.bytes).sum::<usize>() > BYTES
-                    {
-                        self.0.pop_front();
-                    }
-                    self.0.push_back(Snapshot {
-                        id,
-                        bytes,
-                        value,
-                        has_records: budget.has_records,
-                    });
-                    reply["retained"] = json!(true);
-                }
+        let reject = |mut reply: Value, reason: &str| {
+            reply["retentionReason"] = json!(reason);
+            reply["resultHint"] = json!(format!(
+                "Result not retained: {reason}. Assign a name to keep it."
+            ));
+            reply
+        };
+        let data = match budget.json(value.as_ref()) {
+            Ok(data) => data,
+            Err(reason) => return reject(reply, &reason),
+        };
+        if !budget.has_records
+            && data
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(accepts)
+            && serde_json::to_vec(&data).is_ok_and(|b| b.len() <= RoomComputation::MAX_RESULT_BYTES)
+        {
+            reply["view"] = data;
+        }
+        if let Some(id) = id {
+            // Native arena overhead matters only for the snapshot FIFO, not
+            // for an independently authorized and bounded wire-format view.
+            let stored = unstable::graph_parts(&value).0.decoded_size();
+            let bytes = stored.max(BYTES - budget.bytes);
+            if bytes > BYTES {
+                return reject(reply, TOO_LARGE);
             }
-            Err(reason) => {
-                reply["retentionReason"] = json!(reason);
-                reply["resultHint"] = json!(format!(
-                    "Result not retained: {reason}. Assign a name to keep it."
-                ));
+            while self.0.len() >= 16
+                || bytes + self.0.iter().map(|s| s.bytes).sum::<usize>() > BYTES
+            {
+                self.0.pop_front();
             }
+            self.0.push_back(Snapshot {
+                id,
+                bytes,
+                value,
+                has_records: budget.has_records,
+            });
+            reply["retained"] = json!(true);
         }
         reply
     }

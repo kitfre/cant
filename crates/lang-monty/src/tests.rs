@@ -229,3 +229,331 @@ fn ambiguous_field_sets_keep_a_single_value_call_and_spread_stays_positional() {
     assert!(spread.validate(false).is_err());
     spread.validate(true).unwrap();
 }
+
+fn binding(path: &str) -> MontyBinding {
+    let meta = builtins()
+        .into_iter()
+        .find(|m| m.public_name() == path)
+        .unwrap();
+    binding::project(&[meta]).pop().unwrap()
+}
+
+fn field<'a>(ty: &'a Type, wire: &str) -> &'a RecordField {
+    let Type::Record { fields, .. } = ty else {
+        panic!("expected record")
+    };
+    fields.iter().find(|f| f.wire == wire).unwrap()
+}
+
+#[test]
+fn sdk_catalog_is_bounded_and_nominal_names_are_unambiguous() {
+    fn collect<'a>(ty: &'a Type, names: &mut std::collections::HashMap<&'a str, &'a Type>) {
+        let name = match ty {
+            Type::Record { name, fields } => {
+                let mut keys = HashSet::new();
+                for f in fields {
+                    assert!(
+                        keys.insert(identifier(&f.wire).unwrap()),
+                        "{name}.{}",
+                        f.wire
+                    );
+                    collect(&f.ty, names);
+                }
+                name.as_str()
+            }
+            Type::Choice {
+                name: Some(name), ..
+            } => name,
+            Type::Id(id) => id.name(),
+            Type::List { item, .. } | Type::Map(item) => return collect(item, names),
+            Type::Union(ts) => return ts.iter().for_each(|t| collect(t, names)),
+            _ => return,
+        };
+        assert!(
+            name.as_bytes()[0].is_ascii_uppercase()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        );
+        if let Some(previous) = names.insert(name, ty) {
+            assert_eq!(previous, ty, "inconsistent {name}");
+        }
+    }
+    let bindings = binding::project(&builtins());
+    validate_sdk_paths(&bindings).unwrap();
+    let bytes = serde_json::to_vec(&bindings).unwrap();
+    let roundtrip: Vec<MontyBinding> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(roundtrip, bindings);
+    let mut names = std::collections::HashMap::new();
+    for b in &bindings {
+        b.validate(false).unwrap();
+        collect(&b.result, &mut names);
+        if b.result == Type::Json {
+            assert!(
+                matches!(b.name.as_str(), "room_get" | "room_document"),
+                "{}",
+                b.name
+            );
+        }
+    }
+    eprintln!(
+        "{} bindings, {} nominal types, {} bytes",
+        bindings.len(),
+        names.len(),
+        bytes.len()
+    );
+    assert!(bytes.len() < 192 * 1024);
+}
+
+#[test]
+fn typed_returns_preserve_metadata_and_validate_before_conversion() {
+    let read = binding("files.read");
+    assert!(matches!(&read.result,Type::Record{name,..} if name=="FileRead"));
+    let page = json!({"text":"abc","complete":true,"coverageComplete":true,"startLine":1,"endLine":1,"totalLines":1,"totalBytes":3,"sha256":"sample"});
+    read.result.check(&page).unwrap();
+    let next = field(&read.result, "nextOffset");
+    assert!(!next.required && next.ty.check(&Value::Null).is_err());
+    for key in ["text", "unexpected", "nextOffset"] {
+        let mut bad = page.clone();
+        bad[key] = Value::Null;
+        assert!(read.result.check(&bad).unwrap_err().contains(key));
+    }
+    let grep = binding("files.grep").result;
+    assert!(field(&grep, "limitReached").required);
+    assert!(
+        matches!(&field(&grep,"matches").ty,Type::List{item,..} if matches!(&**item,Type::Record{name,..} if name=="GrepMatch"))
+    );
+    let sessions = binding("sessions.list").result;
+    assert!(field(&sessions, "pendingPermissions").required);
+    let Type::List { item, .. } = &field(&sessions, "sessions").ty else {
+        panic!()
+    };
+    assert_eq!(field(item, "id").ty, Type::Id(Id::Session));
+    assert!(
+        matches!(&field(item,"status").ty,Type::Choice{name:Some(name),values} if name=="SessionStatus" && values.contains(&"running".to_string()))
+    );
+    assert_eq!(
+        field(&binding("background.start").result, "id").ty,
+        Type::Id(Id::Job)
+    );
+    let process = binding("system.exec");
+    let exit = field(&process.result, "exitCode");
+    assert!(exit.required && exit.ty.check(&Value::Null).is_ok());
+    let describe = binding("capabilities.describe");
+    assert!(matches!(&describe.result,Type::Union(ts) if ts.len()==3));
+    for value in [Value::Null, json!([null, null])] {
+        describe.result.check(&value).unwrap();
+    }
+}
+
+#[test]
+fn omission_open_json_and_value_errors_are_distinct() {
+    let get = binding("room.get");
+    let key = vec![json!("demo")];
+    assert_eq!(
+        get.encode(key.clone(), vec![]).unwrap(),
+        json!({"key":"demo"})
+    );
+    assert_eq!(ErrorKind::classify("FileTooLargeError"), ErrorKind::File);
+    let raw = json!({"kind":"FileRead","type":"object","properties":{"aKey":true},"nextOffset":1,"next_offset":2});
+    for v in [raw, Value::Null] {
+        get.result.check(&v).unwrap();
+        assert_eq!(
+            get.encode(key.clone(), vec![kw("default", v.clone())])
+                .unwrap(),
+            json!({"key":"demo","default":v})
+        );
+    }
+    let read = binding("files.read");
+    for value in [json!(-1), json!(0), json!(2001)] {
+        assert!(matches!(
+            read.try_encode(key.clone(), vec![kw("limit", value)]),
+            Err(ArgumentError::Value(_))
+        ));
+    }
+    for value in [Value::Null, json!(true), json!(1.0)] {
+        assert!(matches!(
+            read.try_encode(key.clone(), vec![kw("limit", value)]),
+            Err(ArgumentError::Type(_))
+        ));
+    }
+    assert!(binding("files.readMany")
+        .encode(vec![json!([])], vec![])
+        .is_err());
+    assert!(binding("channels.update")
+        .encode(key, vec![kw("group", Value::Null)])
+        .is_ok());
+}
+
+#[test]
+fn sdk_paths_reject_normalized_duplicates_and_prefixes_in_either_order() {
+    for path in [
+        vec!["tools"],
+        vec!["tools", "read_url"],
+        vec!["tools", "readURL", "sub"],
+    ] {
+        let mut bindings = binding::project(&[demo(&["tools", "readURL"]), demo(&path)]);
+        let err = validate_sdk_paths(&bindings).unwrap_err();
+        bindings.reverse();
+        assert_eq!(validate_sdk_paths(&bindings), Err(err));
+    }
+    for reserved in ["print", "cant", "input_text", "results", "toWire"] {
+        assert!(sdk_path(&[reserved.into()])[0].starts_with("_cap_"));
+    }
+    assert_eq!(identifier("from").as_deref(), Some("from_"));
+    assert_eq!(identifier("123"), None);
+    let op = demo(&["files", "readMany"]);
+    assert_eq!(sdk_path(&op.api_path), ["files", "read_many"]);
+}
+
+#[test]
+fn descriptor_equality_retires_output_drift_and_rejects_forged_classes() {
+    let mut op = demo(&["adapter", "read"]);
+    let original = binding::project(&[op.clone()]);
+    op.result_schema =
+        json!({"type":"object","title":"FileRead","properties":{"someKey":{},"some_key":{}}});
+    let changed = binding::project(&[op]);
+    assert_ne!(original, changed);
+    assert_eq!(changed[0].result, Type::Json);
+    let mut forged = changed[0].clone();
+    forged.result = binding("files.read").result;
+    assert!(forged.validate(false).is_err());
+    let mut forged = binding("files.read");
+    let Type::Record { fields, .. } = &mut forged.result else {
+        panic!()
+    };
+    fields[0].wire = fields[1].wire.clone();
+    assert!(forged.validate(false).is_err());
+}
+
+#[test]
+fn hostile_shapes_keep_a_bounded_raw_call() {
+    let mut op = demo(&["adapter", "write"]);
+    let props = (0..1025)
+        .map(|i| (format!("field{i}"), json!({})))
+        .collect::<serde_json::Map<_, _>>();
+    op.params_schema = json!({"type":"object","properties":props});
+    let single = binding::project(&[op.clone()]).remove(0);
+    assert_eq!(single.signature, "adapter_write(value, /)");
+    let mut nested = json!({"type":"string","enum":["not code()"]});
+    for _ in 0..35 {
+        nested = json!({"type":["array","null"],"items":nested});
+    }
+    op.params_schema = json!({"type":"object","properties":{"items":nested,"field":{"type":"string","enum":["x".repeat(12000)]}}});
+    let projected = binding::project(&[op]);
+    let bytes = serde_json::to_vec(&projected).unwrap();
+    assert!(bytes.len() < 2048);
+    serde_json::from_slice::<Vec<MontyBinding>>(&bytes).unwrap()[0]
+        .validate(false)
+        .unwrap();
+}
+
+#[test]
+fn heterogeneous_external_containers_preserve_exact_payloads() {
+    let map = json!({"type":"object","patternProperties":{"^count":{"type":"integer"}},"additionalProperties":{"type":"string"}});
+    let array = json!({"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"string"},"minItems":1});
+    for (schema, value) in [
+        (map, json!({"count":2,"note":"ok"})),
+        (array, json!([2, "ok"])),
+    ] {
+        let mut op = demo(&["adapter", "save"]);
+        op.params_schema = schema.clone();
+        let b = &binding::project(&[op.clone()])[0];
+        assert_eq!(b.encode(vec![value.clone()], vec![]).unwrap(), value);
+        op.params_schema = json!({"type":"object","properties":{"rawPayload":schema}});
+        let b = &binding::project(&[op])[0];
+        assert_eq!(
+            b.encode(vec![], vec![kw("raw_payload", value.clone())])
+                .unwrap(),
+            json!({"rawPayload":value})
+        );
+    }
+}
+
+#[test]
+fn unrelated_adapters_never_change_a_positional_object_encoder() {
+    let mut op = demo(&["adapter", "submit"]);
+    let values: Vec<_> = (0..64).map(|i| format!("{i:064}")).collect();
+    op.params_schema = json!({"type":"object","properties":{
+        "options":{"type":"object"}, "mode":{"type":"string","enum":values}
+    }});
+    op.arguments = Arguments::positional(&["options"]);
+    let mut metas = vec![op];
+    metas.extend((0..115).map(|i| demo(&["adapter", &format!("extra{i}")])));
+    // A previous 512 KiB / count budget switched this call from Object to
+    // Single between 116 and 117 adapters. Both encodings are valid JSON.
+    let before = binding::project(&metas).remove(0);
+    metas.push(demo(&["adapter", "unrelated"]));
+    let grown = binding::project(&metas).remove(0);
+    metas.truncate(1);
+    let alone = binding::project(&metas).remove(0);
+    for b in [&before, &grown, &alone] {
+        let wire = b.encode(vec![json!({"options":{"x":1}})], vec![]).unwrap();
+        assert_eq!(wire, json!({"options":{"options":{"x":1}}}));
+        assert_eq!(b.signature, "adapter_submit(options=..., *, mode=...)");
+        assert_eq!(b, &before);
+    }
+}
+
+#[test]
+fn wide_single_and_aggregate_external_plans_fall_back_before_the_frame_limit() {
+    let values: Vec<_> = (0..64).map(|i| format!("{i:0128}")).collect();
+    let mut schema = json!({"type":"string","enum":values});
+    for _ in 0..4 {
+        schema = json!({"type":["object","array"],"additionalProperties":schema,"items":schema});
+    }
+    let mut op = demo(&["adapter", "wide"]);
+    op.params_schema = schema;
+    let b = &binding::project(&[op])[0];
+    b.validate(false).unwrap();
+    assert!(serde_json::to_vec(b).unwrap().len() < 1024);
+    let mut metas = builtins();
+    let builtin_count = metas.len();
+    for i in 0..256 {
+        let mut m = demo(&["adapter", &format!("select{i}")]);
+        m.params_schema = json!({"type":"array","items":{"type":"string","enum":values}});
+        metas.push(m);
+    }
+    let bindings = binding::project(&metas);
+    // Without per-operation compaction the 256 enum bodies alone exceed 2 MiB.
+    use cant_protocol::runner::{
+        encode_frame, Bindings, ParentMessage, Program, DEFAULT_MAX_PROTOCOL_BYTES,
+        MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
+    };
+    let frame = ParentMessage::Execute {
+        run_id: "demo".into(),
+        program: Program {
+            format: "python".into(),
+            source: "x".repeat(MAX_SOURCE_BYTES),
+            repl: None,
+        },
+        inputs: [("payload".into(), "v".repeat(MAX_INPUTS_BYTES - 32))].into(),
+        bindings: Bindings {
+            api_paths: metas.iter().map(|m| m.api_path.clone()).collect(),
+            spread_api_paths: vec![],
+            language_bindings: serde_json::to_value(&bindings).unwrap(),
+        },
+        preludes: vec![],
+    };
+    let wire = encode_frame(&frame, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+    assert!(wire.len() < DEFAULT_MAX_PROTOCOL_BYTES / 2);
+
+    assert_eq!(
+        bindings[..builtin_count],
+        binding::project(&metas[..builtin_count])
+    );
+    for b in &bindings[builtin_count..] {
+        b.validate(false).unwrap();
+        assert!(b.encode(vec![json!(123)], vec![]).is_err());
+    }
+}
+
+#[test]
+fn dynamic_numeric_and_path_limits_do_not_round_or_echo_unbounded_keys() {
+    let mut op = demo(&["adapter", "data"]);
+    op.params_schema = json!({"type":"integer","minimum":9007199254740993u64});
+    assert_eq!(op.single_type(), Type::Integer(Bounds::default()));
+    op.params_schema =
+        json!({"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}});
+    let bad = json!({("x".repeat(64000)):[1]});
+    let err = op.single_type().check(&bad).unwrap_err();
+    assert!(err.len() < 256 && err.ends_with("[0]"));
+}

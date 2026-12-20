@@ -157,7 +157,12 @@ impl Capability for CapabilitiesDescribe {
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let entries = ctx.bindings.discovery();
+        Self::describe(&ctx.bindings.discovery(), args)
+    }
+}
+
+impl CapabilitiesDescribe {
+    fn describe(entries: &[Binding<'_>], args: Value) -> Result<Value, CapabilityError> {
         let describe_one = |name: &str| -> Value {
             let path = crate::capability::tool_path(name);
             let found = entries
@@ -227,8 +232,9 @@ fn capability_detail_schema() -> Value {
             "argumentMode": { "type": "string", "enum": ["single", "spread"] },
             "toolName": { "type": "string" },
             "description": { "type": "string" },
-            "parameters": { "type": "object" },
-            "resultSchema": { "type": "object" },
+            // External schemas are opaque JSON, including booleans and null defaults.
+            "parameters": {},
+            "resultSchema": {},
             "resultShape": { "type": "string" },
             "signature": { "type": "string" }
         }
@@ -330,4 +336,50 @@ pub fn register(catalog: &CapabilityCatalog) {
             arguments: Arguments::positional(&["name"]),
         },
     }));
+}
+
+#[test]
+fn describe_preserves_external_schemas_in_single_and_batch_results() {
+    use crate::capability::semantic::Type;
+    use crate::language::{GuestLanguage, StubLang};
+    use cant_protocol::daemon::ExternalCapabilitySpec;
+
+    let catalog = CapabilityCatalog::new();
+    register(&catalog);
+    let cap = catalog
+        .get_by_api_path(&["capabilities".into(), "describe".into()])
+        .unwrap();
+    let meta = cap.meta();
+    let result = Type::result(&meta.api_path, &meta.result_key());
+
+    for mut spec in [
+        json!({}),
+        json!({"paramsSchema": null, "resultSchema": null}),
+        json!({"paramsSchema": true, "resultSchema": false}),
+        json!({
+            "paramsSchema": {"properties": {"itemID": {"type": "string"}}},
+            "resultSchema": {"x-demo": {"raw.Key": [null, true, 3]}}
+        }),
+    ] {
+        spec["apiPath"] = json!(["demo", "getState"]);
+        spec["toolName"] = json!("demo_lookup");
+        spec["description"] = json!("Look up a demo item.");
+        let external: ExternalCapabilitySpec = serde_json::from_value(spec.clone()).unwrap();
+        let plan = StubLang.project(vec![external.into()]);
+        let describe = |args| CapabilitiesDescribe::describe(&plan.discovery(), args).unwrap();
+        let detail = describe(json!({"name": "demo_lookup"}));
+        result.check(&detail).unwrap();
+        assert_eq!(detail["apiPath"], "demo.getState");
+        assert_eq!(detail["parameters"], spec["paramsSchema"]);
+        assert_eq!(detail["resultSchema"], spec["resultSchema"]);
+        let batch = describe(json!({"names": ["demo/getState", "demo/missing"]}));
+        result.check(&batch).unwrap();
+        assert_eq!(batch, json!([detail, null]));
+
+        for key in ["parameters", "resultSchema"] {
+            let mut incomplete = detail.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(result.check(&incomplete).is_err());
+        }
+    }
 }

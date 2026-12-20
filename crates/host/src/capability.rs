@@ -56,6 +56,7 @@ impl CapabilityError {
 }
 
 mod arguments;
+pub mod semantic;
 pub use arguments::{Arguments, CallShape, Field};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

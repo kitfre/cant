@@ -967,6 +967,9 @@ impl Capability for FilesGrep {
 }
 
 pub fn register(catalog: &CapabilityCatalog) {
+    // split('\n') counts an empty file (and a trailing empty line) as a line.
+    let line_number = json!({ "type": "integer", "minimum": 1 });
+    let byte_count = json!({ "type": "integer", "minimum": 0 });
     catalog.register(Arc::new(FilesRead(CapabilityMeta {
         tool_name: "read".into(),
         api_path: vec!["files".into(), "read".into()],
@@ -988,12 +991,12 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "text": { "type": "string" },
                 "complete": { "type": "boolean" },
                 "coverageComplete": { "type": "boolean" },
-                "startLine": { "type": "integer" },
-                "endLine": { "type": "integer" },
-                "totalLines": { "type": "integer" },
-                "totalBytes": { "type": "integer" },
+                "startLine": line_number,
+                "endLine": line_number,
+                "totalLines": line_number,
+                "totalBytes": byte_count,
                 "sha256": { "type": "string" },
-                "nextOffset": { "type": "integer" }
+                "nextOffset": line_number
             }
         }),
         arguments: Arguments::positional(&["path"]),
@@ -1021,10 +1024,10 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "text": { "type": "string" },
                     "complete": { "type": "boolean" },
                     "coverageComplete": { "type": "boolean" },
-                    "startLine": { "type": "integer" },
-                    "endLine": { "type": "integer" },
-                    "totalLines": { "type": "integer" },
-                    "totalBytes": { "type": "integer" },
+                    "startLine": line_number,
+                    "endLine": line_number,
+                    "totalLines": line_number,
+                    "totalBytes": byte_count,
                     "sha256": { "type": "string" }
                 }
             }
@@ -1278,6 +1281,44 @@ pub fn register(catalog: &CapabilityCatalog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_schemas_cover_empty_files_and_reject_invalid_counts() {
+        use crate::capability::semantic::Type;
+
+        let catalog = CapabilityCatalog::new();
+        register(&catalog);
+        for (tool, batch) in [("read", false), ("__cant_files_read_many", true)] {
+            let cap = catalog.get_by_tool_name(tool).unwrap();
+            let meta = cap.meta();
+            let ty = Type::result(&meta.api_path, &meta.result_key());
+            let mut empty = json!({
+                "text":"", "complete":true, "coverageComplete":true,
+                "startLine":1, "endLine":1, "totalLines":1, "totalBytes":0, "sha256":"sample"
+            });
+            if batch {
+                empty["path"] = json!("empty.txt");
+            }
+            let check = |entry| {
+                ty.check(&if batch {
+                    Value::Array(vec![entry])
+                } else {
+                    entry
+                })
+            };
+            check(empty.clone()).unwrap();
+            for (field, invalid) in [
+                ("startLine", 0),
+                ("endLine", 0),
+                ("totalLines", 0),
+                ("totalBytes", -1),
+            ] {
+                let mut bad = empty.clone();
+                bad[field] = json!(invalid);
+                assert!(check(bad).is_err(), "{tool}: {field}");
+            }
+        }
+    }
 
     #[test]
     fn literal_edits_keep_anchors_and_reject_ambiguity_before_writing() {

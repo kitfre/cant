@@ -64,10 +64,17 @@ fn answer(value: Value) -> Value {
     json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":true,"value":value})
 }
 
-fn sdk(mut frame: Value) -> Value {
+fn read_meta() -> CapabilityMeta {
     let catalog = CapabilityCatalog::new();
     register_builtin_capabilities(&catalog);
-    let meta = catalog.get_by_tool_name("read").unwrap().meta().clone();
+    catalog.get_by_tool_name("read").unwrap().meta().clone()
+}
+
+fn sdk(frame: Value) -> Value {
+    bind_read(frame, read_meta())
+}
+
+fn bind_read(mut frame: Value, meta: CapabilityMeta) -> Value {
     frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage.project(vec![meta]).descriptors()});
     frame
 }
@@ -151,6 +158,26 @@ p.text = 'changed'"#,
 }
 
 #[test]
+fn sdk_rejects_explicitly_supplied_ellipsis_and_none_before_dispatch() {
+    let frames = stream(
+        vec![
+            sdk(eval(1, "files.read('demo', limit=...)")),
+            sdk(eval(2, "files.read('demo', offset=...)")),
+            sdk(eval(3, "files.read('demo', limit=None)")),
+            sdk(eval(4, "files.read('demo', offset=None)")),
+            sdk(eval(5, "files.read('demo')")),
+            answer(page()),
+        ],
+        true,
+    );
+    for frame in &frames[..4] {
+        assert_eq!(frame["error"]["name"], "TypeError");
+    }
+    assert_eq!(frames[4]["request"]["args"], json!({"path":"demo"}));
+    assert_eq!(frames[5]["ok"], true);
+}
+
+#[test]
 fn sdk_rejects_bad_options_before_dispatch_and_reports_file_errors() {
     let frames = stream(
         vec![
@@ -182,11 +209,63 @@ fn sdk_rejects_bad_options_before_dispatch_and_reports_file_errors() {
 }
 
 #[test]
+fn sdk_rejects_malformed_success_before_guest_assignment_without_retry() {
+    for (field, bad) in [
+        ("coverageComplete", Some(json!(1))),
+        ("sha256", None),
+        ("extra", Some(json!("unexpected"))),
+        ("nextOffset", Some(Value::Null)),
+        ("nextOffset", Some(json!(-1))),
+        ("startLine", Some(json!(0))),
+        ("totalBytes", Some(json!(-1))),
+    ] {
+        let mut wire = page();
+        if let Some(value) = bad {
+            wire[field] = value;
+        } else {
+            wire.as_object_mut().unwrap().remove(field);
+        }
+        let frames = stream(
+            vec![
+                sdk(eval(1, "p = 'unchanged'; p = files.read('demo')")),
+                answer(wire),
+                sdk(eval(2, "p")),
+            ],
+            true,
+        );
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["type"], "tool_call");
+        assert_eq!(frames[1]["error"]["name"], "RuntimeError");
+        let message = frames[1]["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&format!("result.{field}")), "{message}");
+        assert_eq!(frames[2]["value"]["preview"], "unchanged");
+    }
+}
+
+#[test]
+fn sdk_output_only_change_revokes_alias_and_rejects_untrusted_record_schema() {
+    let mut changed = read_meta();
+    changed.result_schema["properties"]["newField"] = json!({"type":"integer"});
+    let frames = stream(
+        vec![
+            sdk(eval(1, "saved = files.read; keep = 42")),
+            bind_read(eval(2, "saved('demo')"), changed.clone()),
+            bind_read(eval(3, "files.read('demo')"), changed),
+            sdk(eval(4, "keep")),
+        ],
+        true,
+    );
+    assert_eq!(frames[1]["error"]["name"], "NameError");
+    assert_eq!(frames[2]["error"]["name"], "RuntimeError");
+    assert_eq!(frames[3]["value"]["preview"], "42");
+}
+
+#[test]
 fn sdk_stale_methods_never_retarget_or_clobber_user_names() {
     let replaced = |frame| {
-        let mut frame = sdk(frame);
-        frame["bindings"]["languageBindings"][0]["call"]["fields"][0]["types"] = json!([]);
-        frame
+        let mut meta = read_meta();
+        meta.params_schema["properties"]["path"] = json!({});
+        bind_read(frame, meta)
     };
     let frames = stream(vec![
         sdk(eval(1, "saved = files.read; files_read = 17; keep = 23")),
@@ -426,6 +505,34 @@ fn prelude() -> Value {
 fn mounted(mut frame: Value) -> Value {
     frame["preludes"] = json!([prelude()]);
     frame
+}
+
+#[test]
+fn plain_view_authorization_is_independent_of_native_snapshot_size() {
+    // Small JSON, but 60k individual Monty nodes exceed the FIFO byte limit.
+    let view = "{'kind': 'sample/card', 'data': [0] * 60000}";
+    let mut unnumbered = mounted(eval(2, view));
+    unnumbered["program"]["repl"]["submissionId"] = Value::Null;
+    let frames = stream(
+        vec![
+            mounted(eval(1, view)),
+            unnumbered,
+            mounted(eval(3, "results()")),
+            mounted(eval(4, "{'kind': 'other', 'data': [0] * 60000}")),
+        ],
+        true,
+    );
+    for frame in &frames[..2] {
+        assert_eq!(frame["value"]["view"]["kind"], "sample/card");
+        assert_eq!(
+            frame["value"]["view"]["data"].as_array().unwrap().len(),
+            60000
+        );
+    }
+    assert_eq!(frames[0]["value"]["retained"], false);
+    assert!(frames[1]["value"].get("retentionReason").is_none());
+    assert_eq!(frames[2]["value"]["preview"], "[]");
+    assert!(frames[3]["value"].get("view").is_none());
 }
 
 #[test]
