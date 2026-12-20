@@ -140,7 +140,6 @@ struct ReplWorkspace {
     cwd: PathBuf,
     disabled_namespaces: Vec<String>,
     worker_driver: String,
-    env: BTreeMap<String, String>,
     language: Arc<dyn GuestLanguage>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
@@ -170,7 +169,6 @@ impl ReplWorkspace {
             cwd,
             disabled_namespaces,
             worker_driver,
-            env,
             ..
         } = key;
         let cwd = PathBuf::from(cwd);
@@ -187,7 +185,6 @@ impl ReplWorkspace {
             cwd,
             disabled_namespaces,
             worker_driver,
-            env,
             language: Arc::clone(&manager.language),
             catalog: Arc::clone(&manager.catalog),
             adapters: Arc::clone(&manager.adapters),
@@ -363,15 +360,16 @@ impl ReplWorkspace {
     #[cfg(test)]
     async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
         let reply = self.sessions.reply_routes.snapshot(&self.session_id);
-        self.run_scoped(request, reply).await
+        self.run_scoped(request, reply, BTreeMap::new()).await
     }
 
     async fn run_scoped(
         &mut self,
         request: ReplRequest,
         reply: crate::sessions::reply_routes::Snapshot,
+        env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
-        let mut response = self.run_inner(request, reply).await;
+        let mut response = self.run_inner(request, reply, env).await;
         response.text = crate::pool::runtime::redact(response.text);
         if let Some(value) = &mut response.raw_value {
             redact_value(value);
@@ -383,6 +381,7 @@ impl ReplWorkspace {
         &mut self,
         request: ReplRequest,
         reply: crate::sessions::reply_routes::Snapshot,
+        env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
         match request {
             ReplRequest::Reset | ReplRequest::Close => {
@@ -417,7 +416,7 @@ impl ReplWorkspace {
             _ => {}
         }
         match self.snapshot_catalog(&reply) {
-            Ok((catalog, contracts)) => self.execute(request, catalog, contracts).await,
+            Ok((catalog, contracts)) => self.execute(request, catalog, contracts, env).await,
             Err(loss) => self.lost(loss).await,
         }
     }
@@ -503,7 +502,12 @@ impl ReplWorkspace {
         Ok((plan, contracts))
     }
 
-    fn bind_catalog(&mut self, catalog: CallCatalog, contracts: GenerationContracts) -> Dispatch {
+    fn bind_catalog(
+        &mut self,
+        catalog: CallCatalog,
+        contracts: GenerationContracts,
+        env: BTreeMap<String, String>,
+    ) -> Dispatch {
         let CallCatalog {
             installed,
             preludes: _,
@@ -520,7 +524,7 @@ impl ReplWorkspace {
             session_id: self.session_id.clone(),
             worker_driver: self.worker_driver.clone(),
             disabled_namespaces: self.disabled_namespaces.clone(),
-            env: self.env.clone(),
+            env,
             file_coverage: Arc::clone(&self.file_coverage),
             outputs: Arc::clone(&self.outputs),
             pins: Arc::clone(&self.pins),
@@ -541,6 +545,7 @@ impl ReplWorkspace {
         request: ReplRequest,
         mut catalog: CallCatalog,
         contracts: GenerationContracts,
+        env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
         let mut source = String::new();
         let mut inputs = BTreeMap::new();
@@ -646,7 +651,7 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
-        let dispatch = self.bind_catalog(catalog, contracts);
+        let dispatch = self.bind_catalog(catalog, contracts, env);
         let projection = Arc::clone(&dispatch.ctx.bindings);
         // Record only source, never the separate literal inputs. If this future is
         // cancelled, the runner is killed on drop and the attempt stays marked lost.
@@ -1063,7 +1068,7 @@ impl ReplManager {
 
     pub(crate) async fn run_target(
         &self,
-        key: WorkspaceKey,
+        mut key: WorkspaceKey,
         request: ReplRequest,
         attached: Option<&str>,
     ) -> Result<ReplToolResponse, String> {
@@ -1081,7 +1086,8 @@ impl ReplManager {
             Path::new(&key.cwd),
         )?;
         let map_key = (key.session_id.clone(), key.cwd.clone());
-        let incoming_env = key.env.clone();
+        // Forward only this caller's environment; never retain it in the workspace.
+        let incoming_env = std::mem::take(&mut key.env);
         let disabled_namespaces = key.disabled_namespaces.clone();
         let driver = key.worker_driver.clone();
         let workspace = {
@@ -1131,12 +1137,11 @@ impl ReplManager {
             ws.disabled_namespaces = disabled_namespaces;
             ws.worker_driver = driver;
         }
-        ws.env = incoming_env;
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         if !is_close {
             self.sessions.register_pins(&frame_sid, &ws.pins);
         }
-        let mut resp = ws.run_scoped(request, reply).await;
+        let mut resp = ws.run_scoped(request, reply, incoming_env).await;
         if is_close {
             self.sessions.unregister_pins(&frame_sid);
             if frame_sid != sid {
@@ -1473,7 +1478,7 @@ mod tests {
         };
         let mut bind = || {
             let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
-            ws.bind_catalog(plan, contracts).ctx
+            ws.bind_catalog(plan, contracts, BTreeMap::new()).ctx
         };
         async fn denied(ctx: &CallContext) {
             let call = ctx.extra_capabilities[0].call(ctx, json!({}));
@@ -1526,7 +1531,7 @@ mod tests {
         other.adapters = hub.clone();
         other.executor = Some(runner("exit 1"));
         let (plan, contracts) = other.snapshot_catalog(&Default::default()).ok().unwrap();
-        let ctx = other.bind_catalog(plan, contracts).ctx;
+        let ctx = other.bind_catalog(plan, contracts, BTreeMap::new()).ctx;
         let _local = attach("local", AdapterScope::Session);
         denied(&ctx).await; // still attached but no longer the live winner
         let (plan, _) = other.snapshot_catalog(&Default::default()).ok().unwrap();
@@ -1830,7 +1835,7 @@ mod tests {
         );
         assert_eq!(rejected.len(), 2);
         let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
-        let ctx = ws.bind_catalog(plan, contracts).ctx;
+        let ctx = ws.bind_catalog(plan, contracts, BTreeMap::new()).ctx;
         crate::capabilities::llm::register(&ws.catalog);
         let describe = ws
             .catalog
