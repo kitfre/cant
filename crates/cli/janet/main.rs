@@ -3,18 +3,20 @@
 mod bindings;
 #[cfg(target_os = "linux")]
 mod image;
+mod mounts;
 #[path = "../steel/process_setup.rs"]
 mod process_setup;
 mod values;
 
 use bindings::Registry;
 use cant_janet_vm::{Event, Value, Vm};
-use cant_lang_janet::{CheckedBinding, JANET};
+use cant_lang_janet::{validate_snapshot, CheckedBinding, JANET};
 use cant_protocol::runner::{
-    encode_frame, ChildMessage as Child, ConsoleLevel, ParentMessage as Parent, RunnerIdentity,
-    RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
-    RUNNER_PROTOCOL_VERSION,
+    encode_frame, ChildMessage as Child, ConsoleLevel, MountedPrelude, ParentMessage as Parent,
+    RunnerIdentity, RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES,
+    MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
 };
+use mounts::Frozen;
 use serde_json::Value as Json;
 use std::{
     collections::BTreeMap,
@@ -170,6 +172,13 @@ impl Wire {
         let mut vm = Vm::new().map_err(io::Error::other)?;
         let mut registry = Registry::default();
         let mut last_submission = 0;
+        // Image admission does not yet carry a manifest. Lock those workers
+        // to the empty set without trying to install after a restore.
+        #[cfg(target_os = "linux")]
+        let mounted_preludes = self.inherited.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let mounted_preludes = true;
+        let mut frozen = (!mounted_preludes).then(Frozen::default);
         self.send(&Child::Ready {
             protocol_version: RUNNER_PROTOCOL_VERSION,
             runner: RunnerIdentity {
@@ -177,7 +186,7 @@ impl Wire {
                 program_format: JANET.program_format.into(),
                 submission_ids: true,
                 additive_bindings: true,
-                mounted_preludes: false,
+                mounted_preludes,
             },
         })?;
         #[cfg(target_os = "linux")]
@@ -207,7 +216,6 @@ impl Wire {
             if run_id.is_empty()
                 || program.format != JANET.program_format
                 || program.source.len() > MAX_SOURCE_BYTES
-                || !preludes.is_empty()
                 || serde_json::to_vec(&inputs)?.len() > MAX_INPUTS_BYTES
                 || (!inputs.is_empty() && !matches!(program.repl, Some(RunnerReplOp::Eval { .. })))
             {
@@ -216,6 +224,8 @@ impl Wire {
             let op = program
                 .repl
                 .ok_or_else(|| io::Error::other("Missing REPL operation"))?;
+            let checked = validate_snapshot(&bindings).map_err(io::Error::other)?;
+            let mounts = Frozen::for_execute(&mut frozen, &mut vm, preludes, &checked)?;
             // Track attempts, not successful cache inserts. Reject replay before
             // touching the VM, including after a failed or unretained submission.
             let id = match op {
@@ -235,12 +245,12 @@ impl Wire {
                 }
                 port.begin(&run_id)?;
             }
-            registry.sync(&mut vm, &bindings)?;
+            registry.sync(&mut vm, checked)?;
             let reply = match op {
                 RunnerReplOp::Eval { .. } => {
                     self.eval(&mut vm, &registry, &run_id, &program.source, &inputs, id)?
                 }
-                op => registry.metadata(&mut vm, op)?,
+                op => registry.metadata(&mut vm, mounts, op)?,
             };
             let (value, error) = match reply {
                 Ok(v) => (v, None),
@@ -263,6 +273,11 @@ impl Wire {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os().skip(1).eq([MountedPrelude::CHECK_FLAG]) {
+        let (input, output) = process_setup::private_protocol()?;
+        process_setup::resource_limits()?;
+        return mounts::check(input, output);
+    }
     #[cfg(target_os = "linux")]
     let inherited = image::inherited()?;
     let (input, output) = process_setup::private_protocol()?;

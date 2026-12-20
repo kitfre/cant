@@ -40,6 +40,8 @@ mod durable;
 #[cfg(target_os = "linux")]
 #[path = "janet_host/images.rs"]
 mod images;
+#[path = "janet_host/mounts.rs"]
+mod mounts;
 
 const WORKER: &str = env!("CARGO_BIN_EXE_cant-janet-runner");
 const FILE: &str = "north\nsouth";
@@ -862,7 +864,7 @@ fn script(messages: &[Value], success: bool) -> Vec<Value> {
     output.read_line(&mut ready).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&ready).unwrap(),
-        json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":false}})
+        json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
     );
     #[cfg(target_os = "linux")]
     assert_isolation(child.id());

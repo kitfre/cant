@@ -19,6 +19,7 @@ use drain::{Drain, Phase, Ticket};
 pub mod driver;
 pub mod pi_rpc;
 mod preludes;
+pub use preludes::validate_mounts;
 mod previews;
 pub(crate) mod reply_routes;
 pub mod skills;

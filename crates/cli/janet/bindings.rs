@@ -1,11 +1,17 @@
 //! Authority lives here, not in Janet globals or the public spelling of a
 //! function. Captured functions may outlive the registration that created them.
-use crate::{error, Reply};
+use crate::{error, mounts::Frozen, Reply};
 use cant_janet_vm::{Binding, Discovery, Origin, Sample, Visible, Vm};
-use cant_lang_janet::{validate_snapshot, CheckedBinding};
-use cant_protocol::runner::{Bindings, ReplOrigin, RunnerReplOp};
+use cant_lang_janet::CheckedBinding;
+use cant_protocol::runner::{PreludeExport, ReplOrigin, RunnerReplOp};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io};
+
+enum Owner<'a> {
+    Host(&'a CheckedBinding),
+    Mounted(&'a str, &'a PreludeExport),
+    Native,
+}
 
 #[derive(Default)]
 pub struct Registry {
@@ -31,8 +37,7 @@ impl Registry {
         self.last
     }
 
-    pub fn sync(&mut self, vm: &mut Vm, snapshot: &Bindings) -> io::Result<()> {
-        let checked = validate_snapshot(snapshot).map_err(io::Error::other)?;
+    pub fn sync(&mut self, vm: &mut Vm, checked: Vec<CheckedBinding>) -> io::Result<()> {
         let old: BTreeMap<_, _> = self
             .live
             .iter()
@@ -74,7 +79,7 @@ impl Registry {
         self.live.get(&serial)
     }
 
-    pub fn metadata(&self, vm: &mut Vm, op: RunnerReplOp) -> io::Result<Reply> {
+    pub fn metadata(&self, vm: &mut Vm, mounts: &Frozen, op: RunnerReplOp) -> io::Result<Reply> {
         let inspect = matches!(op, RunnerReplOp::Inspect { .. });
         let (name, query, origin, offset, limit) = match op {
             RunnerReplOp::Describe { name } => (Some(name), None, None, None, None),
@@ -124,42 +129,51 @@ impl Registry {
                     "Binding name exceeds discovery limit",
                 )));
             }
-            let host = match item.origin {
-                Origin::Host(id) => Some(
+            let owner = match item.origin {
+                Origin::Host(id) => Owner::Host(
                     self.get(id)
                         .filter(|b| b.name() == item.name)
                         .ok_or_else(|| io::Error::other("Inconsistent Janet binding serial"))?,
                 ),
-                _ => None,
+                Origin::Mounted => {
+                    let (name, export) = mounts.lookup(&item.name)?;
+                    Owner::Mounted(name, export)
+                }
+                Origin::Core | Origin::User { .. } => Owner::Native,
             };
             if user_only && !matches!(item.origin, Origin::User { .. }) {
                 continue;
             }
             // This flag covers the entire eligible search space, including
             // nonmatches. Display clipping below never affects matching.
-            let doc = if let Some(b) = host {
-                b.doc()
-            } else if let Some(d) = &item.doc {
-                docs_truncated |= d.truncated || d.invalid;
-                if d.invalid {
-                    ""
-                } else {
-                    &d.text
+            let (signature, doc) = match &owner {
+                Owner::Host(b) => (b.signature(), b.doc()),
+                Owner::Mounted(_, e) => {
+                    (e.signature.as_str(), e.doc.as_deref().unwrap_or_default())
                 }
-            } else {
-                ""
+                Owner::Native => {
+                    let doc = item.doc.as_ref().map_or("", |d| {
+                        docs_truncated |= d.truncated || d.invalid;
+                        if d.invalid {
+                            ""
+                        } else {
+                            &d.text
+                        }
+                    });
+                    ("", doc)
+                }
             };
             if query.is_empty()
                 || search_key(&item.name).contains(&query)
-                || host.is_some_and(|b| search_key(b.signature()).contains(&query))
+                || search_key(signature).contains(&query)
                 || search_key(doc).contains(&query)
             {
-                matches.push((item, host));
+                matches.push((item, owner));
             }
         }
         if let Some(name) = name {
             return Ok(match matches.pop() {
-                Some((item, host)) => Ok(row(item, host, inspect)),
+                Some((item, owner)) => Ok(row(item, owner, inspect)),
                 None if inspect => {
                     Ok(json!({"name":name,"kind":"missing","type":"unknown","initialized":false}))
                 }
@@ -186,7 +200,7 @@ fn search_key(text: &str) -> String {
 }
 
 fn page(
-    matches: Vec<(&Visible, Option<&CheckedBinding>)>,
+    matches: Vec<(&Visible, Owner<'_>)>,
     inspect: bool,
     docs_truncated: bool,
     offset: usize,
@@ -197,8 +211,8 @@ fn page(
     // JSON row plus its separator; never advance past an omitted row.
     let mut remaining = 32 * 1024 - 128;
     let mut items = Vec::new();
-    for (item, host) in matches.into_iter().skip(offset).take(limit) {
-        let value = row(item, host, inspect);
+    for (item, owner) in matches.into_iter().skip(offset).take(limit) {
+        let value = row(item, owner, inspect);
         let size = serde_json::to_vec(&value)?.len() + 1;
         if size > remaining {
             if items.is_empty() {
@@ -220,35 +234,50 @@ fn page(
     Ok(Ok(page))
 }
 
-fn row(item: &Visible, host: Option<&CheckedBinding>, inspect: bool) -> Value {
-    let mut row = if let Some(binding) = host {
-        let mut row = binding.describe();
-        row["type"] = item.sample.type_name().into();
-        row["shadowsBuiltin"] = false.into();
-        clip(&mut row, "signature", 2048);
-        row
-    } else {
-        let user = matches!(item.origin, Origin::User { .. });
-        let mut row = json!({
-            "name":item.name,"kind":"binding","type":item.sample.type_name(),"initialized":true,
-            "origin": if user { "user" } else { "builtin" },
-            "shadowsBuiltin":matches!(item.origin,Origin::User{shadows_builtin:true}),
-        });
-        if let Some(doc) = &item.doc {
-            if doc.invalid {
-                row["docInvalid"] = true.into();
-            } else {
-                row["doc"] = json!(doc.text);
+fn row(item: &Visible, owner: Owner<'_>, inspect: bool) -> Value {
+    let mut row = match owner {
+        Owner::Host(binding) => binding.describe(),
+        Owner::Mounted(mount, export) => {
+            let mut row = json!({
+                "name":item.name,"kind":"binding","origin":"builtin","initialized":true,
+                "provenance":"mounted-prelude","mount":mount,"signature":export.signature,
+            });
+            if let Some(doc) = &export.doc {
+                row["doc"] = json!(doc);
             }
-            if doc.truncated {
-                row["docTruncated"] = true.into();
+            row
+        }
+        Owner::Native => {
+            let user = matches!(item.origin, Origin::User { .. });
+            let mut row = json!({
+                "name":item.name,"kind":"binding","initialized":true,
+                "origin": if user { "user" } else { "builtin" },
+            });
+            if let Some(doc) = &item.doc {
+                if doc.invalid {
+                    row["docInvalid"] = true.into();
+                } else {
+                    row["doc"] = json!(doc.text);
+                }
+                if doc.truncated {
+                    row["docTruncated"] = true.into();
+                }
             }
+            if user && inspect {
+                preview(&mut row, &item.sample);
+            }
+            row
         }
-        if user && inspect {
-            preview(&mut row, &item.sample);
-        }
-        row
     };
+    row["type"] = item.sample.type_name().into();
+    row["shadowsBuiltin"] = matches!(
+        item.origin,
+        Origin::User {
+            shadows_builtin: true
+        }
+    )
+    .into();
+    clip(&mut row, "signature", 2048);
     clip(&mut row, "doc", 2048);
     row
 }

@@ -150,6 +150,21 @@ fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
     content_hash(p)
 }
 
+/// Validate a complete, ordered runner snapshot, including its content hashes.
+/// Catalog reservations and guest-specific compilation are separate checks.
+pub fn validate_mounts(language: Language, mounts: &[MountedPrelude]) -> Result<(), String> {
+    if mounts.windows(2).any(|w| w[0].name >= w[1].name) {
+        return Err("Expected unique prelude names in ascending order.".into());
+    }
+    validate_set(mounts, language.mount_names())?;
+    for mount in mounts {
+        if validate(mount, language)? != mount.sha256 {
+            return Err("Invalid prelude content hash.".into());
+        }
+    }
+    Ok(())
+}
+
 fn content_hash(p: &MountedPrelude) -> Result<String, String> {
     let bytes = serde_json::to_vec(&(&p.language, &p.preview_kinds, &p.source, &p.exports))
         .map_err(|e| e.to_string())?;
@@ -304,6 +319,34 @@ mod tests {
             signature: format!("{name}()"),
             doc: None,
         }
+    }
+
+    #[test]
+    fn runner_snapshot_binds_metadata_order_and_unique_names() {
+        use crate::language::STEEL;
+        let mount = |name: &str| {
+            let mut p = MountedPrelude {
+                name: name.into(),
+                language: STEEL.id.into(),
+                source: format!("(define {name} 1)"),
+                preview_kinds: vec![],
+                exports: vec![export(name)],
+                sha256: String::new(),
+            };
+            p.sha256 = content_hash(&p).unwrap();
+            p
+        };
+        let mut pair = [mount("alpha"), mount("beta")];
+        validate_mounts(STEEL, &[]).unwrap();
+        validate_mounts(STEEL, &pair).unwrap();
+        pair.reverse();
+        assert!(validate_mounts(STEEL, &pair).is_err());
+        pair.reverse();
+        pair[1].name = "alpha".into();
+        assert!(validate_mounts(STEEL, &pair).is_err());
+        pair[1].name = "beta".into();
+        pair[1].exports[0].doc = Some("Changed".into());
+        assert!(validate_mounts(STEEL, &pair).is_err());
     }
 
     #[tokio::test]
