@@ -404,6 +404,8 @@ fn session_summary_schema() -> Value {
                     "turnTotalMs": { "type": "integer" }
                 }
             },
+            "activeCheckpointId": { "type": "string" },
+            "autoRotatePercent": { "type": "integer", "minimum": 1, "maximum": 99 },
             "contextUsage": {
                 "type": "object",
                 "required": ["usedTokens", "contextWindow", "source", "updatedAtMs"],
@@ -413,7 +415,9 @@ fn session_summary_schema() -> Value {
                     "source": { "type": "string", "enum": ["exact", "estimated"] },
                     "updatedAtMs": { "type": "integer" },
                     "turnSeq": { "type": "integer" },
-                    "model": { "type": "string" }
+                    "model": { "type": "string" },
+                    "compactionCeiling": { "type": "integer", "minimum": 1 },
+                    "compactionCeilingSource": { "type": "string", "enum": ["wire", "config", "observed"] }
                 }
             }
         }
@@ -730,4 +734,77 @@ pub fn register(catalog: &CapabilityCatalog) {
             arguments: Arguments::positional(&["name"]),
         },
     }));
+}
+
+#[test]
+fn session_summary_schema_tracks_serialized_fields() {
+    use cant_protocol::daemon::{
+        CompactionCeilingSource::{Config, Observed, Wire},
+        ContextUsage, ContextUsageSource, ModelOption, ResumeMode, SessionSummary, TurnMetrics,
+    };
+
+    let mut summary: SessionSummary = serde_json::from_value(json!({
+        "id":"session-demo", "driver":"pi", "cwd":"/workspace/demo", "status":"idle"
+    }))
+    .unwrap();
+    let mut usage = ContextUsage::new(30, 100, ContextUsageSource::Exact, 1000, None).unwrap();
+    let sparse_summary = json!(summary);
+    let sparse_usage = json!(usage);
+    usage.model = Some("sample".into());
+    usage.turn_seq = Some(1);
+    summary.model = usage.model.clone();
+    summary.available_models.push(ModelOption {
+        id: "sample".into(),
+        label: "Sample".into(),
+        description: None,
+    });
+    summary.channel_id = Some("room-demo".into());
+    summary.handle = Some("reader".into());
+    summary.parent_session_id = Some("parent-demo".into());
+    summary.last_error = Some("interrupted".into());
+    summary.resume_mode = Some(ResumeMode::Native);
+    summary.interrupted_turn_seq = Some(2);
+    summary.last_turn_metrics = Some(TurnMetrics {
+        turn_seq: 1,
+        init_ms: None,
+        ttft_ms: None,
+        first_text_ms: None,
+        tool_calls: 1,
+        tool_exec_ms: 5,
+        turn_total_ms: 10,
+    });
+    summary.context_usage = Some(usage.with_compaction_ceiling(90.try_into().unwrap(), Observed));
+    summary.active_checkpoint_id = Some("checkpoint-demo".into());
+    summary.auto_rotate_percent = Some(80);
+    let full = json!(summary);
+    let schema = session_summary_schema();
+    let context = &schema["properties"]["contextUsage"];
+    for (meta, sparse, populated) in [
+        (&schema, sparse_summary, &full),
+        (context, sparse_usage, &full["contextUsage"]),
+    ] {
+        for (key, value) in populated.as_object().unwrap() {
+            let ty = match value {
+                Value::String(_) => "string",
+                Value::Number(n) if n.is_u64() => "integer",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+                _ => panic!("unexpected session field {key}: {value}"),
+            };
+            assert_eq!(meta["properties"][key]["type"], ty, "{key}");
+            assert_eq!(
+                meta["required"].as_array().unwrap().contains(&json!(key)),
+                sparse.get(key).is_some(),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            meta["properties"].as_object().unwrap().len(),
+            populated.as_object().unwrap().len()
+        );
+    }
+    assert_eq!(
+        context["properties"]["compactionCeilingSource"]["enum"],
+        json!([Wire, Config, Observed])
+    );
 }
