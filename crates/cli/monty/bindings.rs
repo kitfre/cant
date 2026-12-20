@@ -1,31 +1,42 @@
 //! Never dispatch by a bare Python name: Monty also suspends for calls to
 //! unknown globals. Only injected callables carry a non-identifier route.
-use crate::{bridge::HELPERS, mounts, sdk, values, vm::Vm};
-use cant_lang_monty::{MontyBinding, BUILTINS};
-use cant_protocol::runner::{Bindings, MountedPrelude};
+use crate::{mounts, records::Records, sdk, vm::Vm};
+use cant_lang_monty::{validate_sdk_paths, MontyBinding, BUILTINS};
+use cant_protocol::runner::{Bindings, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
 use monty_types::{BuiltinsFunctions, MontyObject, NamedValues};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
 
-const PRIVATE: [&str; 8] = [
+const PRIVATE: &[&str] = &[
     "__cant_id",
     "__cant_locals",
     "__cant_names",
     "__cant_state",
     "_cant_sdk",
-    "_cant_read",
-    "_cant_dataclass",
-    "_cant_Files",
+    "_cant_bank",
+    "_cant_pin",
+    "_cant_check",
+    "_cant_calls",
+    "_cant_types",
+    "_cant_literal",
+    "_cant_root",
+    "_cant_make",
+    "_cant_helpers",
+    "_cant_restore",
+    "_cant_to_wire",
+    "_cant_inputs",
+    "_cant_empty",
+    "_cant_getattr",
 ];
 
 pub fn reserved() -> BTreeSet<String> {
     BUILTINS
         .iter()
         .copied()
-        .chain(PRIVATE)
-        .chain(HELPERS.map(|(name, _)| name))
+        .chain(PRIVATE.iter().copied())
+        .chain(["cant", "inputs", "results"])
         .map(String::from)
         .collect()
 }
@@ -66,15 +77,15 @@ fn descriptors(bindings: Bindings) -> io::Result<BTreeMap<String, MontyBinding>>
     let spread: BTreeSet<_> = bindings.spread_api_paths.iter().collect();
     let mut seen = BTreeSet::new();
     let mut names = BTreeMap::new();
-    let reserved = reserved();
     let descriptors: Option<Vec<MontyBinding>> =
         serde_json::from_value(bindings.language_bindings)?;
-    for binding in descriptors.unwrap_or_default() {
+    let descriptors = descriptors.unwrap_or_default();
+    validate_sdk_paths(&descriptors).map_err(io::Error::other)?;
+    for binding in descriptors {
         binding
             .validate(spread.contains(&binding.path))
             .map_err(io::Error::other)?;
         if !seen.insert(binding.path.clone())
-            || reserved.contains(&binding.name)
             || names.insert(binding.name.clone(), binding).is_some()
         {
             return Err(io::Error::other("Reserved or duplicate Monty binding"));
@@ -90,85 +101,192 @@ fn descriptors(bindings: Bindings) -> io::Result<BTreeMap<String, MontyBinding>>
     Ok(names)
 }
 
+// Checked descriptors always have at least two safe identifier components.
+fn root(name: &str) -> &str {
+    name.split_once('.').expect("validated SDK name").0
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub mounts: Vec<MountedPrelude>,
     pub routes: BTreeMap<String, MontyBinding>,
     pub baseline: BTreeMap<String, String>,
-    // Includes retired names, so re-adding does not resurrect the old route.
-    installed: BTreeSet<String>,
+    sdk: sdk::Sdk,
     serial: u64,
+    // A refused refresh still revokes methods. Republish their roots on retry.
+    dirty: BTreeSet<String>,
+    active_bytes: BTreeMap<String, usize>,
 }
 
 impl Registry {
+    pub fn records(&self) -> &Records {
+        &self.sdk.records
+    }
+
+    pub fn owns(&self, name: &str, globals: &BTreeMap<String, String>) -> bool {
+        self.baseline
+            .get(name)
+            .is_some_and(|id| globals.get(name) == Some(id))
+    }
+
+    pub fn owns_to_wire(&self, vm: &mut Vm) -> io::Result<bool> {
+        self.sdk.owns_to_wire(vm)
+    }
+
+    /// Some(message) refuses this submission without executing it or losing the VM.
     pub fn sync(
         &mut self,
         vm: &mut Vm,
         bindings: Bindings,
         mounts: Vec<MountedPrelude>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<String>> {
         let mut next = descriptors(bindings)?;
-        let mut inject = NamedValues::new();
         if self.baseline.is_empty() {
-            values::register_file_read(&sdk::install(vm)?)?;
-            // Mounts win even if an older parent sends a colliding adapter.
+            self.sdk = sdk::install(vm)?;
             mounts::install(vm, &mounts, BTreeSet::new())?;
             self.mounts = mounts;
-            for (name, _) in HELPERS {
-                inject.push(name, MontyObject::function(format!("local:{name}"), None));
-            }
-            vm.isolated(values::RESULT_HELPERS, inject)?;
             self.baseline = globals(vm, NamedValues::new())?;
-            inject = NamedValues::new();
         } else if self.mounts != mounts {
             return Err(io::Error::other("Monty mounts changed; reset workspace"));
         }
+        // A frozen mount wins even if an older parent sends a conflicting root.
+        let mounted: BTreeSet<_> = self
+            .mounts
+            .iter()
+            .flat_map(|m| m.exports.iter().map(|e| e.name.as_str()))
+            .collect();
+        next.retain(|name, _| !mounted.contains(root(name)));
+
+        self.refresh(vm, next, DEFAULT_MAX_PROTOCOL_BYTES)
+    }
+
+    fn refresh(
+        &mut self,
+        vm: &mut Vm,
+        mut next: BTreeMap<String, MontyBinding>,
+        limit: usize,
+    ) -> io::Result<Option<String>> {
+        // Revoke before testing for additions. An alias retains only its
+        // original serial, including across otherwise identical reattaches.
         self.routes.retain(|_, b| {
             if next.get(&b.name) == Some(b) {
                 next.remove(&b.name);
                 true
             } else {
+                self.dirty.insert(root(&b.name).to_owned());
                 false
             }
         });
-        if next.is_empty() {
-            return Ok(());
+        if next.is_empty() && self.dirty.is_empty() {
+            return Ok(None);
         }
         let current = globals(vm, NamedValues::new())?;
-        let can_bind = |name: &str| {
-            !current.contains_key(name)
-                || (self.installed.contains(name) && current.get(name) == self.baseline.get(name))
-        };
-        let prebind = can_bind("files")
-            && !next.contains_key("files")
-            && !self.routes.values().any(|b| b.name == "files");
-        let mut added = Vec::new();
+        let mut groups = BTreeMap::<String, Vec<(&str, &MontyBinding)>>::new();
+        for name in &self.dirty {
+            groups.insert(name.clone(), Vec::new());
+        }
+        let mut added = BTreeMap::new();
         for (name, binding) in next {
-            let read = binding.path == ["files", "read"];
-            if !read && !can_bind(&name) {
-                // Additions must never overwrite an existing user binding.
-                continue;
-            }
             self.serial += 1;
-            let route = format!("cant:{}:{name}", self.serial);
-            if read {
-                sdk::bind(vm, &route, prebind)?;
-                if prebind {
-                    added.push("files".to_owned());
-                }
-            }
-            if can_bind(&name) {
-                inject.push(&name, MontyObject::function(&route, None));
-                added.push(name);
-            }
-            self.routes.insert(route, binding);
+            groups.entry(root(&name).to_owned()).or_default();
+            added.insert(format!("cant:{}:{name}", self.serial), binding);
         }
-        // A removed external object can remain in aliases; its route is dead.
-        let current = globals(vm, inject)?;
-        for name in added {
-            self.baseline.insert(name.clone(), current[&name].clone());
-            self.installed.insert(name);
+        // Rebuild affected roots with unchanged sibling routes. Retiring the
+        // last leaf publishes an empty namespace (Monty has no del statement).
+        for (route, binding) in self.routes.iter().chain(&added) {
+            if let Some(methods) = groups.get_mut(root(&binding.name)) {
+                methods.push((route, binding));
+            }
         }
-        Ok(())
+        // A compact descriptor can expand into much larger declarations. Check
+        // the whole refresh before publishing a single namespace or new route.
+        // Charge untouched roots as well. Otherwise incremental growth could
+        // exceed the cost of publishing an empty namespace for every root,
+        // leaving no way to withdraw all methods on a subsequent refresh.
+        let mut total = self
+            .active_bytes
+            .iter()
+            .filter(|(name, _)| !groups.contains_key(*name))
+            .map(|(_, size)| size)
+            .sum::<usize>();
+        let mut prepared = Vec::new();
+        for (name, methods) in groups {
+            let prebind = !current.contains_key(&name) || self.owns(&name, &current);
+            let (source, charge) = match self.sdk.prepare(&name, &methods, prebind) {
+                Ok(prepared) => prepared,
+                Err(reason) => return Ok(Some(reason)),
+            };
+            total += charge;
+            if total > limit {
+                return Ok(Some(format!(
+                    "Monty namespace refresh exceeds {limit} bytes"
+                )));
+            }
+            prepared.push((name, methods, source, charge));
+        }
+        for (name, methods, source, charge) in prepared {
+            let id = self.sdk.publish(vm, &source, &methods)?;
+            if methods.is_empty() {
+                self.active_bytes.remove(&name);
+            } else {
+                self.active_bytes.insert(name.clone(), charge);
+            }
+            self.baseline.insert(name, id);
+        }
+        self.routes.append(&mut added);
+        self.dirty.clear();
+        Ok(None)
     }
+}
+
+#[test]
+fn incremental_catalog_growth_cannot_prevent_complete_withdrawal() {
+    use cant_host::{
+        capability::{Arguments, CapabilityMeta},
+        language::GuestLanguage,
+    };
+    use cant_lang_monty::MontyLanguage;
+    use serde_json::Value;
+
+    let catalog = |count| {
+        let metas = (0..count)
+            .map(|i| CapabilityMeta {
+                tool_name: format!("demo{i}.save"),
+                api_path: vec![format!("demo{i}"), "save".into()],
+                description: String::new(),
+                params_schema: Value::Null,
+                result_schema: Value::Null,
+                arguments: Arguments::Inferred,
+            })
+            .collect();
+        let methods: Vec<MontyBinding> =
+            serde_json::from_value(MontyLanguage.project(metas).descriptors()).unwrap();
+        assert_eq!(methods.len(), count);
+        methods.into_iter().map(|b| (b.name.clone(), b)).collect()
+    };
+    let mut vm = Vm::new();
+    let mut registry = Registry {
+        sdk: sdk::install(&mut vm).unwrap(),
+        ..Registry::default()
+    };
+    assert_eq!(
+        registry
+            .refresh(&mut vm, catalog(1), DEFAULT_MAX_PROTOCOL_BYTES)
+            .unwrap(),
+        None
+    );
+    let limit = 2 * registry.active_bytes["demo0"];
+    assert_eq!(registry.refresh(&mut vm, catalog(2), limit).unwrap(), None);
+    vm.isolated("keep = 42", NamedValues::new()).unwrap();
+    assert!(registry
+        .refresh(&mut vm, catalog(3), limit)
+        .unwrap()
+        .is_some());
+    assert_eq!(registry.routes.len(), 2);
+    assert_eq!(
+        registry.refresh(&mut vm, BTreeMap::new(), limit).unwrap(),
+        None
+    );
+    assert!(registry.routes.is_empty() && registry.active_bytes.is_empty());
+    vm.isolated("assert not hasattr(demo0, 'save') and not hasattr(demo1, 'save')\nassert 'demo2' not in locals() and keep == 42", NamedValues::new()).unwrap();
 }

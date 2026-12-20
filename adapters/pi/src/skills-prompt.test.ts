@@ -90,7 +90,7 @@ test("with both tools declared, prefer direct repl and distinguish the two store
 test("codemode-only advertises skills through the hidden repl", async (t) => {
 	const { sections: { skills: section }, promptGuidelines } = await preparePrompt(t, {}, ["repl", "codemode"], [router, explicitOnly], ["repl"], "monty");
 	assert.ok(section);
-	assert.match(section, /Pi codemode to call tools\.repl.*files_read.*Monty/);
+	assert.match(section, /Pi codemode to call tools\.repl.*files\.read.*Monty/);
 	assert.ok(section.includes(router.filePath));
 	assert.doesNotMatch(section, /manual-only/);
 	assert.deepEqual(promptGuidelines, []);
@@ -108,6 +108,13 @@ test("Cant leaves skills to Pi's readers and never names an unavailable reader",
 	for (const [options, selected, hidden] of cases) {
 		assert.equal((await preparePrompt(t, options, selected, skills, hidden)).sections.skills, undefined);
 	}
+});
+
+test("Monty advertises the dotted reader only if available", async (t) => {
+	const active = await preparePrompt(t, {}, ["repl"], [router], [], "monty");
+	assert.match(active.sections.skills!, /repl.*files\.read.*Monty/);
+	const denied = await preparePrompt(t, { disabledNamespaces: ["files.read"] }, ["repl"], [router], [], "monty");
+	assert.equal(denied.sections.skills, undefined);
 });
 
 test("no skills section is injected when every skill is explicit-only", async (t) => {

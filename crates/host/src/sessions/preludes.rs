@@ -2,11 +2,15 @@
 use super::{compute, SessionManager, StateStore, StoreOp};
 use crate::{
     capability::CapabilityCatalog,
-    language::{GuestLanguage, Language},
+    language::{GuestLanguage, Language, MountNames},
 };
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, sync::RwLock, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::RwLock,
+    time::Duration,
+};
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
@@ -23,7 +27,7 @@ impl Registry {
                     for row in rows {
                         if validate(&row, language).is_ok_and(|hash| hash == row.sha256) {
                             active.push(row);
-                            if validate_set(&active).is_ok() {
+                            if validate_set(&active, language.mount_names()).is_ok() {
                                 continue;
                             }
                             active.pop();
@@ -120,15 +124,40 @@ fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn validate_set(next: &[MountedPrelude]) -> Result<(), String> {
+fn validate_set(next: &[MountedPrelude], policy: MountNames) -> Result<(), String> {
     let mut names = HashSet::new();
     if next
         .iter()
         .flat_map(|p| &p.exports)
-        .any(|e| !names.insert(&e.name))
+        .any(|e| !names.insert(e.name.as_str()))
     {
         return Err("Prelude export already mounted.".into());
     }
+    if policy == MountNames::Qualified {
+        let mut owners = HashMap::new();
+        for name in &names {
+            let namespace = name.rsplit_once('.').map(|(prefix, _)| prefix);
+            if namespace.is_some_and(|prefix| names.contains(prefix)) {
+                return Err("A prelude export cannot also be a namespace.".into());
+            }
+            // Siblings may extend the same module. A prebound child cannot
+            // displace another module or an alias from a different module.
+            for (index, global) in policy.globals(name).enumerate() {
+                let owner = if index == 0 {
+                    global
+                } else {
+                    namespace.unwrap()
+                };
+                if owners
+                    .insert(global, owner)
+                    .is_some_and(|prior| prior != owner)
+                {
+                    return Err(format!("Conflicting prelude global: {global}"));
+                }
+            }
+        }
+    }
+
     // Leave room for program, inputs and bindings in the 2 MiB Execute frame.
     if next.len() > 32 || serde_json::to_vec(next).map_err(|e| e.to_string())?.len() > 512 * 1024 {
         return Err("Expected at most 32 mounted preludes and 512 KiB combined.".into());
@@ -144,6 +173,29 @@ impl SessionManager {
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
         p.sha256 = validate(&p, self.language)?;
+        let mut reserved = BTreeSet::new();
+        for m in catalog.metas() {
+            reserved.insert(
+                provider
+                    .binding_root(&provider.binding_key(&m.api_path))
+                    .to_owned(),
+            );
+            if provider.live_namespaces() {
+                reserved.insert(
+                    provider
+                        .binding_root(&provider.raw_binding_key(&m.api_path))
+                        .to_owned(),
+                );
+            }
+        }
+        let policy = self.language.mount_names();
+        if p.exports
+            .iter()
+            .flat_map(|e| policy.globals(&e.name))
+            .any(|n| reserved.contains(n))
+        {
+            return Err("Prelude failed validation.".into());
+        }
         let _guard = self.preludes.writer.lock().await;
         let mut next = self.preludes.snapshot();
         match next.binary_search_by(|old| old.name.cmp(&p.name)) {
@@ -151,7 +203,7 @@ impl SessionManager {
             Ok(i) => next[i] = p.clone(),
             Err(i) => next.insert(i, p.clone()),
         }
-        validate_set(&next)?;
+        validate_set(&next, self.language.mount_names())?;
         let request = PreludeCheck {
             candidate: p.clone(),
             siblings: next
@@ -159,11 +211,7 @@ impl SessionManager {
                 .filter(|other| other.name != p.name)
                 .cloned()
                 .collect(),
-            reserved: catalog
-                .metas()
-                .iter()
-                .map(|m| provider.binding_key(&m.api_path))
-                .collect(),
+            reserved: reserved.into_iter().collect(),
         };
         let checked = timeout(
             Duration::from_secs(5),
@@ -210,6 +258,40 @@ mod tests {
     use super::*;
     use crate::config::PersistenceConfig;
     use cant_protocol::runner::PreludeExport;
+
+    #[test]
+    fn qualified_mounts_share_modules_but_not_competing_aliases() {
+        let mount = |name: &str| MountedPrelude {
+            name: name.into(),
+            language: "monty".into(),
+            source: String::new(),
+            exports: vec![PreludeExport {
+                name: name.into(),
+                signature: name.into(),
+                doc: None,
+            }],
+            preview_kinds: vec![],
+            sha256: String::new(),
+        };
+        for other in [
+            "demo.panel.draw",
+            "demo.open",
+            "other.panel.draw",
+            "panel.open",
+            "demo.panel",
+        ] {
+            let mut pair = [mount("demo.panel.show"), mount(other)];
+            for _ in 0..2 {
+                assert_eq!(
+                    validate_set(&pair, MountNames::Qualified).is_ok(),
+                    matches!(other, "demo.panel.draw" | "demo.open"),
+                    "{other}"
+                );
+                assert!(validate_set(&pair, MountNames::Exact).is_ok());
+                pair.reverse();
+            }
+        }
+    }
 
     #[tokio::test]
     async fn mounted_names_survive_guest_switch_and_unmount_independently() {

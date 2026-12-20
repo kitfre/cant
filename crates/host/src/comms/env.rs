@@ -1536,7 +1536,7 @@ mod tests {
         }
         let delta = env.take_delta("reader", "#demo").unwrap();
         assert!(delta.contains("changelog wrapped") && delta.contains("more changes"));
-        assert!(!delta.contains("(room/list)") && !delta.contains("room_list()"));
+        assert!(!delta.contains("(room/list)") && !delta.contains("room.list()"));
     }
 
     #[test]

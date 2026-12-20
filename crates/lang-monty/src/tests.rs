@@ -45,14 +45,14 @@ fn one_projection_for_real_calls_help_and_lookup() {
     }
     let find = |name: &str| descriptors.iter().find(|b| b.name == name).unwrap();
     for name in [
-        "files_grep",
-        "ctx_checkpoint",
-        "sessions_start",
-        "room_set_fn",
+        "files.grep",
+        "ctx.checkpoint",
+        "sessions.start",
+        "room.set_fn",
     ] {
         find(name);
     }
-    let read = find("files_read");
+    let read = find("files.read");
     assert_eq!(
         read.encode(vec![json!("demo.txt")], vec![kw("limit", json!(4))])
             .unwrap(),
@@ -62,13 +62,13 @@ fn one_projection_for_real_calls_help_and_lookup() {
     assert!(read
         .encode(vec![json!("demo.txt")], vec![kw("limit", json!(true))])
         .is_err());
-    let run = find("agents_run");
+    let run = find("agents.run");
     assert_eq!(
         run.encode(vec![json!("Review")], vec![kw("timeout_seconds", json!(5))])
             .unwrap(),
         json!({"task":"Review","timeoutSec":5})
     );
-    let env = find("room_set");
+    let env = find("room.set");
     assert_eq!(
         env.encode(
             vec![json!("row"), json!({"aKey":true})],
@@ -83,28 +83,28 @@ fn one_projection_for_real_calls_help_and_lookup() {
 fn describe_only_enriches_current_builtin_bindings() {
     let plan = MontyLanguage.project(builtins());
     let mounted = json!({"origin":"builtin","kind":"binding","initialized":true});
-    assert_eq!(plan.post_describe("files_read", mounted.clone()), mounted);
+    assert_eq!(plan.post_describe("files.read", mounted.clone()), mounted);
     let value = json!({"origin":"builtin","kind":"binding","initialized":true,"provenance":"capability-catalog"});
-    let description = plan.post_describe("files_read", value.clone());
+    let description = plan.post_describe("files.read", value.clone());
     let cap = &description["capability"];
     assert_eq!(cap["apiPath"], "files.read");
     assert_eq!(cap["parameters"]["properties"]["path"]["type"], "string");
     assert!(cap["resultShape"].as_str().unwrap().contains("text"));
     assert_eq!(cap["resultSchema"]["type"], "object");
     let shadow = json!({"origin":"user","kind":"binding","initialized":true});
-    assert_eq!(plan.post_describe("files_read", shadow.clone()), shadow);
+    assert_eq!(plan.post_describe("files.read", shadow.clone()), shadow);
     let filtered = MontyLanguage.project(
         builtins()
             .into_iter()
             .filter(|m| m.api_path[0] != "files")
             .collect(),
     );
-    assert_eq!(filtered.post_describe("files_read", value.clone()), value);
-    assert!(!filtered.tool_description().contains("files_"));
+    assert_eq!(filtered.post_describe("files.read", value.clone()), value);
+    assert!(!filtered.tool_description().contains("files."));
     assert!(!filtered
         .discovery()
         .iter()
-        .any(|b| b.name.starts_with("files_")));
+        .any(|b| b.name.starts_with("files.")));
     assert_eq!(
         MontyLanguage.format_metadata(&json!({"raw":[true,null,false,"true\n"]})),
         "{\"raw\": [True, None, False, \"true\\n\"]}"
@@ -112,45 +112,133 @@ fn describe_only_enriches_current_builtin_bindings() {
 }
 
 #[test]
-fn collisions_do_not_pick_a_winner_or_shadow_helpers() {
-    let mut ops: Vec<_> = [
-        "lastResult",
-        "input_text",
-        "result",
-        "results",
-        "print",
-        "__import__",
-        "class",
-        "class_",
-        "read$URL",
-        "readUrl",
-        "read_url",
-    ]
-    .iter()
-    .map(|s| demo(&[s]))
-    .collect();
-    ops.push(demo(&["read", "URL"]));
-    let before = binding::project(&ops);
-    ops.reverse();
-    let mut after = binding::project(&ops);
-    after.reverse();
-    assert_eq!(before, after);
-    let mut names = HashSet::new();
-    for b in &before {
+fn projected_names_reserve_both_sides_of_exact_wire_remaps() {
+    for (wire, public) in [
+        ("system.exec", "system.run"),
+        ("background.start", "jobs.start"),
+        ("background.status", "jobs.status"),
+        ("background.output", "jobs.output"),
+        ("background.list", "jobs.list_scripts"),
+        ("background.cancel", "jobs.cancel_script"),
+    ] {
+        let b = binding(wire);
+        assert_eq!(b.name, public);
+        assert_eq!(b.path.join("."), wire);
+        assert_eq!(MontyLanguage.raw_binding_key(&b.path), wire);
+        assert!(MontyLanguage.admits_path(&b.path));
+        for impostor in [
+            public.to_owned(),
+            wire.to_ascii_uppercase(),
+            format!("{wire}.sub"),
+            format!("{public}.sub"),
+        ] {
+            let path: Vec<_> = impostor.split('.').map(str::to_owned).collect();
+            assert!(!MontyLanguage.admits_path(&path), "{impostor}");
+        }
+    }
+    for path in ["jobs.cancel", "jobs.list", "jobs.tail", "scripts.run"] {
+        let b = binding(path);
+        assert_eq!(b.name, path);
+        assert!(!matches!(b.call, Call::Argv { .. }));
+    }
+}
+
+#[test]
+fn inherited_adapter_identity_rotates_without_mutating_the_wire_path() {
+    let op = demo(&["saveHTTPData"]);
+    let live = |incarnation| {
+        let map = HashMap::from([(op.api_path.clone(), incarnation)]);
+        let plan = MontyLanguage.project_live(vec![op.clone()], &map);
+        serde_json::from_value::<Vec<MontyBinding>>(plan.descriptors())
+            .unwrap()
+            .remove(0)
+    };
+    let first = live(1);
+    first.validate(false).unwrap();
+    assert_eq!(first.name, "tools.save_http_data");
+    assert_eq!(first.path, ["saveHTTPData"]);
+    assert_eq!(first, live(1));
+    assert_ne!(first, live(2));
+    assert_eq!(first.call, live(2).call);
+    assert_eq!(first.incarnation, 1);
+    assert!(MontyLanguage.live_namespaces());
+}
+
+#[test]
+fn argv_expands_one_literal_list_only_for_direct_executables() {
+    for (path, head) in [("system.exec", "command"), ("background.start", "script")] {
+        let b = binding(path);
         b.validate(false).unwrap();
-        assert!(names.insert(&b.name));
-        assert!(!b.name.contains("__"));
-        assert!(!matches!(
-            b.name.as_str(),
-            "last_result"
-                | "result"
-                | "results"
-                | "input_text"
-                | "print"
-                | "class"
-                | "class_"
-                | "read_url"
-        ));
+        let argv = json!(["demo program", "", "$var", "*", "a b"]);
+        assert_eq!(
+            b.try_encode(vec![argv], vec![kw("cwd", json!("dir"))])
+                .unwrap(),
+            json!({(head):"demo program","args":["","$var","*","a b"],"cwd":"dir"})
+        );
+        assert_eq!(
+            b.try_encode(vec![], vec![kw("argv", json!(["demo"]))])
+                .unwrap(),
+            json!({(head):"demo", "args":[]})
+        );
+        for bad in [json!([]), json!([" "]), json!(["demo", "nul\u{0}"])] {
+            assert!(matches!(
+                b.try_encode(vec![bad], vec![]),
+                Err(ArgumentError::Value(_))
+            ));
+        }
+        for bad in [
+            Value::Null,
+            json!("demo"),
+            json!([1]),
+            json!(["demo", false]),
+        ] {
+            assert!(matches!(
+                b.try_encode(vec![bad], vec![]),
+                Err(ArgumentError::Type(_))
+            ));
+        }
+        for key in ["argv", "args", head] {
+            assert!(b
+                .try_encode(vec![json!(["demo"])], vec![kw(key, json!(["other"]))])
+                .is_err());
+        }
+        assert!(b.try_encode(vec![], vec![]).is_err());
+        assert!(b
+            .try_encode(vec![json!(["demo"]), json!([])], vec![])
+            .is_err());
+        let mut forged = b.clone();
+        let Call::Argv { fields } = &mut forged.call else {
+            panic!()
+        };
+        fields[1].field = head.into();
+        assert!(forged.validate(false).is_err());
+    }
+    let mut forged = binding("scripts.run");
+    forged.call = binding("system.exec").call;
+    forged.signature = sdk::signature(&forged.name, &forged.call, &forged.result);
+    assert!(forged.validate(false).is_err());
+}
+
+#[test]
+fn collisions_do_not_pick_a_winner_or_shadow_helpers() {
+    for (a, b) in [
+        ("class", "class_"),
+        ("read$URL", "readUrl"),
+        ("readUrl", "read_url"),
+    ] {
+        let mut set = binding::project(&[demo(&[a]), demo(&[b])]);
+        let err = validate_sdk_paths(&set).unwrap_err();
+        set.reverse();
+        assert_eq!(validate_sdk_paths(&set).unwrap_err(), err);
+    }
+    for bad in [
+        vec!["_cant"],
+        vec!["demo", "__init__"],
+        vec!["$"],
+        vec!["deep"; 9],
+    ] {
+        let b = &binding::project(&[demo(&bad)])[0];
+        assert!(b.validate(false).is_err());
     }
 }
 
@@ -161,7 +249,7 @@ fn malformed_descriptors_cannot_change_call_shape_or_shadow_a_builtin() {
     let wire = MontyLanguage.project(vec![op]).descriptors()[0].clone();
     for (pointer, bad) in [
         ("/name", json!("len")),
-        ("/signature", json!("demo_read()")),
+        ("/signature", json!("demo.read()")),
         ("/call/positional", json!(3)),
         ("/call/fields/1/keyword", json!("name")),
         ("/call/fields/1/field", json!("name")),
@@ -186,7 +274,7 @@ fn native_arguments_are_exact_and_unambiguous() {
     let b = &binding::project(&[meta])[0];
     assert_eq!(
         b.signature,
-        "client_x_send_http_data(from_, fallback_id=..., *, api_token=...)"
+        "client_x.send_http_data(from_, fallback_id=..., *, api_token=...) -> JsonValue"
     );
     assert_eq!(
         b.encode(
@@ -288,7 +376,7 @@ fn sdk_catalog_is_bounded_and_nominal_names_are_unambiguous() {
         collect(&b.result, &mut names);
         if b.result == Type::Json {
             assert!(
-                matches!(b.name.as_str(), "room_get" | "room_document"),
+                matches!(b.name.as_str(), "room.get" | "room.document"),
                 "{}",
                 b.name
             );
@@ -386,17 +474,31 @@ fn omission_open_json_and_value_errors_are_distinct() {
 #[test]
 fn sdk_paths_reject_normalized_duplicates_and_prefixes_in_either_order() {
     for path in [
-        vec!["tools"],
-        vec!["tools", "read_url"],
-        vec!["tools", "readURL", "sub"],
+        vec!["demo", "api"],
+        vec!["demo", "api", "read_url"],
+        vec!["demo", "api", "readURL", "sub"],
     ] {
-        let mut bindings = binding::project(&[demo(&["tools", "readURL"]), demo(&path)]);
+        let mut bindings = binding::project(&[demo(&["demo", "api", "readURL"]), demo(&path)]);
         let err = validate_sdk_paths(&bindings).unwrap_err();
         bindings.reverse();
         assert_eq!(validate_sdk_paths(&bindings), Err(err));
     }
-    for reserved in ["print", "cant", "input_text", "results", "toWire"] {
-        assert!(sdk_path(&[reserved.into()])[0].starts_with("_cap_"));
+    for reserved in [
+        ["print", "x"],
+        ["cant", "toWire"],
+        ["inputs", "key"],
+        ["results", "get"],
+        ["Results", "last"],
+        ["results", "list"],
+        ["toWire", "x"],
+        ["_cant_calls", "x"],
+        ["tools", "x"],
+    ] {
+        let op = demo(&reserved);
+        assert!(!MontyLanguage.admits_path(&op.api_path));
+        let bindings = binding::project(&[op]);
+        assert!(validate_sdk_paths(&bindings).is_err());
+        assert!(bindings[0].validate(false).is_err());
     }
     assert_eq!(identifier("from").as_deref(), Some("from_"));
     assert_eq!(identifier("123"), None);
@@ -432,7 +534,7 @@ fn hostile_shapes_keep_a_bounded_raw_call() {
         .collect::<serde_json::Map<_, _>>();
     op.params_schema = json!({"type":"object","properties":props});
     let single = binding::project(&[op.clone()]).remove(0);
-    assert_eq!(single.signature, "adapter_write(value, /)");
+    assert_eq!(single.signature, "adapter.write(value, /) -> JsonValue");
     let mut nested = json!({"type":"string","enum":["not code()"]});
     for _ in 0..35 {
         nested = json!({"type":["array","null"],"items":nested});
@@ -488,7 +590,10 @@ fn unrelated_adapters_never_change_a_positional_object_encoder() {
     for b in [&before, &grown, &alone] {
         let wire = b.encode(vec![json!({"options":{"x":1}})], vec![]).unwrap();
         assert_eq!(wire, json!({"options":{"options":{"x":1}}}));
-        assert_eq!(b.signature, "adapter_submit(options=..., *, mode=...)");
+        assert_eq!(
+            b.signature,
+            "adapter.submit(options=..., *, mode=...) -> JsonValue"
+        );
         assert_eq!(b, &before);
     }
 }

@@ -8,7 +8,7 @@ use crate::{
 };
 use cant_lang_monty::BUILTINS;
 use cant_protocol::runner::{ReplOrigin, RunnerReplOp};
-use monty_types::{MontyObject, NamedValues};
+use monty_types::{MontyObject, MontyType, NamedValues};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io};
 
@@ -17,6 +17,7 @@ struct Item<'a> {
     user: bool,
     capability: bool,
     shadows: bool,
+    namespace: bool,
     signature: Option<&'a str>,
     doc: Option<&'a str>,
 }
@@ -27,20 +28,38 @@ impl Registry {
         for name in BUILTINS {
             items.insert(name.to_string(), Item::default());
         }
-        for (name, signature) in HELPERS {
-            items.entry(name.into()).or_default().signature = Some(signature);
-        }
-        for binding in self.routes.values() {
-            let item = items.entry(binding.name.clone()).or_default();
-            item.capability = true;
-            item.signature = Some(&binding.signature);
+        let current = globals(vm, NamedValues::new())?;
+        // Derive intermediate namespace rows from live leaves, never from
+        // getattr or the repr of a guest object. Shadows hide a whole subtree.
+        let helpers = HELPERS.into_iter().map(|(name, sig)| (name, sig, false));
+        let routes = self
+            .routes
+            .values()
+            .map(|b| (b.name.as_str(), b.signature.as_str(), true));
+        for (name, signature, capability) in helpers.chain(routes) {
+            let root = name.split('.').next().unwrap();
+            if !self.owns(root, &current) {
+                if current.contains_key(root) {
+                    items.entry(root.into()).or_default(); // mark user shadow below
+                }
+                continue;
+            }
+            for (dot, _) in name.match_indices('.') {
+                items.entry(name[..dot].into()).or_default().namespace = true;
+            }
+            if name == "cant.to_wire" && !self.owns_to_wire(vm)? {
+                continue;
+            }
+            let item = items.entry(name.into()).or_default();
+            item.capability = capability;
+            item.signature = Some(signature);
         }
         for e in self.mounts.iter().flat_map(|m| &m.exports) {
             let item = items.entry(e.name.clone()).or_default();
             item.signature = Some(&e.signature);
             item.doc = e.doc.as_deref();
         }
-        for (name, id) in globals(vm, NamedValues::new())? {
+        for (name, id) in current {
             if self.baseline.get(&name) != Some(&id) {
                 let shadows = items.contains_key(&name);
                 items.insert(
@@ -118,7 +137,11 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
     let mut items = Vec::new();
     let mut keys = Vec::new();
     for (key, item) in page {
-        let kind = if !item.user
+        let kind = if item.namespace {
+            "namespace"
+        } else if !item.user && key == "inputs" {
+            "mapping"
+        } else if !item.user
             && BUILTINS.contains(&key.as_str())
             && MontyObject::builtin_function_from_name(&key).is_none()
         {
@@ -149,10 +172,21 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         let mut input = NamedValues::new();
         input.push(
             "__cant_names",
-            MontyObject::list(keys.iter().map(|(_, _, k)| k.clone())),
+            MontyObject::tuple([
+                MontyObject::list(keys.iter().map(|(_, _, k)| k.clone())),
+                MontyObject::type_object(MontyType::Type),
+            ]),
         );
+        // Exporting even a plain list can invoke a nested object's __repr__
+        // (e.g. a bound functools.partial). Only exact scalars may cross the
+        // VM boundary. Use the injected type, never a shadowable guest name.
         let values = vm.isolated(
-            "(lambda d: [d[k] for k in __cant_names])(__cant_locals())",
+            r#"(lambda d, keys, kind: [
+                (t.__name__, v) if v is None or t is kind(0) or t is kind(0.0)
+                    or t is kind(True) or t is kind('') or t is kind(b'')
+                else (t.__name__,)
+                for k in keys for v in (d[k],) for t in (kind(v),)
+            ])(__cant_locals(), *__cant_names)"#,
             input,
         )?;
         let values = values
@@ -160,10 +194,18 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             .items()
             .ok_or_else(|| io::Error::other("Invalid binding values"))?;
         for ((index, is_function, _), value) in keys.into_iter().zip(values) {
-            let (text, truncated) = bounded(value, if name.is_some() { 8192 } else { 256 });
+            let parts = value
+                .items()
+                .ok_or_else(|| io::Error::other("Invalid binding preview"))?;
+            let ty = parts.first().and_then(|t| t.as_str()).unwrap_or("unknown");
+            let limit = if name.is_some() { 8192 } else { 256 };
+            let (text, truncated) = match parts.get(1) {
+                Some(scalar) => bounded(scalar, limit),
+                None => bounded(format_args!("<{ty}>"), limit),
+            };
             let row = &mut items[index];
             if !is_function {
-                row["type"] = json!(value.type_name());
+                row["type"] = json!(bounded(ty, 256).0);
             }
             row["preview"] = json!(text);
             row["previewTruncated"] = json!(truncated);
@@ -178,4 +220,130 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
     Ok(
         json!({"items":items, "total":total,"nextOffset":(next<total).then_some(next),"hasMore":next<total}),
     )
+}
+
+#[test]
+fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
+    use cant_host::{
+        capabilities::register_builtin_capabilities, capability::CapabilityCatalog,
+        language::GuestLanguage,
+    };
+    use cant_lang_monty::MontyLanguage;
+    use cant_protocol::runner::Bindings;
+
+    let catalog = CapabilityCatalog::new();
+    register_builtin_capabilities(&catalog);
+    let meta = catalog.get_by_tool_name("read").unwrap().meta().clone();
+    let plan = MontyLanguage.project(vec![meta.clone()]);
+    let bindings = Bindings {
+        api_paths: vec![meta.api_path],
+        spread_api_paths: vec![],
+        language_bindings: plan.descriptors(),
+    };
+    let mut vm = Vm::new();
+    let mut registry = Registry::default();
+    assert_eq!(registry.sync(&mut vm, bindings, vec![]).unwrap(), None);
+    let users = inspect(
+        &mut vm,
+        &registry,
+        RunnerReplOp::Inspect {
+            name: None,
+            origin: None,
+            offset: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(users["items"], json!([]));
+    let describe = |vm: &mut Vm, name: &str| {
+        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+    };
+    assert_eq!(describe(&mut vm, "files")["type"], "namespace");
+    assert_eq!(
+        describe(&mut vm, "files.read")["provenance"],
+        "capability-catalog"
+    );
+    assert_eq!(describe(&mut vm, "files.read('demo')")["kind"], "missing");
+    assert_eq!(
+        describe(&mut vm, "cant.to_wire")["signature"],
+        "cant.to_wire(value)"
+    );
+    let page = inspect(
+        &mut vm,
+        &registry,
+        RunnerReplOp::Search {
+            query: Some("results.".into()),
+            origin: None,
+            offset: None,
+            limit: Some(1),
+        },
+    )
+    .unwrap();
+    assert_eq!(page["items"][0]["name"], "results.get");
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["nextOffset"], 1);
+    vm.isolated(
+        "files = 42\nresults = None\ncant.to_wire = 7",
+        NamedValues::new(),
+    )
+    .unwrap();
+    assert_eq!(describe(&mut vm, "files")["shadowsBuiltin"], true);
+    for hidden in ["files.read", "results.last", "cant.to_wire"] {
+        assert_eq!(describe(&mut vm, hidden)["kind"], "missing");
+    }
+    vm.isolated("from cant import files", NamedValues::new())
+        .unwrap();
+    assert_eq!(
+        describe(&mut vm, "files.read")["provenance"],
+        "capability-catalog"
+    );
+    let empty = Bindings {
+        api_paths: vec![],
+        spread_api_paths: vec![],
+        language_bindings: json!([]),
+    };
+    assert_eq!(registry.sync(&mut vm, empty, vec![]).unwrap(), None);
+    assert!(!registry
+        .items(&mut vm)
+        .unwrap()
+        .keys()
+        .any(|name| name == "files" || name.starts_with("files.")));
+}
+
+#[test]
+fn previews_never_export_values_that_can_run_guest_repr() {
+    let mut vm = Vm::new();
+    let registry = Registry::default();
+    let describe = |vm: &mut Vm, name: &str| {
+        inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
+    };
+    vm.isolated(
+        r#"from functools import partial
+seen = []
+class Sample:
+    def __repr__(self):
+        seen.append(1)
+        return 'not for inspection'
+item = Sample()
+callback = partial(len, item)
+nested = [callback]
+type = 17"#,
+        NamedValues::new(),
+    )
+    .unwrap();
+    assert_eq!(describe(&mut vm, "type")["preview"], "17");
+    assert_eq!(describe(&mut vm, "item")["type"], "Sample");
+    assert_eq!(describe(&mut vm, "nested")["preview"], "<list>");
+    assert_eq!(describe(&mut vm, "callback")["preview"], "<partial>");
+    for request in [
+        json!({"op":"inspect"}),
+        json!({"op":"search", "origin":"user", "query":"callback"}),
+    ] {
+        let page = inspect(&mut vm, &registry, serde_json::from_value(request).unwrap()).unwrap();
+        let rows = page["items"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row["name"] == "callback" && row["preview"] == "<partial>"));
+    }
+    vm.isolated("assert not seen", NamedValues::new()).unwrap();
 }

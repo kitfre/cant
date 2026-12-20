@@ -25,16 +25,16 @@ fn compact_text(text: &str, max_bytes: usize) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
-fn matches_namespace(api_path: &[String], namespace: Option<&str>) -> bool {
+fn matches_namespace(entry: &Binding<'_>, namespace: Option<&str>) -> bool {
     let Some(ns) = namespace.filter(|s| !s.is_empty()) else {
         return true;
     };
-    let prefix: Vec<&str> = ns.split(['.', '/']).filter(|s| !s.is_empty()).collect();
-    prefix.len() <= api_path.len()
-        && prefix
-            .iter()
-            .zip(api_path.iter())
-            .all(|(p, a)| *p == a.as_str())
+    let mut prefix = ns.split(['.', '/']).filter(|s| !s.is_empty());
+    let mut path = entry.meta.api_path.iter().map(String::as_str);
+    let mut binding = entry.name.split('.');
+    // A Python SDK namespace can span several wire namespaces (e.g. jobs).
+    prefix.clone().all(|part| path.next() == Some(part))
+        || (entry.language == "Python" && prefix.all(|part| binding.next() == Some(part)))
 }
 
 fn summary_json(entry: &Binding<'_>) -> Value {
@@ -70,7 +70,7 @@ impl Capability for CapabilitiesList {
             .bindings
             .discovery()
             .into_iter()
-            .filter(|b| matches_namespace(&b.meta.api_path, namespace))
+            .filter(|b| matches_namespace(b, namespace))
             .map(|b| (b.meta.public_name(), summary_json(&b)))
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -106,7 +106,7 @@ impl Capability for CapabilitiesSearch {
             .bindings
             .discovery()
             .into_iter()
-            .filter(|b| matches_namespace(&b.meta.api_path, namespace))
+            .filter(|b| matches_namespace(b, namespace))
             .map(|b| (b.meta.public_name(), b))
             .filter(|(api_path, b)| {
                 query.is_empty()
@@ -165,9 +165,19 @@ impl CapabilitiesDescribe {
     fn describe(entries: &[Binding<'_>], args: Value) -> Result<Value, CapabilityError> {
         let describe_one = |name: &str| -> Value {
             let path = crate::capability::tool_path(name);
-            let found = entries
-                .iter()
-                .find(|b| b.meta.api_path == path || b.meta.tool_name == name || b.name == name);
+            // Resolve the spelling the SDK actually advertises before tool_path
+            // strips a tools. prefix or interprets a remapped name as a wire path.
+            let found = if entries.first().is_some_and(|e| e.language == "Python") {
+                entries
+                    .iter()
+                    .find(|b| b.name == name)
+                    .or_else(|| entries.iter().find(|b| b.meta.tool_name == name))
+                    .or_else(|| entries.iter().find(|b| b.meta.api_path == path))
+            } else {
+                entries
+                    .iter()
+                    .find(|b| b.meta.api_path == path || b.meta.tool_name == name || b.name == name)
+            };
             match found {
                 Some(entry) => {
                     let m = entry.meta;
@@ -336,6 +346,55 @@ pub fn register(catalog: &CapabilityCatalog) {
             arguments: Arguments::positional(&["name"]),
         },
     }));
+}
+
+#[test]
+fn python_discovery_prefers_sdk_names_then_tools_then_wire_paths() {
+    let meta = |root: &str, tool: &str| CapabilityMeta {
+        api_path: vec![root.into(), "start".into()],
+        tool_name: tool.into(),
+        description: String::new(),
+        params_schema: json!({}),
+        result_schema: json!({}),
+        arguments: Arguments::Inferred,
+    };
+    let metas = [
+        meta("jobs", "raw"),
+        meta("local", "jobs.start"),
+        meta("background", "script"),
+    ];
+    let mut entries = metas
+        .iter()
+        .zip(["jobs.other", "local.start", "jobs.start"])
+        .map(|(meta, name)| Binding {
+            meta,
+            name,
+            language: "Python",
+            signature: format!("{name}()"),
+        })
+        .collect::<Vec<_>>();
+    assert!(matches_namespace(&entries[2], Some("jobs/start")));
+    assert!(matches_namespace(&entries[2], Some("background")));
+    assert!(!matches_namespace(&entries[2], Some("job")));
+    assert!(!matches_namespace(&entries[2], Some("jobs.start.x")));
+    for _ in 0..2 {
+        let batch = CapabilitiesDescribe::describe(
+            &entries,
+            json!({"names": ["jobs.start", "jobs/start", "tools.jobs.start", "script", "unknown"]}),
+        )
+        .unwrap();
+        assert_eq!(batch[0]["apiPath"], "background.start");
+        assert_eq!(batch[1]["binding"], "jobs.other");
+        assert_eq!(batch[2], batch[1]);
+        assert_eq!(batch[3], batch[0]);
+        assert!(batch[4].is_null());
+        entries.reverse();
+    }
+    entries.pop();
+    assert_eq!(
+        CapabilitiesDescribe::describe(&entries, json!({"name": "jobs.start"})).unwrap()["binding"],
+        "local.start"
+    );
 }
 
 #[test]

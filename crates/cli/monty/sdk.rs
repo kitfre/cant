@@ -1,107 +1,179 @@
-//! One trusted SDK slice. No descriptor or user text is interpolated in code.
-use crate::vm::Vm;
-use monty_types::{ModuleFile, MontyObject, NamedValues};
+//! Only Rust-generated declarations enter the bootstrap module cache. Neither
+//! later imports nor namespace refreshes receive an OS or host-call resolver.
+use crate::{records::Records, values, vm::Vm};
+use cant_lang_monty::{sdk, MontyBinding};
+use monty_types::{
+    unstable::{node, MontyNode},
+    BuiltinsFunctions, ModuleFile, MontyObject, NamedValues,
+};
 use std::io;
 
-// (Python field, wire field, annotation). Only nextOffset may be absent.
-pub const FILE_READ: &[(&str, &str, &str)] = &[
-    ("text", "text", "str"),
-    ("complete", "complete", "bool"),
-    ("coverage_complete", "coverageComplete", "bool"),
-    ("start_line", "startLine", "int"),
-    ("end_line", "endLine", "int"),
-    ("total_lines", "totalLines", "int"),
-    ("total_bytes", "totalBytes", "int"),
-    ("sha256", "sha256", "str"),
-    ("next_offset", "nextOffset", "int | None"),
-];
+// Subscription runs synchronously in Monty. Inputs are a fresh map on each
+// feed; result recall uses explicit methods so snapshots can stay host-side.
+const HELPERS: &str = r#"
+def _cant_helpers(calls, restore):
+    from dataclasses import dataclass
+    @dataclass(frozen=True)
+    class Inputs:
+        def __getitem__(self, key):
+            return _cant_inputs[key]
+    @dataclass(frozen=True)
+    class Results:
+        def get(self, n):
+            return restore(calls[0](n))
+        def last(self):
+            return restore(calls[1]())
+        def list(self):
+            return calls[2]()
+    def to_wire(value):
+        return calls[3](value)
+    return Inputs(), Results(), to_wire
+inputs, results, _cant_to_wire = _cant_helpers(_cant_calls, _cant_restore)
+cant.inputs = inputs
+cant.results = results
+cant.to_wire = _cant_to_wire
+_cant_bank = None
+_cant_calls = None
+"#;
 
-fn record() -> String {
-    let mut source = String::from(
-        "from dataclasses import dataclass\n@dataclass(frozen=True)\nclass FileRead:\n",
-    );
-    for (name, _, ty) in FILE_READ {
-        source.push_str(&format!("    {name}: {ty}\n"));
-    }
-    source
+#[derive(Default)]
+pub struct Sdk {
+    pub records: Records,
+    pin: String,
 }
 
-pub fn install(vm: &mut Vm) -> io::Result<MontyObject> {
-    use monty_types::unstable::{child, node, MontyNode};
-    // Bare sandbox classes export as repr strings; an instance carries the
-    // original class UUID. This happens before any guest code can run.
-    let sample = vm.definitions(
-        "import cant as _cant_sdk\nobject.__new__(_cant_sdk.FileRead)",
+pub fn install(vm: &mut Vm) -> io::Result<Sdk> {
+    let mut bank = sdk::bank().map_err(io::Error::other)?;
+    let samples = vm.definitions(
+        &bank.samples,
         NamedValues::new(),
-        Some(ModuleFile {
-            path: "/cant.py".into(),
-            source: record(),
-        }),
+        Some((
+            "_cant_records",
+            ModuleFile {
+                path: "/_cant_records.py".into(),
+                source: std::mem::take(&mut bank.module),
+            },
+        )),
     )?;
-    match node(sample.as_ref()) {
-        MontyNode::ClassInstance { class_type, .. } => {
-            Ok(child(sample.as_ref(), *class_type).to_owned())
-        }
-        _ => Err(io::Error::other("Invalid SDK class")),
-    }
-}
-
-fn signature(default: &str) -> String {
-    format!("read(self, path: str, *, limit: int = {default}, offset: int = {default})")
-}
-
-// Each bound method closes over the route it was issued, not a global the
-// user or the next catalog can rebind. Never call a guest-supplied factory.
-pub fn bind(vm: &mut Vm, route: &str, prebind: bool) -> io::Result<()> {
+    let records = Records::new(&bank, &samples)?;
+    vm.definitions(
+        "import cant",
+        NamedValues::new(),
+        Some((
+            "cant",
+            ModuleFile {
+                path: "/cant.py".into(),
+                source: bank.public,
+            },
+        )),
+    )?;
     let mut args = NamedValues::new();
-    args.push("_cant_read", MontyObject::function(route, None));
-    // Each factory call closes over a fresh sentinel. object() is unavailable
-    // in Monty; a list literal gives us unique identity without guest lookups.
-    let read = signature("missing");
-    let mut source = format!(
-        r#"import cant as _cant_sdk
-from dataclasses import dataclass as _cant_dataclass
-def _cant_Files(missing):
-    @_cant_dataclass(frozen=True)
-    class Files:
-        _call: object
-        _record: object
-        def {read} -> _cant_sdk.FileRead:
-            options = {{}}
-            if limit is not missing:
-                options['limit'] = limit
-            if offset is not missing:
-                options['offset'] = offset
-            data = self._call(path, **options)
-            return self._record(
-"#
+    args.push("_cant_types", records.types());
+    args.push(
+        "_cant_calls",
+        MontyObject::tuple(
+            ["result", "last_result", "results", "to_wire"]
+                .map(|name| MontyObject::function(format!("local:{name}"), None)),
+        ),
     );
-    for (_, key, _) in FILE_READ {
-        let expr = if *key == "nextOffset" {
-            format!("data.get('{key}')")
-        } else {
-            format!("data['{key}']")
-        };
-        source.push_str(&format!("                {expr},\n"));
-    }
-    source.push_str("            )\n    return Files(_cant_read, _cant_sdk.FileRead)\n_cant_sdk.files = _cant_Files([])\n");
-    if prebind {
-        source.push_str("files = _cant_sdk.files\n");
-    }
-    vm.isolated(&source, args)?;
-    Ok(())
+    vm.isolated(&format!("{}\n{HELPERS}", values::RESTORE), args)?;
+    // Monty resolves class UUIDs weakly. Neither the public module nor the
+    // importable declaration bank can keep canonical identities alive after
+    // guest reassignment. Pin the originals in a cached module with no guest
+    // alias. The fresh sample UUID selects its name; only routes grant access.
+    let sample = samples
+        .as_ref()
+        .items()
+        .and_then(|items| items.first().copied())
+        .ok_or_else(|| io::Error::other("Empty SDK record bank"))?;
+    let MontyNode::ClassInstance { instance_id, .. } = node(sample) else {
+        return Err(io::Error::other("Invalid SDK record sample"));
+    };
+    let pin = format!("_cant_pin_{}", instance_id.to_string().replace('-', ""));
+    vm.definitions(
+        &format!("import {pin} as _cant_pin\n_cant_pin = None"),
+        NamedValues::new(),
+        Some((
+            &pin,
+            ModuleFile {
+                path: "/_cant_pin.py".into(),
+                source:
+                    "from _cant_records import _roots\nfrom cant import inputs, results, to_wire"
+                        .into(),
+            },
+        )),
+    )?;
+    Ok(Sdk { records, pin })
 }
 
-#[test]
-fn stub_and_runtime_share_the_record_and_method_declarations() {
-    let stub = monty_types::ModuleStub::new(
-        "cant",
-        format!(
-            "{}\nclass _Files:\n    def {} -> FileRead: ...\nfiles: _Files\n",
-            record(),
-            signature("...")
-        ),
-    )
-    .unwrap();
-    ruff_python_parser::parse_module(stub.source()).unwrap();
+impl Sdk {
+    pub fn owns_to_wire(&self, vm: &mut Vm) -> io::Result<bool> {
+        let check = vm.isolated(
+            &format!("import cant as _cant_sdk\nimport {} as _cant_pin\n_cant_check = _cant_sdk.to_wire is _cant_pin.to_wire\n_cant_pin = None\n_cant_check", self.pin),
+            NamedValues::new(),
+        )?;
+        Ok(check.as_ref().as_bool() == Some(true))
+    }
+
+    // The module and prebound slots have independent ownership. Pin the latest
+    // object in the bank even when both are shadowed, so its id cannot be reused.
+    // Only a validated SDK root identifier, never the original wire path, is code.
+    pub fn prepare(
+        &self,
+        root: &str,
+        methods: &[(&str, &MontyBinding)],
+        prebind: bool,
+    ) -> Result<(String, usize), String> {
+        let bindings: Vec<_> = methods.iter().map(|(_, b)| *b).collect();
+        let namespace = sdk::namespace(&bindings)?;
+        let assignment = format!("{root} = _cant_root");
+        let prebind = if prebind { assignment.as_str() } else { "" };
+        let source = format!(
+            r#"{}
+{namespace}
+import cant as _cant_sdk
+import {pin} as _cant_pin
+_cant_empty = []
+if _cant_getattr(_cant_sdk, '{root}', _cant_empty) is _cant_getattr(_cant_pin, '_ns_{root}', _cant_empty):
+    _cant_sdk.{root} = _cant_root
+_cant_pin._ns_{root} = _cant_root
+_cant_pin = None
+{prebind}
+_cant_calls = None
+__cant_id(_cant_root)"#,
+            values::RESTORE,
+            pin = self.pin
+        );
+        // Include the optional assignment even under a user shadow: a later
+        // withdrawal must always fit, independent of prebound slot ownership.
+        let charge = source.len() + assignment.len() - prebind.len();
+        Ok((source, charge))
+    }
+
+    pub fn publish(
+        &self,
+        vm: &mut Vm,
+        source: &str,
+        methods: &[(&str, &MontyBinding)],
+    ) -> io::Result<String> {
+        let mut args = NamedValues::new();
+        args.push("_cant_types", self.records.types());
+        args.push(
+            "_cant_calls",
+            MontyObject::tuple(
+                methods
+                    .iter()
+                    .map(|(route, _)| MontyObject::function(*route, None)),
+            ),
+        );
+        args.push(
+            "_cant_getattr",
+            MontyObject::builtin_function(BuiltinsFunctions::Getattr),
+        );
+        args.push(
+            "__cant_id",
+            MontyObject::builtin_function(BuiltinsFunctions::Id),
+        );
+        Ok(vm.isolated(source, args)?.to_string())
+    }
 }

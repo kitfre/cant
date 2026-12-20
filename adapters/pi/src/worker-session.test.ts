@@ -10,6 +10,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { CantClient, type DaemonEvent, type SubscribeOptions, type WorkspaceKey } from "./client.ts";
 import { collectForwardedEnv, createCantPiExtension, resolveSessionIdentity } from "./index.ts";
+import { workerLoadout } from "./pi-bridge.ts";
 
 test.beforeEach((t) => {
 	if ("mock" in t) t.mock.method(CantClient.prototype, "ping", async () => ({ languages: ["steel"] }));
@@ -246,6 +247,25 @@ test("standalone Pi ignores an inherited managed-turn flag", async (t) => {
 	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
 });
 
+test("Monty workers inherit SDK hints but not the parent operation list", async (t) => {
+	const client = new CantClient({ expectedLanguage: "monty", autoSpawn: false });
+	t.mock.method(client, "ping", async () => ({ languages: ["monty"] }));
+	const code = "Use prebound namespaces or from cant import files";
+	const inputs = "Read inputs['key']";
+	t.mock.method(client, "toolInfo", async () => ({
+		description: "Full REPL: history, reset, close",
+		inputSchema: { properties: { code: { description: code }, inputs: { description: inputs } } },
+	}));
+	const { loadout } = await workerLoadout(client, { name: "demo", task: "report", cwd: "/workspace/demo" });
+	const tool = loadout.customTools[0]!;
+	assert.match(tool.description, /Monty.*search and describe/);
+	assert.doesNotMatch(tool.description, /history|reset|close/);
+	const { properties } = JSON.parse(JSON.stringify(tool.parameters));
+	assert.deepEqual(properties.op.enum, ["eval", "inspect", "search", "describe"]);
+	assert.equal(properties.code.description, code);
+	assert.equal(properties.inputs.description, inputs);
+});
+
 for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
 	test(`delayed ToolInfo: ${outcome} with a pinned RPC guest`, async (t) => {
 		let language = "monty";
@@ -261,7 +281,7 @@ for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
 				description: `Catalog for ${options.language}`,
 				inputSchema: { properties: {
 					code: { description: "Python subset", maxLength: 7 },
-					inputs: { description: "Use input_text('key')" },
+					inputs: { description: "Use inputs['key']" },
 					language: { enum: [options.language] },
 				} },
 			};
@@ -311,7 +331,7 @@ for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
 		const { properties } = JSON.parse(JSON.stringify(tool.parameters));
 		assert.equal(properties.code.maxLength, 262_144);
 		assert.equal(properties.code.description, "Python subset");
-		assert.match(properties.inputs.description, /input_text/);
+		assert.equal(properties.inputs.description, "Use inputs['key']");
 		assert.equal(properties.language, undefined);
 		for (const op of ["eval", "inspect", "history", "reset", "close"]) {
 			await tool.execute(op, op === "eval" ? { op, code: "42" } : { op }, undefined, undefined, ctx);

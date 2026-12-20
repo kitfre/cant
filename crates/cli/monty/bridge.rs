@@ -1,7 +1,10 @@
 //! Synchronous request/reply, one outstanding suspension. Transport errors
 //! terminate the workspace; only ordinary capability errors resume the guest.
-use crate::values::{python, Budget, Results};
-use cant_lang_monty::{ArgumentError, MontyBinding, Type};
+use crate::{
+    records::Records,
+    values::{self, Budget, Results},
+};
+use cant_lang_monty::{ArgumentError, Call, ErrorKind, MontyBinding};
 use cant_protocol::runner::{
     encode_frame, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage,
     DEFAULT_MAX_PROTOCOL_BYTES,
@@ -57,11 +60,12 @@ impl Wire {
     }
 }
 
-pub const HELPERS: [(&str, &str); 4] = [
-    ("input_text", "input_text(key)"),
-    ("result", "result(id)"),
-    ("last_result", "last_result()"),
-    ("results", "results()"),
+pub const HELPERS: [(&str, &str); 5] = [
+    ("inputs", "inputs[key]"),
+    ("results.get", "results.get(n)"),
+    ("results.last", "results.last()"),
+    ("results.list", "results.list()"),
+    ("cant.to_wire", "cant.to_wire(value)"),
 ];
 
 pub struct Bridge<'a> {
@@ -69,6 +73,7 @@ pub struct Bridge<'a> {
     pub run: &'a str,
     pub inputs: &'a BTreeMap<String, String>,
     pub results: &'a Results,
+    pub records: &'a Records,
     pub routes: &'a BTreeMap<String, MontyBinding>,
 }
 
@@ -86,28 +91,18 @@ impl Bridge<'_> {
 
     fn helper(&self, name: &str, args: &CallArgs) -> Result<MontyObject, String> {
         match (name, args.args().len(), args.kwargs().len()) {
-            ("input_text", 1, 0) => {
-                let key = args
-                    .arg(0)
-                    .unwrap()
-                    .as_str()
-                    .ok_or("input_text expects a string key")?;
-                self.inputs
-                    .get(key)
-                    .map(MontyObject::string)
-                    .ok_or_else(|| "missing input in this submission".into())
-            }
             ("result", 1, 0) => {
                 let id = args
                     .arg(0)
                     .unwrap()
                     .as_int()
                     .filter(|i| *i > 0)
-                    .ok_or("result expects a positive submission ID")?;
+                    .ok_or("results.get expects a positive submission ID")?;
                 self.results.get(Some(id as u64))
             }
             ("last_result", 0, 0) => self.results.get(None),
             ("results", 0, 0) => Ok(self.results.inventory()),
+            ("to_wire", 1, 0) => values::to_wire(self.records, args.arg(0).unwrap()),
             _ => Err(format!("invalid arguments to {name}")),
         }
     }
@@ -126,15 +121,7 @@ impl Bridge<'_> {
         let Some(binding) = self.routes.get(name) else {
             return Ok(ExtFunctionResult::NotFound(name.clone()));
         };
-        let read = binding.path == ["files", "read"];
-        // The M1 Python wrapper expects a trusted FileRead, not an open
-        // JSON fallback produced by a different result schema at this path.
-        if read && !matches!(&binding.result, Type::Record { name, .. } if name == "FileRead") {
-            return Ok(
-                MontyException::runtime_error("files.read: incompatible result schema").into(),
-            );
-        }
-        let args = match encode(binding, &call.args) {
+        let args = match encode(self.records, binding, &call.args) {
             Ok(args) => args,
             Err(e) => {
                 let (kind, message) = match e {
@@ -167,22 +154,22 @@ impl Bridge<'_> {
                 value,
                 error,
             } if run_id == self.run && id == call_id => match (ok, error) {
-                (true, None) => {
-                    let value = value.unwrap_or_default();
-                    if read {
-                        if let Err(reason) = binding.result.check(&value) {
-                            return Ok(MontyException::runtime_error(format!(
-                                "files.read: {reason}"
-                            ))
-                            .into());
-                        }
-                    }
-                    Ok(python(value).into())
-                }
+                (true, None) => Ok(
+                    match values::decode(self.records, &binding.result, value.unwrap_or_default()) {
+                        Ok(payload) => payload.into(),
+                        Err(reason) => MontyException::runtime_error(format!(
+                            "{}: invalid result: {reason}",
+                            binding.name
+                        ))
+                        .into(),
+                    },
+                ),
                 (false, Some(e)) => {
-                    let kind = match e.name.as_str() {
-                        "FileReadError" | "FileTooLargeError" if read => ExcType::OSError,
-                        _ => ExcType::RuntimeError,
+                    let kind = match ErrorKind::classify(&e.name) {
+                        ErrorKind::File => ExcType::OSError,
+                        ErrorKind::Argument => ExcType::ValueError,
+                        ErrorKind::Unavailable => ExcType::PermissionError,
+                        ErrorKind::Execution => ExcType::RuntimeError,
                     };
                     Ok(
                         MontyException::new(kind, Some(format!("{}: {}", e.name, e.message)))
@@ -196,8 +183,24 @@ impl Bridge<'_> {
     }
 }
 
-fn encode(binding: &MontyBinding, args: &CallArgs) -> Result<Value, ArgumentError> {
-    let mut budget = Budget::new();
+fn encode(
+    records: &Records,
+    binding: &MontyBinding,
+    args: &CallArgs,
+) -> Result<Value, ArgumentError> {
+    // JSON has only arrays: enforce the SDK's list[str] contract before
+    // ordinary tuple arguments are lowered to the same wire representation.
+    if matches!(binding.call, Call::Argv { .. }) {
+        use monty_types::unstable::{node, MontyNode};
+        let argv = args.arg(0).or_else(|| {
+            args.kwargs()
+                .find_map(|(key, value)| (key.as_str() == Some("argv")).then_some(value))
+        });
+        if argv.is_some_and(|arg| !matches!(node(arg), MontyNode::List(_))) {
+            return Err(ArgumentError::Type("argv must be a list of strings".into()));
+        }
+    }
+    let mut budget = Budget::with_records(records);
     let positional = args
         .args()
         .map(|v| budget.json(v))

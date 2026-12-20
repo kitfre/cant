@@ -163,6 +163,7 @@ impl AdapterSession {
             }
             let meta = CapabilityMeta::from(spec);
             caps.push(Arc::new(ExternalAdapterCapability {
+                incarnation: crate::capability::next_incarnation(),
                 meta,
                 adapter: Arc::clone(self),
             }));
@@ -216,17 +217,30 @@ impl AdapterSession {
 }
 
 struct ExternalAdapterCapability {
+    incarnation: u64,
     meta: CapabilityMeta,
     adapter: Arc<AdapterSession>,
 }
 
 #[async_trait]
 impl Capability for ExternalAdapterCapability {
+    fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
     fn meta(&self) -> &CapabilityMeta {
         &self.meta
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        self.call_named(ctx, args, &self.meta.tool_name).await
+    }
+
+    async fn call_named(
+        &self,
+        ctx: &CallContext,
+        args: Value,
+        name: &str,
+    ) -> Result<Value, CapabilityError> {
         let unavailable = || CapabilityError::NotFound(self.meta.public_name());
         let adapter = &self.adapter;
         let hub = adapter.hub.upgrade().ok_or_else(unavailable)?;
@@ -236,14 +250,17 @@ impl Capability for ExternalAdapterCapability {
             // Never wait for a replaced or stalled connection to drain.
             let guard = hub.read().unwrap();
             let mut current = false;
-            for (_, cap) in guard.winners(Some(&ctx.session_id)) {
+            let mut claims = Claims::default();
+            for (_, cap) in guard.registrations(Some(&ctx.session_id)) {
+                let winner = claims.register(&cap.meta);
                 if std::ptr::eq(cap.as_ref(), self) {
-                    current = true;
-                } else if crate::capability::tool_path(&cap.meta.tool_name) == self.meta.api_path {
-                    return Err(unavailable());
+                    current = winner;
                 }
             }
-            if !current {
+            if !current
+                || claims.fallbacks.contains(&self.meta.api_path)
+                || (name != self.meta.tool_name && claims.tools.contains(name))
+            {
                 return Err(unavailable());
             }
             let permit = adapter.outbound.try_reserve().map_err(|e| match e {
@@ -317,15 +334,12 @@ impl HubInner {
         Some(session)
     }
 
-    // Resolve precedence before namespace or generation filtering. A denied
-    // session capability must not accidentally expose a global substitute.
-    fn winners(
+    // Keep losing registrations: their other name still blocks fallback.
+    fn registrations(
         &self,
         session_id: Option<&str>,
     ) -> impl Iterator<Item = (AdapterScope, &Arc<ExternalAdapterCapability>)> {
         let local = session_id.and_then(|sid| self.by_session.get(sid));
-        let mut seen_tools = HashSet::new();
-        let mut seen_paths = HashSet::new();
         local
             .into_iter()
             .chain(&self.global_adapters)
@@ -340,9 +354,31 @@ impl HubInner {
                     .iter()
                     .map(move |cap| (scope, cap))
             })
-            .filter(move |(_, cap)| {
-                seen_tools.insert(&cap.meta.tool_name) && seen_paths.insert(&cap.meta.api_path)
-            })
+    }
+}
+
+// Claim both names in precedence order, even if one already belongs to a
+// higher-priority provider. Shared by projection and the live enqueue check.
+#[derive(Default)]
+pub(crate) struct Claims<'a> {
+    pub(crate) tools: HashSet<&'a str>,
+    paths: HashSet<&'a [String]>,
+    pub(crate) fallbacks: HashSet<Vec<String>>,
+}
+
+impl<'a> Claims<'a> {
+    pub(crate) fn register(&mut self, meta: &'a CapabilityMeta) -> bool {
+        let fresh_path = self.paths.insert(&meta.api_path);
+        let fresh_tool = self.tools.insert(&meta.tool_name);
+        if fresh_tool {
+            // Only the first claimant can reserve a fallback. A lower-priority
+            // duplicate must not hide the exact owner at its own path.
+            let fallback = crate::capability::tool_path(&meta.tool_name);
+            if fallback != meta.api_path {
+                self.fallbacks.insert(fallback);
+            }
+        }
+        fresh_tool && fresh_path
     }
 }
 
@@ -431,20 +467,23 @@ impl AdapterHub {
         &self,
         session_id: Option<&str>,
     ) -> Vec<Arc<dyn Capability>> {
-        self.scoped_capabilities(session_id)
-            .into_iter()
-            .map(|(_, cap)| cap)
+        let guard = self.inner.read().unwrap();
+        let mut claims = Claims::default();
+        guard
+            .registrations(session_id)
+            .filter(|(_, cap)| claims.register(&cap.meta))
+            .map(|(_, cap)| cap.clone() as Arc<dyn Capability>)
             .collect()
     }
 
-    pub(crate) fn scoped_capabilities(
+    pub(crate) fn scoped_registrations(
         &self,
         session_id: Option<&str>,
     ) -> Vec<(AdapterScope, Arc<dyn Capability>)> {
         self.inner
             .read()
             .unwrap()
-            .winners(session_id)
+            .registrations(session_id)
             .map(|(scope, cap)| (scope, cap.clone() as Arc<dyn Capability>))
             .collect()
     }

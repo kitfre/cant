@@ -2065,6 +2065,61 @@ fn adapter_exact_tools_precede_paths_in_both_orders_and_across_policy_changes() 
     detach(global);
 }
 
+fn global_adapter(socket: &Path, id: &str, capabilities: Value) -> BufReader<UnixStream> {
+    let (ack, reader) = exchange(
+        socket,
+        json!({"type":"attach_adapter", "adapter_id":id,
+        "session_id":"provider", "scope":"global", "capabilities":capabilities}),
+    );
+    assert_eq!(ack["type"], "adapter_attached", "{ack}");
+    reader
+}
+
+#[test]
+fn losing_adapters_still_claim_both_exact_names_and_wire_paths() {
+    let dir = TestDir::new("catalog-losing-claims");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let cap =
+        |tool: &str, path: &[&str]| json!({"toolName":tool,"apiPath":path,"description":"Demo"});
+    let local = || {
+        attach(
+            &socket,
+            "session-a",
+            "local",
+            json!([cap("owner", &["ignored", "run"])]),
+        )
+    };
+    for local_first in [true, false] {
+        let early = local_first.then(local);
+        let losing = global_adapter(
+            &socket,
+            "first",
+            json!([
+                cap("fixture/echo", &["ignored", "run"]), // path loses, exact name still claimed
+                cap("owner", &["fixture", "other"]),      // tool loses, path still claimed
+            ]),
+        );
+        let fallback = global_adapter(
+            &socket,
+            "second",
+            json!([
+                cap("fallback", &["fixture", "echo"]),
+                cap("second", &["fixture", "other"]),
+            ]),
+        );
+        let owner = early.unwrap_or_else(local);
+        let run = |code| eval(&socket, code);
+        assert_eval(run("(capabilities/list #:namespace \"fixture\")"), 1, "()");
+        assert_denied(run(r#"(tool-call "fixture/echo" (obj))"#));
+        assert_denied(run(r#"(tool-raw "fixture/echo" (obj))"#));
+        assert_denied(run(r#"(tool-call "second" (obj))"#));
+        detach(fallback);
+        detach(losing);
+        detach(owner);
+    }
+}
+
 #[test]
 fn adapter_literal_tools_path_cannot_shadow_builtin_discovery() {
     let dir = TestDir::new("catalog-tools");
@@ -2142,6 +2197,283 @@ fn oversized_adapter_projection_is_not_submitted_or_reserved() {
     let small = attach(&socket, "session-a", "small", json!([fixture_cap("op0")]));
     assert_eval(run("(procedure? fixture/op0)"), 1, "#t");
     detach(small);
+}
+
+// Record persistent runner starts (but not prelude validation subprocesses).
+// exec preserves the PID, and the log detects replacements even after PID reuse.
+fn monty_daemon(name: &str) -> (TestDir, PathBuf) {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = TestDir::new(name);
+    let socket = dir.0.join("cant.sock");
+    let selector = dir.0.join("config.json");
+    std::fs::write(&selector, r#"{"language":"monty"}"#).unwrap();
+    symlink(
+        env!("CARGO_BIN_EXE_cant-monty-runner"),
+        dir.0.join("runner"),
+    )
+    .unwrap();
+    let launcher = dir.0.join("launch");
+    std::fs::write(
+        &launcher,
+        r#"#!/bin/sh
+if [ "$#" -eq 0 ]; then echo "$$" >> "${0%/*}/pids"; fi
+exec "${0%/*}/runner" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env_clear()
+        .env("HOME", &dir.0)
+        .env("TMPDIR", &dir.0)
+        .env("CANT_CONFIG", selector)
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_MONTY_RUNNER", launcher)
+        .env("CANT_PI_BIN", mock_pi(&dir))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    (dir, socket)
+}
+
+fn monty_eval(socket: &Path, session: &str, disabled: &[&str], code: &str) -> Value {
+    monty_request(socket, session, disabled, json!({"op":"eval","code":code}))
+}
+
+fn monty_request(socket: &Path, session: &str, disabled: &[&str], request: Value) -> Value {
+    exchange(socket, json!({
+        "type": "repl",
+        "key": {"sessionId":session,"language":"monty","cwd":socket.parent().unwrap(),"disabledNamespaces":disabled},
+        "request":request
+    })).0
+}
+
+fn assert_retired(reply: Value) {
+    assert_eq!(reply["generation"], 1, "{reply}");
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert!(
+        reply["text"].as_str().unwrap().contains("NameError"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn monty_visibility_refresh_preserves_state_but_not_dormant_methods() {
+    let (dir, socket) = monty_daemon("monty-policy");
+    std::fs::write(dir.0.join("sample"), "demo").unwrap();
+    let run = |disabled: &[&str], code| monty_eval(&socket, "demo", disabled, code);
+    assert_eval(run(&[], "saved = files.read\nkeep = 41\nkeep"), 1, "41");
+    let pids = || std::fs::read_to_string(dir.0.join("pids")).unwrap();
+    let before = pids();
+    assert!(before.trim().parse::<u32>().unwrap() > 0);
+    let inspect = monty_request(
+        &socket,
+        "demo",
+        &["files.read"],
+        json!({"op":"inspect","name":"keep"}),
+    );
+    assert_eq!(inspect["status"], "ok", "{inspect}");
+    assert_retired(run(&[], "saved('sample')"));
+    assert_eval(run(&[], "saved = files.read\nkeep"), 1, "41");
+    assert_retired(run(&["files.read"], "saved('sample')"));
+    assert_eval(
+        run(
+            &["files"],
+            "files = 7\ncapabilities.describe('files.read') is None",
+        ),
+        1,
+        "True",
+    );
+    assert_retired(run(&[], "saved('sample')"));
+    assert_eval(run(&[], "from cant import files as fresh\n(files, keep, results.get(1), fresh.read('sample').text)"), 1, "(7, 41, 41, 'demo')");
+    assert_eq!(before, pids());
+
+    let mount = |name: &str| {
+        exchange(&socket, json!({"type":"mount_prelude","language":"monty","name":"demo",
+        "source":format!("def {name}(): return 42"),"exports":[{"name":name,"signature":format!("{name}()")}]})).0
+    };
+    assert_eq!(mount("files")["type"], "error");
+    assert_eval(run(&[], "keep"), 1, "41");
+    assert_eq!(mount("demo_value")["updated"], true);
+    let stopped = run(&[], "keep = 0");
+    assert_eq!(stopped["status"], "lost", "{stopped}");
+    assert!(stopped.get("submissionId").is_none());
+    assert_eq!(stopped["generation"], 2);
+    assert_eval(run(&[], "demo_value()"), 2, "42");
+    assert_eq!(pids().lines().count(), 2);
+}
+
+#[test]
+fn monty_dynamic_names_respect_builtin_mount_and_retired_prefixes() {
+    let (_dir, socket) = monty_daemon("monty-prefixes");
+    let mounted = exchange(
+        &socket,
+        json!({"type":"mount_prelude","language":"monty","name":"demo",
+        "source":"def banner(): return 42", "exports":[{"name":"banner","signature":"banner()"}]}),
+    )
+    .0;
+    assert_eq!(mounted["updated"], true, "{mounted}");
+    let op =
+        |tool: &str, path: &[&str]| json!({"toolName":tool, "apiPath":path, "description":"Demo"});
+    let connect = |caps| attach(&socket, "demo", "client", caps);
+    let run = |code| {
+        monty_eval(
+            &socket,
+            "demo",
+            &["files.read", "system.exec", "hidden"],
+            code,
+        )
+    };
+    let first = connect(json!([
+        op("fixture/one", &["fixture", "branch", "op"]),
+        op("fixture/two", &["fixture", "branch"]),
+        op("fixture/three", &["files", "read", "op"]),
+        op("fixture/four", &["banner", "op"]),
+        op("system.run", &["fixture", "decoy"]),
+        op("fixture.other_tool", &["fixture", "readURL"]),
+        // Dormant provider owns both its exact name and its normalized SDK leaf.
+        op("fixture.hidden_tool", &["hidden", "readURL"]),
+        op("new/tool", &["fixture", "hiddenTool"]),
+        op("hidden.read_url", &["fixture", "alias"]),
+        // A single operation may legitimately use its SDK spelling as its tool.
+        op("same.read_url", &["same", "readURL"]),
+    ]));
+    assert_eval(
+        run("[c.binding for c in capabilities.list(namespace='fixture')]"),
+        1,
+        "['fixture.read_url']",
+    );
+    assert_eval(run("all(capabilities.describe(n) is None for n in ['system.run', 'files.read.op', 'banner.op'])"), 1, "True");
+    assert_eval(
+        run("capabilities.describe('same.read_url').binding"),
+        1,
+        "same.read_url",
+    );
+    detach(first);
+    // Neither an ancestor/descendant nor a tool name may take over an absent leaf.
+    let next = connect(json!([
+        op("new/child", &["fixture", "read_url", "sub"]),
+        op("fixture.read_url", &["fixture", "other"]),
+        op("new/other", &["fixture", "otherTool"]),
+        fixture_cap("echo"),
+    ]));
+    assert_eval(
+        run("[c.binding for c in capabilities.list(namespace='fixture')]"),
+        1,
+        "['fixture.echo']",
+    );
+    assert_eval(
+        run("capabilities.describe('fixture.read_url') is None"),
+        1,
+        "True",
+    );
+    detach(next);
+}
+
+#[test]
+fn monty_retires_a_continuous_registration_only_after_observing_its_absence() {
+    let (_dir, socket) = monty_daemon("monty-shadow");
+    let run = |code| monty_eval(&socket, "demo", &[], code);
+    let mut global = global_adapter(&socket, "global", json!([fixture_cap("echo")]));
+    let shadow = || attach(&socket, "demo", "local", json!([fixture_cap("echo")]));
+    assert_eval(run("saved = fixture.echo\nkeep = 41\nkeep"), 1, "41");
+    // Invisible shadow and restoration do not replace the original registration.
+    detach(shadow());
+    answer_once(&mut global, "fixture/echo", || {
+        assert_eval(run("saved(keep)"), 1, "42")
+    });
+    // The ledger withholds a different scope. Once observed, this absence
+    // revokes saved even when the identical global registration wins again.
+    let local = shadow();
+    assert_eval(
+        run("capabilities.describe('fixture.echo') is None"),
+        1,
+        "True",
+    );
+    detach(local);
+    answer_once(&mut global, "fixture/echo", || {
+        assert_retired(run("saved(1)"));
+        assert_eval(run("fixture.echo(keep)"), 1, "42");
+    });
+    detach(global);
+}
+
+#[test]
+fn monty_identical_adapter_replacement_retires_saved_methods() {
+    let (dir, socket) = monty_daemon("monty-adapter");
+    let run = |code| monty_eval(&socket, "demo", &[], code);
+    let connect = || attach(&socket, "demo", "client", json!([fixture_cap("echo")]));
+    let first = connect();
+    assert_eval(run("saved = fixture.echo\nkeep = 41\nkeep"), 1, "41");
+    // No intervening evaluation: even the adapter id and schema are identical.
+    let mut second = connect();
+    detach(first);
+    answer_once(&mut second, "fixture/echo", || {
+        assert_retired(run("saved(1)"));
+        assert_eval(run("second = fixture.echo\nsecond(keep)"), 1, "42");
+    });
+    detach(second);
+    assert_retired(run("second(1)"));
+    let mut third = connect();
+    answer_once(&mut third, "fixture/echo", || {
+        assert_retired(run("second(1)"));
+        assert_eval(run("fixture.echo(results.get(1))"), 1, "42");
+    });
+    detach(third);
+    assert_eq!(
+        std::fs::read_to_string(dir.0.join("pids"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn monty_reply_methods_are_scoped_to_the_originating_turn() {
+    let (_dir, socket) = monty_daemon("monty-reply");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let cwd = socket.parent().unwrap();
+    let channel =
+        rpc(json!({"type":"channel_open", "name":"demo", "cwd":cwd}))["channel"]["id"].clone();
+    let started = rpc(
+        json!({"type":"session_start", "driver":"pi", "cwd":cwd,"channel":channel, "handle":"helper"}),
+    );
+    let sid = started["session"]["id"].as_str().unwrap();
+    let run = |code| monty_eval(&socket, sid, &[], code);
+    let (_, mut events) = request(&socket, "subscribe");
+    for turn in 1..=2 {
+        let (sent, mut client) = exchange(
+            &socket,
+            json!({
+                "type":"channel_send", "target":channel, "body":"@helper demo",
+                "reply_capabilities":[fixture_cap("echo")],
+            }),
+        );
+        assert_eq!(sent["type"], "channel_sent", "{sent}");
+        let request = next_permission(&mut events);
+        answer_once(&mut client, "fixture/echo", || {
+            if turn == 1 {
+                assert_eval(run("saved = fixture.echo\nkeep = 41\nkeep"), 1, "41");
+                assert_eval(run("saved(keep)"), 1, "42");
+            } else {
+                assert_retired(run("saved(1)"));
+                assert_eval(run("fixture.echo(keep)"), 1, "42");
+            }
+        });
+        assert_eq!(
+            rpc(
+                json!({"type":"session_permission_respond", "session_id":sid,
+            "request_id":request, "option_id":"allow"})
+            )["type"],
+            "ok"
+        );
+        assert!(client.fill_buf().unwrap().is_empty());
+    }
 }
 
 #[test]

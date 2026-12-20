@@ -84,6 +84,245 @@ fn page() -> Value {
            "totalLines":3, "totalBytes":13, "sha256":"sample", "nextOffset":3})
 }
 
+fn full_catalog(mut frame: Value) -> Value {
+    let catalog = CapabilityCatalog::new();
+    register_builtin_capabilities(&catalog);
+    let metas = catalog.metas();
+    let paths: Vec<_> = metas.iter().map(|meta| &meta.api_path).collect();
+    let spread: Vec<_> = metas
+        .iter()
+        .filter(|meta| meta.arguments == Arguments::Spread)
+        .map(|meta| &meta.api_path)
+        .collect();
+    frame["bindings"] = json!({"apiPaths":paths,"spreadApiPaths":spread,"languageBindings":MontyLanguage.project(metas.clone()).descriptors()});
+    frame
+}
+
+#[test]
+fn full_catalog_bootstrap_supports_imports_and_only_dotted_calls() {
+    let frames = stream(
+        vec![
+            full_catalog(eval(
+                1,
+                r#"from cant import files, FileRead, SessionStatus
+assert SessionStatus.RUNNING == 'running'
+scope = locals()
+for old in ['files_read', 'sessions_list', 'system_exec', 'background_start', 'input_text', 'result', 'last_result', 'to_wire']:
+    assert old not in scope
+    if old != 'to_wire':
+        assert not hasattr(cant, old)
+assert hasattr(system, 'run') and not hasattr(system, 'exec')
+assert hasattr(jobs, 'start') and 'background' not in scope
+assert files is cant.files
+assert cant.results is results and cant.inputs is inputs
+assert files.read.__annotations__['return'] is FileRead
+p = files.read('sample.txt', limit=2)
+assert type(p) is FileRead and p.next_offset == 3
+assert cant.to_wire(p)['coverageComplete'] is False
+p"#,
+            )),
+            answer(page()),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["request"]["path"], json!(["files", "read"]));
+    assert_eq!(frames[1]["value"]["type"], "FileRead", "{}", frames[1]);
+    assert_eq!(frames[1]["value"]["retained"], true);
+}
+
+#[test]
+fn sdk_pins_survive_rebinding_the_declaration_bank_and_private_globals() {
+    let mut changed = native(eval(
+        3,
+        r#"assert old is not cant.demo and demo is cant.demo
+assert _cant_pin is None and keep == 43
+results.get(1).text"#,
+    ));
+    changed["bindings"]["languageBindings"][0]["incarnation"] = json!(2);
+    let frames = stream(
+        vec![
+            native(eval(
+                1,
+                r#"cant.FileRead(text='demo', complete=True, coverage_complete=True, start_line=1, end_line=1, total_lines=1, total_bytes=4, sha256='sample', next_offset=None)"#,
+            )),
+            native(eval(
+                2,
+                r#"import _cant_records as bank
+cant.FileRead = bank.FileRead = None
+bank._roots = ()
+bank._ns_demo = bank._wire = None
+_cant_types.clear()
+_cant_types = _cant_restore = _cant_root = _cant_pin = None
+old = demo
+keep = 43
+results.get(1).text"#,
+            )),
+            changed,
+            native(eval(
+                4,
+                r#"inputs = results = cant.inputs = cant.results = cant.to_wire = None
+_cant_types = _cant_restore = _cant_root = _cant_to_wire = None"#,
+            )),
+            sdk(eval(5, "assert keep == 43\nfiles.read('demo').text")),
+            answer(page()),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 6, "{frames:?}");
+    assert_eq!(frames[1]["value"]["preview"], "demo", "{frames:?}");
+    assert_eq!(frames[2]["value"]["preview"], "demo", "{frames:?}");
+    assert_eq!(frames[3]["ok"], true);
+    assert_eq!(frames[5]["value"]["preview"], "one\ntwo");
+}
+
+#[test]
+fn sdk_helpers_are_frozen_and_argv_rejects_tuples_before_dispatch() {
+    let cases = [
+        "results.last = 7",
+        "inputs.key = 7",
+        "system.run(('demo',))",
+        "system.run(argv=('demo',))",
+        "jobs.start(('demo',))",
+        "jobs.start(argv=('demo',))",
+    ];
+    let frames = stream(
+        cases
+            .iter()
+            .enumerate()
+            .map(|(i, source)| full_catalog(eval(i as u64 + 1, source)))
+            .collect(),
+        true,
+    );
+    assert_eq!(frames.len(), cases.len());
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(
+            frame["error"]["name"],
+            if index < 2 {
+                "FrozenInstanceError"
+            } else {
+                "TypeError"
+            },
+            "{frame}"
+        );
+    }
+}
+
+#[test]
+fn oversized_refresh_skips_eval_and_publication_but_still_retires_old_aliases() {
+    let mut oversized = eval(2, "keep = 0");
+    let template = native(eval(2, ""))["bindings"]["languageBindings"][0].clone();
+    let mut paths = Vec::new();
+    let mut bindings = Vec::new();
+    for i in 0..2400 {
+        let root = format!("demo{i}");
+        let mut binding = template.clone();
+        binding["name"] = json!(format!("{root}.save"));
+        binding["path"] = json!([root, "save"]);
+        binding["signature"] = json!(template["signature"]
+            .as_str()
+            .unwrap()
+            .replace("demo.save", &format!("{root}.save")));
+        paths.push(binding["path"].clone());
+        bindings.push(binding);
+    }
+    oversized["bindings"] = json!({"apiPaths": paths, "languageBindings": bindings});
+    let frames = stream(
+        vec![
+            native(eval(1, "old = demo.save; keep = 43")),
+            oversized,
+            native(eval(3, "old(7)")),
+            native(eval(
+                4,
+                "assert 'demo0' not in locals() and not hasattr(cant, 'demo0')\ndemo.save(keep)",
+            )),
+            answer(json!(43)),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 5, "{frames:?}");
+    assert!(frames[1]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("namespace refresh exceeds"));
+    assert_eq!(frames[1]["usage"]["evaluations"], 1);
+    assert_eq!(frames[2]["error"]["name"], "NameError");
+    assert_eq!(frames[3]["request"]["args"], json!({"record":43}));
+}
+
+#[test]
+fn sdk_public_class_and_module_shadows_are_never_trusted_during_refresh_or_recall() {
+    let frames = stream(vec![
+        sdk(eval(1, r#"class_id = id(cant.FileRead)
+def unexpected(*args): return files.read('unexpected')
+cant.FileRead.__init__ = unexpected
+cant.FileRead = unexpected
+cant.to_wire = unexpected
+cant.files = 42
+getattr = object = list = tuple = str = unexpected
+[files.read('demo')]"#)),
+        answer(page()),
+        eval(2, "assert not hasattr(files, 'read')\nassert cant.files == 42\nassert id(type(results.get(1)[0])) == class_id"),
+        sdk(metadata(json!({"op":"describe", "name":"cant.to_wire"}))),
+        sdk(eval(3, r#"assert cant.FileRead is unexpected and cant.files == 42
+p = files.read('demo')
+assert files.read.__annotations__['return'] is type(results.get(1)[0])
+assert id(type(p)) == class_id
+p.text"#)),
+        answer(page()),
+    ], true);
+    assert_eq!(frames.len(), 6, "{frames:?}");
+    assert_eq!(frames[1]["value"]["retained"], true);
+    assert_eq!(frames[2]["ok"], true, "{}", frames[2]);
+    assert_eq!(frames[3]["value"]["kind"], "missing");
+    assert_eq!(frames[5]["value"]["preview"], "one\ntwo");
+}
+
+#[test]
+fn sdk_incarnation_retires_only_the_replaced_leaf_and_rejects_prefix_collisions() {
+    let pair = |frame, incarnation, sibling: &str| {
+        let mut frame = native(frame);
+        let bindings = &mut frame["bindings"];
+        let mut other = bindings["languageBindings"][0].clone();
+        bindings["languageBindings"][0]["incarnation"] = json!(incarnation);
+        other["path"] = json!(sibling.split('.').collect::<Vec<_>>());
+        other["name"] = json!(sibling);
+        other["signature"] = json!(other["signature"]
+            .as_str()
+            .unwrap()
+            .replace("demo.save", sibling));
+        bindings["apiPaths"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["path"].clone());
+        bindings["languageBindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        frame
+    };
+    let frames = stream(
+        vec![
+            pair(
+                eval(1, "stale = demo.save; other = demo.backup"),
+                1,
+                "demo.backup",
+            ),
+            pair(eval(2, "stale(1)"), 2, "demo.backup"),
+            pair(eval(3, "other(2)"), 2, "demo.backup"),
+            answer(json!(2)),
+            pair(eval(4, "demo.save(3)"), 2, "demo.backup"),
+            answer(json!(3)),
+        ],
+        true,
+    );
+    assert_eq!(frames[1]["error"]["name"], "NameError");
+    assert_eq!(frames[2]["request"]["path"], json!(["demo", "backup"]));
+    assert_eq!(frames[4]["request"]["path"], json!(["demo", "save"]));
+    let invalid = pair(eval(5, "demo.save(1)"), 1, "demo.save.more");
+    assert_eq!(stream(vec![invalid], false)[0]["type"], "fatal");
+}
+
 #[test]
 fn sdk_import_and_prebound_method_share_a_live_route_and_preserve_records() {
     let mut last = page();
@@ -118,16 +357,19 @@ assert (p.start_line, p.end_line, p.total_lines, p.total_bytes, p.sha256, p.next
                 r#"def unexpected(*args): return files.read('unexpected')
 FileRead.__init__ = unexpected
 FileRead.__repr__ = unexpected
-a, b = result(1)
+a, b = results.get(1)
 assert a is b['pages'][0] and a is not p and type(a) is FileRead
-assert result(2).coverage_complete and result(2).next_offset is None
+assert results.get(2).coverage_complete and results.get(2).next_offset is None
 assert type(b['user']) is dict
 p.text = 'changed'"#,
             )),
             sdk(metadata(json!({"op":"describe","name":"p"}))),
-            sdk(eval(4, "files_read('sample.txt', limit=2)['nextOffset']")),
+            sdk(eval(
+                4,
+                "cant.to_wire(files.read('sample.txt', limit=2))['nextOffset']",
+            )),
             answer(page()),
-            native(eval(5, "demo_save(b)")),
+            native(eval(5, "demo.save(b)")),
             answer(Value::Null),
         ],
         true,
@@ -243,21 +485,22 @@ fn sdk_rejects_malformed_success_before_guest_assignment_without_retry() {
 }
 
 #[test]
-fn sdk_output_only_change_revokes_alias_and_rejects_untrusted_record_schema() {
+fn sdk_output_change_revokes_alias_and_preserves_unknown_results_as_plain_data() {
     let mut changed = read_meta();
     changed.result_schema["properties"]["newField"] = json!({"type":"integer"});
     let frames = stream(
         vec![
             sdk(eval(1, "saved = files.read; keep = 42")),
             bind_read(eval(2, "saved('demo')"), changed.clone()),
-            bind_read(eval(3, "files.read('demo')"), changed),
+            bind_read(eval(3, "files.read('demo')['newField']"), changed),
+            answer(json!({"newField": 11})),
             sdk(eval(4, "keep")),
         ],
         true,
     );
     assert_eq!(frames[1]["error"]["name"], "NameError");
-    assert_eq!(frames[2]["error"]["name"], "RuntimeError");
-    assert_eq!(frames[3]["value"]["preview"], "42");
+    assert_eq!(frames[3]["value"]["preview"], "11");
+    assert_eq!(frames[4]["value"]["preview"], "42");
 }
 
 #[test]
@@ -268,13 +511,13 @@ fn sdk_stale_methods_never_retarget_or_clobber_user_names() {
         bind_read(frame, meta)
     };
     let frames = stream(vec![
-        sdk(eval(1, "saved = files.read; files_read = 17; keep = 23")),
+        sdk(eval(1, "saved = files.read; custom = 17; keep = 23")),
         replaced(eval(2, "saved('demo')")),
         replaced(eval(3, "new = files.read; new('demo').text")),
         answer(page()),
         eval(4, "files = 42; new('demo')"),
         replaced(eval(5, "new('demo')")),
-        replaced(eval(6, "from cant import files as live\n(files, files_read, keep, live.read('demo').next_offset)")),
+        replaced(eval(6, "from cant import files as live\n(files, custom, keep, live.read('demo').next_offset)")),
         answer(page()),
     ], true);
     for i in [1, 4, 5] {
@@ -284,10 +527,10 @@ fn sdk_stale_methods_never_retarget_or_clobber_user_names() {
     assert_eq!(frames[7]["value"]["preview"], "(42, 17, 23, 3)");
     let frames = stream(
         vec![
-            eval(1, "files = 42; files_read = 17"),
+            eval(1, "files = 42; custom = 17"),
             sdk(eval(
                 2,
-                "import cant; (files, files_read, cant.files.read('demo').next_offset)",
+                "import cant; (files, custom, cant.files.read('demo').next_offset)",
             )),
             answer(page()),
         ],
@@ -299,13 +542,13 @@ fn sdk_stale_methods_never_retarget_or_clobber_user_names() {
 #[test]
 fn host_calls_are_typed_once_and_partial_state_survives_errors() {
     let frames = stream(vec![
-        native(eval(1,"x = demo_save({'count': 2}, some_flag=True)\nprint(x['savedId'])\nraise ValueError('stop')")),
+        native(eval(1,"x = demo.save({'count': 2}, some_flag=True)\nprint(x['savedId'])\nraise ValueError('stop')")),
         answer(json!({"savedId":42})),
         native(eval(2,"x['savedId']")),
-        native(eval(3,"demo_save(2, some_flag='yes')")),
-        native(eval(4,"demo_save(2)")),
+        native(eval(3,"demo.save(2, some_flag='yes')")),
+        native(eval(4,"demo.save(2)")),
         json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":false,"error":{"name":"DemoError","message":"not saved"}}),
-        native(eval(5,"demo_save(3) is None")), answer(Value::Null),
+        native(eval(5,"demo.save(3) is None")), answer(Value::Null),
     ], true);
     assert_eq!(frames.len(), 9);
     assert_eq!(
@@ -327,16 +570,16 @@ fn host_calls_are_typed_once_and_partial_state_survives_errors() {
 fn aliases_cannot_route_to_revoked_replaced_or_guessed_capabilities() {
     let frames = stream(
         vec![
-            native(eval(1, "saved = demo_save; demo_save = 17")),
+            native(eval(1, "saved = demo.save; demo = 17")),
             native(eval(2, "saved(1)")),
             answer(json!(7)),
-            native(eval(3, "demo_save")),
+            native(eval(3, "demo")),
             eval(4, "saved(2)"),
             native(eval(5, "saved(3)")),
-            native(eval(6, "demo_save")),
+            native(eval(6, "demo")),
             native(eval(7, "demo_delete(2)")),
             native(eval(8, "tools.demo.save(2)")),
-            native(eval(9, "demo.save(2)")),
+            native(eval(9, "demo_save(2)")),
         ],
         true,
     );
@@ -348,10 +591,7 @@ fn aliases_cannot_route_to_revoked_replaced_or_guessed_capabilities() {
     for i in [4, 5, 7, 8, 9] {
         assert_eq!(frames[i]["error"]["name"], "NameError");
     }
-    let frames = stream(
-        vec![eval(1, "demo_save=23"), native(eval(2, "demo_save"))],
-        true,
-    );
+    let frames = stream(vec![eval(1, "demo=23"), native(eval(2, "demo"))], true);
     assert_eq!(frames[1]["value"]["preview"], "23");
 }
 
@@ -359,14 +599,15 @@ fn aliases_cannot_route_to_revoked_replaced_or_guessed_capabilities() {
 fn readding_a_name_never_reactivates_an_old_route() {
     let frames = stream(
         vec![
-            native(eval(1, "saved = demo_save")),
+            native(eval(1, "saved = demo.save")),
             eval(2, "saved(2)"),
             native(eval(3, "saved(3)")),
-            native(eval(4, "demo_save(4)")),
+            native(eval(4, "demo.save(4)")),
             answer(json!(4)),
-            native(metadata(json!({"op":"describe","name":"demo_save"}))),
-            native(eval(5, "def demo_save(): return 0")),
-            native(metadata(json!({"op":"describe","name":"demo_save"}))),
+            native(metadata(json!({"op":"describe","name":"demo.save"}))),
+            native(eval(5, "def demo(): return 0")),
+            native(metadata(json!({"op":"describe","name":"demo"}))),
+            native(metadata(json!({"op":"describe","name":"demo.save"}))),
         ],
         true,
     );
@@ -377,14 +618,15 @@ fn readding_a_name_never_reactivates_an_old_route() {
     assert_eq!(frames[5]["value"]["origin"], "builtin");
     assert_eq!(frames[7]["value"]["origin"], "user");
     assert_eq!(frames[7]["value"]["type"], "function");
+    assert_eq!(frames[8]["value"]["kind"], "missing");
 }
 
 #[test]
 fn mounted_definitions_win_on_startup_and_late_attachment() {
     let with_mount = |mut frame: Value| {
         let mut mount = prelude();
-        mount["source"] = json!("def _helper(): return 42\ndef demo_save(): return _helper()");
-        mount["exports"] = json!([{"name":"demo_save", "signature":"demo_save()"}]);
+        mount["source"] = json!("def _helper(): return 42\ndef demo(): return _helper()");
+        mount["exports"] = json!([{"name":"demo", "signature":"demo()"}]);
         frame["preludes"] = json!([mount]);
         frame
     };
@@ -392,20 +634,23 @@ fn mounted_definitions_win_on_startup_and_late_attachment() {
         let frames = stream(
             vec![
                 with_mount(first),
-                with_mount(native(eval(2, "demo_save()"))),
-                with_mount(native(metadata(
-                    json!({"op":"describe","name":"demo_save"}),
-                ))),
+                with_mount(native(eval(2, "demo()"))),
+                with_mount(native(metadata(json!({"op":"describe","name":"demo"})))),
             ],
             true,
         );
         assert_eq!(frames[0]["value"]["preview"], "2");
         assert_eq!(frames[1]["value"]["preview"], "42");
-        assert_eq!(frames[2]["value"]["signature"], "demo_save()");
+        assert_eq!(frames[2]["value"]["signature"], "demo()");
         assert!(frames[2]["value"].get("provenance").is_none());
     }
     // Private declarations are disjoint from both native and escaped adapters.
-    for private in ["demo_save", "_cap_64656d6f_73617665"] {
+    for private in [
+        "demo",
+        "_cap_64656d6f_73617665",
+        "_cant_calls",
+        "_cant_inputs",
+    ] {
         let mut mount = prelude();
         mount["source"] = json!(format!("def {private}(): return 1\ndef card(): return 2"));
         assert!(!run(&["--check-prelude"], mount.to_string().as_bytes())
@@ -419,7 +664,7 @@ fn outgoing_limit_includes_the_newline_and_is_recoverable() {
     use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES as LIMIT;
     let empty = json!({"type":"tool_call", "runId":"demo", "callId":"call_0", "request":{"kind":"path","path":["demo","save"],"args":{"record":""}}});
     let overhead = empty.to_string().len();
-    let request = |len| native(eval(1, &format!("demo_save('a'*{})", len - overhead)));
+    let request = |len| native(eval(1, &format!("demo.save('a'*{})", len - overhead)));
     let frames = stream(
         vec![
             request(LIMIT - 1),
@@ -441,7 +686,7 @@ fn outgoing_limit_includes_the_newline_and_is_recoverable() {
 #[test]
 fn mounted_helpers_can_use_hosts_only_in_interactive_eval() {
     let mut prelude = prelude();
-    prelude["source"] = json!("def card(text): return demo_save(text)");
+    prelude["source"] = json!("def card(text): return demo.save(text)");
     let mut request = native(eval(1, "card('hello')"));
     request["preludes"] = json!([prelude]);
     let frames = stream(vec![request, answer(json!(123))], true);
@@ -459,12 +704,12 @@ fn bad_reply_or_snapshot_terminates_instead_of_retrying() {
         json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":true}),
         json!({"type":"tool_result","runId":"other","callId":"call_0","ok":true,"value":2}),
     ] {
-        let frames = stream(vec![native(eval(1, "demo_save(1)")), response], false);
+        let frames = stream(vec![native(eval(1, "demo.save(1)")), response], false);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["type"], "tool_call");
         assert_eq!(frames[1]["type"], "fatal");
     }
-    let mut bad = native(eval(1, "demo_save(1)"));
+    let mut bad = native(eval(1, "demo.save(1)"));
     bad["bindings"]["apiPaths"] = json!([["demo", "different"]]);
     let mut wrong = eval(1, "42");
     wrong["program"]["format"] = json!("scheme");
@@ -475,14 +720,14 @@ fn bad_reply_or_snapshot_terminates_instead_of_retrying() {
 
 #[test]
 fn inputs_are_per_submission_and_results_are_bounded_snapshots() {
-    let mut first = eval(11, "read = input_text; s=[read('key')]; s");
+    let mut first = eval(11, "read = inputs; s=[read['key']]; s");
     first["inputs"] = json!({"key":"literal"});
     let frames = stream(
         vec![
             first,
-            eval(12, "s.append(1); read('key')"),
-            eval(13, "result(11).append('x'); last_result()"),
-            eval(14, "[v['id'] for v in results()]"),
+            eval(12, "s.append(1); read['key']"),
+            eval(13, "results.get(11).append('x'); results.last()"),
+            eval(14, "[v['id'] for v in results.list()]"),
             eval(15, "x="),
             eval(16, "s"),
         ],
@@ -495,7 +740,7 @@ fn inputs_are_per_submission_and_results_are_bounded_snapshots() {
     assert_eq!(frames[5]["value"]["preview"], "['literal', 1]");
     assert_eq!(frames[5]["usage"]["evaluations"], 6);
     let mut requests: Vec<_> = (1..=17).map(|id| eval(id, "42")).collect();
-    requests.push(eval(18, "result(1)"));
+    requests.push(eval(18, "results.get(1)"));
     assert_eq!(stream(requests, true)[17]["ok"], false);
 }
 
@@ -517,7 +762,7 @@ fn plain_view_authorization_is_independent_of_native_snapshot_size() {
         vec![
             mounted(eval(1, view)),
             unnumbered,
-            mounted(eval(3, "results()")),
+            mounted(eval(3, "results.list()")),
             mounted(eval(4, "{'kind': 'other', 'data': [0] * 60000}")),
         ],
         true,
@@ -591,8 +836,8 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     let check = |p: Value| run(&["--check-prelude"], p.to_string().as_bytes());
     assert_eq!(check(prelude()).stdout, b"true");
     for source in [
-        "demo_save(1)",
-        "def card(a=demo_save(1)): return a",
+        "demo.save(1)",
+        "def card(a=demo.save(1)): return a",
         "def wrong(): return 3",
     ] {
         let mut mount = prelude();
@@ -609,7 +854,7 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     let compute = |source: &str| {
         run(
             &["--room-compute"],
-            json!({"language":"monty","source":source,"state":{"message":"demo_save(1)"},"preludes":[prelude()]})
+            json!({"language":"monty","source":source,"state":{"message":"demo.save(1)"},"preludes":[prelude()]})
                 .to_string()
                 .as_bytes(),
         )
@@ -618,12 +863,12 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     assert!(ok.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&ok.stdout).unwrap()["text"],
-        "demo_save(1)"
+        "demo.save(1)"
     );
     for source in [
         "card",
-        "lambda state: demo_save(state)",
-        "lambda state: input_text('key')",
+        "lambda state: demo.save(state)",
+        "lambda state: inputs['key']",
         "lambda state: open('example')",
         "lambda state: 'x'*524289",
         "lambda state: {1:2}",

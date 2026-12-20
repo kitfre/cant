@@ -1,6 +1,8 @@
 //! Python surface for Cant's Monty runner. No interpreter in the host.
 
 mod binding;
+pub mod sdk;
+mod surface;
 #[cfg(test)]
 mod tests;
 pub use binding::{
@@ -10,11 +12,11 @@ pub use cant_host::capability::semantic::{
     ArgumentError, Bounds, ErrorKind, Id, RecordField, Type,
 };
 
-use cant_host::capability::{format_result_shape, CapabilityMeta};
+use cant_host::capability::CapabilityMeta;
 use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, Default)]
 pub struct MontyLanguage;
@@ -52,20 +54,43 @@ impl GuestLanguage for MontyLanguage {
     }
 
     fn binding_key(&self, path: &[String]) -> String {
-        binding::name(path)
+        sdk_path(path).join(".")
+    }
+
+    fn raw_binding_key(&self, path: &[String]) -> String {
+        binding::raw_path(path).join(".")
+    }
+
+    fn live_namespaces(&self) -> bool {
+        true
+    }
+
+    fn admits_path(&self, path: &[String]) -> bool {
+        binding::admitted(path)
     }
 
     fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
-        let bindings = binding::project(&metas);
+        self.project_live(metas, &HashMap::new())
+    }
+
+    fn project_live(
+        &self,
+        metas: Vec<CapabilityMeta>,
+        incarnations: &HashMap<Vec<String>, u64>,
+    ) -> Arc<dyn BindingPlan> {
+        let mut bindings = binding::project(&metas);
+        for b in &mut bindings {
+            b.incarnation = incarnations.get(&b.path).copied().unwrap_or(0);
+        }
         Arc::new(MontyPlan { metas, bindings })
     }
 
     fn source_description(&self) -> &'static str {
-        "Required for eval: Monty code (Python subset). End with an expression to return its value."
+        "Required for eval: Monty code (Python subset). End with an expression to return its value. Enabled SDK namespaces are prebound or importable from cant. Search and describe dotted names."
     }
 
     fn inputs_description(&self) -> &'static str {
-        "Eval-only map of literal strings. Use input_text('key') in Python to read prompts, edits or multi-line text without escaping."
+        "Eval-only map of literal strings. Read inputs['key'] in Python to avoid escaping multi-line text."
     }
 
     fn format_metadata(&self, value: &Value) -> String {
@@ -120,57 +145,10 @@ impl BindingPlan for MontyPlan {
     }
 
     fn tool_description(&self) -> String {
-        let mut signatures = self
-            .bindings
-            .iter()
-            .filter(|b| b.path.first().is_none_or(|s| s != "mcp"))
-            .map(|b| b.signature.as_str())
-            .collect::<Vec<_>>();
-        signatures.sort_unstable();
-        let mut text = String::from(
-            "Persistent local Monty REPL (Python subset). Operations: eval, inspect, search, describe, history, reset, close. \
-            For eval put Python in code; read literal inputs with input_text('key'). Assign variables to reuse them across evaluations. The last expression is returned. \
-            Recent bounded results: result(id) by submission ID, last_result(), results() for inventory.\n\n\
-            Call native functions directly. After * use keyword arguments; =... marks optional arguments (omit to use host defaults). Python keywords take a trailing underscore. Result dictionary keys retain their original JSON spelling. Use op=describe with a function name for details."
-        );
-        if self
-            .bindings
-            .iter()
-            .any(|b| b.path == ["capabilities", "search"])
-        {
-            text.push_str(" Discover calls with capabilities_search().");
-        }
-        for sig in signatures {
-            text.push_str("\n- ");
-            text.push_str(sig);
-        }
-        text
+        surface::tool_description(&self.bindings)
     }
 
-    fn post_describe(&self, name: &str, mut value: Value) -> Value {
-        if value["origin"] == "builtin"
-            && value["kind"] == "binding"
-            && value["initialized"] == true
-            && value["provenance"] == "capability-catalog"
-        {
-            if let Some((meta, binding)) = self
-                .metas
-                .iter()
-                .zip(&self.bindings)
-                .find(|(_, b)| b.name == name)
-            {
-                value["capability"] = json!({
-                    "apiPath": meta.public_name(),
-                    "binding": name,
-                    "signature": binding.signature,
-                    "description": meta.description,
-                    "parameters": meta.params_schema,
-                    "resultShape": format_result_shape(&meta.result_schema),
-                    "resultSchema": meta.result_schema,
-                    "provenance": "capability-catalog",
-                });
-            }
-        }
-        value
+    fn post_describe(&self, name: &str, value: Value) -> Value {
+        surface::post_describe(&self.metas, &self.bindings, name, value)
     }
 }

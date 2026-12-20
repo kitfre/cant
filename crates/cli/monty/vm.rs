@@ -65,7 +65,7 @@ impl Vm {
         &mut self,
         source: &str,
         names: NamedValues,
-        module: Option<monty_types::ModuleFile>,
+        module: Option<(&str, monty_types::ModuleFile)>,
     ) -> io::Result<MontyObject> {
         let mut output = String::new();
         let result = self.feed(source, names, &mut output, None, module)?;
@@ -81,13 +81,22 @@ impl Vm {
         mut bridge: Bridge<'_>,
     ) -> io::Result<Result<MontyObject, SerializedError>> {
         let mut output = String::new();
-        let result = self.feed(
-            source,
-            NamedValues::new(),
-            &mut output,
-            Some(&mut bridge),
-            None,
-        )?;
+        let mut names = NamedValues::new();
+        // __getitem__ cannot suspend in Monty. Replace this guest-local copy
+        // for every evaluation, even after an error or with no current inputs.
+        names.push(
+            "_cant_inputs",
+            MontyObject::dict(
+                bridge
+                    .inputs
+                    .iter()
+                    .map(|(k, v)| (MontyObject::string(k), MontyObject::string(v))),
+            ),
+        );
+        let result = self.feed(source, names, &mut output, Some(&mut bridge), None)?;
+        // Do not leave literal inputs visible during later metadata probes or
+        // catalog refreshes. Both successful and failed evaluations reach here.
+        self.isolated("_cant_inputs = {}", NamedValues::new())?;
         bridge.console(output)?;
         Ok(result)
     }
@@ -98,7 +107,7 @@ impl Vm {
         names: NamedValues,
         output: &mut String,
         mut bridge: Option<&mut Bridge<'_>>,
-        mut module: Option<monty_types::ModuleFile>,
+        mut module: Option<(&str, monty_types::ModuleFile)>,
     ) -> io::Result<Result<MontyObject, SerializedError>> {
         let mut print = PrintWriter::CollectString(output, Some(64 * 1024));
         let mut step = self
@@ -118,12 +127,10 @@ impl Vm {
                 }
                 // Only the bootstrap snippet can serve this single in-memory module.
                 // Later imports use Monty's cache, never a path lookup.
-                Ok(ReplProgress::OsCall(call))
-                    if module.is_some()
-                        && matches!(&call.function_call, OsFunctionCall::Import(i) if i.module == "cant") =>
+                Ok(ReplProgress::OsCall(call)) if matches!((&call.function_call, &module), (OsFunctionCall::Import(i), Some((name, _))) if i.module == *name) =>
                 {
                     step = call.resume(
-                        monty_types::ExtFunctionResult::ModuleFile(module.take().unwrap()),
+                        monty_types::ExtFunctionResult::ModuleFile(module.take().unwrap().1),
                         print.reborrow(),
                     );
                     continue;
@@ -173,9 +180,8 @@ mod tests {
     fn idle_vm_snapshot_restores_sdk_identity_without_replay() {
         let mut vm = Vm::new();
         sdk::install(&mut vm).unwrap();
-        sdk::bind(&mut vm, "cant:1:files_read", true).unwrap();
         let before = vm.isolated(
-            "from cant import FileRead\np = FileRead('abc', True, True, 1, 1, 1, 3, 'sample', None)\nalias = p\np",
+            "from cant import FileRead\np = FileRead(text='abc', complete=True, coverage_complete=True, start_line=1, end_line=1, total_lines=1, total_bytes=3, sha256='sample', next_offset=None)\nalias = p\np",
             NamedValues::new(),
         ).unwrap();
         let bytes = dump(
@@ -193,7 +199,7 @@ mod tests {
         let mut inputs = NamedValues::new();
         inputs.push("old", before);
         let answer = restored.isolated(
-            "import cant\nassert cant.files is files and type(p) is cant.FileRead\nassert p is alias and alias is old\np.text",
+            "import cant\nassert cant.inputs is inputs and type(p) is cant.FileRead\nassert p is alias and alias is old\np.text",
             inputs,
         ).unwrap();
         assert_eq!(answer.as_ref().as_str(), Some("abc"));

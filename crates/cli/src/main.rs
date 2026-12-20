@@ -79,6 +79,9 @@ enum ReplOp {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Generate SDK files offline
+    #[command(subcommand)]
+    Sdk(SdkCommand),
     /// Work with skill documents offline
     #[command(subcommand)]
     Skills(SkillCommand),
@@ -280,6 +283,12 @@ enum ChannelsCommand {
 }
 
 #[derive(Subcommand)]
+enum SdkCommand {
+    /// Print cant.pyi for all built-in Monty APIs (not live permissions or client extensions)
+    Stubs,
+}
+
+#[derive(Subcommand)]
 enum SkillCommand {
     /// Render SKILL.md from stdin offline; --language here does not select a runtime
     Render {
@@ -369,6 +378,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     match cli.command {
+        Commands::Sdk(SdkCommand::Stubs) => io::stdout()
+            .write_all(cant_lang_monty::sdk::builtin_stub()?.as_bytes())
+            .map_err(|e| e.to_string()),
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
         Commands::Daemon => run_daemon_with(&socket, || build_manager(&cfg)).await,
         Commands::Mcp {
@@ -1217,6 +1229,12 @@ mod tests {
             ));
         }
         assert!(Cli::try_parse_from(["cant", "skills", "render", "--language", "mock"]).is_ok());
+        assert!(matches!(
+            Cli::try_parse_from(["cant", "sdk", "stubs"])
+                .unwrap()
+                .command,
+            Commands::Sdk(SdkCommand::Stubs)
+        ));
     }
 
     #[test]

@@ -52,7 +52,7 @@ def exercise(cant, stage, language):
             assert "⇒ 12" in call("repl", '(get (workspace/pins) "count")')
             assert "⇒ 7" in call("repl", "(+ 3 4)")
         else:
-            call("repl", 'saved = files_read("sentinel", limit=1)["text"]')
+            call("repl", 'saved = files.read("sentinel", limit=1).text')
             assert "SyntaxError" in call("repl", "if :", expect=1)
             mismatch = call("repl", "--language", "steel", "saved = None", expect=1)
             assert "steel" in mismatch.lower() and "monty" in mismatch.lower(), mismatch

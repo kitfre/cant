@@ -1,17 +1,18 @@
 //! Monty's serde representation is an arena, not guest JSON. Walk it with a
 //! shared work budget, counting *each* visit (including repeated aliases).
-use crate::sdk::FILE_READ;
+mod decode;
+pub use decode::{decode, RESTORE};
+
+use crate::records::{Records, MISSING};
 use cant_protocol::runner::RoomComputation;
 use monty_types::{
     unstable::{self, child, node, MontyNode, NodeId},
-    MontyObject, MontyUuid, ObjectRef,
+    MontyObject, ObjectRef,
 };
 use serde_json::{json, Value};
 use std::{
-    cell::OnceCell,
     collections::VecDeque,
     fmt::{self, Write},
-    io,
 };
 
 pub fn bounded(value: impl fmt::Display, limit: usize) -> (String, bool) {
@@ -58,31 +59,27 @@ pub fn python(value: Value) -> MontyObject {
 const BYTES: usize = 4 * 1024 * 1024;
 const TOO_LARGE: &str = "value exceeds conversion limit";
 
-// One VM per runner. Only trusted bootstrap may register a class; a guest
-// dataclass with the same name and fields must never acquire its wire schema.
-thread_local! {
-    static FILE_READ_ID: OnceCell<MontyUuid> = const { OnceCell::new() };
+pub fn to_wire(records: &Records, value: ObjectRef<'_>) -> Result<MontyObject, String> {
+    Budget::with_records(records).json(value).map(python)
 }
 
-pub fn register_file_read(class: &MontyObject) -> io::Result<()> {
-    if let MontyNode::ClassType(c) = node(class.as_ref()) {
-        if c.name == "FileRead" && c.is_dataclass && !c.host_defined {
-            return FILE_READ_ID
-                .with(|id| id.set(c.id))
-                .map_err(|_| io::Error::other("FileRead already registered"));
-        }
-    }
-    Err(io::Error::other("Expected sandbox FileRead dataclass"))
-}
-
-pub struct Budget {
+pub struct Budget<'a> {
+    records: Option<&'a Records>,
     has_records: bool,
     nodes: usize,
     bytes: usize,
 }
-impl Budget {
+impl<'a> Budget<'a> {
+    pub fn with_records(records: &'a Records) -> Self {
+        Self {
+            records: Some(records),
+            ..Self::new()
+        }
+    }
+
     pub fn new() -> Self {
         Self {
+            records: None,
             has_records: false,
             nodes: 65_536,
             bytes: BYTES,
@@ -98,12 +95,16 @@ impl Budget {
         Ok(())
     }
 
-    fn convert(&mut self, v: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
+    fn visit(&mut self, depth: usize) -> Result<(), String> {
         if depth > 64 {
             return Err("cyclic or deeply nested value".into());
         }
         self.nodes = self.nodes.checked_sub(1).ok_or(TOO_LARGE)?;
-        self.charge(32)?;
+        self.charge(32)
+    }
+
+    fn convert(&mut self, v: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
+        self.visit(depth)?;
         Ok(match node(v) {
             MontyNode::None => Value::Null,
             MontyNode::Bool(b) => Value::Bool(*b),
@@ -144,113 +145,85 @@ impl Budget {
                 let MontyNode::ClassType(c) = class else {
                     unreachable!()
                 };
-                if !FILE_READ_ID.with(|id| id.get() == Some(&c.id))
-                    || c.host_defined
-                    || !c.is_dataclass
-                {
-                    return Err(format!("{} is not a registered record", v.type_name()));
-                }
+                let fields = self
+                    .records
+                    .and_then(|r| r.fields(c.id))
+                    .filter(|_| !c.host_defined && c.is_dataclass && c.attrs.is_empty())
+                    .ok_or_else(|| format!("{} is not a registered record", v.type_name()))?;
                 self.has_records = true;
                 self.charge(class.decoded_size())?;
-                if attrs.len() != FILE_READ.len() {
-                    return Err("unexpected FileRead fields".into());
-                }
-                let mut map = serde_json::Map::new();
-                for (key, value) in attrs {
-                    let key = child(v, *key).as_str().ok_or("expected field name")?;
-                    self.charge(key.len() + 32)?;
-                    let &(_, wire, ty) = FILE_READ
-                        .iter()
-                        .find(|(name, _, _)| *name == key)
-                        .ok_or("unexpected FileRead field")?;
-                    let data = self.convert(child(v, *value), depth + 1)?;
-                    if key == "next_offset" && data.is_null() {
-                        continue; // Missing on the wire for the final page.
-                    }
-                    let valid = match ty {
-                        "str" => data.is_string(),
-                        "bool" => data.is_boolean(),
-                        "int" | "int | None" => data.is_u64(),
-                        _ => false,
-                    };
-                    if !valid {
-                        return Err(format!("invalid FileRead.{key}: expected {ty}"));
-                    }
-                    map.insert(wire.to_owned(), data);
-                }
-                Value::Object(map)
+                self.record(v, depth, fields, attrs)?
             }
             _ => return Err(format!("{} is not JSON-safe", v.type_name())),
         })
     }
-}
 
-// Monty imports sandbox instances by UUID, ignoring their attributes. A live
-// instance would alias mutable state; an anonymous result may already be gone.
-// Send data and a separate post-order list of just the nodes to rebuild. Only
-// actual class references cross as types; user dictionaries never carry tags.
-impl Snapshot {
-    fn payload(&self) -> MontyObject {
-        let (mut graph, root) = unstable::into_graph_parts(self.value.clone());
-        let mut steps = Vec::new();
-        if self.has_records {
-            let none = graph.push(MontyNode::None);
-            let mut changed = vec![false; none.index()];
-            for index in 0..none.0 {
-                let id = NodeId(index);
-                let entry = graph.node_mut(id);
-                let class = if let MontyNode::ClassInstance {
-                    class_type, attrs, ..
-                } = entry
-                {
-                    let class = *class_type;
-                    *entry = MontyNode::Dict(std::mem::take(attrs));
-                    class
-                } else {
-                    let mut rebuild = false;
-                    entry.for_each_child(|child| rebuild |= changed[child.index()]);
-                    if !rebuild {
-                        continue;
-                    }
-                    none
+    fn record(
+        &mut self,
+        v: ObjectRef<'_>,
+        depth: usize,
+        fields: &[cant_lang_monty::sdk::Field],
+        attrs: &[(NodeId, NodeId)],
+    ) -> Result<Value, String> {
+        let invalid = "Invalid SDK record attributes";
+        if !(fields.len()..=fields.len() + 1).contains(&attrs.len()) {
+            return Err(invalid.into());
+        }
+        let mut values = vec![None; fields.len()];
+        let mut missing = vec![false; fields.len()];
+        for &(key, value) in attrs {
+            let key = child(v, key).as_str().ok_or(invalid)?;
+            self.charge(key.len() + 32)?;
+            if key == MISSING {
+                // Missing and explicit null are different only for optional,
+                // nullable fields. Never copy this sidecar into user JSON.
+                let bad_mask = "Invalid SDK missing-field marker";
+                self.visit(depth + 1)?;
+                let MontyNode::Tuple(ids) = node(child(v, value)) else {
+                    return Err(bad_mask.into());
                 };
-                changed[id.index()] = true;
-                steps.push(graph.push(MontyNode::Tuple(vec![class, id])));
+                if ids.is_empty() || ids.len() > fields.len() {
+                    return Err(bad_mask.into());
+                }
+                let mut next = 0;
+                for id in ids {
+                    self.visit(depth + 2)?;
+                    let MontyNode::Int(index) = node(child(v, *id)) else {
+                        return Err(bad_mask.into());
+                    };
+                    let index = usize::try_from(*index).map_err(|_| bad_mask)?;
+                    let field = fields.get(index).ok_or(bad_mask)?;
+                    if index < next || field.required || field.ty.check(&Value::Null).is_err() {
+                        return Err(bad_mask.into());
+                    }
+                    next = index + 1;
+                    missing[index] = true;
+                }
+            } else {
+                let index = fields.iter().position(|f| f.name == key).ok_or(invalid)?;
+                values[index] = Some(value);
             }
         }
-        let steps = graph.push(MontyNode::List(steps));
-        let envelope = graph.push(MontyNode::Tuple(vec![root, steps]));
-        unstable::object_from_graph(graph, envelope).expect("fresh envelope root")
+        let mut map = serde_json::Map::new();
+        for (index, field) in fields.iter().enumerate() {
+            let value = self.convert(child(v, values[index].ok_or(invalid)?), depth + 1)?;
+            if missing[index] {
+                if !value.is_null() {
+                    return Err("Inconsistent SDK missing-field marker".into());
+                }
+                continue;
+            }
+            if let Err(error) = field.ty.check(&value) {
+                if !field.required && value.is_null() {
+                    continue;
+                }
+                return Err(format!("invalid {}.{}: {error}", v.type_name(), field.name));
+            }
+            map.insert(field.wire.clone(), value);
+        }
+        Ok(Value::Object(map))
     }
 }
-
-// Capture builtins before guest code runs. Bypass constructors and setters;
-// preserve sharing inside each independent snapshot, even through tuples.
-pub const RESULT_HELPERS: &str = r#"
-def result(get=result, last=last_result, obj=object, ident=id, kind=type, seq=tuple, array=list):
-    def restore(payload):
-        root, steps = payload
-        if not steps:
-            return root
-        copies = {}
-        def child(value):
-            return copies.get(ident(value), value)
-        for cls, source in steps:
-            if cls is not None:
-                copy = obj.__new__(cls)
-                for key, value in source.items():
-                    obj.__setattr__(copy, key, child(value))
-            elif kind(source) is seq:
-                copy = seq(child(value) for value in source)
-            elif kind(source) is array:
-                copy = [child(value) for value in source]
-            else:
-                copy = {key: child(value) for key, value in source.items()}
-            copies[ident(source)] = copy
-        return child(root)
-    return lambda id: restore(get(id)), lambda: restore(last())
-result, last_result = result()
-"#;
 
 struct Snapshot {
     has_records: bool,
@@ -267,8 +240,8 @@ impl Results {
             .iter()
             .rev()
             .find(|s| id.is_none_or(|id| id == s.id))
-            .map(Snapshot::payload)
-            .ok_or_else(|| "result not retained in this workspace; see results()".into())
+            .map(|s| decode::snapshot(s.value.clone(), s.has_records))
+            .ok_or_else(|| "result not retained in this workspace; see results.list()".into())
     }
     pub fn inventory(&self) -> MontyObject {
         python(Value::Array(
@@ -283,6 +256,7 @@ impl Results {
         &mut self,
         value: MontyObject,
         id: Option<u64>,
+        records: &Records,
         accepts: impl Fn(&str) -> bool,
     ) -> Value {
         let (preview, truncated) = bounded(&value, 32 * 1024);
@@ -293,7 +267,7 @@ impl Results {
         if matches!(node(value.as_ref()), MontyNode::None) {
             return reply;
         }
-        let mut budget = Budget::new();
+        let mut budget = Budget::with_records(records);
         let reject = |mut reply: Value, reason: &str| {
             reply["retentionReason"] = json!(reason);
             reply["resultHint"] = json!(format!(
@@ -368,22 +342,22 @@ mod tests {
         let mut results = Results::default();
         let value = vm
             .isolated(
-                "FileRead('one', False, False, 1, 1, 2, 7, 'abc', 2)",
+                "FileRead(text='one', complete=False, coverage_complete=False, start_line=1, end_line=1, total_lines=2, total_bytes=7, sha256='abc', next_offset=2)",
                 NamedValues::new(),
             )
             .unwrap();
-        let reply = results.reply(value, Some(1), |_| true);
+        let reply = results.reply(value, Some(1), registry.records(), |_| true);
         assert_eq!(reply["retained"], true, "{reply}");
         assert_eq!(reply["type"], "FileRead");
         assert!(reply.get("view").is_none());
         let value = vm
             .isolated(
-                r#"page = FileRead('two', False, True, 2, 2, 2, 7, 'abc', None)
+                r#"page = FileRead(text='two', complete=False, coverage_complete=True, start_line=2, end_line=2, total_lines=2, total_bytes=7, sha256='abc', next_offset=None)
 {'kind': 'demo', 'pair': (page, [page])}"#,
                 NamedValues::new(),
             )
             .unwrap();
-        let reply = results.reply(value, Some(2), |_| true);
+        let reply = results.reply(value, Some(2), registry.records(), |_| true);
         assert!(reply.get("view").is_none());
         assert_eq!(reply["retained"], true, "{reply}");
         let mut wire = Wire::new(
@@ -395,6 +369,7 @@ mod tests {
             run: "demo",
             inputs: &Default::default(),
             routes: &registry.routes,
+            records: registry.records(),
             results: &results,
         };
         let restored = vm
@@ -402,19 +377,21 @@ mod tests {
                 r#"
 object.__setattr__(page, 'text', 'changed')
 object = id = tuple = list = 0
-a = result(1)
-b, others = last_result()['pair']
+a = results.get(1)
+b, others = results.last()['pair']
 assert type(a) is FileRead and type(b) is FileRead
 assert b is others[0] and b is not page and b.text == 'two'
-assert result(1) == a and result(1) is not a
-assert results()[1]['type'] == 'FileRead'
+assert results.get(1) == a and results.get(1) is not a
+assert results.list()[1]['type'] == 'FileRead'
 (a, b, {'__type__':'FileRead', 'next_offset': None})
 "#,
                 bridge,
             )
             .unwrap()
             .unwrap();
-        let data = Budget::new().json(restored.as_ref()).unwrap();
+        let data = Budget::with_records(registry.records())
+            .json(restored.as_ref())
+            .unwrap();
         assert_eq!(
             data[0],
             json!({"text":"one", "complete":false, "coverageComplete":false, "startLine":1, "endLine":1, "totalLines":2, "totalBytes":7, "sha256":"abc", "nextOffset":2})
@@ -432,24 +409,148 @@ assert results()[1]['type'] == 'FileRead'
         )
         .unwrap();
         assert_eq!(row["type"], "FileRead");
-        assert!(row["preview"].as_str().unwrap().contains("text='two'"));
+        assert_eq!(row["preview"], "<FileRead>");
         assert!(vm
             .isolated("b.text = 'edited'", NamedValues::new())
             .is_err());
     }
 
+    fn plan(ns: &str, op: &str) -> &'static cant_lang_monty::Type {
+        let catalog = cant_host::capability::CapabilityCatalog::new();
+        cant_host::capabilities::register_builtin_capabilities(&catalog);
+        let cap = catalog.get_by_api_path(&[ns.into(), op.into()]).unwrap();
+        let meta = cap.meta();
+        cant_lang_monty::Type::result(&meta.api_path, &meta.result_key())
+    }
+
+    #[test]
+    fn missing_null_and_open_json_survive_decode_recall_and_to_wire() {
+        let (mut vm, registry) = workspace();
+        let records = registry.records();
+        let ty = plan("agents", "result");
+        let raw = json!({"id":"job-demo", "name":"review", "status":"completed", "durationMs":1,
+            "usage":null, "data":{"_cant_missing":[1], "kind":"demo", "nextOffset":2}});
+        let mut absent = raw.clone();
+        absent.as_object_mut().unwrap().remove("usage");
+        let mut names = NamedValues::new();
+        names.push("full", decode(records, ty, raw.clone()).unwrap());
+        names.push("short", decode(records, ty, absent.clone()).unwrap());
+        let value = vm
+            .isolated(
+                r#"
+a, b = _cant_restore(full), _cant_restore(short)
+assert a.usage is None and b.usage is None and type(a.data) is dict
+assert a.duration_ms == b.duration_ms == 1
+(a, b)
+"#,
+                names,
+            )
+            .unwrap();
+        let mut results = Results::default();
+        let reply = results.reply(value, Some(1), records, |_| true);
+        assert_eq!(reply["retained"], true, "{reply}");
+        let mut wire = Wire::new(
+            File::open("/dev/null").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        let restored = vm
+            .eval(
+                "cant.to_wire(results.get(1))",
+                Bridge {
+                    wire: &mut wire,
+                    run: "demo",
+                    inputs: &Default::default(),
+                    routes: &registry.routes,
+                    records,
+                    results: &results,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Budget::new().json(restored.as_ref()).unwrap(),
+            json!([raw, absent])
+        );
+        for patch in [
+            "'usage', 1",
+            "'_cant_missing', (-1,)",
+            "'_cant_missing', (0, 0)",
+        ] {
+            let bad = vm
+                .isolated(
+                    &format!("object.__setattr__(b, {patch})\nb"),
+                    NamedValues::new(),
+                )
+                .unwrap();
+            assert!(to_wire(records, bad.as_ref()).is_err());
+        }
+    }
+
+    #[test]
+    fn typed_union_restores_nested_classes_not_public_names() {
+        let (mut vm, registry) = workspace();
+        let records = registry.records();
+        let ty = plan("workspaces", "release");
+        let slot = json!({"id":"demo", "path":"/workspace/demo", "version":2, "baseRev":null,
+            "headRev":null, "ahead":null, "observedAtMs":null, "busy":false, "sccache":"off",
+            "state":{"kind":"dirty","reason":"edits","task":"review",
+                "last_owner":{"kind":"session","session_id":"session-demo","handle":null,"channel_id":null}}});
+        let mut names = NamedValues::new();
+        names.push("payload", decode(records, ty, slot.clone()).unwrap());
+        let value = vm
+            .isolated(
+                r#"
+from cant import DirtySlot, SessionLeaseOwner
+cant.DirtySlot = None
+s = _cant_restore(payload)
+assert type(s.state) is DirtySlot and type(s.state.last_owner) is SessionLeaseOwner
+s
+"#,
+                names,
+            )
+            .unwrap();
+        assert_eq!(
+            Budget::with_records(records).json(value.as_ref()).unwrap(),
+            slot
+        );
+        let (_, other) = workspace();
+        assert!(to_wire(other.records(), value.as_ref()).is_err());
+        let mut invalid = slot;
+        invalid["state"]["kind"] = json!("leased");
+        assert!(decode(records, ty, invalid).is_err());
+    }
+
+    #[test]
+    fn raw_decoder_bounds_apply_inside_arbitrary_json() {
+        let records = Records::default();
+        let ty = cant_lang_monty::Type::Json;
+        let mut deep = Value::Null;
+        for _ in 0..65 {
+            deep = Value::Array(vec![deep]);
+        }
+        assert!(decode(&records, &ty, deep).is_err());
+        assert_eq!(
+            decode(&records, &ty, Value::Array(vec![Value::Null; 65536])).unwrap_err(),
+            TOO_LARGE
+        );
+        assert_eq!(
+            decode(&records, &ty, Value::String("x".repeat(BYTES))).unwrap_err(),
+            TOO_LARGE
+        );
+    }
+
     #[test]
     fn typed_snapshots_share_the_fifo_byte_budget() {
-        let (mut vm, _) = workspace();
+        let (mut vm, registry) = workspace();
         let mut results = Results::default();
         let page = vm
             .isolated(
-                "FileRead('x' * 2097152, True, True, 1, 1, 1, 2097152, 'abc', None)",
+                "FileRead(text='x' * 2097152, complete=True, coverage_complete=True, start_line=1, end_line=1, total_lines=1, total_bytes=2097152, sha256='abc', next_offset=None)",
                 NamedValues::new(),
             )
             .unwrap();
         for id in 1..=2 {
-            let reply = results.reply(page.clone(), Some(id), |_| false);
+            let reply = results.reply(page.clone(), Some(id), registry.records(), |_| false);
             assert_eq!(reply["retained"], true);
             assert_eq!(reply["truncated"], true);
         }
@@ -459,16 +560,16 @@ assert results()[1]['type'] == 'FileRead'
 
     #[test]
     fn record_limits_and_class_identity_apply_recursively() {
-        let (mut vm, _) = workspace();
+        let (mut vm, registry) = workspace();
         let mut results = Results::default();
         for (source, reason) in [
-            ("page = FileRead('x' * 65536, True, True, 1, 1, 1, 1, 'abc', None)\n[page] * 64", TOO_LARGE),
+            ("page = FileRead(text='x' * 65536, complete=True, coverage_complete=True, start_line=1, end_line=1, total_lines=1, total_bytes=1, sha256='abc', next_offset=None)\n[page] * 64", TOO_LARGE),
             ("deep = page\nfor i in range(65): deep = [deep]\ndeep", "deeply nested"),
             ("object.__setattr__(page, 'text', 42)\npage", "invalid FileRead.text"),
             ("from dataclasses import dataclass\n@dataclass(frozen=True)\nclass FileRead:\n    kind: str\n[FileRead('demo')]", "not a registered record"),
         ] {
             let value = vm.isolated(source, NamedValues::new()).unwrap();
-            let reply = results.reply(value, Some(1), |_| true);
+            let reply = results.reply(value, Some(1), registry.records(), |_| true);
             assert_eq!(reply["retained"], false);
             assert!(reply["retentionReason"].as_str().unwrap().contains(reason), "{reply}");
             assert!(reply.get("view").is_none());

@@ -83,6 +83,7 @@ impl Drop for Turn {
 // only borrows its own live turn, even if it waits for the workspace mutex.
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
+    incarnation: u64,
     specs: Arc<[CapabilityMeta]>,
     source: Weak<Origin>,
 }
@@ -142,6 +143,7 @@ impl Routes {
         self.sessions.lock().unwrap().insert(
             session.into(),
             Snapshot {
+                incarnation: crate::capability::next_incarnation(),
                 specs,
                 source: Arc::downgrade(&origin),
             },
@@ -212,6 +214,7 @@ impl Routes {
 }
 
 struct ClientCapability {
+    incarnation: u64,
     meta: CapabilityMeta,
     source: Weak<Origin>,
 }
@@ -219,6 +222,7 @@ impl Snapshot {
     pub(crate) fn capabilities(&self) -> impl Iterator<Item = Arc<dyn Capability>> + '_ {
         self.specs.iter().map(|meta| {
             Arc::new(ClientCapability {
+                incarnation: self.incarnation,
                 meta: meta.clone(),
                 source: self.source.clone(),
             }) as Arc<dyn Capability>
@@ -227,6 +231,9 @@ impl Snapshot {
 }
 #[async_trait]
 impl Capability for ClientCapability {
+    fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
     fn meta(&self) -> &CapabilityMeta {
         &self.meta
     }
@@ -270,6 +277,7 @@ mod tests {
     }
     fn capability(snapshot: Snapshot) -> ClientCapability {
         ClientCapability {
+            incarnation: snapshot.incarnation,
             meta: snapshot.specs[0].clone(),
             source: snapshot.source,
         }
@@ -312,6 +320,8 @@ mod tests {
         let turn_b = routes.activate("agent", &room, second.message.seq).unwrap();
         let current = capability(routes.snapshot("agent"));
         assert_eq!(old.meta, current.meta);
+        assert_eq!(old.incarnation(), between.incarnation());
+        assert_ne!(old.incarnation(), current.incarnation());
         for stale in [old, between] {
             assert!(routes
                 .request(&comms, "agent", &stale, Value::Null)
@@ -332,6 +342,7 @@ mod tests {
         // A distinct turn for the very same message can't inherit the route.
         let _other_turn = routes.activate("agent", &room, second.message.seq).unwrap();
         let other = capability(routes.snapshot("agent"));
+        assert_ne!(other.incarnation(), current.incarnation());
         assert!(routes
             .request(&comms, "agent", &other, Value::Null)
             .is_none());

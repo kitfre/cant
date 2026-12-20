@@ -1,16 +1,20 @@
-use crate::{ArgumentError, Type};
+mod paths;
+use crate::{sdk, ArgumentError, Bounds, Type};
 use cant_host::capability::{CallShape, CapabilityMeta};
-use cant_protocol::runner::is_valid_api_path;
+pub(super) use paths::{admitted, raw_path};
+pub use paths::{sdk_path, validate_sdk_paths};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MontyBinding {
     pub name: String,
     pub path: Vec<String>,
+    /// Zero for immutable builtins; dynamic routes rotate on registration,
+    /// including replacement by an otherwise identical provider.
+    pub incarnation: u64,
     pub signature: String,
     pub call: Call,
     result_key: String,
@@ -24,6 +28,10 @@ pub enum Call {
         ty: Type,
     },
     Spread {},
+    /// One synthetic positional argv, followed by keyword-only options.
+    Argv {
+        fields: Vec<Parameter>,
+    },
     // The first `positional` fields can also be supplied by position.
     Object {
         positional: usize,
@@ -61,7 +69,7 @@ pub const BUILTINS: &[&str] = &[
 
 // Reserve Cant helpers and Python builtins that aren't available in this subset
 // without advertising them as callable.
-const RESERVED: &str = "input_text result results last_result false true none \
+const RESERVED: &str = "cant inputs results to_wire false true none \
     aiter anext ascii breakpoint bytearray callable classmethod compile delattr dir globals help \
     input memoryview staticmethod super vars";
 
@@ -92,47 +100,12 @@ fn snake(value: &str) -> String {
     out
 }
 
-// Leading underscores are outside snake()'s range. Encode whole path segments
-// so fallback spellings cannot collide with each other or a future adapter.
-fn escaped(path: &[String]) -> String {
-    let mut out = String::from("_cap");
-    for segment in path {
-        out.push('_');
-        for b in segment.bytes() {
-            write!(out, "{b:02x}").unwrap();
-        }
-    }
-    out
-}
-
-pub(super) fn name(path: &[String]) -> String {
-    let key = snake(&path.join("_"));
-    if !key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        || BUILTINS.contains(&key.as_str())
-        || RESERVED.split_ascii_whitespace().any(|s| s == key)
-    {
-        escaped(path)
-    } else {
-        key
-    }
-}
-
 pub(super) fn project(metas: &[CapabilityMeta]) -> Vec<MontyBinding> {
-    let names: Vec<_> = metas.iter().map(|m| name(&m.api_path)).collect();
-    let mut counts = HashMap::new();
-    for key in &names {
-        *counts.entry(key).or_insert(0) += 1;
-    }
     metas
         .iter()
-        .zip(&names)
-        .map(|(meta, key)| {
+        .map(|meta| {
             let path = meta.api_path.clone();
-            let name = if counts[key] == 1 {
-                key.clone()
-            } else {
-                escaped(&path)
-            };
+            let name = sdk_path(&path).join(".");
             let mut call = Call::project(meta);
             // Call layout must not depend on unrelated operations. Strip only
             // optional refinements first; aggregate overflow belongs to the
@@ -146,10 +119,12 @@ pub(super) fn project(metas: &[CapabilityMeta]) -> Vec<MontyBinding> {
                 };
             }
             let result_key = meta.result_key();
+            let result = Type::result(&path, &result_key).clone();
             MontyBinding {
-                signature: call.signature(&name),
+                signature: sdk::signature(&name, &call, &result),
+                incarnation: 0,
                 name,
-                result: Type::result(&path, &result_key).clone(),
+                result,
                 result_key,
                 path,
                 call,
@@ -158,9 +133,28 @@ pub(super) fn project(metas: &[CapabilityMeta]) -> Vec<MontyBinding> {
         .collect()
 }
 
-const MAX_FIELDS: usize = 1024;
+// Leave room for generated receiver/default machinery under Monty's 255
+// argument limit. Larger external schemas keep the single-object route.
+const MAX_FIELDS: usize = 200;
 const MAX_CALL_BYTES: usize = 64 * 1024;
 const MAX_EXTERNAL_DETAIL_BYTES: usize = 4 * 1024;
+
+impl Parameter {
+    fn argv() -> Self {
+        Self {
+            keyword: "argv".into(),
+            field: "argv".into(),
+            required: true,
+            ty: Type::List {
+                item: Box::new(Type::String),
+                bounds: Bounds {
+                    min: Some(1.0),
+                    max: None,
+                },
+            },
+        }
+    }
+}
 
 impl Call {
     fn fits(&self, limit: usize) -> bool {
@@ -178,7 +172,9 @@ impl Call {
         }
         match self {
             Self::Single { ty } => shallow(ty),
-            Self::Object { fields, .. } => fields.iter_mut().for_each(|p| shallow(&mut p.ty)),
+            Self::Argv { fields } | Self::Object { fields, .. } => {
+                fields.iter_mut().for_each(|p| shallow(&mut p.ty))
+            }
             Self::Spread {} => (),
         }
     }
@@ -206,9 +202,17 @@ impl Call {
                 let order: HashMap<_, _> =
                     positional.iter().enumerate().map(|(i, p)| (p, i)).collect();
                 fields.sort_by_key(|f| order.get(&f.field).copied().unwrap_or(positional.len()));
-                let call = Self::Object {
-                    positional: positional.len(),
-                    fields,
+                let call = if let Some(head) = paths::argv_head(&meta.api_path) {
+                    if positional != [head, "args"] || fields.len() < 2 {
+                        return single();
+                    }
+                    fields.splice(..2, [Parameter::argv()]);
+                    Self::Argv { fields }
+                } else {
+                    Self::Object {
+                        positional: positional.len(),
+                        fields,
+                    }
                 };
                 if call.valid() {
                     call
@@ -220,15 +224,24 @@ impl Call {
     }
 
     fn valid(&self) -> bool {
-        if let Self::Single { ty } = self {
-            return ty.valid_parameter();
-        }
-        let Self::Object { positional, fields } = self else {
-            return true;
+        let (positional, fields) = match self {
+            Self::Single { ty } => return ty.valid_parameter(),
+            Self::Spread {} => return true,
+            Self::Object { positional, fields } => (*positional, fields),
+            Self::Argv { fields } => {
+                if fields.first() != Some(&Parameter::argv())
+                    || fields
+                        .iter()
+                        .any(|f| matches!(f.field.as_str(), "command" | "script" | "args"))
+                {
+                    return false;
+                }
+                (1, fields)
+            }
         };
         let mut params = HashSet::new();
         let mut wires = HashSet::new();
-        *positional <= fields.len()
+        positional <= fields.len()
             && fields.len() <= MAX_FIELDS
             && fields.iter().enumerate().all(|(i, p)| {
                 p.ty.valid_parameter()
@@ -241,29 +254,8 @@ impl Call {
                         .is_some_and(u8::is_ascii_lowercase)
                     && snake(&p.keyword) == p.keyword
                     && params.insert(&p.keyword)
-                    && !(i > 0 && i < *positional && p.required && !fields[i - 1].required)
+                    && !(i > 0 && i < positional && p.required && !fields[i - 1].required)
             })
-    }
-
-    pub fn signature(&self, name: &str) -> String {
-        match self {
-            Self::Single { .. } => format!("{name}(value, /)"),
-            Self::Spread {} => format!("{name}(*args)"),
-            Self::Object { fields, positional } => {
-                let mut args = Vec::new();
-                for (i, p) in fields.iter().enumerate() {
-                    if i == *positional {
-                        args.push("*".into());
-                    }
-                    args.push(if p.required {
-                        p.keyword.clone()
-                    } else {
-                        format!("{}=...", p.keyword)
-                    });
-                }
-                format!("{name}({})", args.join(", "))
-            }
-        }
     }
 }
 
@@ -271,15 +263,16 @@ impl MontyBinding {
     /// Verify a wire descriptor before installing it. The runner checks path
     /// membership and uniqueness against the complete catalog.
     pub fn validate(&self, spread: bool) -> Result<(), String> {
-        if !is_valid_api_path(&self.path)
-            || (name(&self.path) != self.name && escaped(&self.path) != self.name)
+        if !admitted(&self.path)
+            || sdk_path(&self.path).join(".") != self.name
+            || matches!(self.call, Call::Argv { .. }) != paths::argv_head(&self.path).is_some()
             || matches!(self.call, Call::Spread {}) != spread
             || !self.call.valid()
             || !self.call.fits(MAX_CALL_BYTES)
             || self.result_key.len() != 64
             || !self.result_key.bytes().all(|b| b.is_ascii_hexdigit())
             || Type::result(&self.path, &self.result_key) != &self.result
-            || self.call.signature(&self.name) != self.signature
+            || sdk::signature(&self.name, &self.call, &self.result) != self.signature
         {
             return Err("Invalid Monty binding descriptor".into());
         }
@@ -305,12 +298,13 @@ impl MontyBinding {
             }
             Call::Spread {} if kwargs.is_empty() => return Ok(Value::Array(args)),
             Call::Object { positional, fields } if args.len() <= *positional => {
-                (positional, fields)
+                (*positional, fields)
             }
+            Call::Argv { fields } if args.len() <= 1 => (1, fields),
             _ => return Err(format!("Expected {}", self.signature).into()),
         };
         let mut out = Map::new();
-        for (p, v) in fields.iter().take(*positional).zip(args) {
+        for (p, v) in fields.iter().take(positional).zip(args) {
             out.insert(p.field.clone(), v);
         }
         for (key, v) in kwargs {
@@ -328,6 +322,28 @@ impl MontyBinding {
                 return Err(format!("{name}: missing argument {}", p.keyword).into());
             }
         }
+        if let Call::Argv { .. } = call {
+            let head = paths::argv_head(&self.path)
+                .ok_or_else(|| ArgumentError::Type("Invalid argv route".into()))?;
+            let Some(Value::Array(argv)) = out.remove("argv") else {
+                return Err(ArgumentError::Type("Missing argv".into()));
+            };
+            if argv
+                .first()
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+                || argv
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|v| v.contains('\0')))
+            {
+                return Err(ArgumentError::Value(
+                    "argv requires a nonempty executable and no NUL bytes".into(),
+                ));
+            }
+            let mut argv = argv.into_iter();
+            out.insert(head.into(), argv.next().unwrap());
+            out.insert("args".into(), Value::Array(argv.collect()));
+        }
         Ok(Value::Object(out))
     }
 }
@@ -338,35 +354,4 @@ pub fn identifier(wire: &str) -> Option<String> {
     let ident = snake(wire);
     (ident.len() <= 256 && ident.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
         .then_some(ident)
-}
-
-/// Unlike the legacy flat key, normalize each namespace independently. A
-/// reserved root cannot shadow a builtin, a helper, or the SDK module itself.
-pub fn sdk_path(path: &[String]) -> Vec<String> {
-    path.iter()
-        .enumerate()
-        .map(|(i, part)| {
-            identifier(part)
-                .filter(|s| {
-                    i != 0
-                        || (!BUILTINS.contains(&s.as_str())
-                            && !RESERVED.split_ascii_whitespace().any(|k| k == s)
-                            && !matches!(s.as_str(), "cant" | "inputs" | "to_wire"))
-                })
-                .unwrap_or_else(|| escaped(std::slice::from_ref(part)))
-        })
-        .collect()
-}
-
-/// Don't choose a winner by registration order, even between a leaf and a
-/// package. Adapters with conflicting paths must be withheld before install.
-pub fn validate_sdk_paths(bindings: &[MontyBinding]) -> Result<(), String> {
-    let mut paths: Vec<_> = bindings.iter().map(|b| sdk_path(&b.path)).collect();
-    paths.sort_unstable();
-    for pair in paths.windows(2) {
-        if pair[1].starts_with(&pair[0]) {
-            return Err(format!("Ambiguous SDK path: {}", pair[0].join(".")));
-        }
-    }
-    Ok(())
 }

@@ -644,12 +644,24 @@ impl Drop for PendingDelivery {
     }
 }
 
+#[cfg(test)]
+impl Dispatch {
+    pub(crate) async fn call_for_test(
+        &self,
+        request: HostCallRequest,
+    ) -> Result<Value, CapabilityError> {
+        dispatch_host_call(self, request)
+            .await
+            .map(|(value, _)| value)
+    }
+}
+
 async fn dispatch_host_call(
     dispatch: &Dispatch,
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
     let ctx = &dispatch.ctx;
-    let (capability, args, raw) = match request {
+    let (capability, args, raw, name) = match request {
         HostCallRequest::Path { path, args } => {
             if crate::capability::is_path_disabled(&path, &ctx.disabled_namespaces) {
                 return Err(CapabilityError::Disabled(path.join(".")));
@@ -664,21 +676,24 @@ async fn dispatch_host_call(
                         .cloned()
                 })
                 .ok_or_else(|| CapabilityError::NotFound(path.join(".")))?;
-            (cap, args, false)
+            (cap, args, false, None)
         }
         HostCallRequest::Tool { name, args } => {
             let cap = resolve_by_name(dispatch, &name)?;
-            (cap, args, false)
+            (cap, args, false, Some(name))
         }
         HostCallRequest::Raw { name, args } => {
             let cap = resolve_by_name(dispatch, &name)?;
-            (cap, args, true)
+            (cap, args, true, Some(name))
         }
     };
     if crate::capability::is_path_disabled(&capability.meta().api_path, &ctx.disabled_namespaces) {
         return Err(CapabilityError::Disabled(capability.meta().public_name()));
     }
-    let result = capability.call(ctx, args).await?;
+    let result = match name {
+        Some(name) => capability.call_named(ctx, args, &name).await?,
+        None => capability.call(ctx, args).await?,
+    };
     let pending = PendingDelivery(capability.delivery_rollback(ctx, &result));
     let result = if raw {
         serde_json::json!({

@@ -5,6 +5,7 @@ mod metadata;
 mod mounts;
 #[path = "../steel/process_setup.rs"]
 mod process_setup;
+mod records;
 mod sdk;
 mod values;
 mod vm;
@@ -80,7 +81,16 @@ fn run(wire: &mut Wire) -> io::Result<()> {
         {
             return Err(io::Error::other("Invalid Monty program"));
         }
-        registry.sync(&mut vm, bindings, preludes)?;
+        if let Some(reason) = registry.sync(&mut vm, bindings, preludes)? {
+            wire.send(ChildMessage::Complete {
+                run_id,
+                ok: false,
+                value: Default::default(),
+                error: Some(vm::error(reason)),
+                usage: Some(usage),
+            })?;
+            continue;
+        }
         let op = program
             .repl
             .ok_or_else(|| io::Error::other("Missing REPL operation"))?;
@@ -92,10 +102,11 @@ fn run(wire: &mut Wire) -> io::Result<()> {
                     run: &run_id,
                     inputs: &inputs,
                     results: &results,
+                    records: registry.records(),
                     routes: &registry.routes,
                 };
                 vm.eval(&program.source, bridge)?.map(|value| {
-                    results.reply(value, submission_id, |kind| {
+                    results.reply(value, submission_id, registry.records(), |kind| {
                         registry
                             .mounts
                             .iter()

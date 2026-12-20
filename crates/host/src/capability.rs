@@ -225,10 +225,33 @@ impl CallContext {
 
 pub type DeliveryRollback = Box<dyn FnOnce() + Send>;
 
+/// Process-local route identity, not an authorization token. Never reuse socket IDs,
+/// call shapes or allocation addresses to identify a new registration or reply turn.
+pub(crate) fn next_incarnation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("exhausted capability incarnations")
+}
+
 #[async_trait]
 pub trait Capability: Send + Sync {
     fn meta(&self) -> &CapabilityMeta;
+    /// Zero for static capabilities. Dynamic registrations change even on identical schemas.
+    fn incarnation(&self) -> u64 {
+        0
+    }
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError>;
+    /// Tool/Raw may have resolved via path fallback. Keep the requested name
+    /// available to dynamic providers until the request is actually enqueued.
+    async fn call_named(
+        &self,
+        ctx: &CallContext,
+        args: Value,
+        _name: &str,
+    ) -> Result<Value, CapabilityError> {
+        self.call(ctx, args).await
+    }
     /// Undo a successful allocation only if the runner never received the
     /// tool result. An error in a later guest expression is not a rollback.
     fn delivery_rollback(&self, _ctx: &CallContext, _result: &Value) -> Option<DeliveryRollback> {

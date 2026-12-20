@@ -486,17 +486,22 @@ impl ReplWorkspace {
         let plan = CallCatalog::plan(
             &self.catalog,
             self.language.as_ref(),
-            self.adapters.scoped_capabilities(Some(&self.session_id)),
+            self.adapters.scoped_registrations(Some(&self.session_id)),
             self.sessions.preludes.snapshot(),
             reply,
             &self.disabled_namespaces,
             std::slice::from_mut(&mut contracts),
         );
+        let refresh = self.language.live_namespaces()
+            && self
+                .executor
+                .as_ref()
+                .is_some_and(RunnerExecutor::additive_bindings);
         if self
             .installed_catalog
             .as_ref()
-            .is_some_and(|prev| *prev != plan.installed)
-            || !contracts.reserve_exports(&plan.preludes)
+            .is_some_and(|prev| prev.requires_reset(&plan.installed, refresh))
+            || !contracts.reserve_exports(&plan.preludes, self.language.as_ref())
         {
             return Err(WorkspaceLoss::CatalogChanged);
         }
@@ -1262,7 +1267,7 @@ impl ReplManager {
         let plan = CallCatalog::plan(
             &self.catalog,
             lang,
-            self.adapters.scoped_capabilities(session_id),
+            self.adapters.scoped_registrations(session_id),
             self.sessions.preludes.snapshot(),
             &reply,
             disabled_namespaces,
@@ -1457,6 +1462,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_dispatch_distinguishes_late_exact_claims_from_direct_paths() {
+        use cant_protocol::daemon::{AdapterScope, DaemonResponse, ExternalCapabilitySpec};
+        use cant_protocol::runner::HostCallRequest::{Path, Raw, Tool};
+        let path = vec!["fixture".into(), "echo".into()];
+        let exact = "fixture/echo";
+        // A lower exact duplicate cannot displace the local winner. A lower
+        // same-path claimant *can* stop fallback from a late Tool/Raw request.
+        for (own, local_first) in [
+            (exact, true),
+            (exact, false),
+            ("fallback", true),
+            ("fallback", false),
+        ] {
+            let mut ws = fixture();
+            ws.executor = Some(runner("exit 1"));
+            let hub = ws.adapters.clone();
+            let attach = |id: &str, scope, name: &str, api_path| {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let (session, rejected) = hub.attach(
+                    id.into(),
+                    "demo".into(),
+                    scope,
+                    false,
+                    None,
+                    vec![ExternalCapabilitySpec {
+                        tool_name: name.into(),
+                        api_path,
+                        description: "Demo".into(),
+                        params_schema: json!({}),
+                        result_schema: json!({}),
+                        steel_positional: None,
+                    }],
+                    tx,
+                );
+                assert!(rejected.is_empty());
+                (session, rx)
+            };
+            let mut bind = || {
+                let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
+                ws.bind_catalog(plan, contracts, BTreeMap::new())
+            };
+            let other_path = if own == exact {
+                vec!["alternate".into(), "run".into()]
+            } else {
+                path.clone()
+            };
+            let global = || attach("global", AdapterScope::Global, exact, other_path.clone());
+            let early = (!local_first).then(global);
+            let (local, mut calls) = attach("local", AdapterScope::Session, own, path.clone());
+            let before = local_first.then(&mut bind);
+            let (_global, mut denied) = early.unwrap_or_else(global);
+            for dispatch in before.into_iter().chain([bind()]) {
+                for req in [
+                    Tool {
+                        name: exact.into(),
+                        args: json!({}),
+                    },
+                    Raw {
+                        name: exact.into(),
+                        args: json!({}),
+                    },
+                    Path {
+                        path: path.clone(),
+                        args: json!({}),
+                    },
+                    Tool {
+                        name: own.into(),
+                        args: json!({}),
+                    },
+                ] {
+                    let fallback = own != exact
+                        && matches!(&req, Tool{name,..} | Raw{name,..} if name == exact);
+                    let call = dispatch.call_for_test(req);
+                    if fallback {
+                        let err = tokio::time::timeout(Duration::from_secs(1), call)
+                            .await
+                            .unwrap()
+                            .unwrap_err();
+                        assert!(matches!(
+                            err,
+                            crate::capability::CapabilityError::NotFound(_)
+                        ));
+                        assert!(calls.try_recv().is_err());
+                    } else {
+                        let respond = async {
+                            let Some(DaemonResponse::InvokeCapability {
+                                call_id, tool_name, ..
+                            }) = calls.recv().await
+                            else {
+                                panic!("expected local call")
+                            };
+                            assert_eq!(tool_name, own);
+                            local.resolve_result(&call_id, true, Some(json!(42)), None);
+                        };
+                        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                            tokio::join!(call, respond)
+                        })
+                        .await
+                        .unwrap();
+                        result.unwrap();
+                    }
+                    assert!(denied.try_recv().is_err());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn adapter_dispatch_rechecks_registration_and_scope_after_binding() {
         use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
         let mut ws = fixture();
@@ -1500,10 +1613,37 @@ mod tests {
         }
 
         let original = attach("client", AdapterScope::Session);
+        // A late exact tool still bars fallback at enqueue when its own
+        // path loses to the already-connected local adapter.
+        let mut hidden = spec.clone();
+        hidden.tool_name = "other".into();
+        hidden.api_path = vec!["demo".into(), "other".into()];
+        original.set_capabilities(vec![spec.clone(), hidden.clone()]);
+        let live = bind();
+        hidden.tool_name = "demo.run".into();
+        let loser = hub
+            .attach(
+                "loser".into(),
+                "demo".into(),
+                AdapterScope::Global,
+                false,
+                None,
+                vec![hidden],
+                tx.clone(),
+            )
+            .0;
+        denied(&live).await;
+        assert!(rx.try_recv().is_err());
+        hub.detach(&loser);
+        original.set_capabilities(vec![spec.clone()]);
         let stale = bind();
+        let first = stale.extra_capabilities[0].incarnation();
+        assert_ne!(first, 0);
+        assert_eq!(bind().extra_capabilities[0].incarnation(), first);
         original.set_capabilities(vec![spec.clone()]);
         denied(&stale).await;
         let stale = bind();
+        assert_ne!(first, stale.extra_capabilities[0].incarnation());
         // Saturate the old queue and leave it undrained through replacement.
         tx.try_send(cant_protocol::daemon::DaemonResponse::Ok)
             .unwrap();

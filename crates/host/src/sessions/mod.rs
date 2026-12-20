@@ -1768,7 +1768,7 @@ impl SessionManager {
         let room_tools = if self.language.id == crate::language::STEEL.id {
             "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`"
         } else {
-            "`room_set`, `room_set_fn`, `room_get` and `room_watch`"
+            "`room.set`, `room.set_fn`, `room.get` and `room.watch`"
         };
         format!(
             "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
@@ -1872,7 +1872,7 @@ impl SessionManager {
                 let list = if steel {
                     "`(room/list)`"
                 } else {
-                    "`room_list()`"
+                    "`room.list()`"
                 };
                 if active.len() > 20 {
                     lines.push(format!("  … and {} more via {list}", active.len() - 20));

@@ -2824,9 +2824,9 @@ done"#,
         );
         assert!(first.contains(&format!("references/{}/index.md", language.id)));
         assert_eq!(first.contains("room/watch"), language.id == "steel");
-        assert_eq!(first.contains("room_watch"), language.id == "monty");
+        assert_eq!(first.contains("room.watch"), language.id == "monty");
         assert_eq!(first.contains("channels/send"), language.id == "steel");
-        assert_eq!(first.contains("channels_send"), language.id == "monty");
+        assert_eq!(first.contains("channels.send"), language.id == "monty");
         assert_eq!(first.contains("[workbench-context]"), fresh);
         assert_eq!(first.contains("Keep replies short."), fresh);
         assert_eq!(first.contains("supersedes"), !fresh);

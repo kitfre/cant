@@ -4,7 +4,7 @@
 use crate::capability::CapabilityMeta;
 use crate::runner_process::RunnerCommand;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// How the provider handles a changed prelude snapshot within one generation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,26 @@ pub enum MountPolicy {
     Live,
     /// Stop before submission and require a fresh VM.
     Frozen,
+}
+
+/// Global slots owned by a mounted export. A qualified `demo.panel.draw`
+/// occupies both `demo` and the prebound `panel`; `demo.draw` only `demo`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MountNames {
+    Exact,
+    Qualified,
+}
+
+impl MountNames {
+    pub fn globals(self, export: &str) -> impl Iterator<Item = &str> {
+        let (root, child) = match (self, export.split_once('.')) {
+            (Self::Qualified, Some((root, tail))) => {
+                (root, tail.split_once('.').map(|(name, _)| name))
+            }
+            _ => (export, None),
+        };
+        std::iter::once(root).chain(child)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -24,11 +44,19 @@ pub struct Language {
 }
 
 impl Language {
+    pub fn mount_names(self) -> MountNames {
+        if self.id == "monty" {
+            MountNames::Qualified
+        } else {
+            MountNames::Exact
+        }
+    }
+
     pub(crate) fn channel_send(self) -> &'static str {
         if self.id == STEEL.id {
             "channels/send"
         } else {
-            "channels_send"
+            "channels.send"
         }
     }
 }
@@ -48,6 +76,33 @@ pub trait GuestLanguage: Send + Sync {
     /// Paths that would compete for the same native name must have equal keys.
     fn binding_key(&self, path: &[String]) -> String;
     fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan>;
+    /// Opt in only if the runner can retire old callables and reissue namespaces.
+    fn live_namespaces(&self) -> bool {
+        false
+    }
+    /// Mounts export globals, not leaves of a generated namespace.
+    fn binding_root<'a>(&self, key: &'a str) -> &'a str {
+        if self.live_namespaces() {
+            key.split_once('.').map_or(key, |(root, _)| root)
+        } else {
+            key
+        }
+    }
+    /// Check dynamic paths before they can occupy a generation slot.
+    fn admits_path(&self, _path: &[String]) -> bool {
+        true
+    }
+    /// Reserve displaced builtin spellings as well as their published names.
+    fn raw_binding_key(&self, path: &[String]) -> String {
+        self.binding_key(path)
+    }
+    fn project_live(
+        &self,
+        metas: Vec<CapabilityMeta>,
+        _incarnations: &HashMap<Vec<String>, u64>,
+    ) -> Arc<dyn BindingPlan> {
+        self.project(metas)
+    }
     fn source_description(&self) -> &'static str;
     fn inputs_description(&self) -> &'static str;
     fn format_metadata(&self, value: &Value) -> String;

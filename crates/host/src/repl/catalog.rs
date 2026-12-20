@@ -45,6 +45,17 @@ fn names(meta: &CapabilityMeta, language: &dyn GuestLanguage) -> [String; 3] {
     ]
 }
 
+fn export_globals<'a>(
+    language: &dyn GuestLanguage,
+    mounts: &'a [cant_protocol::runner::MountedPrelude],
+) -> impl Iterator<Item = &'a str> {
+    let names = language.identity().mount_names();
+    mounts
+        .iter()
+        .flat_map(|p| &p.exports)
+        .flat_map(move |e| names.globals(&e.name))
+}
+
 impl GenerationContracts {
     // Steel adds host procedures before synchronizing mounts, and can keep old
     // slots after unmount. Never reuse a native name in either direction within
@@ -52,17 +63,15 @@ impl GenerationContracts {
     pub(super) fn reserve_exports(
         &mut self,
         mounts: &[cant_protocol::runner::MountedPrelude],
+        language: &dyn GuestLanguage,
     ) -> bool {
-        self.exports.extend(
-            mounts
-                .iter()
-                .flat_map(|p| p.exports.iter().map(|e| e.name.clone())),
-        );
+        self.exports
+            .extend(export_globals(language, mounts).map(str::to_owned));
         self.exports.len() <= MAX_BINDINGS
             && self
                 .paths
                 .values()
-                .all(|c| !self.exports.contains(&c.binding))
+                .all(|c| !self.exports.contains(language.binding_root(&c.binding)))
     }
 
     fn admit(
@@ -108,6 +117,24 @@ pub(super) struct WorkspaceCatalog {
     visible: Vec<Vec<String>>,
 }
 
+impl WorkspaceCatalog {
+    pub(super) fn requires_reset(&self, next: &Self, refresh: bool) -> bool {
+        self.version != next.version || (!refresh && self.visible != next.visible)
+    }
+}
+
+// A dotted leaf cannot also be a namespace. Look in both directions without
+// expanding every namespace into a separate set of owned strings.
+fn prefix_conflict(names: &BTreeMap<String, usize>, leaf: &str) -> bool {
+    let prefix = format!("{leaf}.");
+    leaf.match_indices('.')
+        .any(|(i, _)| names.contains_key(&leaf[..i]))
+        || names
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix))
+}
+
 pub(super) struct CallCatalog {
     pub(super) installed: WorkspaceCatalog,
     pub(super) preludes: Vec<cant_protocol::runner::MountedPrelude>,
@@ -143,75 +170,105 @@ impl CallCatalog {
     ) -> Self {
         let version = catalog.version();
         let mut metas = catalog.metas();
-        let fixed: HashSet<_> = metas.iter().flat_map(|m| names(m, language)).collect();
+        let live = language.live_namespaces();
+        let total_builtins = metas.len();
+        let mut fixed: HashSet<_> = metas.iter().flat_map(|m| names(m, language)).collect();
+        // A re-enabled builtin must still fit and own its entire spelling. Count
+        // fresh candidates, and reserve prefixes even for dormant leaves.
+        let mut spellings = BTreeMap::new();
+        if live {
+            for m in &metas {
+                let raw = language.raw_binding_key(&m.api_path);
+                fixed.insert(raw.clone());
+                fixed.insert(m.tool_name.clone());
+                spellings.insert(raw, 0);
+                spellings.insert(language.binding_key(&m.api_path), 0);
+            }
+            for generation in generations.iter() {
+                for contract in generation.paths.values() {
+                    spellings.insert(contract.binding.clone(), 0);
+                }
+            }
+        }
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
         let installed = WorkspaceCatalog {
             version,
             visible: metas.iter().map(|m| m.api_path.clone()).collect(),
         };
-        let builtins = metas.len();
+        let builtins = if live { total_builtins } else { metas.len() };
+        let mut incarnations = HashMap::new();
         let mut extra = Vec::new();
         // A mounted export owns its name for both guests.
         // Reserve them before admitting dynamic adapters or reply routes, using
         // exactly the snapshot sent with Execute (also for tool discovery).
-        let reserved: HashSet<_> = preludes
-            .iter()
-            .flat_map(|p| p.exports.iter().map(|e| e.name.as_str()))
-            .collect();
-        // Two fresh paths that normalize alike would both project as dotted.
-        // Don't let their ordering choose a native winner. A previously
-        // reserved path can still return without changing its spelling.
-        let mut spellings = HashMap::new();
-        let mut claimed = HashSet::new();
-        for (_, cap) in &adapters {
-            // Exact tools precede path fallback, even when policy, the ledger
-            // or a later filter withholds that tool. Replies name their own path.
-            let fallback = crate::capability::tool_path(&cap.meta().tool_name);
-            if fallback != cap.meta().api_path {
-                claimed.insert(fallback);
-            }
-            *spellings
-                .entry(language.binding_key(&cap.meta().api_path))
-                .or_insert(0) += 1;
-        }
-        let candidates = adapters
+        let reserved: HashSet<_> = export_globals(language, &preludes).collect();
+        // Don't promote a losing reply when the winning adapter is hidden.
+        // Count normalized names before filtering by policy, so two new names
+        // cannot change meaning as their visibility or ordering changes.
+        let registrations: Vec<_> = adapters
             .into_iter()
             .map(|(scope, cap)| (Owner::Adapter(scope), cap))
-            .chain(reply.capabilities().map(|cap| (Owner::Reply, cap)));
-        let mut paths = HashSet::new();
-        let mut tools = HashSet::new();
-        for (owner, cap) in candidates {
+            .chain(reply.capabilities().map(|cap| (Owner::Reply, cap)))
+            .collect();
+        let mut claims = crate::adapter::Claims::default();
+        let candidates: Vec<_> = registrations
+            .iter()
+            .filter_map(|(owner, cap)| {
+                let m = cap.meta();
+                if !claims.register(m) || !language.admits_path(&m.api_path) {
+                    return None;
+                }
+                let keys = names(m, language);
+                if live || *owner != Owner::Reply {
+                    *spellings.entry(keys[1].clone()).or_default() += 1;
+                }
+                Some((*owner, cap, keys))
+            })
+            .collect();
+        for (owner, cap, keys) in candidates {
             let m = cap.meta();
-            let keys = names(m, language);
             let [path, binding, _] = &keys;
-            // Don't promote a losing reply when the winning adapter is hidden.
-            if !paths.insert(path.clone())
-                || !tools.insert(m.tool_name.clone())
-                || claimed.contains(&m.api_path)
+            if claims.fallbacks.contains(&m.api_path)
                 || (m.api_path.len() > 1 && m.api_path[0] == "tools")
-                || reserved.contains(binding.as_str())
+                || reserved.contains(language.binding_root(binding))
                 || is_path_disabled(&m.api_path, disabled)
                 || keys.iter().any(|k| fixed.contains(k))
             {
                 continue;
             }
-            let ambiguous = spellings.get(binding).is_some_and(|n| *n > 1);
+            // Discovery accepts exact tool names as well as SDK names. A
+            // disabled or retired SDK spelling must not fall through to a
+            // different tool, even if its wire path has a different spelling.
+            let ambiguous = spellings.get(binding).is_some_and(|n| *n > 1)
+                || (live
+                    && (prefix_conflict(&spellings, binding)
+                        || (m.tool_name != *binding
+                            && (spellings.contains_key(&m.tool_name)
+                                || claims.tools.contains(binding.as_str())))));
             let mut accepted = true;
             for generation in &mut *generations {
                 accepted &= (!ambiguous || generation.paths.contains_key(path))
                     && generation.admit(owner, m, &keys, builtins);
             }
             if accepted {
+                if live {
+                    // Reserve the inverse direction too: a future SDK leaf
+                    // cannot take over an exact tool spelling.
+                    for generation in &mut *generations {
+                        generation.names.insert(m.tool_name.clone());
+                    }
+                    incarnations.insert(m.api_path.clone(), cap.incarnation());
+                }
                 metas.push(m.clone());
-                extra.push(cap);
+                extra.push(Arc::clone(cap));
             }
         }
         Self {
             installed,
             preludes,
             extra,
-            exact_tools: tools,
-            projection: language.project(metas),
+            exact_tools: claims.tools.into_iter().map(str::to_owned).collect(),
+            projection: language.project_live(metas, &incarnations),
         }
     }
 }
@@ -233,6 +290,22 @@ mod tests {
             arguments: Arguments::Inferred,
         };
         g.admit(owner, &meta, &names(&meta, &StubLang), 1)
+    }
+
+    #[test]
+    fn live_visibility_never_masks_a_builtin_version_change() {
+        let mut catalog = WorkspaceCatalog {
+            version: 1,
+            visible: vec![vec!["demo".into()]],
+        };
+        let hidden = WorkspaceCatalog {
+            version: 1,
+            visible: vec![],
+        };
+        assert!(catalog.requires_reset(&hidden, false));
+        assert!(!catalog.requires_reset(&hidden, true));
+        catalog.version += 1;
+        assert!(hidden.requires_reset(&catalog, true));
     }
 
     #[test]
@@ -262,7 +335,7 @@ mod tests {
             CallCatalog::plan(
                 &CapabilityCatalog::new(),
                 &StubLang,
-                hub.scoped_capabilities(Some("demo")),
+                hub.scoped_registrations(Some("demo")),
                 mounts,
                 &Snapshot::default(),
                 &[],
