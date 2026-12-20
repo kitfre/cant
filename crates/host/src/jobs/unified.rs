@@ -367,10 +367,7 @@ pub fn format_watched_notices(notices: &[CompletionNotice], channels: &[ChannelN
                 "- [{label} from {}]{trunc} {}",
                 m.from_handle, m.body
             ));
-            lines.push(format!(
-                "  Reply using the channels/send capability to {}.",
-                m.channel_id
-            ));
+            lines.push(format!("  Send replies to channel {}.", m.channel_id));
         }
         sections.push(lines.join("\n"));
     }

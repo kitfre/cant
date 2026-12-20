@@ -7499,8 +7499,7 @@ exec sleep 10"#;
             let prompt = &turns[2 * i].text;
             assert!(prompt.starts_with(&format!("[direct-message {dm} #{} from @", i + 1)));
             assert!(
-                prompt.contains(&format!("channels/send capability to reply to {dm}"))
-                    && prompt.ends_with(text)
+                prompt.contains(&format!("send a direct reply to {dm}")) && prompt.ends_with(text)
             );
         }
         let channel = stored(&mgr, dm);

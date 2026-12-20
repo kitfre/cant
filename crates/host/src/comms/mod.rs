@@ -2298,7 +2298,7 @@ impl CommsHub {
         }
         let primary_channel_id = channel_ids.first().cloned().unwrap_or_default();
         lines.push(format!(
-            "Use Room Env to share structured state in {primary_channel_id}. Use the channels/send capability only for intentional room updates."
+            "Use Room Env to share structured state in {primary_channel_id}. Send messages only for intentional room updates."
         ));
         if let Some(ch) = inner.channels.get(&primary_channel_id) {
             let items = ch.env.list(None);

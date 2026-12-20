@@ -23,6 +23,16 @@ pub struct Language {
     pub mounts: MountPolicy,
 }
 
+impl Language {
+    pub(crate) fn channel_send(self) -> &'static str {
+        if self.id == STEEL.id {
+            "channels/send"
+        } else {
+            "channels_send"
+        }
+    }
+}
+
 /// Default for standalone host clients. A REPL takes this identity from
 /// its provider instead, including when it reopens a persisted session.
 pub const STEEL: Language = Language {

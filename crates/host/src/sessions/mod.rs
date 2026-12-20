@@ -91,14 +91,14 @@ impl TurnAudience {
         }
     }
 
-    fn instruction(self, room: &str, language: &str) -> Option<String> {
+    fn instruction(self, room: &str, language: crate::language::Language) -> Option<String> {
         Some(match self {
             Self::Direct => return None,
             Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
                  If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the {send} capability.",
-                send = if language == crate::language::STEEL.id { "channels/send" } else { "channels_send" },
+                send = language.channel_send(),
             ),
         })
     }
@@ -3342,7 +3342,7 @@ impl SessionManager {
                     ticket.set(DrainPhase::Running, Some(turn_seq));
                     let prompt = match channel_id
                         .as_deref()
-                        .and_then(|room| audience.instruction(room, mgr.language.id))
+                        .and_then(|room| audience.instruction(room, mgr.language))
                     {
                         Some(instruction) => format!("{instruction}\n{prompt}"),
                         None => prompt,

@@ -984,9 +984,10 @@ impl SessionManager {
                             if kind == NoticeKind::LostJobs {
                                 prompt.push_str("\nA prior completion batch was lost when the daemon restarted. Its logs are unavailable; verify outcomes before retrying.");
                             }
-                            prompt.push_str(concat!(
-                                "\nYour reply stays in session history. Escalate genuine questions or blockers ",
-                                "explicitly via a watched status update or a direct message using channels/send."
+                            prompt.push_str(&format!(
+                                "\nYour reply stays in session history. Escalate genuine questions or blockers \
+                                 explicitly via a watched status update or a direct message using {}.",
+                                self.language.channel_send()
                             ));
                             commit(Some(prompt))
                         });
