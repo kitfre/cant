@@ -119,6 +119,11 @@ function tryExtractJson(text: string): unknown {
 
 // Restrict the SDK at construction, before session_start or any model request.
 export async function workerLoadout(client: CantClient, spec: ExternalWorkerSpec) {
+	// A namespace denylist cannot enforce a named capability allowlist.
+	const { capabilities } = spec;
+	if (capabilities !== undefined && (!Array.isArray(capabilities) || capabilities.length !== 0)) {
+		throw new Error("Pi workers do not support nonempty capability leases. Use capabilities: [] for a tool-less worker.");
+	}
 	const key = {
 		sessionId: spec.sessionId ?? `pi-worker-${randomUUID().slice(0, 10)}`,
 		cwd: spec.cwd,
@@ -126,7 +131,7 @@ export async function workerLoadout(client: CantClient, spec: ExternalWorkerSpec
 		disabledNamespaces: ["agents", "background"],
 	};
 	const customTools: ToolDefinition[] = [];
-	if (spec.capabilities?.length !== 0) {
+	if (capabilities === undefined) {
 		const info = await client.toolInfo(key);
 		await client.checkedPing();
 		const guest = GUESTS[key.language];
@@ -248,8 +253,6 @@ export class PiBridge {
 		emitProgress: (chunk: string) => void,
 		signal: AbortSignal,
 	): Promise<{ text: string; data?: unknown; usage?: unknown }> {
-		const agentDir = getAgentDir();
-		const settingsManager = SettingsManager.create(spec.cwd, agentDir);
 		// The daemon may select any attached Pi adapter, not necessarily the caller's.
 		const cantClient = new CantClient({
 			socketPath: this.client.socketPath,
@@ -259,6 +262,8 @@ export class PiBridge {
 		const { key, loadout } = await workerLoadout(cantClient, spec);
 		signal.throwIfAborted();
 
+		const agentDir = getAgentDir();
+		const settingsManager = SettingsManager.create(spec.cwd, agentDir);
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: spec.cwd,
 			agentDir,

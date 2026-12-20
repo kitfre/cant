@@ -186,6 +186,25 @@ test("reverse calls require a live TUI provider or a currently callable MCP tool
 });
 
 for (const language of ["monty", "steel"] as const) {
+	test(`SDK worker: reject nonempty ${language} leases before SDK setup`, async (t) => {
+		const client = new CantClient({ expectedLanguage: language, autoSpawn: false });
+		const ping = t.mock.method(CantClient.prototype, "ping", async () => ({ languages: [language] }));
+		await client.language();
+		let run!: NonNullable<AdapterHandlers["onRunWorker"]>;
+		t.mock.method(client, "attachAdapter", async (handlers: AdapterHandlers) => {
+			run = handlers.onRunWorker!;
+			return { updateCapabilities() {}, close() {} };
+		});
+		const setup = t.mock.method(SettingsManager, "create", () => { throw new Error("Unexpected SDK setup"); });
+		const bridge = new PiBridge(client, "demo");
+		await bridge.attach();
+		t.after(() => bridge.dispose());
+		const spec = { name: "demo", task: "report", cwd: "/workspace/demo", capabilities: ["files.read"] };
+		await assert.rejects(run(spec, () => {}, new AbortController().signal), /do not support nonempty capability leases/);
+		assert.equal(setup.mock.callCount(), 0);
+		assert.equal(ping.mock.callCount(), 1, "no worker connection after the parent pinned its guest");
+	});
+
 	test(`SDK worker: only scoped ${language} repl, matching eval and close keys`, async (t) => {
 		const cwd = await mkdtemp(join(tmpdir(), "cant-worker-"));
 		t.after(() => rm(cwd, { recursive: true, force: true }));
