@@ -1,6 +1,6 @@
 //! SQLite schema, pragmas, migrations, and corrupt-DB quarantine for `cantd`.
 
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -847,7 +847,37 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v22 migration", e))?;
     }
-    Ok(())
+    // v22 readers reject any higher user_version but name their activity columns
+    // explicitly. Keep this nullable extension optional on disk for rollback;
+    // probe even on an existing v22 database, not just during the v22 migration.
+    ensure_activity_display(conn)
+}
+
+fn ensure_activity_display(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("ensure activity display", e);
+    let tx = conn.transaction().map_err(migration)?;
+    let compatible = tx
+        .query_row(
+            "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
+             FROM pragma_table_info('session_activities') WHERE name = 'display_json' COLLATE NOCASE",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(migration)?;
+    match compatible {
+        None => tx
+            .execute_batch("ALTER TABLE session_activities ADD COLUMN display_json TEXT;")
+            .map_err(migration)?,
+        Some(true) => (),
+        Some(false) => {
+            return Err(DbOpenError::Migration {
+                context: "ensure activity display",
+                detail: "expected nullable display_json TEXT without a default".into(),
+            })
+        }
+    }
+    tx.commit().map_err(migration)
 }
 
 fn quarantine_corrupt_db(path: &Path) {

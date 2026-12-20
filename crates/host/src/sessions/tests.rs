@@ -1602,6 +1602,29 @@ fn session_context_with_hub(fixture: &MockAcpFixture, comms: Arc<CommsHub>) -> C
     }
 }
 
+pub(crate) fn repl_reply(text: String) -> ReplToolResponse {
+    ReplToolResponse {
+        text,
+        is_error: false,
+        workspace_id: "demo".into(),
+        generation: 1,
+        submission_id: Some(1),
+        status: "ok".into(),
+        raw_value: Some(json!({"kind":"python"})),
+    }
+}
+
+fn begin_eval(mgr: &SessionManager, sid: &str, call: &str) -> Option<ReplReceipt> {
+    mgr.begin_managed_repl(
+        sid,
+        call.into(),
+        "repl eval".into(),
+        "repl eval".into(),
+        Some("42".into()),
+        Some(mgr.language.program_format.into()),
+    )
+}
+
 #[tokio::test]
 async fn session_previews_require_local_viewer_and_current_direct_binding() {
     use cant_protocol::daemon::{DaemonResponse, ReplToolResponse};
@@ -1641,18 +1664,23 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         raw_value: Some(json!({"kind":"scheme","view":view})),
     };
     let read = || mgr.session_previews(&viewer, id).unwrap();
-    mgr.capture_repl_preview(&a.id, "repl-unregistered", &reply);
+    let capture = |sid: &str, call: &str| {
+        if let Some(receipt) = begin_eval(mgr, sid, call) {
+            assert!(mgr.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None));
+        }
+    };
+    capture(&a.id, "repl-unregistered");
     assert!(read().is_empty());
     mgr.preludes.register_test_kind("demo.card/v1");
     for sid in [&child.id, &viewer, "cli-demo"] {
-        mgr.capture_repl_preview(sid, "repl-skip", &reply);
+        capture(sid, "repl-skip");
     }
     assert!(read().is_empty());
-    mgr.capture_repl_preview(&a.id, "repl-old", &reply);
+    capture(&a.id, "repl-old");
     for i in 1..=6 {
-        mgr.capture_repl_preview(&b.id, &format!("repl-{i}"), &reply);
+        capture(&b.id, &format!("repl-{i}"));
     }
-    mgr.capture_repl_preview(&a.id, "repl-new", &reply);
+    capture(&a.id, "repl-new");
     let entries = read();
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].session_id, a.id);
@@ -4819,6 +4847,7 @@ exec sleep 30
         data_dir: Some(db.path().into()),
         ..Default::default()
     };
+    assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
     let (mgr, _) = boot_with_local_operator(&fixture, &cfg);
     let mut events = mgr.subscribe_events();
     let id = mgr
@@ -4842,16 +4871,18 @@ exec sleep 30
         ("control", Some("multi\nline")),
         ("tool-4", Some("cant_handle_example")),
     ] {
-        mgr.emit_repl_activity(
-            &id,
-            call.into(),
-            "repl eval".into(),
-            "done".into(),
-            false,
-            Some(format!("1 + 2 # {}", "é".repeat(5000))),
-            tag.map(str::to_owned),
-            Some("cant_handle_example".into()),
-        );
+        let receipt = mgr
+            .begin_managed_repl(
+                &id,
+                call.into(),
+                "repl eval".into(),
+                "done".into(),
+                Some(format!("1 + 2 # {}", "é".repeat(5000))),
+                tag.map(str::to_owned),
+            )
+            .unwrap();
+        let reply = repl_reply("cant_handle_demo".into());
+        assert!(mgr.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None));
     }
     let mut tags = Vec::new();
     while let Ok((_, event)) = live.try_recv() {
@@ -5689,6 +5720,7 @@ done
                 data_dir: Some(fixture.dir.path().into()),
                 ..Default::default()
             };
+            assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
             let store = Arc::new(StateStore::open(&cfg).unwrap().0);
             let hub = CommsHub::with_store(store.clone());
             let room = hub
@@ -6485,6 +6517,145 @@ done
         let entry = inner.sessions.get_mut(sid).unwrap();
         entry.summary.status = SessionStatus::Idle;
         entry.runtime.attach(None)
+    }
+
+    #[tokio::test]
+    async fn managed_repl_preview_and_activity_share_the_runtime_fence() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let viewer = previews::local_kea_id();
+        mgr.preludes.register_test_kind("demo.card/v1");
+        let reply = ReplToolResponse {
+            raw_value: Some(json!({"kind":"scheme","view":{"kind":"demo.card/v1"}})),
+            ..repl_reply("view".into())
+        };
+        let begin = || begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
+        let done =
+            |receipt| mgr.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None);
+        let views = || mgr.session_previews(&viewer, &w.room).unwrap();
+        let rows = || mgr.session_activities(CHIEF, 10).unwrap();
+        let _first = attach(&mgr, CHIEF);
+        let old = begin();
+        mgr.reset_session(CHIEF).unwrap();
+        let _next = attach(&mgr, CHIEF);
+        let new = begin();
+        let mut events = mgr.subscribe_events();
+        assert!(!done(old));
+        assert!(events.is_empty() && views().is_empty() && rows().is_empty());
+        assert!(done(new));
+        assert!(matches!(
+            events.try_recv().unwrap().1,
+            DaemonEvent::SessionActivity {
+                active: false,
+                display: None,
+                ..
+            }
+        ));
+        assert_eq!(views()[0].revision, 1);
+        assert_eq!(rows().len(), 1);
+
+        // The inverse ordering queues the completion before the durable reset.
+        let stale = begin();
+        assert!(done(begin()));
+        mgr.reset_channel(&viewer, &w.room).unwrap();
+        assert!(!done(stale));
+        assert!(views().is_empty() && rows().is_empty());
+        let _third = attach(&mgr, CHIEF);
+        let detached = begin();
+        // A supervisor exit detaches without incrementing the generation.
+        mgr.finish_runtime(CHIEF, detached.generation, RuntimeEnd::Stopped);
+        assert!(!done(detached));
+        let _fourth = attach(&mgr, CHIEF);
+        let stopped = begin();
+        mgr.stop_session(CHIEF).unwrap();
+        let events = mgr.subscribe_events();
+        assert!(!done(stopped));
+        assert!(events.is_empty() && views().is_empty() && rows().is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn managed_repl_restored_stopped_and_reused_ids_do_not_alias() {
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        mgr.stop_session(CHIEF).unwrap();
+        w.close(mgr);
+        let mut mgr = w.boot();
+        Arc::get_mut(&mut mgr).unwrap().language = crate::language::TEST_MONTY;
+        let stale = begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
+        let row = mgr.inner.lock().unwrap().sessions[CHIEF].to_store_row(None);
+        assert_eq!(row.summary.status, SessionStatus::Stopped);
+        mgr.remove_session(CHIEF).unwrap();
+        assert!(begin_eval(&mgr, CHIEF, "repl-demo").is_none());
+        mgr.store
+            .as_ref()
+            .unwrap()
+            .commit(StoreOp::UpsertSession(row))
+            .unwrap();
+        w.close(mgr);
+
+        // Same sid, generation, call ID and status. Only the incarnation changed.
+        let mut mgr = w.boot();
+        Arc::get_mut(&mut mgr).unwrap().language = crate::language::TEST_MONTY;
+        let mut events = mgr.subscribe_events();
+        let new = begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
+        assert_eq!(new.generation, stale.generation);
+        assert!(matches!(
+            events.try_recv().unwrap().1,
+            DaemonEvent::SessionActivity {
+                active: true,
+                display: None,
+                ..
+            }
+        ));
+        let done = |receipt, text: &str, output: &str| {
+            let display = Display::decode(
+                text,
+                &json!({
+                    "format": "display/v1", "start": 0, "end": text.len(),
+                    "nodes": [{"kind": "text", "span": [0, text.len()]}]
+                }),
+            )
+            .unwrap();
+            mgr.complete_managed_repl(
+                receipt,
+                true,
+                &repl_reply(text.into()),
+                output.into(),
+                Some(display),
+            )
+        };
+        assert!(!done(stale, "old", "old"));
+        assert!(events.is_empty() && mgr.session_activities(CHIEF, 10).unwrap().is_empty());
+        assert!(done(new, "π", "π"));
+        let DaemonEvent::SessionActivity {
+            active: false,
+            display: Some(live),
+            ..
+        } = events.try_recv().unwrap().1
+        else {
+            panic!()
+        };
+        assert!(events.is_empty());
+        for (text, output) in [("cant_handle_demo", "cant_handle_demo"), ("ab", "xy")] {
+            assert!(done(
+                begin_eval(&mgr, CHIEF, "repl-demo").unwrap(),
+                text,
+                output
+            ));
+            for expected in [true, false] {
+                assert!(matches!(events.try_recv().unwrap().1,
+                    DaemonEvent::SessionActivity { active, display: None, .. } if active == expected
+                ));
+            }
+        }
+        let rows = mgr.session_activities(CHIEF, 10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].display.as_ref(), Some(&live));
+        assert_eq!(rows[0].output.as_deref(), Some("π"));
+        assert_eq!(rows[1].output.as_deref(), Some("[redacted]"));
+        assert!(rows[1..].iter().all(|row| row.display.is_none()));
+        w.close(mgr);
     }
 
     fn begin_child(mgr: &SessionManager, room: &str) -> TurnStamp {

@@ -4,6 +4,8 @@
 //! keeping `CommsHub` and `SessionManager` sync `Mutex` locks non-blocking while providing
 //! batched transactions, startup hydration, epoch-based crash reconciliation, and bounded GC.
 
+#[cfg(test)]
+mod activity_tests;
 pub mod blobs;
 pub mod context;
 mod documents;
@@ -31,6 +33,7 @@ pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
     StorageStatusSummary,
 };
+use cant_protocol::display::Display;
 use cant_protocol::runner::MountedPrelude;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -243,6 +246,7 @@ pub enum StoreOp {
         code: Option<String>,
         language: Option<String>,
         output: Option<String>,
+        display: Option<Display>,
         is_error: bool,
         timestamp_ms: u64,
     },
@@ -1744,6 +1748,7 @@ fn apply_op(
             code,
             language,
             output,
+            display,
             is_error,
             timestamp_ms,
         } => {
@@ -1756,14 +1761,28 @@ fn apply_op(
             } else {
                 (None, None, 0)
             };
+            // put_text can middle-truncate before computing raw_bytes. Only carry
+            // ranges if the entire original output survives storage unchanged.
+            let display_json = display.as_ref().and_then(|display| {
+                let text = output.as_deref()?;
+                if text.len() > blobs.max_blob_bytes() || !display.valid_for(text) {
+                    return None;
+                }
+                serde_json::to_string(&StoredDisplay {
+                    spilled: output_blob_hash.is_some(),
+                    hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+                    display,
+                })
+                .ok()
+            });
             let code_preview = code
                 .as_deref()
                 .map(|c| blobs::middle_truncate_utf8(c, 8192));
             conn.execute(
                 "INSERT INTO session_activities(
                     session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language, display_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 params![
                     session_id,
                     *turn_seq as i64,
@@ -1777,6 +1796,7 @@ fn apply_op(
                     *is_error as i64,
                     *timestamp_ms as i64,
                     language,
+                    display_json,
                 ],
             )
             .map_err(|e| format!("insert activity {session_id}: {e}"))?;
@@ -2570,6 +2590,49 @@ fn load_compaction_ceilings(conn: &Connection) -> Result<Vec<CompactionCeilingRo
     Ok(out)
 }
 
+// GC (including older daemons) clears the blob hash but keeps a preview,
+// which can have the same byte length as the original. Remember the spill.
+// A storage-only checksum also catches substitutions of equal-length output.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDisplay<T> {
+    spilled: bool,
+    hash: String,
+    display: T,
+}
+
+const MAX_STORED_DISPLAY_BYTES: usize = cant_protocol::display::MAX_BYTES
+    + r#"{"spilled":false,"hash":"","display":}"#.len()
+    + 2 * blake3::OUT_LEN;
+
+// A bad optional carrier or annotation must not turn into a row error: both
+// hydration and history should still receive the activity and any usable text.
+fn activity_output(
+    row: &rusqlite::Row<'_>,
+    blobs: &BlobStore,
+) -> (Option<String>, Option<Display>) {
+    let Ok(preview) = row.get::<_, String>(7) else {
+        return (None, None);
+    };
+    let (Ok(hash), Ok(raw)) = (row.get::<_, Option<String>>(8), row.get::<_, usize>(9)) else {
+        return (Some(preview), None);
+    };
+    let text = match blobs.resolve_text(&preview, hash.as_deref(), raw) {
+        Ok(text) => text,
+        Err(fallback) => return (Some(fallback), None),
+    };
+    let display = row.get_ref(13).ok().and_then(|cell| {
+        let json = cell.as_str().ok()?;
+        let stored: StoredDisplay<Display> = serde_json::from_str(json).ok()?;
+        (stored.spilled == hash.is_some()
+            && text.len() == raw
+            && stored.hash == blake3::hash(text.as_bytes()).to_hex().as_str()
+            && stored.display.valid_for(&text))
+        .then_some(stored.display)
+    });
+    (Some(text), display)
+}
+
 fn load_activities(
     conn: &Connection,
     blobs: &BlobStore,
@@ -2579,20 +2642,19 @@ fn load_activities(
     let mut stmt = conn
         .prepare(
             "SELECT id, session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language,
+                    CASE WHEN kind = 'repl eval' AND is_error = 0 AND call_id <> '' AND language = 'python'
+                              AND typeof(display_json) = 'text' AND octet_length(display_json) <= ?3
+                         THEN display_json END
              FROM session_activities
              WHERE session_id = ?1
              ORDER BY id DESC LIMIT ?2",
         )
         .map_err(|e| format!("prepare load activities: {e}"))?;
+    let bindings = params![session_id, limit as i64, MAX_STORED_DISPLAY_BYTES];
     let mut rows: Vec<PersistedActivity> = stmt
-        .query_map(params![session_id, limit as i64], |r| {
-            let out_preview: Option<String> = r.get(7)?;
-            let out_hash: Option<String> = r.get(8)?;
-            let out_raw = r.get::<_, i64>(9)?.max(0) as usize;
-            let output = out_preview
-                .as_deref()
-                .map(|p| blobs.get_text(p, out_hash.as_deref(), out_raw));
+        .query_map(bindings, |r| {
+            let (output, display) = activity_output(r, blobs);
             Ok(PersistedActivity {
                 id: r.get(0)?,
                 session_id: r.get(1)?,
@@ -2601,8 +2663,9 @@ fn load_activities(
                 kind: r.get(4)?,
                 summary: r.get(5)?,
                 code: r.get(6)?,
-                language: r.get(12)?,
+                language: r.get(12).ok(),
                 output,
+                display,
                 is_error: r.get::<_, i64>(10)? != 0,
                 timestamp_ms: r.get::<_, i64>(11)?.max(0) as u64,
             })
@@ -2831,6 +2894,7 @@ mod tests {
                 code: Some("cargo test".into()),
                 language: None,
                 output: Some(big_output.clone()),
+                display: None,
                 is_error: false,
                 timestamp_ms: old_ts,
             });

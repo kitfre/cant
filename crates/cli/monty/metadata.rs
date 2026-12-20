@@ -3,7 +3,7 @@
 use crate::{
     bindings::{globals, Registry},
     bridge::HELPERS,
-    values::bounded,
+    values::{bounded, PreviewBudget},
     vm::Vm,
 };
 use cant_host::language::MountNames;
@@ -228,6 +228,7 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             .as_ref()
             .items()
             .ok_or_else(|| io::Error::other("Invalid binding values"))?;
+        let mut work = PreviewBudget::default();
         for ((index, is_function, _), value) in keys.into_iter().zip(values) {
             let parts = value
                 .items()
@@ -235,7 +236,10 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             let ty = parts.first().and_then(|t| t.as_str()).unwrap_or("unknown");
             let limit = if name.is_some() { 8192 } else { 256 };
             let (text, truncated) = match parts.get(1) {
-                Some(scalar) => bounded(scalar, limit),
+                Some(scalar) => {
+                    let (text, cutoff, _) = work.render(*scalar, limit, None);
+                    (text, cutoff.is_some())
+                }
                 None => bounded(format_args!("<{ty}>"), limit),
             };
             let row = &mut items[index];

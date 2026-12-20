@@ -124,18 +124,19 @@ impl SessionManager {
         Ok(())
     }
 
-    pub(crate) fn capture_repl_preview(
+    pub(super) fn encode_repl_preview(&self, reply: &ReplToolResponse) -> Option<Box<[u8]>> {
+        encoded_view(reply, self.language.program_format, |kind| {
+            self.preludes.accepts(kind)
+        })
+    }
+
+    pub(super) fn capture_repl_preview(
         &self,
+        inner: &mut SessionsInner,
         session_id: &str,
         call_id: &str,
-        reply: &ReplToolResponse,
+        view: Box<[u8]>,
     ) {
-        let Some(view) = encoded_view(reply, self.language.program_format, |kind| {
-            self.preludes.accepts(kind)
-        }) else {
-            return;
-        };
-        let mut inner = self.inner.lock().unwrap();
         let Some(agent) = inner.sessions.get(session_id) else {
             return;
         };

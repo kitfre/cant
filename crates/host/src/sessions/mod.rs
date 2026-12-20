@@ -43,8 +43,10 @@ use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, State
 use cant_protocol::daemon::{
     AgentRole, CatalogModel, ChannelMessage, ChannelSummary, CompactionCeilingSource, ContextUsage,
     ContextUsageSource, DaemonEvent, HarnessKind, ModelOption, ModelSwitchMode, PermissionRequest,
-    ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary, SessionTurn, TurnMetrics,
+    ReplToolResponse, ResumeMode, SessionActivityRecord, SessionStatus, SessionSummary,
+    SessionTurn, TurnMetrics,
 };
+use cant_protocol::display::Display;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -187,6 +189,8 @@ struct ParentStewardTarget {
 
 #[derive(Default)]
 struct SessionRuntime {
+    // Session IDs can be reused and an explicit stop need not bump generation.
+    incarnation: Arc<()>,
     // Retain the generation even while detached: late exits must not close a newer writer.
     generation: u64,
     live: Option<LiveSession>,
@@ -598,6 +602,20 @@ impl Drop for RuntimeExit {
 struct CompactionCeilingState {
     persisted: HashMap<CompactionCeilingKey, CompactionCeilingRow>,
     pending_lower: HashMap<CompactionCeilingKey, u64>,
+}
+
+/// Single-use authority for a managed activity, not a turn or guest VM stamp.
+pub(crate) struct ReplReceipt {
+    session_id: String,
+    incarnation: Arc<()>,
+    generation: u64,
+    was_active: bool,
+    turn_seq: u64,
+    call_id: String,
+    tool_name: String,
+    summary: String,
+    code: Option<String>,
+    language: Option<String>,
 }
 
 pub struct SessionManager {
@@ -3484,14 +3502,13 @@ impl SessionManager {
                                         mgr.persist_activity(
                                             &session_id,
                                             turn_seq,
-                                            Some(stamp),
+                                            stamp,
                                             call_id.clone(),
                                             tool_name.clone().unwrap_or_else(|| "tool".into()),
                                             summary.clone(),
                                             code.clone(),
                                             language.clone(),
                                             output.clone(),
-                                            false,
                                         );
                                     }
                                     mgr.emit(
@@ -3505,6 +3522,7 @@ impl SessionManager {
                                             code,
                                             language,
                                             output,
+                                            display: None,
                                         },
                                     );
                                 }
@@ -4400,6 +4418,7 @@ impl SessionManager {
             };
             entry.runtime.turn = TurnState::Idle;
             entry.runtime.rotating_handoff = None;
+            entry.runtime.incarnation = Arc::new(());
             let pool_waiters = self.pool.close_session_waiters(session_id);
             let stop = entry.runtime.live.take().map(|live| live.stop);
             (stop, pool_waiters, resolved, updated)
@@ -4771,55 +4790,139 @@ impl SessionManager {
         self.inner.lock().unwrap().sessions.contains_key(session_id)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn emit_repl_activity(
+    /// Bind the start to the exact managed session at workspace admission.
+    /// Restored, detached sessions can still accept explicit REPL requests.
+    pub(crate) fn begin_managed_repl(
         &self,
         session_id: &str,
         call_id: String,
         tool_name: String,
         summary: String,
-        active: bool,
         code: Option<String>,
         language: Option<String>,
-        output: Option<String>,
-    ) {
-        let (summary, code, output) = (redact(summary), code.map(redact), output.map(redact));
+    ) -> Option<ReplReceipt> {
+        let summary = redact(summary);
+        let code = code.map(redact);
         let language = language.and_then(activity_language);
-        if !active || output.is_some() {
-            let turn_seq = self
-                .inner
-                .lock()
-                .unwrap()
-                .sessions
-                .get(session_id)
-                .map(|e| e.next_turn_seq)
-                .unwrap_or(0);
-            self.persist_activity(
-                session_id,
-                turn_seq,
-                None,
-                Some(call_id.clone()),
-                tool_name.clone(),
-                summary.clone(),
-                code.clone(),
-                language.clone(),
-                output.clone(),
-                false,
-            );
-        }
+        let _gate = self.gate();
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get(session_id)?;
         self.emit(
             session_id,
             DaemonEvent::SessionActivity {
-                session_id: session_id.to_string(),
+                session_id: session_id.into(),
+                summary: format!("{summary} (running)"),
+                active: true,
+                call_id: Some(call_id.clone()),
+                tool_name: Some(tool_name.clone()),
+                code: code.clone(),
+                language: language.clone(),
+                output: None,
+                display: None,
+            },
+        );
+        Some(ReplReceipt {
+            session_id: session_id.into(),
+            incarnation: entry.runtime.incarnation.clone(),
+            generation: entry.runtime.generation,
+            was_active: entry.runtime.active(),
+            turn_seq: entry.next_turn_seq,
+            call_id,
+            tool_name,
+            summary,
+            code,
+            language,
+        })
+    }
+
+    /// Never let an old workspace completion target a new session or runtime.
+    /// A stale receipt suppresses managed effects, not the caller's RPC reply.
+    pub(crate) fn complete_managed_repl(
+        &self,
+        receipt: ReplReceipt,
+        is_eval: bool,
+        reply: &ReplToolResponse,
+        output: String,
+        display: Option<Display>,
+    ) -> bool {
+        let ReplReceipt {
+            session_id,
+            incarnation,
+            generation,
+            was_active,
+            turn_seq,
+            call_id,
+            tool_name,
+            summary,
+            code,
+            language,
+        } = receipt;
+        let preview = if is_eval {
+            self.encode_repl_preview(reply)
+        } else {
+            None
+        };
+        let output = redact(output);
+        // The daemon checked guest provenance. Recheck the final authorized
+        // carrier: clipping or redaction invalidates even same-length offsets.
+        let display = display.filter(|d| {
+            is_eval
+                && !reply.is_error
+                && reply.status == "ok"
+                && reply
+                    .raw_value
+                    .as_ref()
+                    .is_some_and(|raw| raw.get("view").is_none())
+                && language.as_deref() == Some(self.language.program_format)
+                && output == reply.text
+                && d.valid_for(&output)
+        });
+        let status = if reply.is_error { "error" } else { "ok" };
+        let summary = format!("{summary} ({status})");
+        let _gate = self.gate();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.sessions.get(&session_id).is_some_and(|entry| {
+            Arc::ptr_eq(&incarnation, &entry.runtime.incarnation)
+                && generation == entry.runtime.generation
+                && (!was_active || entry.runtime.active())
+        }) {
+            return false;
+        }
+        // Capture before notifying subscribers. The nonblocking store enqueue
+        // shares the reset fence, so a following reset deletes this row too.
+        if let Some(view) = preview {
+            self.capture_repl_preview(&mut inner, &session_id, &call_id, view);
+        }
+        if let Some(store) = &self.store {
+            store.send(StoreOp::InsertActivity {
+                session_id: session_id.clone(),
+                turn_seq,
+                call_id: Some(call_id.clone()),
+                kind: tool_name.clone(),
+                summary: summary.clone(),
+                code: code.clone(),
+                language: language.clone(),
+                output: Some(output.clone()),
+                display: display.clone(),
+                is_error: reply.is_error,
+                timestamp_ms: now_ms(),
+            });
+        }
+        self.emit(
+            &session_id,
+            DaemonEvent::SessionActivity {
+                session_id: session_id.clone(),
                 summary,
-                active,
+                active: false,
                 call_id: Some(call_id),
                 tool_name: Some(tool_name),
                 code,
                 language,
-                output,
+                output: Some(output),
+                display,
             },
         );
+        true
     }
 
     fn session_visible(&self, caller_id: &str, entry: &SessionEntry) -> bool {
@@ -5084,20 +5187,19 @@ impl SessionManager {
         &self,
         session_id: &str,
         turn_seq: u64,
-        stamp: Option<TurnStamp>,
+        stamp: TurnStamp,
         call_id: Option<String>,
         kind: String,
         summary: String,
         code: Option<String>,
         language: Option<String>,
         output: Option<String>,
-        is_error: bool,
     ) {
         let inner = self.inner.lock().unwrap();
         if !inner
             .sessions
             .get(session_id)
-            .is_some_and(|e| stamp.is_none_or(|s| e.runtime.owns(s)))
+            .is_some_and(|e| e.runtime.owns(stamp))
         {
             return;
         }
@@ -5111,7 +5213,8 @@ impl SessionManager {
                 code,
                 language,
                 output,
-                is_error,
+                display: None,
+                is_error: false,
                 timestamp_ms: now_ms(),
             });
         }

@@ -491,16 +491,18 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
         .call(&outsider, release.clone())
         .await
         .is_err());
-    sessions.emit_repl_activity(
-        &ctx.session_id,
-        "demo".into(),
-        "repl".into(),
-        "done".into(),
-        false,
-        None,
-        None,
-        Some(grant.to_string()),
-    );
+    let receipt = sessions
+        .begin_managed_repl(
+            &ctx.session_id,
+            "demo".into(),
+            "repl".into(),
+            "done".into(),
+            None,
+            None,
+        )
+        .unwrap();
+    let reply = crate::sessions::tests::repl_reply(grant.to_string());
+    assert!(sessions.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None));
     loop {
         if let (
             _,

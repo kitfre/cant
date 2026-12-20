@@ -1,6 +1,7 @@
 //! Persistent REPL workspace lifecycle, history, formatting, and multi-session manager.
 
 mod catalog;
+mod display;
 use crate::adapter::AdapterHub;
 use crate::capability::{
     Arguments, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
@@ -17,6 +18,7 @@ use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
     ReplRequest, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary,
 };
+use cant_protocol::display::Display;
 use cant_protocol::runner::{
     Bindings, BudgetExceeded, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, RunnerUsage,
     MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
@@ -370,10 +372,7 @@ impl ReplWorkspace {
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
         let mut response = self.run_inner(request, reply, env).await;
-        response.text = crate::pool::runtime::redact(response.text);
-        if let Some(value) = &mut response.raw_value {
-            redact_value(value);
-        }
+        redact_reply(&mut response);
         response
     }
 
@@ -451,7 +450,7 @@ impl ReplWorkspace {
                     error,
                 ];
                 (
-                    assemble_reply(&leading, &format_console(&console)),
+                    assemble_reply(&leading, &format_console(&console)).0,
                     submission_id,
                 )
             }
@@ -696,13 +695,15 @@ impl ReplWorkspace {
         }
 
         match exec_res {
-            Ok(output) => {
+            Ok(mut output) => {
+                let display =
+                    display::take(self.language.identity(), submission_id, &mut output.value);
                 let value = if let Some(name) = describe_name {
                     projection.post_describe(&name, output.value)
                 } else {
                     output.value
                 };
-                self.format_ok_reply(submission_id, value, &output.console)
+                self.format_ok_reply(submission_id, value, &output.console, display)
             }
             Err(ExecutorError::Guest {
                 name,
@@ -757,7 +758,7 @@ impl ReplWorkspace {
         }
         leading.push(format!("{name}: {message}"));
         ReplToolResponse {
-            text: assemble_reply(&leading, &format_console(guest_console.unwrap_or_default())),
+            text: assemble_reply(&leading, &format_console(guest_console.unwrap_or_default())).0,
             is_error: true,
             workspace_id: self.workspace_id.clone(),
             generation: self.generation,
@@ -770,10 +771,13 @@ impl ReplWorkspace {
     fn format_ok_reply(
         &self,
         submission_id: Option<u64>,
-        value: Value,
+        mut value: Value,
         console: &[ConsoleEntry],
+        display: Option<Display>,
     ) -> ReplToolResponse {
+        const ARROW: &str = "⇒ ";
         let mut leading = vec![self.header(submission_id, "ok")];
+        let mut offset = ARROW.len();
         let mut parts: Vec<String> = Vec::new();
 
         if submission_id.is_some()
@@ -782,6 +786,7 @@ impl ReplWorkspace {
             && value.get("preview").and_then(Value::as_str).is_some()
         {
             if let Some(hint) = value.get("resultHint").and_then(Value::as_str) {
+                offset += hint.len() + SEPARATOR.len();
                 parts.push(hint.to_string());
             } else if value.get("truncated").and_then(Value::as_bool) == Some(true) {
                 leading.push(
@@ -789,13 +794,18 @@ impl ReplWorkspace {
                 );
             }
             let preview = value.get("preview").and_then(Value::as_str).unwrap();
-            parts.push(format!("⇒ {preview}"));
+            parts.push(format!("{ARROW}{preview}"));
         } else if !value.is_null() {
             parts.push(self.language.format_metadata(&value));
         }
 
         parts.extend(format_console(console));
-        let text = assemble_reply(&leading, &parts);
+        let (text, body_start) = assemble_reply(&leading, &parts);
+        if let Some(wire) =
+            display.and_then(|d| display::rebased(d, &value, &text, body_start, offset))
+        {
+            value["display"] = wire;
+        }
         ReplToolResponse {
             text,
             is_error: false,
@@ -808,15 +818,41 @@ impl ReplWorkspace {
     }
 }
 
-fn redact_value(value: &mut Value) {
-    use crate::pool::runtime::redact;
+fn redact_reply(reply: &mut ReplToolResponse) {
+    // Compare bytes, not lengths. Only marked replies need an original for
+    // comparison, and only until the first change (including raw keys).
+    let mut display = reply
+        .raw_value
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|raw| raw.remove("display"))
+        .filter(|_| !reply.is_error && reply.status == "ok" && reply.submission_id.is_some());
+    reply.text = redact_text(std::mem::take(&mut reply.text), &mut display);
+    if let Some(value) = &mut reply.raw_value {
+        redact_value(value, &mut display);
+        if let Some(wire) = display {
+            value["display"] = wire;
+        }
+    }
+}
+
+fn redact_text(text: String, display: &mut Option<Value>) -> String {
+    let original = display.as_ref().map(|_| text.clone());
+    let clean = crate::pool::runtime::redact(text);
+    if original.is_some_and(|before| before != clean) {
+        *display = None;
+    }
+    clean
+}
+
+fn redact_value(value: &mut Value, display: &mut Option<Value>) {
     match value {
-        Value::String(s) => *s = redact(std::mem::take(s)),
-        Value::Array(a) => a.iter_mut().for_each(redact_value),
+        Value::String(s) => *s = redact_text(std::mem::take(s), display),
+        Value::Array(a) => a.iter_mut().for_each(|v| redact_value(v, display)),
         Value::Object(map) => {
             for (key, mut v) in std::mem::take(map) {
-                redact_value(&mut v);
-                map.insert(redact(key), v);
+                redact_value(&mut v, display);
+                map.insert(redact_text(key, display), v);
             }
         }
         _ => (),
@@ -857,17 +893,20 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-fn assemble_reply(leading: &[String], parts: &[String]) -> String {
-    let prefix = leading.join("\n\n");
+const SEPARATOR: &str = "\n\n";
+
+/// The body offset is available only if the *entire* body survived.
+fn assemble_reply(leading: &[String], parts: &[String]) -> (String, Option<usize>) {
+    let prefix = leading.join(SEPARATOR);
     if parts.is_empty() {
-        return prefix;
+        return (prefix, None);
     }
-    let body = parts.join("\n\n");
+    let body = parts.join(SEPARATOR);
     let suffix = "\n[REPL output truncated; return smaller values or paginate inspection/history.]";
     let byte_budget = MAX_REPLY_BYTES
         .saturating_sub(prefix.len())
         .saturating_sub(suffix.len())
-        .saturating_sub(2);
+        .saturating_sub(SEPARATOR.len());
     let line_budget = MAX_REPLY_LINES.saturating_sub(prefix.lines().count() + 3);
 
     let mut out = String::new();
@@ -897,11 +936,12 @@ fn assemble_reply(leading: &[String], parts: &[String]) -> String {
     }
 
     if truncated {
-        format!("{prefix}\n\n{out}{suffix}")
+        (format!("{prefix}{SEPARATOR}{out}{suffix}"), None)
     } else if out.is_empty() {
-        prefix
+        (prefix, None)
     } else {
-        format!("{prefix}\n\n{out}")
+        let start = prefix.len() + SEPARATOR.len();
+        (format!("{prefix}{SEPARATOR}{out}"), Some(start))
     }
 }
 
@@ -1218,6 +1258,7 @@ impl ReplManager {
                 }
                 resp.text.push_str(&block);
             }
+            display::check_suffix(&mut resp);
         }
         Ok((resp, receipt))
     }

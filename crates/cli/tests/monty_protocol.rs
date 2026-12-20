@@ -324,6 +324,135 @@ fn sdk_incarnation_retires_only_the_replaced_leaf_and_rejects_prefix_collisions(
 }
 
 #[test]
+fn display_ranges_follow_rendered_order_and_detached_results_without_replay() {
+    use cant_protocol::display::{Display, Kind};
+    let frames = stream(
+        vec![
+            sdk(eval(
+                1,
+                r#"p = files.read('demo.txt')
+([p, p], ('π\n',))"#,
+            )),
+            answer(page()),
+            sdk(eval(
+                2,
+                r#"def trap(*args): return files.read('unexpected')
+object.__setattr__(p, 'text', 'changed')
+cant.FileRead.__init__ = cant.FileRead.__repr__ = trap
+cant.FileRead = None
+results.get(1)"#,
+            )),
+            sdk(eval(3, r#"'π\nQ'"#)),
+            sdk(metadata(json!({"op":"describe", "name":"p"}))),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[0]["type"], "tool_call");
+    let value = &frames[1]["value"];
+    assert_eq!(value, &frames[2]["value"]);
+    let preview = value["preview"].as_str().unwrap();
+    let display = Display::decode(preview, &value["display"]).unwrap();
+    assert_eq!((display.start, display.end), (0, preview.len()));
+    let slice = |[lo, hi]: [usize; 2]| &preview[lo..hi];
+    let nodes = display.nodes;
+    assert_eq!(nodes.len(), 24);
+    assert_eq!((nodes[0].kind, nodes[1].kind), (Kind::Tuple, Kind::List));
+    for row in [2, 12] {
+        assert_eq!((nodes[row].kind, nodes[row].count), (Kind::Record, Some(9)));
+        assert_eq!(slice(nodes[row].name.unwrap()), "FileRead");
+        let field = nodes[row + 1..row + 10]
+            .iter()
+            .find(|n| slice(n.label.unwrap()) == "text")
+            .unwrap();
+        assert_eq!(slice(field.span), r#"'one\ntwo'"#);
+    }
+    assert_eq!((nodes[22].kind, nodes[22].count), (Kind::Tuple, Some(1)));
+    assert_eq!(slice(nodes[22].span), r#"('π\n')"#);
+    assert_eq!(slice(nodes[23].span), r#"'π\n'"#);
+    assert_eq!(frames[3]["value"]["preview"], "π\nQ");
+    assert_eq!(
+        frames[3]["value"]["display"],
+        json!({"format":"display/v1", "start":0, "end":4, "nodes":[{"kind":"text", "span":[0,4]}]})
+    );
+    assert_eq!(frames[4]["value"]["preview"], "<FileRead>");
+    assert!(frames[4]["value"].get("display").is_none());
+}
+
+#[test]
+fn display_hides_only_sdk_absence_markers_and_keeps_wire_nulls_distinct() {
+    let reply =
+        json!({"id":"demo", "name":"review", "durationMs":1,"status":"completed", "usage":null});
+    let frames = stream(
+        vec![
+            full_catalog(eval(1, "a = agents.result('demo'); a")),
+            answer(reply),
+            full_catalog(eval(
+                2,
+                r#"data = cant.to_wire(results.get(1))
+assert data['usage'] is None and 'data' not in data
+from dataclasses import dataclass
+@dataclass(frozen=True)
+class Other:
+    _cant_missing: int
+Other(5)"#,
+            )),
+            full_catalog(eval(3, "object.__setattr__(a, '_cant_missing', (-1,))\na")),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 4);
+    let value = &frames[1]["value"];
+    assert!(!value["preview"].as_str().unwrap().contains("_cant_missing"));
+    assert_eq!(value["display"]["nodes"][0]["count"], 13);
+    assert_eq!(frames[2]["value"]["preview"], "Other(_cant_missing=5)");
+    for frame in &frames[2..] {
+        assert_eq!(frame["value"]["retained"], false);
+        assert!(frame["value"].get("display").is_none());
+    }
+}
+
+#[test]
+fn display_falls_back_without_poisoning_metadata_or_later_submissions() {
+    let mut unnumbered = eval(1, "[1, 2]");
+    unnumbered["program"]["repl"]["submissionId"] = Value::Null;
+    let frames = stream(
+        vec![
+            unnumbered,
+            eval(2, "x=[]; x.append(x); x"),
+            eval(3, "[1] * 33"),
+            eval(4, "[[[[[1]]]]]"),
+            eval(5, "huge = 1 << 131072; huge"),
+            metadata(json!({"op":"describe","name":"huge"})),
+            eval(6, "'é' * 16385"),
+            eval(7, "[huge]"),
+            eval(8, "['x' * 4194305]"),
+            eval(0, "42"),
+            eval(9, "42"),
+        ],
+        true,
+    );
+    for frame in &frames[..10] {
+        assert_eq!(frame["ok"], true, "{frame}");
+        assert!(frame["value"].get("display").is_none());
+    }
+    assert_eq!(frames[1]["value"]["preview"], "[[...]]");
+    assert_eq!(frames[2]["value"]["retained"], true);
+    assert_eq!(frames[3]["value"]["truncated"], false);
+    assert_eq!(frames[4]["value"]["truncated"], true);
+    assert_eq!(frames[5]["value"]["previewTruncated"], true);
+    assert_eq!(frames[6]["value"]["preview"], "é".repeat(16384));
+    for frame in &frames[7..9] {
+        let value = &frame["value"];
+        assert_eq!(value["preview"], "[");
+        assert_eq!(value["truncated"], true);
+        assert!(value["resultHint"].as_str().unwrap().contains("work limit"));
+    }
+    assert_eq!(frames[9]["value"]["retained"], true);
+    assert_eq!(frames[10]["value"]["display"]["nodes"][0]["kind"], "scalar");
+}
+
+#[test]
 fn sdk_import_and_prebound_method_share_a_live_route_and_preserve_records() {
     let mut last = page();
     last.as_object_mut().unwrap().remove("nextOffset");
@@ -828,6 +957,7 @@ fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries(
         frames[0]["value"]["view"],
         json!({"kind":"sample/card","text":"hello","title":null})
     );
+    assert!(frames[0]["value"].get("display").is_none());
     assert_eq!(frames[1]["value"]["items"][0]["name"], "art.panel.card");
     assert_eq!(frames[2]["value"]["total"], 2);
     assert_eq!(frames[2]["value"]["nextOffset"], 1);

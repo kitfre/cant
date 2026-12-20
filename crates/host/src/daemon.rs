@@ -5,7 +5,10 @@ use crate::comms::env::CasExpectation;
 use crate::jobs::NotifyMode;
 use crate::repl::ReplManager;
 use crate::sessions::DocumentCaller;
-use cant_protocol::daemon::{DaemonEvent, DaemonRequest, DaemonResponse, RoomBindingRevision};
+use cant_protocol::daemon::{
+    DaemonEvent, DaemonRequest, DaemonResponse, ReplToolResponse, RoomBindingRevision,
+};
+use cant_protocol::display::Display;
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
@@ -61,6 +64,37 @@ fn describe_repl_request(
         ReplRequest::Reset => ("repl reset".into(), "repl reset".into(), None, None),
         ReplRequest::Close => ("repl close".into(), "repl close".into(), None, None),
     }
+}
+
+const ACTIVITY_OUTPUT_BYTES: usize = 16 * 1024;
+
+// The runner's spans have already been rebased onto the final reply. Never
+// apply them to a shortened managed copy, even when the slot itself would fit.
+fn activity_display(
+    language: crate::language::Language,
+    is_eval: bool,
+    reply: &ReplToolResponse,
+) -> Option<Display> {
+    if !is_eval
+        || language.id != "monty"
+        || language.program_format != "python"
+        || reply.is_error
+        || reply.status != "ok"
+        || reply.submission_id? == 0
+        || reply.text.len() > ACTIVITY_OUTPUT_BYTES
+    {
+        return None;
+    }
+    let raw = reply.raw_value.as_ref()?;
+    if raw.get("kind")?.as_str()? != language.program_format
+        || raw.get("truncated")?.as_bool()?
+        || raw.get("view").is_some()
+    {
+        return None;
+    }
+    let display = Display::decode(&reply.text, raw.get("display")?)?;
+    let slot = reply.text.get(display.start..display.end)?;
+    (slot == raw.get("preview")?.as_str()?).then_some(display)
 }
 
 fn truncate_repl_event_output(text: &str, max_bytes: usize) -> String {
@@ -391,7 +425,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         if n > DEFAULT_MAX_PROTOCOL_BYTES {
             let _ = write_response(
                 &mut write_half,
-                &DaemonResponse::Error {
+                &mut DaemonResponse::Error {
                     message: "Request frame exceeds byte limit.".into(),
                 },
             )
@@ -403,7 +437,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             Err(e) => {
                 let _ = write_response(
                     &mut write_half,
-                    &DaemonResponse::Error {
+                    &mut DaemonResponse::Error {
                         message: format!("Invalid request: {e}"),
                     },
                 )
@@ -487,7 +521,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         let repl_response;
         let mut ack = None;
         let mut reply_socket = None;
-        let resp = match req {
+        let mut resp = match req {
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
@@ -523,51 +557,33 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
+                let language = manager.language().identity();
                 let run = manager.run_target(key, request, attached, |sid, request| {
-                    if !manager.sessions().has_session(sid) {
-                        return None;
-                    }
-                    let call_id =
-                        format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-                    let (tool_name, summary, code, lang) =
-                        describe_repl_request(request, manager.language().identity());
-                    manager.sessions().emit_repl_activity(
+                    let (tool_name, summary, code, lang) = describe_repl_request(request, language);
+                    manager.sessions().begin_managed_repl(
                         sid,
-                        call_id.clone(),
-                        tool_name.clone(),
-                        format!("{summary} (running)"),
-                        true,
-                        code.clone(),
-                        lang.clone(),
-                        None,
-                    );
-                    Some((sid.to_owned(), call_id, tool_name, summary, code, lang))
+                        format!("repl-{}", uuid::Uuid::new_v4().simple()),
+                        tool_name,
+                        summary,
+                        code,
+                        lang,
+                    )
                 });
                 let result = tokio::select! {
                     _ = shutdown.cancelled() => return,
                     result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), run) => result,
                 };
                 match result {
-                    Ok((reply, call_meta)) => {
-                        if let Some((sid, call_id, tool_name, summary, code, lang)) = call_meta {
-                            // The existing completion event signals Kea to refresh its previews.
-                            if is_eval {
-                                manager
-                                    .sessions()
-                                    .capture_repl_preview(&sid, &call_id, &reply);
-                            }
-                            let status_label = if reply.is_error { "error" } else { "ok" };
-                            let out = truncate_repl_event_output(&reply.text, 16 * 1024);
-                            manager.sessions().emit_repl_activity(
-                                &sid,
-                                call_id,
-                                tool_name,
-                                format!("{summary} ({status_label})"),
-                                false,
-                                code,
-                                lang,
-                                Some(out),
-                            );
+                    Ok((reply, receipt)) => {
+                        if let Some(receipt) = receipt {
+                            let output =
+                                truncate_repl_event_output(&reply.text, ACTIVITY_OUTPUT_BYTES);
+                            let display = activity_display(language, is_eval, &reply);
+                            // A stale receipt loses the managed completion and preview,
+                            // not the original caller's response.
+                            manager
+                                .sessions()
+                                .complete_managed_repl(receipt, is_eval, &reply, output, display);
                         }
                         DaemonResponse::Repl(reply)
                     }
@@ -1440,7 +1456,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         if let Some(token) = ack {
             let sent = tokio::time::timeout(
                 Duration::from_millis(250),
-                write_response(&mut write_half, &resp),
+                write_response(&mut write_half, &mut resp),
             )
             .await;
             drop(token);
@@ -1449,7 +1465,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             }
             return;
         }
-        let result = write_response(&mut write_half, &resp).await;
+        let result = write_response(&mut write_half, &mut resp).await;
         if result.is_err() {
             match &resp {
                 DaemonResponse::SessionStarted { session } if pooled_start => {
@@ -1527,13 +1543,13 @@ async fn reply_call(
 ) -> Option<crate::sessions::reply_routes::Reply> {
     use tokio::io::AsyncReadExt;
     let call_id = uuid::Uuid::new_v4().to_string();
-    let request = DaemonResponse::InvokeCapability {
+    let mut request = DaemonResponse::InvokeCapability {
         caller_session_id: Some(caller),
         call_id: call_id.clone(),
         tool_name: tool,
         args,
     };
-    write_response(writer, &request).await.ok()?;
+    write_response(writer, &mut request).await.ok()?;
     let mut line = String::new();
     reader.take(8192).read_line(&mut line).await.ok()?;
     if !line.ends_with('\n') {
@@ -1624,7 +1640,7 @@ async fn run_subscription(
     } else {
         None
     };
-    if write_response(&mut write_half, &DaemonResponse::Ok)
+    if write_response(&mut write_half, &mut DaemonResponse::Ok)
         .await
         .is_err()
     {
@@ -1634,7 +1650,7 @@ async fn run_subscription(
         let snapshot = (**rx.borrow_and_update()).clone();
         if write_response(
             &mut write_half,
-            &DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
+            &mut DaemonResponse::Event(cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated {
                 snapshot,
             }),
         )
@@ -1648,7 +1664,7 @@ async fn run_subscription(
         if let Some(ref sid) = session_filter {
             for notice in manager.comms().drain_notices(sid) {
                 let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
-                if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                     .await
                     .is_err()
                 {
@@ -1675,7 +1691,7 @@ async fn run_subscription(
                 }
                 let snapshot = (**pool_rx.as_mut().unwrap().borrow_and_update()).clone();
                 let event = cant_protocol::daemon::DaemonEvent::WorkspacePoolUpdated { snapshot };
-                if write_response(&mut write_half, &DaemonResponse::Event(event)).await.is_err() {
+                if write_response(&mut write_half, &mut DaemonResponse::Event(event)).await.is_err() {
                     break;
                 }
             }
@@ -1683,7 +1699,7 @@ async fn run_subscription(
                 match ev {
                     Ok((sid, event)) => {
                         if job_filter().as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
                                 .await
                                 .is_err()
                         {
@@ -1694,7 +1710,7 @@ async fn run_subscription(
                         let jobs = manager.jobs().list_all_jobs(job_filter().as_deref());
                         for job in jobs {
                             let ev = cant_protocol::daemon::DaemonEvent::JobUpdated { job };
-                            if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                                 .await
                                 .is_err()
                             {
@@ -1714,7 +1730,7 @@ async fn run_subscription(
                             _ => false,
                         };
                         if session_filter.as_deref() == Some(sid.as_str()) && authorized
-                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
                                 .await
                                 .is_err()
                         {
@@ -1725,7 +1741,7 @@ async fn run_subscription(
                         if let Some(ref sid) = session_filter {
                             for notice in manager.comms().drain_notices(sid) {
                                 let ev = cant_protocol::daemon::DaemonEvent::ChannelMessage { notice };
-                                if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                                if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                                     .await
                                     .is_err()
                                 {
@@ -1740,7 +1756,7 @@ async fn run_subscription(
             ev = async { deletions.as_mut().unwrap().recv().await }, if deletions.is_some() => {
                 // Reconnect for a fresh snapshot if a slow client missed a deletion.
                 let Ok(channel_id) = ev else { break };
-                if write_response(&mut write_half, &DaemonResponse::ChannelDeleted { channel_id }).await.is_err() {
+                if write_response(&mut write_half, &mut DaemonResponse::ChannelDeleted { channel_id }).await.is_err() {
                     break;
                 }
             }
@@ -1755,7 +1771,7 @@ async fn run_subscription(
                                 channel,
                                 last_message,
                             };
-                            if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                                 .await
                                 .is_err()
                             {
@@ -1772,7 +1788,7 @@ async fn run_subscription(
                                 channel,
                                 last_message: None,
                             };
-                            if write_response(&mut write_half, &DaemonResponse::Event(ev))
+                            if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                                 .await
                                 .is_err()
                             {
@@ -1789,7 +1805,7 @@ async fn run_subscription(
                         if manager
                             .comms()
                             .can_access_channel(session_filter.as_deref(), &channel_id)
-                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
                                 .await
                                 .is_err()
                         {
@@ -1804,7 +1820,7 @@ async fn run_subscription(
                 match ev {
                     Ok((sid, event)) => {
                         if session_filter.as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
                                 .await
                                 .is_err()
                         {
@@ -1817,7 +1833,7 @@ async fn run_subscription(
                             if session_filter.as_deref().is_none_or(|f| f == session.id)
                                 && write_response(
                                     &mut write_half,
-                                    &DaemonResponse::Event(
+                                    &mut DaemonResponse::Event(
                                         cant_protocol::daemon::DaemonEvent::SessionUpdated { session },
                                     ),
                                 )
@@ -1833,7 +1849,7 @@ async fn run_subscription(
                                 .is_none_or(|f| f == request.session_id)
                                 && write_response(
                                     &mut write_half,
-                                    &DaemonResponse::Event(
+                                    &mut DaemonResponse::Event(
                                         cant_protocol::daemon::DaemonEvent::SessionPermissionRequested {
                                             request,
                                         },
@@ -1853,7 +1869,7 @@ async fn run_subscription(
                 match ev {
                     Ok((sid, event)) => {
                         if job_filter().as_deref().is_none_or(|f| f == sid)
-                            && write_response(&mut write_half, &DaemonResponse::Event(event))
+                            && write_response(&mut write_half, &mut DaemonResponse::Event(event))
                                 .await
                                 .is_err()
                         {
@@ -1894,7 +1910,7 @@ async fn run_adapter_connection(
 
     if write_response(
         &mut write_half,
-        &DaemonResponse::AdapterAttached {
+        &mut DaemonResponse::AdapterAttached {
             adapter_id: adapter_id.clone(),
             rejected_capabilities,
         },
@@ -1911,8 +1927,8 @@ async fn run_adapter_connection(
         line.clear();
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            Some(msg) = out_rx.recv() => {
-                if write_response(&mut write_half, &msg).await.is_err() {
+            Some(mut msg) = out_rx.recv() => {
+                if write_response(&mut write_half, &mut msg).await.is_err() {
                     break;
                 }
             }
@@ -1935,7 +1951,7 @@ async fn run_adapter_connection(
                                         .join("; ");
                                     if write_response(
                                         &mut write_half,
-                                        &DaemonResponse::Error {
+                                        &mut DaemonResponse::Error {
                                             message: format!("Rejected {} external capability spec(s): {summary}", rejected.len()),
                                         },
                                     )
@@ -1963,11 +1979,45 @@ async fn run_adapter_connection(
     manager.adapters().detach(&session);
 }
 
+// Keep the optional annotation from crowding out the original reply. Only
+// re-encode before any socket I/O; never retry a write or replay the request.
+fn response_frame(resp: &mut DaemonResponse) -> Result<String, String> {
+    let error = match encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES) {
+        Ok(frame) => return Ok(frame),
+        Err(error) => error,
+    };
+    let stripped = match resp {
+        DaemonResponse::Event(DaemonEvent::SessionActivity { display, .. }) => {
+            display.take().is_some()
+        }
+        DaemonResponse::SessionActivities { activities, .. } => {
+            let mut removed = false;
+            for row in activities {
+                removed |= row.display.take().is_some();
+            }
+            removed
+        }
+        DaemonResponse::Repl(reply) => reply
+            .raw_value
+            .as_mut()
+            .filter(|raw| raw.get("kind").is_some_and(|kind| kind == "python"))
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|raw| raw.remove("display"))
+            .is_some(),
+        _ => false,
+    };
+    if stripped {
+        encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES)
+    } else {
+        Err(error)
+    }
+}
+
 async fn write_response(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    resp: &DaemonResponse,
+    resp: &mut DaemonResponse,
 ) -> Result<(), String> {
-    let frame = encode_frame(resp, DEFAULT_MAX_PROTOCOL_BYTES)?;
+    let frame = response_frame(resp)?;
     // Keep direct grant replies intact. Activity is redacted before persistence;
     // cover echoed credentials in other subscription streams (e.g. job output).
     let frame = if matches!(
@@ -2520,6 +2570,9 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
         socket_path.display()
     ))
 }
+
+#[cfg(test)]
+mod display_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3981,6 +4034,12 @@ pub(crate) mod tests {
     }
 
     fn restored_session() -> (tempfile::TempDir, Arc<ReplManager>) {
+        restored_session_with(Arc::new(StubLang))
+    }
+
+    pub(super) fn restored_session_with(
+        language: Arc<dyn crate::language::GuestLanguage>,
+    ) -> (tempfile::TempDir, Arc<ReplManager>) {
         use crate::config::PersistenceConfig;
         use crate::store::{SessionRow, StateStore, StoreOp};
         use cant_protocol::daemon::{AgentRole, SessionStatus, SessionSummary};
@@ -3991,6 +4050,7 @@ pub(crate) mod tests {
             data_dir: Some(dir.path().to_path_buf()),
             ..PersistenceConfig::default()
         };
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             store.send(StoreOp::UpsertSession(SessionRow {
@@ -4031,7 +4091,7 @@ pub(crate) mod tests {
         let (store, _) = StateStore::open(&cfg).unwrap();
         let store = Arc::new(store);
         let manager = Arc::new(ReplManager::with_store(
-            Arc::new(StubLang),
+            language,
             Arc::new(CapabilityCatalog::new()),
             Arc::new(AdapterHub::new()),
             Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),

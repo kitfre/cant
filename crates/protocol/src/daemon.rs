@@ -914,6 +914,12 @@ pub struct SessionActivityRecord {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::display::optional"
+    )]
+    pub display: Option<crate::display::Display>,
     #[serde(default)]
     pub is_error: bool,
     pub timestamp_ms: u64,
@@ -1816,6 +1822,12 @@ pub enum DaemonEvent {
         language: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::display::optional"
+        )]
+        display: Option<crate::display::Display>,
     },
     SessionPermissionRequested {
         request: PermissionRequest,

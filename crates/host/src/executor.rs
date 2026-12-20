@@ -75,6 +75,7 @@ pub(crate) struct Dispatch {
 pub(crate) struct PreparedRun {
     run_id: String,
     frame: String,
+    monty_eval: bool,
 }
 
 pub(crate) enum PrepareError {
@@ -342,27 +343,27 @@ impl RunnerExecutor {
                 "Runner does not support mounted preludes. Update the runner and reset the workspace.".into(),
             ));
         }
+        let monty_eval = language.id == "monty"
+            && matches!(execution.program.repl, Some(RunnerReplOp::Eval { .. }));
         let frame = encode_execution(&run_id, execution, preludes).map_err(PrepareError::Frame)?;
         child.frozen_mounts = mounts;
-        Ok(PreparedRun { run_id, frame })
+        Ok(PreparedRun {
+            run_id,
+            frame,
+            monty_eval,
+        })
     }
 
     pub(crate) async fn execute_prepared(
         &mut self,
-        PreparedRun { run_id, frame }: PreparedRun,
+        run: PreparedRun,
         dispatch: Dispatch,
     ) -> Result<ExecutionOutput, ExecutorError> {
         self.next_run_id += 1;
         let (guest, wall) = (self.guest_timeout, self.wall_timeout);
         let child = self.child.as_mut().expect("prepared runner");
-        let result = Self::run_frame(
-            child,
-            &run_id,
-            &frame,
-            Arc::new(dispatch),
-            RunBudget::new(guest, wall),
-        )
-        .await;
+        let result =
+            Self::run_frame(child, run, Arc::new(dispatch), RunBudget::new(guest, wall)).await;
         if matches!(
             result,
             Err(ExecutorError::Runtime { .. } | ExecutorError::Budget { .. })
@@ -378,18 +379,22 @@ impl RunnerExecutor {
 
     async fn run_frame(
         child: &mut RunningChild,
-        run_id: &str,
-        frame: &str,
+        PreparedRun {
+            run_id,
+            frame,
+            monty_eval,
+        }: PreparedRun,
         dispatch: Arc<Dispatch>,
         mut budget: RunBudget,
     ) -> Result<ExecutionOutput, ExecutorError> {
         let mut console = Vec::new();
         let mut console_bytes = 0usize;
+        let mut console_clipped = false;
         // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
         let mut calls = JoinSet::<(ParentMessage, PendingDelivery)>::new();
         let mut line = Vec::new();
         budget
-            .write_frame(&mut child.stdin, frame, &console)
+            .write_frame(&mut child.stdin, &frame, &console)
             .await?;
 
         loop {
@@ -471,8 +476,10 @@ impl RunnerExecutor {
                                 if console_bytes + est <= MAX_CONSOLE_BYTES {
                                     console_bytes += est;
                                     console.push(ConsoleEntry { level, values });
+                                    continue;
                                 }
                             }
+                            console_clipped = true;
                         }
                         ChildMessage::ToolCall { run_id: rid, call_id, request } if rid == run_id => {
                             budget.pause(Instant::now());
@@ -503,6 +510,14 @@ impl RunnerExecutor {
                                 child.usage = usage;
                             }
                             if ok {
+                                // Only the REPL envelope reserves this field. A one-shot
+                                // result can contain arbitrary user data named `display`.
+                                let mut value = value;
+                                if monty_eval && (!child.identity.submission_ids || error.is_some() || console_clipped) {
+                                    if let Some(raw) = value.as_object_mut() {
+                                        raw.remove("display");
+                                    }
+                                }
                                 return Ok(ExecutionOutput { value, console });
                             } else {
                                 let err = error.unwrap_or(SerializedError {

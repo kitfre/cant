@@ -1,7 +1,9 @@
 //! Monty's serde representation is an arena, not guest JSON. Walk it with a
 //! shared work budget, counting *each* visit (including repeated aliases).
 mod decode;
+mod preview;
 pub use decode::{decode, RESTORE};
+pub use preview::{bounded, Work as PreviewBudget};
 
 use crate::records::{mounted_payload, Layout, Records, MISSING};
 use cant_protocol::runner::RoomComputation;
@@ -10,29 +12,7 @@ use monty_types::{
     MontyObject, ObjectRef,
 };
 use serde_json::{json, Value};
-use std::{
-    collections::VecDeque,
-    fmt::{self, Write},
-};
-
-pub fn bounded(value: impl fmt::Display, limit: usize) -> (String, bool) {
-    struct Preview(String, usize);
-    impl Write for Preview {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            let remaining = self.1 - self.0.len();
-            if text.len() > remaining {
-                self.0
-                    .push_str(&text[..text.floor_char_boundary(remaining)]);
-                return Err(fmt::Error);
-            }
-            self.0.push_str(text);
-            Ok(())
-        }
-    }
-    let mut out = Preview(String::new(), limit);
-    let truncated = write!(out, "{value}").is_err();
-    (out.0, truncated)
-}
+use std::collections::VecDeque;
 
 pub fn python(value: Value) -> MontyObject {
     match value {
@@ -255,8 +235,12 @@ impl Results {
         ))
     }
     pub fn reply(&mut self, value: MontyObject, id: Option<u64>, records: &Records) -> Value {
-        let (preview, truncated) = bounded(&value, 32 * 1024);
-        let mut reply = json!({"kind":"python", "type":value.type_name(), "preview":preview, "truncated":truncated});
+        let (preview, cutoff, display) = PreviewBudget::default().render(
+            value.as_ref(),
+            cant_protocol::display::MAX_SLOT_BYTES,
+            Some(records),
+        );
+        let mut reply = json!({"kind":"python", "type":value.type_name(), "preview":preview, "truncated":cutoff.is_some()});
         if id.is_some() {
             reply["retained"] = json!(false);
         }
@@ -266,8 +250,13 @@ impl Results {
         let mut budget = Budget::with_records(records);
         let reject = |mut reply: Value, reason: &str| {
             reply["retentionReason"] = json!(reason);
+            let note = if cutoff == Some(preview::Cutoff::Work) {
+                "Preview exceeds work limit. "
+            } else {
+                ""
+            };
             reply["resultHint"] = json!(format!(
-                "Result not retained: {reason}. Assign a name to keep it."
+                "{note}Result not retained: {reason}. Assign a name to keep it."
             ));
             reply
         };
@@ -287,6 +276,10 @@ impl Results {
             {
                 reply["view"] = data;
             }
+        } else if let (Some(1..), Some(display)) = (id, display) {
+            // Only publish after Budget validated every field and absence
+            // marker against the pinned SDK layout, never the printed name.
+            reply["display"] = json!(display);
         }
         if let Some(id) = id {
             // Native arena overhead matters only for the snapshot FIFO, not
@@ -616,6 +609,10 @@ assert a.duration_ms == b.duration_ms == 1
         let mut results = Results::default();
         let reply = results.reply(value, Some(1), records);
         assert_eq!(reply["retained"], true, "{reply}");
+        let preview = reply["preview"].as_str().unwrap();
+        assert!(!preview.contains("_cant_missing="));
+        assert_eq!(preview.matches("'_cant_missing': [1]").count(), 2);
+        assert!(reply.get("display").is_none());
         let restored = eval(&mut vm, records, &results, "cant.to_wire(results.get(1))");
         assert_eq!(
             Budget::new().json(restored.as_ref()).unwrap(),
@@ -633,6 +630,10 @@ assert a.duration_ms == b.duration_ms == 1
                 )
                 .unwrap();
             assert!(to_wire(records, bad.as_ref()).is_err());
+            assert!(results
+                .reply(bad, Some(2), records)
+                .get("display")
+                .is_none());
         }
     }
 
@@ -703,6 +704,8 @@ s
             let reply = results.reply(page.clone(), Some(id), registry.records());
             assert_eq!(reply["retained"], true);
             assert_eq!(reply["truncated"], true);
+            assert_eq!(reply["preview"].as_str().unwrap().len(), 32 * 1024);
+            assert!(reply.get("display").is_none());
         }
         assert!(results.get(Some(1)).is_err());
         assert!(results.get(Some(2)).is_ok());
@@ -723,6 +726,7 @@ s
             assert_eq!(reply["retained"], false);
             assert!(reply["retentionReason"].as_str().unwrap().contains(reason), "{reply}");
             assert!(reply.get("view").is_none());
+            assert!(reply.get("display").is_none());
             assert!(results.get(None).is_err());
         }
     }
