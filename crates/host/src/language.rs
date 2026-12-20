@@ -6,11 +6,21 @@ use crate::runner_process::RunnerCommand;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// How the provider handles a changed prelude snapshot within one generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MountPolicy {
+    /// The runner transactionally replaces definitions before executing.
+    Live,
+    /// Stop before submission and require a fresh VM.
+    Frozen,
+}
+
 #[derive(Clone, Copy)]
 pub struct Language {
     pub id: &'static str,
     pub name: &'static str,
     pub program_format: &'static str,
+    pub mounts: MountPolicy,
 }
 
 /// Default for standalone host clients. A REPL takes this identity from
@@ -19,6 +29,7 @@ pub const STEEL: Language = Language {
     id: cant_protocol::daemon::STEEL,
     name: "Steel",
     program_format: "scheme",
+    mounts: MountPolicy::Live,
 };
 
 pub trait GuestLanguage: Send + Sync {
@@ -52,6 +63,7 @@ pub(crate) const TEST_MONTY: Language = Language {
     id: "monty",
     name: "Monty",
     program_format: "python",
+    mounts: MountPolicy::Frozen,
 };
 
 #[cfg(test)]

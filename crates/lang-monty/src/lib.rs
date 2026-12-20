@@ -6,7 +6,7 @@ mod tests;
 pub use binding::{MontyBinding, BUILTINS};
 
 use cant_host::capability::{format_result_shape, CapabilityMeta};
-use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
+use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -20,6 +20,7 @@ impl GuestLanguage for MontyLanguage {
             id: "monty",
             name: "Monty",
             program_format: "python",
+            mounts: MountPolicy::Frozen,
         }
     }
 

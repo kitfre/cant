@@ -327,9 +327,8 @@ impl RunnerExecutor {
                 child.identity.program_format, language.name
             )));
         }
-        // Only Steel can transactionally update a live VM. Freeze the exact ordered
-        // snapshot sent to every other runner; never execute under stale definitions.
-        let mounts = (language.id != crate::language::STEEL.id).then(|| {
+        // A frozen generation must see the same ordered snapshot, even when empty.
+        let mounts = (language.mounts == crate::language::MountPolicy::Frozen).then(|| {
             preludes
                 .iter()
                 .map(|p| (p.name.clone(), p.sha256.clone()))
