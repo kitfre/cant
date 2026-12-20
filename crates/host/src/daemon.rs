@@ -139,6 +139,10 @@ pub struct DaemonSocketGuard {
 
 impl DaemonSocketGuard {
     pub async fn bind(socket_path: &Path) -> Result<Self, String> {
+        // Managed children run in their own working directories. Bind the same
+        // absolute path we pass to them, including for foreground --socket.
+        let absolute = absolutize_path(socket_path)?;
+        let socket_path = absolute.as_path();
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!("Failed creating socket directory {}: {e}", parent.display())
@@ -205,11 +209,21 @@ impl DaemonSocketGuard {
         let bound_id = socket_id(socket_path)?;
         Ok(Self {
             listener: Some(listener),
-            socket_path: socket_path.to_path_buf(),
+            socket_path: absolute,
             bound_id,
             cleaned: false,
             _lock_file: lock_file,
         })
+    }
+
+    pub(crate) fn configure_workers(
+        &self,
+        sessions: &crate::sessions::SessionManager,
+    ) -> Result<(), String> {
+        sessions
+            .daemon_socket
+            .set(self.socket_path.clone())
+            .map_err(|_| "Session manager already assigned a daemon socket".into())
     }
 
     fn listener(&self) -> &UnixListener {
@@ -306,6 +320,8 @@ async fn serve_epoch(
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    // Recovery can launch workers before the first incoming request.
+    guard.configure_workers(manager.sessions())?;
     manager
         .sessions()
         .pool()

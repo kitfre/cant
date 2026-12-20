@@ -239,6 +239,7 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
+    pub daemon_socket: Option<PathBuf>,
     pub slot_env: std::collections::BTreeMap<String, String>,
     pub session_id: String,
     pub room_channel: Option<String>,
@@ -249,6 +250,21 @@ pub struct InteractiveSpawnEnv {
     pub resume_handle: Option<DriverSessionHandle>,
     /// Imported sessions must never start blank or replay prompts on a failed load.
     pub strict_native: bool,
+}
+
+impl InteractiveSpawnEnv {
+    pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
+        cmd.envs(&self.slot_env)
+            .env("CANT_WORKER", "1")
+            .env("CANT_WORKER_SESSION_ID", &self.session_id);
+        // Only the serving daemon can select a managed worker's endpoint.
+        if let Some(socket) = &self.daemon_socket {
+            cmd.env("CANT_SOCKET", socket);
+        }
+        if let Some(channel) = &self.room_channel {
+            cmd.env("CANT_ROOM_CHANNEL", channel);
+        }
+    }
 }
 
 pub enum SessionEvent {

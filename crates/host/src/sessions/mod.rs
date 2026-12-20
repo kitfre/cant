@@ -50,7 +50,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -600,6 +600,7 @@ struct CompactionCeilingState {
 }
 
 pub struct SessionManager {
+    pub(crate) daemon_socket: OnceLock<PathBuf>,
     pub(crate) language: crate::language::Language,
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
@@ -855,6 +856,7 @@ impl SessionManager {
         let (event_tx, _) = broadcast::channel(512);
         Self {
             language,
+            daemon_socket: OnceLock::new(),
             preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
             reply_routes: Default::default(),
@@ -2674,6 +2676,7 @@ impl SessionManager {
             slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
         }
         let spawn_env = InteractiveSpawnEnv {
+            daemon_socket: self.daemon_socket.get().cloned(),
             slot_env,
             session_id: session_id.clone(),
             room_channel: summary.channel_id.clone().or_else(|| {

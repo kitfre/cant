@@ -136,6 +136,7 @@ impl PiRpcProcess {
             return Err("Missing or invalid managed Pi fork; refused fresh start".into());
         }
         let mut cmd = Command::new(&launch.program);
+        env.apply_to(&mut cmd);
         cmd.args(&launch.prefix_args).args(["--mode", "rpc"]);
         if let Some(ref sf) = session_file {
             if let Some(parent) = sf.parent() {
@@ -146,17 +147,11 @@ impl PiRpcProcess {
             cmd.arg("--no-session");
         }
         cmd.current_dir(cwd_str)
-            .envs(&env.slot_env)
-            .env("CANT_WORKER", "1")
-            .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .env("CANT_WORKER_TURNS", "managed")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(ref ch) = env.room_channel {
-            cmd.env("CANT_ROOM_CHANNEL", ch);
-        }
         if let Some(m) = env
             .model
             .as_deref()
@@ -1256,6 +1251,7 @@ mod tests {
         let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
         let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
+            daemon_socket: None,
             slot_env: Default::default(),
             session_id: "demo".into(),
             room_channel: None,

@@ -71,16 +71,11 @@ impl CodexAppProcess {
         cmd.args(&launch.prefix_args)
             .arg("app-server")
             .current_dir(cwd_str)
-            .envs(&env.slot_env)
-            .env("CANT_WORKER", "1")
-            .env("CANT_WORKER_SESSION_ID", &env.session_id)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(ref ch) = env.room_channel {
-            cmd.env("CANT_ROOM_CHANNEL", ch);
-        }
+        env.apply_to(&mut cmd);
         #[cfg(unix)]
         cmd.process_group(0);
 

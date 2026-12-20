@@ -78,7 +78,7 @@ pub(crate) async fn wait_for_status(
 async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     let script = r#"if read -r unwanted; then exit 1; fi
         dd if=/dev/zero bs=1024 count=1024 2>/dev/null || exit 2
-        echo closed > eof"#;
+        printf '%s' "$CANT_SOCKET" > eof"#;
     let prefix_args = vec!["-c".into(), script.into()];
     let launch = InteractiveLaunchConfig {
         agy: AgyLaunchConfig {
@@ -98,7 +98,8 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
         let dir = tempfile::tempdir().unwrap();
         let env = InteractiveSpawnEnv {
             session_id: "demo".into(),
-            slot_env: Default::default(),
+            daemon_socket: Some(dir.path().join("daemon.sock")),
+            slot_env: [("CANT_SOCKET".into(), "stale.sock".into())].into(),
             room_channel: None,
             model: None,
             system_prompt: None,
@@ -109,11 +110,56 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
         };
         let proc = InteractiveBackend::spawn(driver, &launch, dir.path(), &env).unwrap();
         proc.shutdown().await;
-        assert!(
-            dir.path().join("eof").exists(),
-            "{driver} missed EOF or blocked on stdout"
+        assert_eq!(
+            fs::read_to_string(dir.path().join("eof"))
+                .unwrap_or_else(|_| panic!("{driver} missed EOF or blocked on stdout")),
+            dir.path().join("daemon.sock").to_str().unwrap(),
+            "{driver} must override slot and inherited sockets"
         );
     }
+}
+
+#[tokio::test]
+async fn managed_pi_uses_bound_socket_from_its_own_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("worker");
+    fs::create_dir(&cwd).unwrap();
+    let socket = dir.path().join("bound.sock");
+    let guard = crate::daemon::DaemonSocketGuard::bind(&socket)
+        .await
+        .unwrap();
+    let script = r#"read -r init
+printf '%s' "$CANT_SOCKET" > socket
+echo '{"id":"init-1","type":"response","success":true,"data":{}}'
+cat >/dev/null"#;
+    let mgr = Arc::new(SessionManager::with_launch_config(
+        Arc::new(CommsHub::new()),
+        InteractiveLaunchConfig {
+            pi: pi_rpc::PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec!["-c".into(), script.into()],
+            },
+            ..Default::default()
+        },
+    ));
+    let inherited = std::env::var_os("CANT_SOCKET");
+    guard.configure_workers(&mgr).unwrap();
+    let mut events = mgr.subscribe_events();
+    let session = mgr
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &session.id, SessionStatus::Idle).await;
+    mgr.shutdown_all();
+    assert_eq!(
+        fs::read_to_string(cwd.join("socket")).unwrap(),
+        socket.to_str().unwrap()
+    );
+    assert_eq!(std::env::var_os("CANT_SOCKET"), inherited);
 }
 
 #[tokio::test]
