@@ -162,7 +162,7 @@ Call any MCP tools loaded in Pi from Scheme under `mcp/<server>/<tool>`:
 (capabilities/search "mcp/")
 ```
 
-You can check the arguments for any capability with `(capabilities/describe 'files/edit)`.
+You can check the arguments for any capability with `(capabilities/describe 'files/edit)`. For implementation details, see [how Cant projects capability bindings](docs/capability-bindings.md).
 
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 

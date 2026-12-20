@@ -2,32 +2,13 @@
 
 use super::{RemovalCaller, SessionAdmission, StartSessionOpts};
 use crate::capability::{
-    opt_str, req_str, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    opt_str, req_str, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
     CapabilityMeta,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::AgentRole;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::sync::Arc;
-
-fn steel_hints(positional: &[&str], aliases: &[(&str, &str)]) -> Map<String, Value> {
-    let mut steel = Map::new();
-    if !positional.is_empty() {
-        steel.insert("positional".into(), json!(positional));
-    }
-    if !aliases.is_empty() {
-        let mut kw = Map::new();
-        for (schema_key, alias) in aliases {
-            kw.insert((*schema_key).into(), json!(alias));
-        }
-        steel.insert("keywords".into(), Value::Object(kw));
-    }
-    let mut m = Map::new();
-    if !steel.is_empty() {
-        m.insert("steel".into(), Value::Object(steel));
-    }
-    m
-}
 
 fn authorize(ctx: &CallContext, id: &str) -> Result<(), CapabilityError> {
     ctx.sessions
@@ -482,8 +463,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "activeTurns": { "type": "integer" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&[], &[]),
+        arguments: Arguments::Inferred,
     })));
     catalog.register(Arc::new(ClientSignal(CapabilityMeta {
         tool_name: "__cant_client_signal".into(),
@@ -500,8 +480,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "kind": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&["target", "kind"], &[]),
+        arguments: Arguments::positional(&["target", "kind"]),
     })));
 
     catalog.register(Arc::new(SessionsStart {
@@ -525,8 +504,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: session_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["driver", "cwd"], &[("systemPrompt", "system-prompt")]),
+            arguments: Arguments::positional(&["driver", "cwd"]),
         },
     }));
 
@@ -549,8 +527,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "pendingPermissions": { "type": "array", "items": permission_request_schema() }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&[], &[]),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -571,8 +548,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             result_schema: json!({
                 "oneOf": [session_summary_schema(), crate::comms::capabilities::peer_summary_schema()]
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["handle"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["handle"]),
         },
     }));
 
@@ -598,8 +574,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string" }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["sessionId", "prompt"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["sessionId", "prompt"]),
         },
     }));
 
@@ -618,8 +593,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: session_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["sessionId"]),
         },
     }));
 
@@ -644,8 +618,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string" }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["sessionId"]),
         },
     }));
 
@@ -672,8 +645,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "mode": { "type": "string", "enum": ["in_place", "resumed", "deferred_on_wake", "handoff"] }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["sessionId", "model"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["sessionId", "model"]),
         },
     }));
 
@@ -699,8 +671,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "sessionId": { "type": "string" }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["sessionId"], &[("sessionId", "session-id")]),
+            arguments: Arguments::positional(&["sessionId"]),
         },
     }));
 
@@ -727,8 +698,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -757,8 +727,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "markdown": { "type": "string" }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["name"], &[]),
+            arguments: Arguments::positional(&["name"]),
         },
     }));
 }

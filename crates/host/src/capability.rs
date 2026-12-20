@@ -5,8 +5,7 @@ use crate::comms::CommsHub;
 use crate::jobs::JobManager;
 use crate::sessions::SessionManager;
 use async_trait::async_trait;
-use cant_protocol::runner::is_valid_api_path;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -56,11 +55,8 @@ impl CapabilityError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArgumentMode {
-    Single,
-    Spread,
-}
+mod arguments;
+pub use arguments::{Arguments, CallShape, Field};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityMeta {
@@ -69,9 +65,7 @@ pub struct CapabilityMeta {
     pub description: String,
     pub params_schema: Value,
     pub result_schema: Value,
-    pub argument_mode: ArgumentMode,
-    /// Per-language binding hints, e.g. `{"steel": {"positional": ["path"]}}`.
-    pub language_hints: Map<String, Value>,
+    pub arguments: Arguments,
 }
 
 impl CapabilityMeta {
@@ -199,12 +193,6 @@ pub(crate) fn req_str<'a>(
     })
 }
 
-pub(crate) fn steel_pos(fields: &[&str]) -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("steel".into(), json!({ "positional": fields }));
-    m
-}
-
 #[derive(Clone)]
 pub struct CallContext {
     pub cwd: PathBuf,
@@ -218,7 +206,8 @@ pub struct CallContext {
     pub workspace: Arc<crate::repl::WorkspaceMeta>,
     pub catalog: Arc<CapabilityCatalog>,
     pub extra_capabilities: Vec<Arc<dyn Capability>>,
-    pub language: Arc<dyn crate::language::GuestLanguage>,
+    /// Exactly the projection sent to this submission, not a second live catalog.
+    pub bindings: Arc<dyn crate::language::BindingPlan>,
     pub jobs: Arc<JobManager>,
     pub comms: Arc<CommsHub>,
     pub sessions: Arc<SessionManager>,
@@ -230,15 +219,6 @@ impl CallContext {
         let mut env = self.env.clone();
         env.extend(overrides);
         env
-    }
-
-    pub fn visible_metas(&self) -> Vec<CapabilityMeta> {
-        let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
-        merge_visible_metas(
-            builtins,
-            &self.extra_capabilities,
-            &self.disabled_namespaces,
-        )
     }
 }
 
@@ -305,13 +285,6 @@ impl CapabilityCatalog {
         self.list().into_iter().map(|c| c.meta().clone()).collect()
     }
 
-    pub fn metas_filtered(&self, disabled: &[String]) -> Vec<CapabilityMeta> {
-        self.metas()
-            .into_iter()
-            .filter(|m| !is_path_disabled(&m.api_path, disabled))
-            .collect()
-    }
-
     pub fn get_by_api_path(&self, path: &[String]) -> Option<Arc<dyn Capability>> {
         self.inner.read().unwrap().by_api_path.get(path).cloned()
     }
@@ -319,39 +292,6 @@ impl CapabilityCatalog {
     pub fn get_by_tool_name(&self, name: &str) -> Option<Arc<dyn Capability>> {
         self.inner.read().unwrap().by_tool_name.get(name).cloned()
     }
-}
-
-/// Merge built-in capability metadata with external adapter capabilities using one shared filter
-/// so discovery (`capabilities/list`, `capabilities/describe`) and REPL binding projection never
-/// diverge.
-pub fn merge_visible_metas(
-    mut metas: Vec<CapabilityMeta>,
-    extras: &[Arc<dyn Capability>],
-    disabled_namespaces: &[String],
-) -> Vec<CapabilityMeta> {
-    let mut seen: HashSet<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
-    for cap in extras {
-        let m = cap.meta();
-        if is_path_disabled(&m.api_path, disabled_namespaces) {
-            continue;
-        }
-        if !is_valid_api_path(&m.api_path) {
-            eprintln!(
-                "[cantd] skipping external capability {:?} with invalid api_path {:?}",
-                m.tool_name, m.api_path
-            );
-            continue;
-        }
-        if !seen.insert(m.api_path.clone()) {
-            eprintln!(
-                "[cantd] skipping external capability {:?} with duplicate api_path {:?}",
-                m.tool_name, m.api_path
-            );
-            continue;
-        }
-        metas.push(m.clone());
-    }
-    metas
 }
 
 /// Render a compact, human- and agent-readable return-shape summary directly

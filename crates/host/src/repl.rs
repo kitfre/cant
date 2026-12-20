@@ -3,19 +3,19 @@
 mod catalog;
 use crate::adapter::AdapterHub;
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
 };
 use crate::comms::CommsHub;
 use crate::executor::{
     encode_execution, ConsoleEntry, Dispatch, ExecutorError, PrepareError, RunnerExecutor,
 };
 use crate::jobs::JobManager;
-use crate::language::GuestLanguage;
+use crate::language::{BindingPlan, GuestLanguage};
 use crate::sessions::driver::InteractiveLaunchConfig;
 use crate::sessions::SessionManager;
 use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
-    ReplRequest, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary, STEEL,
+    ReplRequest, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary,
 };
 use cant_protocol::runner::{
     Bindings, BudgetExceeded, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, RunnerUsage,
@@ -70,16 +70,18 @@ pub struct WorkspaceMeta {
     session_id: String,
     cwd: String,
     workspace_id: String,
+    language: &'static str,
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
 }
 
 impl WorkspaceMeta {
-    fn new(session_id: String, cwd: &Path, workspace_id: String) -> Self {
+    fn new(session_id: String, cwd: &Path, workspace_id: String, language: &'static str) -> Self {
         Self {
             session_id,
             cwd: cwd.to_string_lossy().into_owned(),
             workspace_id,
+            language,
             state: Default::default(),
             contracts: Default::default(),
         }
@@ -97,7 +99,7 @@ impl WorkspaceMeta {
         WorkspaceSummary {
             session_id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            language: STEEL.into(),
+            language: self.language.into(),
             workspace_id: self.workspace_id.clone(),
             generation: state.generation,
             active: state.active,
@@ -177,6 +179,7 @@ impl ReplWorkspace {
             session_id.clone(),
             &cwd,
             workspace_id.clone(),
+            manager.language.identity().id,
         ));
         Self {
             workspace_id,
@@ -185,7 +188,7 @@ impl ReplWorkspace {
             disabled_namespaces,
             worker_driver,
             env,
-            language: Arc::clone(&manager.steel),
+            language: Arc::clone(&manager.language),
             catalog: Arc::clone(&manager.catalog),
             adapters: Arc::clone(&manager.adapters),
             jobs: Arc::clone(&manager.jobs),
@@ -500,16 +503,12 @@ impl ReplWorkspace {
         Ok((plan, contracts))
     }
 
-    fn bind_catalog(
-        &mut self,
-        catalog: CallCatalog,
-        contracts: GenerationContracts,
-    ) -> (Vec<CapabilityMeta>, Dispatch) {
+    fn bind_catalog(&mut self, catalog: CallCatalog, contracts: GenerationContracts) -> Dispatch {
         let CallCatalog {
             installed,
             extra: extra_capabilities,
             exact_tools,
-            metas,
+            projection,
         } = catalog;
         self.installed_catalog = Some(installed);
         *self.meta.contracts.lock().unwrap() = contracts;
@@ -527,13 +526,13 @@ impl ReplWorkspace {
             workspace: Arc::clone(&self.meta),
             catalog: Arc::clone(&self.catalog),
             extra_capabilities,
-            language: Arc::clone(&self.language),
+            bindings: projection,
             jobs: Arc::clone(&self.jobs),
             comms: Arc::clone(&self.comms),
             sessions: Arc::clone(&self.sessions),
         };
 
-        (metas, Dispatch { ctx, exact_tools })
+        Dispatch { ctx, exact_tools }
     }
 
     async fn execute(
@@ -613,10 +612,10 @@ impl ReplWorkspace {
             };
             self.executor = Some(RunnerExecutor::new(command));
         }
-        let bindings = catalog.bindings(self.language.as_ref());
+        let bindings = catalog.bindings();
         let execution = RunnerExecution {
             program: Program {
-                format: "scheme".into(),
+                format: self.language.identity().program_format.into(),
                 source,
                 repl: Some(runner_op),
             },
@@ -639,7 +638,8 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
-        let (metas, dispatch) = self.bind_catalog(catalog, contracts);
+        let dispatch = self.bind_catalog(catalog, contracts);
+        let projection = Arc::clone(&dispatch.ctx.bindings);
         // Record only source, never the separate literal inputs. If this future is
         // cancelled, the runner is killed on drop and the attempt stays marked lost.
         if let (Some(id), Some(source)) = (submission_id, source) {
@@ -679,7 +679,7 @@ impl ReplWorkspace {
         match exec_res {
             Ok(output) => {
                 let value = if let Some(name) = describe_name {
-                    self.language.post_describe(&name, output.value, &metas)
+                    projection.post_describe(&name, output.value)
                 } else {
                     output.value
                 };
@@ -758,7 +758,8 @@ impl ReplWorkspace {
         let mut parts: Vec<String> = Vec::new();
 
         if submission_id.is_some()
-            && value.get("kind").and_then(Value::as_str) == Some("scheme")
+            && value.get("kind").and_then(Value::as_str)
+                == Some(self.language.identity().program_format)
             && value.get("preview").and_then(Value::as_str).is_some()
         {
             if let Some(hint) = value.get("resultHint").and_then(Value::as_str) {
@@ -885,15 +886,6 @@ fn assemble_reply(leading: &[String], parts: &[String]) -> String {
     }
 }
 
-fn require_steel(language: &str) -> Result<(), String> {
-    if language != STEEL {
-        return Err(format!(
-            "Unsupported language: {language}. Only Steel is supported."
-        ));
-    }
-    Ok(())
-}
-
 struct WorkspaceSlot {
     meta: Arc<WorkspaceMeta>,
     workspace: Arc<Mutex<ReplWorkspace>>,
@@ -902,7 +894,7 @@ struct WorkspaceSlot {
 /// Manages isolated `ReplWorkspace` instances keyed by `(session_id, cwd)`.
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
-    steel: Arc<dyn GuestLanguage>,
+    language: Arc<dyn GuestLanguage>,
     catalog: Arc<CapabilityCatalog>,
     adapters: Arc<AdapterHub>,
     jobs: Arc<JobManager>,
@@ -927,14 +919,14 @@ impl ReplManager {
     }
 
     pub fn with_store(
-        steel: Arc<dyn GuestLanguage>,
+        language: Arc<dyn GuestLanguage>,
         catalog: Arc<CapabilityCatalog>,
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
         store: Arc<StateStore>,
     ) -> Self {
         Self::with_launch(
-            steel,
+            language,
             catalog,
             adapters,
             jobs,
@@ -944,7 +936,7 @@ impl ReplManager {
     }
 
     pub(crate) fn with_launch(
-        steel: Arc<dyn GuestLanguage>,
+        language: Arc<dyn GuestLanguage>,
         catalog: Arc<CapabilityCatalog>,
         adapters: Arc<AdapterHub>,
         jobs: Arc<JobManager>,
@@ -957,10 +949,11 @@ impl ReplManager {
             launch,
             Some(Arc::clone(&store)),
             Arc::clone(&jobs),
+            language.identity(),
         ));
         Self {
             pool_config: Default::default(),
-            steel,
+            language,
             catalog,
             adapters,
             jobs,
@@ -984,7 +977,7 @@ impl ReplManager {
         }
         Ok(Arc::new(
             Self::with_launch(
-                self.steel.clone(),
+                self.language.clone(),
                 self.catalog.clone(),
                 self.adapters.clone(),
                 Arc::new(JobManager::new(self.jobs.drivers.clone())),
@@ -1025,8 +1018,19 @@ impl ReplManager {
         &self.adapters
     }
 
-    pub(crate) fn steel(&self) -> &dyn GuestLanguage {
-        self.steel.as_ref()
+    fn require_language(&self, requested: &str) -> Result<(), String> {
+        let language = self.language.identity();
+        if requested != language.id {
+            return Err(format!(
+                "Unsupported language: {requested}. Only {} is supported.",
+                language.name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn language(&self) -> &dyn GuestLanguage {
+        self.language.as_ref()
     }
 
     pub fn catalog(&self) -> &CapabilityCatalog {
@@ -1046,7 +1050,7 @@ impl ReplManager {
         key: WorkspaceKey,
         request: ReplRequest,
     ) -> Result<ReplToolResponse, String> {
-        require_steel(&key.language)?;
+        self.require_language(&key.language)?;
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
         let reply = self.sessions.reply_routes.snapshot(&sid);
@@ -1118,7 +1122,12 @@ impl ReplManager {
                 .map(|n| format!("#{n} "))
                 .unwrap_or_default();
             let summary = format!("[{sub_label}{}] {first_line}", resp.status);
-            let body = format!("```scheme\n{}\n```\n\n{}", code.trim(), resp.text.trim());
+            let body = format!(
+                "```{}\n{}\n```\n\n{}",
+                self.language.identity().program_format,
+                code.trim(),
+                resp.text.trim()
+            );
             let channel_id = self.sessions.room_channel_for_session(&frame_sid);
             self.store
                 .send(crate::store::StoreOp::AppendContextFrame(Box::new(
@@ -1185,8 +1194,8 @@ impl ReplManager {
         disabled_namespaces: &[String],
         session_id: Option<&str>,
     ) -> Result<(String, Value), String> {
-        require_steel(language_id)?;
-        let lang = self.steel();
+        self.require_language(language_id)?;
+        let lang = self.language();
         let mut contracts = Vec::new();
         let mut reply = Default::default();
         if let Some(id) = session_id {
@@ -1213,26 +1222,25 @@ impl ReplManager {
             &mut contracts,
         );
         // No source or runner handshake is available here. Don't advertise an
-        // external projection that cannot fit even an empty Steel evaluation.
+        // external projection that cannot fit even an empty evaluation.
         if !plan.extra.is_empty() {
             encode_execution(
                 "r1",
                 RunnerExecution {
                     program: Program {
-                        format: "scheme".into(),
+                        format: self.language.identity().program_format.into(),
                         source: String::new(),
                         repl: Some(RunnerReplOp::Eval {
                             submission_id: Some(1),
                         }),
                     },
                     inputs: BTreeMap::new(),
-                    bindings: plan.bindings(lang),
+                    bindings: plan.bindings(),
                 },
                 self.sessions.preludes.snapshot(),
             )?;
         }
-        let metas = plan.metas;
-        let description = lang.tool_description(&metas);
+        let description = plan.projection.tool_description();
         let schema = json!({
             "type": "object",
             "additionalProperties": false,
@@ -1292,7 +1300,7 @@ impl ReplManager {
                 },
                 "language": {
                     "type": "string",
-                    "enum": [STEEL]
+                    "enum": [lang.identity().id]
                 }
             }
         });
@@ -1335,6 +1343,7 @@ impl ReplManager {
 mod tests {
     use super::*;
     use crate::runner_process::RunnerCommand;
+    use cant_protocol::daemon::STEEL;
     use std::time::Duration;
 
     fn fixture() -> ReplWorkspace {
@@ -1429,7 +1438,7 @@ mod tests {
         };
         let mut bind = || {
             let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
-            ws.bind_catalog(plan, contracts).1.ctx
+            ws.bind_catalog(plan, contracts).ctx
         };
         async fn denied(ctx: &CallContext) {
             let call = ctx.extra_capabilities[0].call(ctx, json!({}));
@@ -1482,7 +1491,7 @@ mod tests {
         other.adapters = hub.clone();
         other.executor = Some(runner("exit 1"));
         let (plan, contracts) = other.snapshot_catalog(&Default::default()).ok().unwrap();
-        let ctx = other.bind_catalog(plan, contracts).1.ctx;
+        let ctx = other.bind_catalog(plan, contracts).ctx;
         let _local = attach("local", AdapterScope::Session);
         denied(&ctx).await; // still attached but no longer the live winner
         let (plan, _) = other.snapshot_catalog(&Default::default()).ok().unwrap();
@@ -1610,8 +1619,7 @@ mod tests {
                 description: String::new(),
                 params_schema: json!({}),
                 result_schema: json!({}),
-                argument_mode: ArgumentMode::Single,
-                language_hints: serde_json::Map::new(),
+                arguments: Arguments::Inferred,
             },
             dropped: dropped.clone(),
         }));
@@ -1756,49 +1764,56 @@ mod tests {
         assert!(!after_reset[0].active);
     }
 
-    #[test]
-    fn merge_session_metas_skips_invalid_and_duplicate_external_paths() {
-        use crate::capability::{Capability, CapabilityError};
-        use async_trait::async_trait;
-
-        struct StubCap(CapabilityMeta);
-        #[async_trait]
-        impl Capability for StubCap {
-            fn meta(&self) -> &CapabilityMeta {
-                &self.0
-            }
-            async fn call(&self, _: &CallContext, _: Value) -> Result<Value, CapabilityError> {
-                Ok(Value::Null)
-            }
-        }
-
-        let meta = |tool: &str, path: &[&str]| CapabilityMeta {
+    #[tokio::test]
+    async fn discovery_uses_the_admitted_projection_not_a_second_live_catalog() {
+        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+        let mut ws = fixture();
+        crate::capabilities::files::register(&ws.catalog);
+        crate::capabilities::discovery::register(&ws.catalog);
+        let spec = |tool: &str, path: &[&str]| ExternalCapabilitySpec {
             tool_name: tool.into(),
             api_path: path.iter().map(|s| (*s).into()).collect(),
             description: String::new(),
             params_schema: json!({}),
             result_schema: json!({}),
-            argument_mode: ArgumentMode::Single,
-            language_hints: serde_json::Map::new(),
+            steel_positional: None,
         };
-
-        let base = vec![meta("files_read", &["files", "read"])];
-        let extras: Vec<Arc<dyn Capability>> = vec![
-            Arc::new(StubCap(meta(
-                "bad_hyphen",
-                &["mcp", "agentic-review", "get"],
-            ))),
-            Arc::new(StubCap(meta("shadow_builtin", &["files", "read"]))),
-            Arc::new(StubCap(meta("good_a", &["mcp", "agentic_review", "get"]))),
-            Arc::new(StubCap(meta(
-                "dup_extra",
-                &["mcp", "agentic_review", "get"],
-            ))),
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (_, rejected) = ws.adapters.attach(
+            "fixture".into(),
+            ws.session_id.clone(),
+            AdapterScope::Session,
+            false,
+            None,
+            vec![
+                spec("bad_hyphen", &["mcp", "demo-test", "get"]),
+                spec("shadow_builtin", &["files", "read"]),
+                spec("good", &["mcp", "demo_test", "get"]),
+                spec("dup_extra", &["mcp", "demo_test", "get"]),
+            ],
+            tx,
+        );
+        assert_eq!(rejected.len(), 2);
+        let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
+        let ctx = ws.bind_catalog(plan, contracts).ctx;
+        crate::capabilities::llm::register(&ws.catalog);
+        let describe = ws
+            .catalog
+            .get_by_api_path(&["capabilities".into(), "describe".into()])
+            .unwrap();
+        let names = [
+            "files.read",
+            "mcp/demo_test/get",
+            "bad_hyphen",
+            "dup_extra",
+            "llm.map",
         ];
-
-        let merged = crate::capability::merge_visible_metas(base, &extras, &[]);
-        let tools: Vec<&str> = merged.iter().map(|m| m.tool_name.as_str()).collect();
-        assert_eq!(tools, vec!["files_read", "good_a"]);
+        let rows = describe.call(&ctx, json!({"names": names})).await.unwrap();
+        assert_eq!(rows[0]["toolName"], "read");
+        assert_eq!(rows[1]["toolName"], "good");
+        assert_eq!(rows[1]["language"], "Stub");
+        assert_eq!(rows[1]["signature"], "(mcp/demo_test/get)");
+        assert!(rows.as_array().unwrap()[2..].iter().all(Value::is_null));
     }
 
     #[tokio::test]
@@ -1903,7 +1918,7 @@ mod tests {
             workspace: Arc::clone(&ws.meta),
             catalog: Arc::clone(&ws.catalog),
             extra_capabilities: vec![],
-            language: Arc::clone(&ws.language),
+            bindings: ws.language.project(ws.catalog.metas()),
             jobs: Arc::clone(&ws.jobs),
             comms: Arc::clone(&ws.comms),
             sessions: Arc::clone(&ws.sessions),

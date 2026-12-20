@@ -2,8 +2,7 @@
 //! (configurable via `--disable web` for harnesses like Antigravity that provide native web search).
 
 use crate::capability::{
-    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
-    CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
 use regex::Regex;
@@ -607,8 +606,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "body": {}
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["url"]),
+        arguments: Arguments::positional(&["url"]),
     })));
 
     catalog.register(Arc::new(WebSearch(CapabilityMeta {
@@ -636,8 +634,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["query"]),
+        arguments: Arguments::positional(&["query"]),
     })));
 
     catalog.register(Arc::new(WebFetch(CapabilityMeta {
@@ -675,8 +672,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["url"]),
+        arguments: Arguments::positional(&["url"]),
     })));
 }
 

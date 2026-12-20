@@ -1,10 +1,11 @@
 //! Live capability catalog discovery: `capabilities/list`, `capabilities/search`, `capabilities/describe`.
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
+use crate::language::Binding;
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 const SEARCH_DEFAULT_LIMIT: usize = 20;
@@ -36,17 +37,17 @@ fn matches_namespace(api_path: &[String], namespace: Option<&str>) -> bool {
             .all(|(p, a)| *p == a.as_str())
 }
 
-fn summary_json(ctx: &CallContext, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> Value {
+fn summary_json(entry: &Binding<'_>) -> Value {
+    let meta = entry.meta;
     let api_path = meta.public_name();
-    let binding = ctx.language.binding_name(metas, meta);
     json!({
         "name": api_path,
         "apiPath": api_path,
-        "binding": binding,
-        "language": "Scheme",
-        "argumentMode": match meta.argument_mode {
-            ArgumentMode::Single => "single",
-            ArgumentMode::Spread => "spread",
+        "binding": entry.name,
+        "language": entry.language,
+        "argumentMode": match meta.arguments {
+            Arguments::Inferred | Arguments::Fields {..} => "single",
+            Arguments::Spread => "spread",
         },
         "toolName": meta.tool_name,
         "description": meta.description,
@@ -65,11 +66,12 @@ impl Capability for CapabilitiesList {
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
         let namespace = args.get("namespace").and_then(Value::as_str);
-        let metas = ctx.visible_metas();
-        let mut items: Vec<(String, Value)> = metas
-            .iter()
-            .filter(|m| matches_namespace(&m.api_path, namespace))
-            .map(|m| (m.public_name(), summary_json(ctx, &metas, m)))
+        let mut items: Vec<(String, Value)> = ctx
+            .bindings
+            .discovery()
+            .into_iter()
+            .filter(|b| matches_namespace(&b.meta.api_path, namespace))
+            .map(|b| (b.meta.public_name(), summary_json(&b)))
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(Value::Array(items.into_iter().map(|(_, v)| v).collect()))
@@ -100,33 +102,29 @@ impl Capability for CapabilitiesSearch {
             .unwrap_or(SEARCH_DEFAULT_LIMIT as u64) as usize)
             .clamp(1, SEARCH_MAX_LIMIT);
 
-        let metas = ctx.visible_metas();
-        let mut matches: Vec<(String, &CapabilityMeta, String)> = metas
-            .iter()
-            .filter(|m| matches_namespace(&m.api_path, namespace))
-            .map(|m| {
-                let api_path = m.public_name();
-                let binding = ctx.language.binding_name(&metas, m);
-                (api_path, m, binding)
-            })
-            .filter(|(api_path, m, binding)| {
+        let mut matches: Vec<_> = ctx
+            .bindings
+            .discovery()
+            .into_iter()
+            .filter(|b| matches_namespace(&b.meta.api_path, namespace))
+            .map(|b| (b.meta.public_name(), b))
+            .filter(|(api_path, b)| {
                 query.is_empty()
                     || api_path.to_lowercase().contains(&query)
-                    || binding.to_lowercase().contains(&query)
-                    || m.description.to_lowercase().contains(&query)
+                    || b.name.to_lowercase().contains(&query)
+                    || b.meta.description.to_lowercase().contains(&query)
             })
             .collect();
         matches.sort_by(|a, b| a.0.cmp(&b.0));
 
         let total = matches.len();
         let mut items: Vec<Value> = Vec::new();
-        for (api_path, m, binding) in matches.into_iter().skip(offset).take(limit) {
-            let (desc, desc_trunc) = compact_text(&m.description, SEARCH_DESC_BYTES);
-            let (sig, sig_trunc) =
-                compact_text(&ctx.language.signature(&metas, m), SEARCH_SIG_BYTES);
+        for (api_path, entry) in matches.into_iter().skip(offset).take(limit) {
+            let (desc, desc_trunc) = compact_text(&entry.meta.description, SEARCH_DESC_BYTES);
+            let (sig, sig_trunc) = compact_text(&entry.signature, SEARCH_SIG_BYTES);
             items.push(json!({
                 "apiPath": api_path,
-                "binding": binding,
+                "binding": entry.name,
                 "signature": sig,
                 "description": desc,
                 "descriptionTruncated": desc_trunc,
@@ -159,17 +157,16 @@ impl Capability for CapabilitiesDescribe {
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let metas = ctx.visible_metas();
+        let entries = ctx.bindings.discovery();
         let describe_one = |name: &str| -> Value {
             let path = crate::capability::tool_path(name);
-            let found = metas.iter().find(|m| {
-                m.api_path == path
-                    || m.tool_name == name
-                    || ctx.language.binding_name(&metas, m) == name
-            });
+            let found = entries
+                .iter()
+                .find(|b| b.meta.api_path == path || b.meta.tool_name == name || b.name == name);
             match found {
-                Some(m) => {
-                    let mut obj = summary_json(ctx, &metas, m);
+                Some(entry) => {
+                    let m = entry.meta;
+                    let mut obj = summary_json(entry);
                     if let Some(map) = obj.as_object_mut() {
                         map.insert("parameters".into(), m.params_schema.clone());
                         map.insert("resultSchema".into(), m.result_schema.clone());
@@ -177,10 +174,7 @@ impl Capability for CapabilitiesDescribe {
                             "resultShape".into(),
                             Value::String(crate::capability::format_result_shape(&m.result_schema)),
                         );
-                        map.insert(
-                            "signature".into(),
-                            Value::String(ctx.language.signature(&metas, m)),
-                        );
+                        map.insert("signature".into(), Value::String(entry.signature.clone()));
                     }
                     obj
                 }
@@ -258,13 +252,10 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "type": "array",
                 "items": capability_summary_schema()
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
-    let mut search_hints = Map::new();
-    search_hints.insert("steel".into(), json!({ "positional": ["query"] }));
     catalog.register(Arc::new(CapabilitiesSearch {
         meta: CapabilityMeta {
             tool_name: "__cant_capabilities_search".into(),
@@ -304,13 +295,10 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "nextOffset": { "type": ["integer", "null"] }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: search_hints,
+            arguments: Arguments::positional(&["query"]),
         },
     }));
 
-    let mut desc_hints = Map::new();
-    desc_hints.insert("steel".into(), json!({ "positional": ["name"] }));
     catalog.register(Arc::new(CapabilitiesDescribe {
         meta: CapabilityMeta {
             tool_name: "__cant_capabilities_describe".into(),
@@ -339,8 +327,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     { "type": "array", "items": { "oneOf": [capability_detail_schema(), { "type": "null" }] } }
                 ]
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: desc_hints,
+            arguments: Arguments::positional(&["name"]),
         },
     }));
 }

@@ -63,7 +63,7 @@ read -r done
         workspace: Default::default(),
         catalog,
         extra_capabilities: vec![],
-        language: Arc::new(StubLang),
+        bindings: StubLang::empty_plan(),
         jobs,
         comms: mgr.comms().clone(),
         sessions: mgr.sessions().clone(),

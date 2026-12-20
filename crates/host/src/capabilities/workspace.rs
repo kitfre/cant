@@ -1,7 +1,7 @@
 //! Explicit recovery across runner failures, independent of the guest heap.
 //! Only data crosses this boundary. In particular a source string is never evaluated.
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -161,8 +161,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     })
                 }
             },
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::from_iter([("steel".into(), json!({"positional":fields}))]),
+            arguments: Arguments::positional(fields),
         })));
     }
 }

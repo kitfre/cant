@@ -1,7 +1,7 @@
 //! Projects Cant capability catalog entries into Steel native slash/kebab-case bindings.
 
 use crate::catalog;
-use cant_host::capability::{ArgumentMode, CapabilityMeta};
+use cant_host::capability::{CallShape, CapabilityMeta};
 use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -126,11 +126,6 @@ fn is_wire_keyword(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-$".contains(&c))
 }
 
-struct ObjectShape {
-    fields: Vec<String>,
-    required: HashSet<String>,
-}
-
 fn reserved_names() -> &'static HashSet<String> {
     static RESERVED: OnceLock<HashSet<String>> = OnceLock::new();
     RESERVED.get_or_init(|| {
@@ -174,76 +169,6 @@ fn is_identifier(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn object_shape(schema: &Value, depth: usize) -> Option<ObjectShape> {
-    if depth > 16 {
-        return None;
-    }
-    let obj = schema.as_object()?;
-    if obj.contains_key("$ref") || obj.contains_key("patternProperties") {
-        return None;
-    }
-    if let Some(ap) = obj.get("additionalProperties") {
-        if ap != &Value::Bool(false) {
-            return None;
-        }
-    }
-    for key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = obj.get(key).and_then(Value::as_array) {
-            if branches.is_empty() {
-                return None;
-            }
-            let shapes: Option<Vec<ObjectShape>> = branches
-                .iter()
-                .map(|b| object_shape(b, depth + 1))
-                .collect();
-            let shapes = shapes?;
-            let mut fields = Vec::new();
-            let mut seen = HashSet::new();
-            for s in &shapes {
-                for f in &s.fields {
-                    if seen.insert(f.clone()) {
-                        fields.push(f.clone());
-                    }
-                }
-            }
-            let required = if key == "allOf" {
-                shapes
-                    .iter()
-                    .flat_map(|s| s.required.iter().cloned())
-                    .collect()
-            } else {
-                shapes[0]
-                    .required
-                    .iter()
-                    .filter(|f| shapes.iter().all(|s| s.required.contains(*f)))
-                    .cloned()
-                    .collect()
-            };
-            return Some(ObjectShape { fields, required });
-        }
-    }
-
-    if obj.get("type").and_then(Value::as_str) != Some("object") {
-        return None;
-    }
-    let props = obj.get("properties").and_then(Value::as_object);
-    let fields: Vec<String> = match props {
-        Some(map) => map.keys().cloned().collect(),
-        None if obj.get("additionalProperties") == Some(&Value::Bool(false)) => vec![],
-        None => return None,
-    };
-    let required: HashSet<String> = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(ObjectShape { fields, required })
-}
-
 fn enum_symbols(property: &Value) -> Vec<String> {
     if property["type"] != "string" || property["x-steel-symbols"] != true {
         return vec![];
@@ -258,78 +183,46 @@ fn enum_symbols(property: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub(crate) fn segments(path: &[String]) -> Vec<String> {
+    path.iter().map(|s| kebab(s)).collect()
+}
+
 pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
     let reserved = reserved_names();
     let mut candidates = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for meta in metas {
-        let spread = meta.argument_mode == ArgumentMode::Spread;
-        let shape = if spread {
-            None
-        } else {
-            object_shape(&meta.params_schema, 0)
+        let (mode, positional, keywords) = match meta.call_shape() {
+            CallShape::Spread => (BindingMode::Spread, vec![], vec![]),
+            CallShape::Single => (BindingMode::Single, vec![], vec![]),
+            CallShape::Object { positional, fields } => {
+                let keywords = fields
+                    .into_iter()
+                    .map(|field| {
+                        let default = kebab(field.name);
+                        let keyword = field.keyword.map(kebab).unwrap_or_else(|| default.clone());
+                        SteelKeyword {
+                            aliases: if keyword == default {
+                                vec![]
+                            } else {
+                                vec![default]
+                            },
+                            keyword,
+                            field: field.name.into(),
+                            required: field.required,
+                            symbols: enum_symbols(field.schema),
+                        }
+                    })
+                    .collect();
+                (BindingMode::Object, positional.to_vec(), keywords)
+            }
         };
-        let steel_hints = meta.language_hints.get("steel").and_then(Value::as_object);
-        let hint_positional: Vec<String> = steel_hints
-            .and_then(|h| h.get("positional"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let hint_keywords: HashMap<String, String> = steel_hints
-            .and_then(|h| h.get("keywords"))
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mode = if spread {
-            BindingMode::Spread
-        } else if shape.is_some() {
-            BindingMode::Object
-        } else {
-            BindingMode::Single
-        };
-
-        let keywords: Vec<SteelKeyword> = match &shape {
-            Some(s) => s
-                .fields
-                .iter()
-                .map(|field| {
-                    let default_kw = kebab(field);
-                    let kw = hint_keywords
-                        .get(field)
-                        .cloned()
-                        .unwrap_or_else(|| default_kw.clone());
-                    let aliases = if kw != default_kw {
-                        vec![default_kw]
-                    } else {
-                        vec![]
-                    };
-                    SteelKeyword {
-                        keyword: kw,
-                        field: field.clone(),
-                        required: s.required.contains(field),
-                        aliases,
-                        symbols: enum_symbols(&meta.params_schema["properties"][field]),
-                    }
-                })
-                .collect(),
-            None => vec![],
-        };
-
-        let segments: Vec<String> = meta.api_path.iter().map(|s| kebab(s)).collect();
+        let segments = segments(&meta.api_path);
         let binding = SteelBinding {
             path: meta.api_path.clone(),
             name: segments.join("/"),
             mode,
-            positional: hint_positional,
+            positional,
             keywords,
             signature_args: None,
         };
@@ -337,7 +230,7 @@ pub fn resolve_steel_bindings(metas: &[CapabilityMeta]) -> Vec<SteelBinding> {
             && binding.name.len() <= 1024
             && segments.iter().all(|s| is_identifier(s))
             && !reserved.contains(&binding.name)
-            && (spread || shape.is_some())
+            && mode != BindingMode::Single
             && binding
                 .keywords
                 .iter()

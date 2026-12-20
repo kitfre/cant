@@ -2,8 +2,7 @@
 //! immutable checkpoints, deferred rotation, and checkpoint-seeded branching.
 
 use crate::capability::{
-    steel_pos as steel_positional, ArgumentMode, CallContext, Capability, CapabilityCatalog,
-    CapabilityError, CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::comms::SessionAdmission;
 use crate::sessions::StartSessionOpts;
@@ -830,8 +829,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&[]),
+                arguments: Arguments::Inferred,
             },
         ),
         (
@@ -869,8 +867,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "truncated": { "type": "boolean" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["id"]),
+                arguments: Arguments::positional(&["id"]),
             },
         ),
         (
@@ -895,8 +892,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "pinned": { "type": "boolean" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["id"]),
+                arguments: Arguments::positional(&["id"]),
             },
         ),
         (
@@ -921,8 +917,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "pinned": { "type": "boolean" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["id"]),
+                arguments: Arguments::positional(&["id"]),
             },
         ),
         (
@@ -957,8 +952,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "createdAtMs": { "type": "integer" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["ids"]),
+                arguments: Arguments::positional(&["ids"]),
             },
         ),
         (
@@ -995,8 +989,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "truncated": { "type": "boolean" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&[]),
+                arguments: Arguments::Inferred,
             },
         ),
         (
@@ -1032,8 +1025,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "trigger": { "type": "string" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&[]),
+                arguments: Arguments::Inferred,
             },
         ),
         (
@@ -1071,8 +1063,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&[]),
+                arguments: Arguments::Inferred,
             },
         ),
         (
@@ -1121,8 +1112,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "frames": { "type": "array", "items": frame_ref_schema() }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["id"]),
+                arguments: Arguments::positional(&["id"]),
             },
         ),
         (
@@ -1171,8 +1161,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "prompted": { "type": "boolean" }
                     }
                 }),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_positional(&["id"]),
+                arguments: Arguments::positional(&["id"]),
             },
         ),
     ];
@@ -1251,7 +1240,7 @@ mod tests {
                 workspace: Arc::new(WorkspaceMeta::default()),
                 catalog: Arc::clone(&self.catalog),
                 extra_capabilities: vec![],
-                language: Arc::new(crate::language::StubLang),
+                bindings: crate::language::StubLang::empty_plan(),
                 jobs: Arc::clone(&self.jobs),
                 comms: Arc::clone(&self.comms),
                 sessions: Arc::clone(&self.sessions),
@@ -1593,7 +1582,7 @@ done
             workspace: Arc::new(WorkspaceMeta::default()),
             catalog: Arc::clone(&catalog),
             extra_capabilities: vec![],
-            language: Arc::new(crate::language::StubLang),
+            bindings: crate::language::StubLang::empty_plan(),
             jobs: Arc::clone(&jobs),
             comms: Arc::clone(&comms),
             sessions: Arc::clone(&sessions),
@@ -1827,7 +1816,7 @@ done
             workspace: Arc::new(WorkspaceMeta::default()),
             catalog: Arc::clone(&catalog),
             extra_capabilities: vec![],
-            language: Arc::new(crate::language::StubLang),
+            bindings: crate::language::StubLang::empty_plan(),
             jobs: Arc::clone(&jobs),
             comms: Arc::clone(&comms),
             sessions: Arc::clone(&sessions),

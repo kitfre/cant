@@ -1826,6 +1826,35 @@ fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnc
 }
 
 #[test]
+fn open_schema_uses_one_dotted_argument_and_keeps_exact_tool_routes() {
+    let dir = TestDir::new("catalog-open");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let mut cap = fixture_cap("openObject");
+    cap["paramsSchema"]["additionalProperties"] = json!(true);
+    let mut client = attach(&socket, "session-a", "open", json!([cap]));
+    assert_eval(
+        eval(
+            &socket,
+            r#"(and (not (bound? 'fixture/open-object))
+        (get (capabilities/describe "fixture/openObject") 'signature))"#,
+        ),
+        1,
+        "(tools.fixture.openObject argument)",
+    );
+    for code in [
+        "(tools.fixture.openObject (obj (value 41)))",
+        r#"(tool-call "fixture/openObject" (obj (value 41)))"#,
+        r#"(get (tool-raw "fixture/openObject" (obj (value 41))) 'details)"#,
+    ] {
+        answer_once(&mut client, "fixture/openObject", || {
+            assert_eval(eval(&socket, code), 1, "42")
+        });
+    }
+    detach(client);
+}
+
+#[test]
 fn adapter_exact_tools_precede_paths_in_both_orders_and_across_policy_changes() {
     let dir = TestDir::new("catalog-precedence");
     let socket = dir.0.join("cant.sock");

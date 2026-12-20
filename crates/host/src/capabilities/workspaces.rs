@@ -1,7 +1,7 @@
 //! One dispatcher for the local workbench and the scoped Steel surface.
 use crate::{
     capability::{
-        ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+        Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
     },
     comms::CommsHub,
     pool::{Acquire, Claimant, Fence, WriterStatus},
@@ -390,19 +390,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             })
             .collect();
         let required: Vec<_> = required.split_whitespace().collect();
-        let positional: Vec<_> = required.iter().take(1).collect();
-        let keywords: Map<String, Value> = [
-            ("baseRef", "base-ref"),
-            ("runId", "run-id"),
-            ("ttlMs", "ttl-ms"),
-            ("expectedVersion", "expected-version"),
-            ("sessionId", "session-id"),
-            ("leaseId", "lease-id"),
-        ]
-        .into_iter()
-        .filter(|(k, _)| properties.contains_key(*k))
-        .map(|(k, v)| (k.into(), json!(v)))
-        .collect();
+        let positional = required.first().copied();
         let result_schema = match op {
             "list" => pool_snapshot_schema(),
             "acquire" => lease_grant_schema(),
@@ -414,11 +402,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             description: desc.into(),
             params_schema: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
             result_schema,
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::from_iter([(
-                "steel".into(),
-                json!({"positional":positional,"keywords":keywords}),
-            )]),
+            arguments: Arguments::positional(positional.as_slice()),
         };
         catalog.register(Arc::new(WorkspaceOp(meta)));
     }

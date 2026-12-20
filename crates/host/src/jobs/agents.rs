@@ -2,7 +2,7 @@
 //! powered by the pluggable `WorkerDriver` (default: `agy acp` on your Google subscription).
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::comms::{ChannelArg, WorkerPeerGuard};
 use crate::jobs::driver::{ProgressCallback, WorkerOutcome, WorkerSpec};
@@ -13,7 +13,7 @@ use crate::jobs::{
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
 use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -498,23 +498,6 @@ impl Capability for AgentsResult {
     }
 }
 
-fn steel_hints(positional: &[&str], keywords: &[(&str, &str)]) -> Map<String, Value> {
-    let mut inner = Map::new();
-    if !positional.is_empty() {
-        inner.insert("positional".into(), json!(positional));
-    }
-    if !keywords.is_empty() {
-        let mut kw = Map::new();
-        for (field, k) in keywords {
-            kw.insert((*field).into(), Value::String((*k).into()));
-        }
-        inner.insert("keywords".into(), Value::Object(kw));
-    }
-    let mut m = Map::new();
-    m.insert("steel".into(), Value::Object(inner));
-    m
-}
-
 pub fn register(catalog: &CapabilityCatalog) {
     for (mode, method, description) in [
         (Mode::Start, "start", "Launch one background worker. Returns a receipt; use agents/result with its id even when notify is off."),
@@ -574,8 +557,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             description: description.into(),
             params_schema: schema,
             result_schema,
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_hints(&["task"], &[("timeoutSec", "timeout-seconds")]),
+            arguments: Arguments::fields(&["task"], &[("timeoutSec", "timeoutSeconds")]),
         }, mode)));
     }
 
@@ -609,8 +591,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "errorTruncated": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&["id"], &[]),
+        arguments: Arguments::positional(&["id"]),
     })));
 }
 

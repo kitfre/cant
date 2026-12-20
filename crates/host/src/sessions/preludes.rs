@@ -1,24 +1,28 @@
 //! One ordered, durable snapshot per daemon. Readers never wait on validation.
 use super::{compute, SessionManager, StateStore, StoreOp};
-use crate::{capability::CapabilityCatalog, language::GuestLanguage};
+use crate::{
+    capability::CapabilityCatalog,
+    language::{GuestLanguage, Language},
+};
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, sync::RwLock, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
+    pub(crate) language: Language,
     active: RwLock<Vec<MountedPrelude>>,
     writer: Mutex<()>,
 }
 
 impl Registry {
-    pub(super) fn new(store: Option<&StateStore>) -> Self {
+    pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
         let mut active = Vec::new();
         if let Some(store) = store {
             match store.load_preludes() {
                 Ok(rows) => {
                     for row in rows {
-                        if validate(&row).is_ok_and(|hash| hash == row.sha256) {
+                        if validate(&row, language).is_ok_and(|hash| hash == row.sha256) {
                             active.push(row);
                             if validate_set(&active).is_ok() {
                                 continue;
@@ -32,6 +36,7 @@ impl Registry {
             }
         }
         Self {
+            language,
             active: RwLock::new(active),
             writer: Mutex::default(),
         }
@@ -82,12 +87,15 @@ fn slug(s: &str, limit: usize, slash: bool) -> bool {
         })
 }
 
-fn validate(p: &MountedPrelude) -> Result<String, String> {
-    if !slug(&p.name, 64, false) || p.language != "steel" {
+fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
+    if !slug(&p.name, 64, false) || p.language != language.id {
         return Err("Invalid prelude name or language.".into());
     }
     if p.source.len() > MAX_PRELUDE_SOURCE_BYTES || p.source.trim().is_empty() {
-        return Err("Expected nonempty Steel source of at most 64 KiB.".into());
+        return Err(format!(
+            "Expected nonempty {} source of at most 64 KiB.",
+            language.name
+        ));
     }
     if p.preview_kinds.len() > 8 || p.preview_kinds.iter().any(|k| !slug(k, 128, true)) {
         return Err("Invalid prelude preview kinds.".into());
@@ -133,11 +141,11 @@ fn validate_set(next: &[MountedPrelude]) -> Result<(), String> {
 impl SessionManager {
     pub(crate) async fn mount_prelude(
         &self,
-        steel: &dyn GuestLanguage,
+        provider: &dyn GuestLanguage,
         catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
-        p.sha256 = validate(&p)?;
+        p.sha256 = validate(&p, self.preludes.language)?;
         let _guard = self.preludes.writer.lock().await;
         let mut next = self.preludes.snapshot();
         match next.binary_search_by(|old| old.name.cmp(&p.name)) {
@@ -156,13 +164,13 @@ impl SessionManager {
             reserved: catalog
                 .metas()
                 .iter()
-                .map(|m| steel.binding_key(&m.api_path))
+                .map(|m| provider.binding_key(&m.api_path))
                 .collect(),
         };
         let checked = timeout(
             Duration::from_secs(5),
             compute::run(
-                steel.runner_command()?,
+                provider.runner_command()?,
                 MountedPrelude::CHECK_FLAG,
                 request,
                 16,
@@ -229,7 +237,7 @@ mod tests {
                 }],
                 sha256: String::new(),
             };
-            p.sha256 = validate(&p).unwrap();
+            p.sha256 = validate(&p, crate::language::STEEL).unwrap();
             store.commit(StoreOp::MountPrelude(p)).unwrap();
         }
         store.shutdown();
@@ -241,7 +249,12 @@ mod tests {
             )
             .unwrap();
         let store = StateStore::open(&cfg).unwrap().0;
-        let loaded = Registry::new(Some(&store)).snapshot();
+        let other = Language {
+            id: "other",
+            ..crate::language::STEEL
+        };
+        assert!(Registry::new(Some(&store), other).snapshot().is_empty());
+        let loaded = Registry::new(Some(&store), crate::language::STEEL).snapshot();
         assert_eq!(
             loaded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["a", "d"]

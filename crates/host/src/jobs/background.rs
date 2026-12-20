@@ -2,8 +2,7 @@
 //! `background/start`, `background/output`, `background/status`, `background/list`, `background/cancel`.
 
 use crate::capability::{
-    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
-    CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::jobs::{
     log_hint, non_empty_cwd, truncate_head_utf8, truncate_tail_utf8, JobManager, JobTiming,
@@ -12,7 +11,7 @@ use crate::jobs::{
 use async_trait::async_trait;
 use cant_protocol::daemon::{CompletionNotice, JobSummary};
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -699,8 +698,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "notify": { "type": "string", "enum": ["active", "passive", "off"] }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["script", "args"]),
+        arguments: Arguments::positional(&["script", "args"]),
     })));
 
     catalog.register(Arc::new(BackgroundOutput(CapabilityMeta {
@@ -729,8 +727,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "droppedChars": { "type": "integer" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["id"]),
+        arguments: Arguments::positional(&["id"]),
     })));
 
     catalog.register(Arc::new(BackgroundStatus(CapabilityMeta {
@@ -758,8 +755,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "unreadBytes": { "type": "integer" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["id"]),
+        arguments: Arguments::positional(&["id"]),
     })));
 
     catalog.register(Arc::new(BackgroundList(CapabilityMeta {
@@ -798,8 +794,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "nextOffset": { "type": ["integer", "null"] }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: Map::new(),
+        arguments: Arguments::Inferred,
     })));
 
     catalog.register(Arc::new(BackgroundCancel(CapabilityMeta {
@@ -822,7 +817,6 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "settled": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["id"]),
+        arguments: Arguments::positional(&["id"]),
     })));
 }

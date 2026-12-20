@@ -6,8 +6,8 @@
 
 use super::output::{OutputStore, MAX_STREAM_BYTES};
 use crate::capability::{
-    is_path_disabled, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
-    CapabilityError, CapabilityMeta,
+    is_path_disabled, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -657,8 +657,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }
         }),
         result_schema: exec_result_schema(),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["command", "args"]),
+        arguments: Arguments::positional(&["command", "args"]),
     })));
 
     catalog.register(Arc::new(SystemPipeline(CapabilityMeta {
@@ -706,8 +705,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "stdoutFile": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["steps"]),
+        arguments: Arguments::positional(&["steps"]),
     })));
 
     catalog.register(Arc::new(ScriptsRun(CapabilityMeta {
@@ -730,8 +728,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }
         }),
         result_schema: exec_result_schema(),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["script", "args"]),
+        arguments: Arguments::positional(&["script", "args"]),
     })));
 }
 

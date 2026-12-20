@@ -1,44 +1,79 @@
-//! Steel runner and binding provider, injected by the CLI to keep the host independent of lang-steel.
-
+//! One guest provider injected at startup. Projection is per visible catalog,
+//! not per lookup: names and signatures must reflect the same collision set
+//! and argument encoders as the runner descriptors.
 use crate::capability::CapabilityMeta;
 use crate::runner_process::RunnerCommand;
 use serde_json::Value;
+use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+pub struct Language {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub program_format: &'static str,
+}
+
+/// Default for standalone host clients. A REPL takes this identity from
+/// its provider instead, including when it reopens a persisted session.
+pub const STEEL: Language = Language {
+    id: cant_protocol::daemon::STEEL,
+    name: "Steel",
+    program_format: "scheme",
+};
 
 pub trait GuestLanguage: Send + Sync {
+    fn identity(&self) -> Language;
     fn runner_command(&self) -> Result<RunnerCommand, String>;
-    fn project_bindings(&self, metas: &[CapabilityMeta]) -> Value;
     /// Paths that would compete for the same native name must have equal keys.
-    fn binding_key(&self, path: &[String]) -> String {
-        path.join("/")
-    }
-    fn binding_name(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String;
-    fn signature(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String;
-    fn tool_description(&self, metas: &[CapabilityMeta]) -> String;
+    fn binding_key(&self, path: &[String]) -> String;
+    fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan>;
     fn source_description(&self) -> &'static str;
     fn inputs_description(&self) -> &'static str;
     fn format_metadata(&self, value: &Value) -> String;
-    fn post_describe(&self, name: &str, value: Value, metas: &[CapabilityMeta]) -> Value;
+}
+
+pub struct Binding<'a> {
+    pub meta: &'a CapabilityMeta,
+    pub language: &'static str,
+    pub name: &'a str,
+    pub signature: String,
+}
+
+pub trait BindingPlan: Send + Sync {
+    fn metas(&self) -> &[CapabilityMeta];
+    fn descriptors(&self) -> Value;
+    fn discovery(&self) -> Vec<Binding<'_>>;
+    fn tool_description(&self) -> String;
+    fn post_describe(&self, name: &str, value: Value) -> Value;
 }
 
 #[cfg(test)]
 pub(crate) struct StubLang;
 
 #[cfg(test)]
+impl StubLang {
+    pub(crate) fn empty_plan() -> Arc<dyn BindingPlan> {
+        Self.project(vec![])
+    }
+}
+
+#[cfg(test)]
 impl GuestLanguage for StubLang {
+    fn identity(&self) -> Language {
+        STEEL
+    }
     fn runner_command(&self) -> Result<RunnerCommand, String> {
         Err("stub".into())
     }
-    fn project_bindings(&self, _: &[CapabilityMeta]) -> Value {
-        Value::Array(vec![])
+    fn binding_key(&self, path: &[String]) -> String {
+        path.join("/")
     }
-    fn binding_name(&self, _: &[CapabilityMeta], meta: &CapabilityMeta) -> String {
-        meta.api_path.join("/")
-    }
-    fn signature(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String {
-        format!("({})", self.binding_name(metas, meta))
-    }
-    fn tool_description(&self, _: &[CapabilityMeta]) -> String {
-        "stub repl".into()
+    fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
+        let names = metas
+            .iter()
+            .map(|m| self.binding_key(&m.api_path))
+            .collect();
+        Arc::new(StubBindings { metas, names })
     }
     fn source_description(&self) -> &'static str {
         "code"
@@ -49,7 +84,38 @@ impl GuestLanguage for StubLang {
     fn format_metadata(&self, value: &Value) -> String {
         value.to_string()
     }
-    fn post_describe(&self, _: &str, value: Value, _: &[CapabilityMeta]) -> Value {
+}
+
+#[cfg(test)]
+struct StubBindings {
+    metas: Vec<CapabilityMeta>,
+    names: Vec<String>,
+}
+
+#[cfg(test)]
+impl BindingPlan for StubBindings {
+    fn metas(&self) -> &[CapabilityMeta] {
+        &self.metas
+    }
+    fn descriptors(&self) -> Value {
+        Value::Array(vec![])
+    }
+    fn discovery(&self) -> Vec<Binding<'_>> {
+        self.metas
+            .iter()
+            .zip(&self.names)
+            .map(|(meta, name)| Binding {
+                meta,
+                name,
+                signature: format!("({name})"),
+                language: "Stub",
+            })
+            .collect()
+    }
+    fn tool_description(&self) -> String {
+        "stub repl".into()
+    }
+    fn post_describe(&self, _: &str, value: Value) -> Value {
         value
     }
 }

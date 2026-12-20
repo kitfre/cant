@@ -2,14 +2,14 @@
 //! session-scoped external capabilities (e.g. Pi native `mcp/*` tools) and external
 //! `WorkerDriver`s (e.g. Pi SDK workers) over a persistent Unix-socket connection.
 
-use crate::capability::{ArgumentMode, CallContext, Capability, CapabilityError, CapabilityMeta};
+use crate::capability::{Arguments, CallContext, Capability, CapabilityError, CapabilityMeta};
 use crate::jobs::driver::{ProgressCallback, WorkerDriver, WorkerOutcome, WorkerSpec};
 use async_trait::async_trait;
 use cant_protocol::daemon::{
     AdapterScope, DaemonResponse, ExternalCapabilitySpec, ExternalWorkerSpec, RejectedCapability,
 };
 use cant_protocol::runner::is_valid_api_path;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, oneshot};
@@ -18,23 +18,42 @@ use uuid::Uuid;
 
 impl From<ExternalCapabilitySpec> for CapabilityMeta {
     fn from(spec: ExternalCapabilitySpec) -> Self {
-        let mut hints = Map::new();
-        if let Some(steel_pos) = spec.steel_positional {
-            hints.insert(
-                "steel".into(),
-                serde_json::json!({ "positional": steel_pos }),
-            );
-        }
         CapabilityMeta {
             tool_name: spec.tool_name,
             api_path: spec.api_path,
             description: spec.description,
             params_schema: spec.params_schema,
             result_schema: spec.result_schema,
-            argument_mode: ArgumentMode::Single,
-            language_hints: hints,
+            arguments: match spec.steel_positional {
+                Some(positional) => Arguments::Fields {
+                    positional,
+                    keywords: Default::default(),
+                },
+                None => Arguments::Inferred,
+            },
         }
     }
+}
+
+/// Stable external call identity for adapter and reply generation locks. Keep
+/// the exact historical encoding for the byte budget, including omitted vs
+/// explicitly empty steelPositional. Help and result schemas aren't inputs.
+pub(crate) fn contract_bytes(meta: &CapabilityMeta) -> serde_json::Result<Vec<u8>> {
+    use serde_json::json;
+    let layout = match &meta.arguments {
+        Arguments::Fields {
+            positional,
+            keywords,
+        } => {
+            let mut layout = json!({"steel": {"positional": positional}});
+            if !keywords.is_empty() {
+                layout["steel"]["keywords"] = json!(keywords);
+            }
+            layout
+        }
+        _ => json!({}),
+    };
+    serde_json::to_vec(&(&meta.tool_name, &meta.api_path, &meta.params_schema, layout))
 }
 
 pub struct PendingWorker {

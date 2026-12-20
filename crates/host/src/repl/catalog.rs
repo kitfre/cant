@@ -1,4 +1,4 @@
-//! A Steel procedure retains its path and argument encoder for the whole
+//! A guest procedure retains its path and argument encoder for the whole
 //! generation. Reserve their meaning, never a socket or a capability object.
 use super::*;
 use crate::capability::is_path_disabled;
@@ -19,7 +19,7 @@ enum Owner {
 #[derive(Clone, PartialEq, Eq)]
 struct Contract {
     owner: Owner,
-    mode: ArgumentMode,
+    spread: bool,
     shape: blake3::Hash,
 }
 
@@ -51,17 +51,12 @@ impl GenerationContracts {
         names: &[String; 3],
         builtins: usize,
     ) -> bool {
-        let Ok(shape) = serde_json::to_vec(&(
-            &meta.tool_name,
-            &meta.api_path,
-            &meta.params_schema,
-            &meta.language_hints,
-        )) else {
+        let Ok(shape) = crate::adapter::contract_bytes(meta) else {
             return false;
         };
         let contract = Contract {
             owner,
-            mode: meta.argument_mode,
+            spread: meta.arguments == Arguments::Spread,
             shape: blake3::hash(&shape),
         };
         if let Some(previous) = self.paths.get(&names[0]) {
@@ -95,20 +90,20 @@ pub(super) struct CallCatalog {
     pub(super) installed: WorkspaceCatalog,
     pub(super) extra: Vec<Arc<dyn Capability>>,
     pub(super) exact_tools: HashSet<String>,
-    pub(super) metas: Vec<CapabilityMeta>,
+    pub(super) projection: Arc<dyn BindingPlan>,
 }
 
 impl CallCatalog {
-    pub(super) fn bindings(&self, language: &dyn GuestLanguage) -> Bindings {
+    pub(super) fn bindings(&self) -> Bindings {
+        let metas = self.projection.metas();
         Bindings {
-            api_paths: self.metas.iter().map(|m| m.api_path.clone()).collect(),
-            spread_api_paths: self
-                .metas
+            api_paths: metas.iter().map(|m| m.api_path.clone()).collect(),
+            spread_api_paths: metas
                 .iter()
-                .filter(|m| m.argument_mode == ArgumentMode::Spread)
+                .filter(|m| m.arguments == Arguments::Spread)
                 .map(|m| m.api_path.clone())
                 .collect(),
-            language_bindings: language.project_bindings(&self.metas),
+            language_bindings: self.projection.descriptors(),
         }
     }
 
@@ -185,7 +180,7 @@ impl CallCatalog {
             installed,
             extra,
             exact_tools: tools,
-            metas,
+            projection: language.project(metas),
         }
     }
 }
@@ -204,10 +199,34 @@ mod tests {
             description: String::new(),
             params_schema: Value::Null,
             result_schema: Value::Null,
-            argument_mode: ArgumentMode::Single,
-            language_hints: Default::default(),
+            arguments: Arguments::Inferred,
         };
         g.admit(owner, &meta, &names(&meta, &StubLang), 1)
+    }
+
+    #[test]
+    fn equivalent_renderings_do_not_erase_external_owner_or_input_identity() {
+        let mut g = GenerationContracts::default();
+        let mut meta = CapabilityMeta::from(cant_protocol::daemon::ExternalCapabilitySpec {
+            tool_name: "demo/run".into(),
+            api_path: vec!["demo".into(), "run".into()],
+            description: String::new(),
+            params_schema: json!({"type":"object", "properties":{}}),
+            result_schema: Value::Null,
+            steel_positional: None,
+        });
+        let names = names(&meta, &StubLang);
+        assert!(g.admit(Owner::Reply, &meta, &names, 0));
+        assert_eq!(
+            g.bytes,
+            br#"["demo/run",["demo","run"],{"properties":{},"type":"object"},{}]"#.len()
+        );
+        assert!(!g.admit(LOCAL, &meta, &names, 0));
+        meta.arguments = Arguments::positional(&[]);
+        assert!(!g.admit(Owner::Reply, &meta, &names, 0));
+        let mut fresh = GenerationContracts::default();
+        assert!(fresh.admit(LOCAL, &meta, &names, 0));
+        assert_eq!(fresh.bytes - g.bytes, br#""steel":{"positional":[]}"#.len());
     }
 
     #[test]

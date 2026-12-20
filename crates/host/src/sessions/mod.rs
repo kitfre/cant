@@ -721,6 +721,7 @@ impl SessionManager {
             launch,
             None,
             Arc::new(JobManager::new(Default::default())),
+            crate::language::STEEL,
         )
     }
 
@@ -734,6 +735,7 @@ impl SessionManager {
             launch,
             Some(store),
             Arc::new(JobManager::new(Default::default())),
+            crate::language::STEEL,
         )
     }
 
@@ -742,6 +744,7 @@ impl SessionManager {
         launch: InteractiveLaunchConfig,
         store: Option<Arc<StateStore>>,
         jobs: Arc<JobManager>,
+        language: crate::language::Language,
     ) -> Self {
         jobs.bind_inbox(&comms);
         let mut sessions_inner = SessionsInner::default();
@@ -850,7 +853,7 @@ impl SessionManager {
         }
         let (event_tx, _) = broadcast::channel(512);
         Self {
-            preludes: preludes::Registry::new(store.as_deref()),
+            preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
             reply_routes: Default::default(),
             wake_lock: Mutex::default(),

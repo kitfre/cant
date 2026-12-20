@@ -5,8 +5,7 @@
 mod grep;
 
 use crate::capability::{
-    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
-    CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -997,8 +996,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "nextOffset": { "type": "integer" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["path"]),
+        arguments: Arguments::positional(&["path"]),
     })));
 
     catalog.register(Arc::new(FilesReadMany(CapabilityMeta {
@@ -1031,8 +1029,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["paths"]),
+        arguments: Arguments::positional(&["paths"]),
     })));
 
     catalog.register(Arc::new(FilesGrep(CapabilityMeta {
@@ -1076,8 +1073,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limitReached": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["pattern"]),
+        arguments: Arguments::positional(&["pattern"]),
     })));
 
     catalog.register(Arc::new(FilesFind(CapabilityMeta {
@@ -1106,8 +1102,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limitReached": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["pattern"]),
+        arguments: Arguments::positional(&["pattern"]),
     })));
 
     catalog.register(Arc::new(FilesFindMany(CapabilityMeta {
@@ -1139,8 +1134,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["patterns"]),
+        arguments: Arguments::positional(&["patterns"]),
     })));
 
     catalog.register(Arc::new(FilesList(CapabilityMeta {
@@ -1181,8 +1175,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "limitReached": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["path"]),
+        arguments: Arguments::positional(&["path"]),
     })));
 
     catalog.register(Arc::new(FilesWrite(CapabilityMeta {
@@ -1208,8 +1201,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "sha256": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["path", "content"]),
+        arguments: Arguments::positional(&["path", "content"]),
     })));
 
     catalog.register(Arc::new(FilesEdit(CapabilityMeta {
@@ -1252,8 +1244,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "sha256": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["path", "edits"]),
+        arguments: Arguments::positional(&["path", "edits"]),
     })));
 
     catalog.register(Arc::new(FilesReplace(CapabilityMeta {
@@ -1280,8 +1271,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "sha256": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["path", "content"]),
+        arguments: Arguments::positional(&["path", "content"]),
     })));
 }
 

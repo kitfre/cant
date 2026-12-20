@@ -306,12 +306,14 @@ impl RunnerExecutor {
                 *submission_id = None;
             }
         }
-        let preludes =
-            if child.identity.mounted_preludes && child.identity.program_format == "scheme" {
-                sessions.preludes.snapshot()
-            } else {
-                Vec::new()
-            };
+        let preludes = if child.identity.mounted_preludes
+            && child.identity.program_format == sessions.preludes.language.program_format
+            && child.identity.program_format == execution.program.format
+        {
+            sessions.preludes.snapshot()
+        } else {
+            Vec::new()
+        };
         let frame = encode_execution(&run_id, execution, preludes).map_err(PrepareError::Frame)?;
         Ok(PreparedRun { run_id, frame })
     }

@@ -1,7 +1,6 @@
 //! Steel literal metadata formatting and signature presentation.
 
 use crate::bindings::{BindingMode, SteelBinding};
-use cant_host::capability::{ArgumentMode, CapabilityMeta};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -72,20 +71,10 @@ fn literal(value: &Value, depth: usize, pretty: bool) -> String {
     }
 }
 
-pub fn signature(binding: Option<&SteelBinding>, meta: &CapabilityMeta) -> String {
-    let name = binding
-        .map(|b| b.name.as_str())
-        .unwrap_or_else(|| meta.tool_name.as_str());
-    let Some(b) = binding else {
-        let arg = if meta.argument_mode == ArgumentMode::Spread {
-            "arg ..."
-        } else {
-            "argument"
-        };
-        return format!("(tools.{} {arg})", meta.api_path.join("."));
-    };
+pub fn signature(b: &SteelBinding) -> String {
+    let name = &b.name;
     if !matches!(b.mode, BindingMode::Object | BindingMode::Options) {
-        let arg = if meta.argument_mode == ArgumentMode::Spread {
+        let arg = if b.mode == BindingMode::Spread {
             "arg ..."
         } else {
             "argument"

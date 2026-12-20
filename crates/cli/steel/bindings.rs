@@ -203,8 +203,66 @@ pub fn arguments(
 }
 
 #[test]
+fn builtin_discovery_and_runner_encode_the_same_call_layout() {
+    use cant_host::{
+        capabilities::register_builtin_capabilities, capability::CapabilityCatalog,
+        language::GuestLanguage,
+    };
+    use serde_json::json;
+    let catalog = CapabilityCatalog::new();
+    register_builtin_capabilities(&catalog);
+    let plan = cant_lang_steel::SteelLanguage.project(catalog.metas());
+    let wire: Vec<SteelBinding> = serde_json::from_value(plan.descriptors()).unwrap();
+    let discovery = plan.discovery();
+    let tool = plan.tool_description();
+    assert_eq!(wire.len(), catalog.list().len());
+    assert_eq!(wire.len(), discovery.len());
+    for (entry, binding) in discovery.iter().zip(&wire) {
+        assert_eq!(entry.meta.api_path, binding.path);
+        assert_eq!(entry.name, binding.name);
+        assert_eq!(binding.mode, BindingMode::Object, "{}", binding.name);
+        assert!(tool.contains(&entry.signature), "{}", entry.signature);
+    }
+    let mut engine = crate::test_engine();
+    let mut encode = |name: &str, source: &'static str| {
+        let binding = wire.iter().find(|b| b.name == name).unwrap();
+        let args = engine.compile_and_run_raw_program(source).unwrap();
+        arguments(binding, &args, &BTreeMap::new())
+    };
+    assert!(tool.contains("(files/read path [#:limit limit] [#:offset offset])"));
+    assert_eq!(
+        encode("files/read", r#""demo.rs" '#:limit 5 '#:offset 2"#).unwrap(),
+        json!({"path":"demo.rs", "limit":5, "offset":2})
+    );
+    assert!(encode("files/read", "'#:limit 5").is_err());
+    assert!(tool.contains("(llm/map prompt items [#:concurrency concurrency] [#:driver driver] [#:max-items maxItems] [#:model model] [#:schema schema] [#:timeout-seconds timeoutSeconds])"));
+    assert_eq!(
+        encode(
+            "llm/map",
+            r#""label" '(1 2) '#:concurrency 2 '#:max-items 4"#
+        )
+        .unwrap(),
+        json!({"prompt":"label", "items":[1,2], "concurrency":2, "maxItems":4})
+    );
+    for source in [
+        r#""demo" '#:timeout-seconds 5"#,
+        r#""demo" '#:timeout-sec 5"#,
+    ] {
+        assert_eq!(
+            encode("agents/run", source).unwrap(),
+            json!({"task":"demo", "timeoutSec":5})
+        );
+    }
+    assert!(encode(
+        "agents/run",
+        r#""demo" '#:timeout-seconds 5 '#:timeout-sec 6"#
+    )
+    .is_err());
+}
+
+#[test]
 fn only_opted_in_string_enums_accept_matching_symbols() {
-    use cant_host::capability::{ArgumentMode, CapabilityMeta};
+    use cant_host::capability::{Arguments, CapabilityMeta};
     use cant_host::language::GuestLanguage;
     use serde_json::json;
 
@@ -217,10 +275,11 @@ fn only_opted_in_string_enums_accept_matching_symbols() {
             "plain": {"type": "string", "enum": ["fast"]}
         }}),
         result_schema: Value::Null,
-        argument_mode: ArgumentMode::Single,
-        language_hints: Map::from_iter([("steel".into(), json!({"positional": ["mode"]}))]),
+        arguments: Arguments::positional(&["mode"]),
     };
-    let wire = cant_lang_steel::SteelLanguage::new().project_bindings(&[meta]);
+    let wire = cant_lang_steel::SteelLanguage::new()
+        .project(vec![meta])
+        .descriptors();
     let [binding]: [SteelBinding; 1] = serde_json::from_value(wire).unwrap();
     let mut engine = crate::test_engine();
     let mut call = |source: &'static str| {

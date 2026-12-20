@@ -3,13 +3,13 @@
 use super::env::{CasExpectation, RoomGetOutcome, RoomSetOpts, RoomWatchFilter};
 use super::CommsHub;
 use crate::capability::{
-    opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
-    CapabilityError, CapabilityMeta,
+    opt_str, req_str, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use crate::sessions::DocumentCaller;
 use async_trait::async_trait;
 use cant_protocol::daemon::{DocumentReply, DocumentRequest, RoomBindingKind, RoomChangeOp};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn resolve_channel(ctx: &CallContext, args: &Value) -> Option<String> {
@@ -523,8 +523,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: room_mutation_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["name", "value"]),
+            arguments: Arguments::positional(&["name", "value"]),
         },
     }));
 
@@ -548,8 +547,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: room_mutation_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["name", "source"]),
+            arguments: Arguments::positional(&["name", "source"]),
         },
     }));
 
@@ -570,8 +568,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: json!({}),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["key"]),
+            arguments: Arguments::positional(&["key"]),
         },
     }));
 
@@ -612,8 +609,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -640,8 +636,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: Map::new(),
+        arguments: Arguments::Inferred,
     })));
 
     catalog.register(Arc::new(RoomDocument::Get(CapabilityMeta {
@@ -659,8 +654,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             }
         }),
         result_schema: json!({}),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["id"]),
+        arguments: Arguments::positional(&["id"]),
     })));
 
     catalog.register(Arc::new(RoomDel {
@@ -687,8 +681,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "op": { "type": "string", "enum": ["added", "updated", "removed"] }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["key"]),
+            arguments: Arguments::positional(&["key"]),
         },
     }));
 
@@ -732,8 +725,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -768,8 +760,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "note": { "type": ["string", "null"] }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["key"]),
+            arguments: Arguments::positional(&["key"]),
         },
     }));
 
@@ -795,8 +786,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "removed": { "type": "integer" }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["id"]),
+            arguments: Arguments::positional(&["id"]),
         },
     }));
 
@@ -834,8 +824,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 }

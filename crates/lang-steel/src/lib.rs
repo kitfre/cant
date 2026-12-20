@@ -6,11 +6,12 @@ pub mod presentation;
 
 use bindings::SourceView;
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::GuestLanguage;
+use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct SteelLanguage;
@@ -45,40 +46,64 @@ impl GuestLanguage for SteelLanguage {
         })
     }
 
-    fn project_bindings(&self, metas: &[CapabilityMeta]) -> Value {
-        let projected = bindings::resolve_steel_bindings(metas);
-        serde_json::to_value(projected).unwrap_or(Value::Array(vec![]))
+    fn identity(&self) -> Language {
+        cant_host::language::STEEL
     }
 
     fn binding_key(&self, path: &[String]) -> String {
-        path.iter()
-            .map(|s| bindings::kebab(s))
-            .collect::<Vec<_>>()
-            .join("/")
+        bindings::segments(path).join("/")
     }
 
-    fn binding_name(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String {
-        bindings::resolve_steel_bindings(metas)
-            .into_iter()
-            .find(|b| b.path == meta.api_path)
-            .map(|b| b.name)
-            .unwrap_or_else(|| format!("tools.{}", meta.api_path.join(".")))
+    fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
+        let bindings = bindings::resolve_steel_bindings(&metas);
+        Arc::new(SteelPlan { metas, bindings })
     }
 
-    fn signature(&self, metas: &[CapabilityMeta], meta: &CapabilityMeta) -> String {
-        let binding = bindings::resolve_steel_bindings(metas)
-            .into_iter()
-            .find(|b| b.path == meta.api_path);
-        presentation::signature(binding.as_ref(), meta)
+    fn source_description(&self) -> &'static str {
+        "Required for eval: Steel Scheme expressions; the last value is returned."
     }
 
-    fn tool_description(&self, metas: &[CapabilityMeta]) -> String {
-        let resolved = bindings::resolve_steel_bindings(metas);
-        let by_path: HashMap<&[String], &bindings::SteelBinding> =
-            resolved.iter().map(|b| (b.path.as_slice(), b)).collect();
+    fn inputs_description(&self) -> &'static str {
+        "Eval-only literal string map for multi-line text, prompts, edits, regexes, or scripts without escaping; access inside Scheme with (input 'key)."
+    }
+
+    fn format_metadata(&self, value: &Value) -> String {
+        presentation::format_steel_literal(value)
+    }
+}
+
+struct SteelPlan {
+    metas: Vec<CapabilityMeta>,
+    bindings: Vec<bindings::SteelBinding>,
+}
+
+impl BindingPlan for SteelPlan {
+    fn metas(&self) -> &[CapabilityMeta] {
+        &self.metas
+    }
+
+    fn descriptors(&self) -> Value {
+        serde_json::to_value(&self.bindings).expect("SteelBinding is JSON-compatible")
+    }
+
+    fn discovery(&self) -> Vec<Binding<'_>> {
+        self.metas
+            .iter()
+            .zip(&self.bindings)
+            .map(|(meta, b)| Binding {
+                meta,
+                name: &b.name,
+                language: "Scheme",
+                signature: presentation::signature(b),
+            })
+            .collect()
+    }
+
+    fn tool_description(&self) -> String {
+        let metas = &self.metas;
         let mut caps = Vec::new();
         let mut mcp_namespaces = BTreeSet::new();
-        for m in metas {
+        for (m, binding) in metas.iter().zip(&self.bindings) {
             if m.api_path.first().map(String::as_str) == Some("mcp") {
                 let ns = match m.api_path.get(1) {
                     Some(server) => format!("mcp/{}", bindings::kebab(server)),
@@ -87,8 +112,7 @@ impl GuestLanguage for SteelLanguage {
                 mcp_namespaces.insert(ns);
                 continue;
             }
-            let binding = by_path.get(m.api_path.as_slice()).copied();
-            caps.push(presentation::signature(binding, m));
+            caps.push(presentation::signature(binding));
         }
         caps.sort();
 
@@ -126,7 +150,7 @@ impl GuestLanguage for SteelLanguage {
         if has_path(&["files", "read"]) {
             examples.push("`(files/read \"README.md\" #:limit 80)`");
         }
-        let views: Vec<_> = resolved.iter().filter_map(|b| b.source_view()).map(|view| match view {
+        let views: Vec<_> = self.bindings.iter().filter_map(|b| b.source_view()).map(|view| match view {
             SourceView::Grep => "`(grep \"TODO|FIXME\" \"src\" #:context 2 #:limit 30)` (ripgrep; list of hits, optional multiple paths)",
             SourceView::Excerpt => "`(excerpt \"README.md\" 5 20)` (inclusive numbered lines)",
             SourceView::List => "`(ls \"src\")` (directory entries)",
@@ -235,34 +259,18 @@ impl GuestLanguage for SteelLanguage {
         )
     }
 
-    fn source_description(&self) -> &'static str {
-        "Required for eval: Steel Scheme expressions; the last value is returned."
-    }
-
-    fn inputs_description(&self) -> &'static str {
-        "Eval-only literal string map for multi-line text, prompts, edits, regexes, or scripts without escaping; access inside Scheme with (input 'key)."
-    }
-
-    fn format_metadata(&self, value: &Value) -> String {
-        presentation::format_steel_literal(value)
-    }
-
-    fn post_describe(&self, name: &str, mut value: Value, metas: &[CapabilityMeta]) -> Value {
+    fn post_describe(&self, name: &str, mut value: Value) -> Value {
         let is_builtin_binding = value.get("origin").and_then(Value::as_str) == Some("builtin")
             && value.get("kind").and_then(Value::as_str) == Some("binding")
             && value.get("initialized").and_then(Value::as_bool) == Some(true);
         if !is_builtin_binding {
             return value;
         }
-        let bindings = bindings::resolve_steel_bindings(metas);
-        let Some(binding) = bindings.iter().find(|b| {
+        let Some((meta, binding)) = self.metas.iter().zip(&self.bindings).find(|(_, b)| {
             b.name == name
                 || format!("tools.{}", b.path.join(".")) == name
                 || b.source_view().is_some_and(|view| view.name() == name)
         }) else {
-            return value;
-        };
-        let Some(meta) = metas.iter().find(|m| m.api_path == binding.path) else {
             return value;
         };
         let (sig, description, result_shape, result_schema) = match binding
@@ -282,13 +290,13 @@ impl GuestLanguage for SteelLanguage {
                 None,
             ),
             Some(SourceView::List) => (
-                presentation::signature(Some(binding), meta).replacen("files/list", "ls", 1),
+                presentation::signature(binding).replacen("files/list", "ls", 1),
                 "Compact directory listing. Returns {path, entries, limitReached} with files/list options.",
                 "{entries: [{name, path, size, type}], limitReached, path}".into(),
                 None,
             ),
             None => (
-                presentation::signature(Some(binding), meta),
+                presentation::signature(binding),
                 meta.description.as_str(),
                 cant_host::capability::format_result_shape(&meta.result_schema),
                 Some(meta.result_schema.clone()),
@@ -324,8 +332,7 @@ fn join_prose(items: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cant_host::capability::ArgumentMode;
-    use serde_json::Map;
+    use cant_host::capability::Arguments;
 
     fn meta(path: &[&str]) -> CapabilityMeta {
         CapabilityMeta {
@@ -334,8 +341,7 @@ mod tests {
             description: "test".into(),
             params_schema: json!({ "type": "object", "properties": {} }),
             result_schema: json!({ "type": "object" }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         }
     }
 
@@ -350,23 +356,25 @@ mod tests {
             (["room", "use"], "tools.room.use"),
             (["demo", "read"], "demo/read"),
         ] {
-            let projected = lang.project_bindings(&[meta(&path)]);
+            let projected = lang.project(vec![meta(&path)]).descriptors();
             assert_eq!(projected[0]["name"], expected, "{path:?}");
         }
     }
 
     #[test]
     fn invalid_call_shapes_fall_back_without_affecting_other_bindings() {
-        for hints in [
-            json!({"positional": ["missing"]}),
-            json!({"positional": ["message", "message"]}),
-            json!({"keywords": {"message": "a".repeat(257)}}),
+        for arguments in [
+            Arguments::positional(&["missing"]),
+            Arguments::positional(&["message", "message"]),
+            Arguments::fields(&[], &[("message", &"a".repeat(257))]),
         ] {
             let mut echo = meta(&["demo", "echo"]);
             echo.params_schema =
                 json!({"type": "object", "properties": {"message": {"type": "string"}}});
-            echo.language_hints.insert("steel".into(), hints);
-            let projected = SteelLanguage::new().project_bindings(&[echo, meta(&["demo", "read"])]);
+            echo.arguments = arguments;
+            let projected = SteelLanguage::new()
+                .project(vec![echo, meta(&["demo", "read"])])
+                .descriptors();
             assert_eq!(
                 projected[0],
                 json!({
@@ -383,8 +391,10 @@ mod tests {
         // Both paths would be `demo/read-many` in native Steel syntax.
         let object = meta(&["demo", "readMany"]);
         let mut spread = meta(&["demo", "read_many"]);
-        spread.argument_mode = ArgumentMode::Spread;
-        let projected = SteelLanguage::new().project_bindings(&[object, spread]);
+        spread.arguments = Arguments::Spread;
+        let projected = SteelLanguage::new()
+            .project(vec![object, spread])
+            .descriptors();
         let bindings = projected.as_array().unwrap();
         for (method, name, mode) in [
             ("readMany", "tools.demo.readMany", "single"),
@@ -400,24 +410,22 @@ mod tests {
     #[test]
     fn source_view_hints_follow_the_catalog_and_respect_shadowing() {
         let lang = SteelLanguage::new();
-        let metas = [meta(&["files", "grep"]), meta(&["files", "list"])];
-        let desc = lang.tool_description(&metas);
+        let metas = vec![meta(&["files", "grep"]), meta(&["files", "list"])];
+        let plan = lang.project(metas);
+        let desc = plan.tool_description();
         assert!(desc.contains("(grep ") && desc.contains("(ls "));
         assert!(!desc.contains("(excerpt "));
         let builtin = json!({"origin":"builtin", "kind":"binding", "initialized":true});
-        let help = lang.post_describe("grep", builtin.clone(), &metas);
+        let help = plan.post_describe("grep", builtin.clone());
         assert_eq!(help["capability"]["apiPath"], "files.grep");
         assert!(help["capability"]["signature"]
             .as_str()
             .unwrap()
             .contains("#:context"));
-        assert_eq!(
-            lang.post_describe("excerpt", builtin.clone(), &metas),
-            builtin
-        );
+        assert_eq!(plan.post_describe("excerpt", builtin.clone()), builtin);
         let mut user = builtin;
         user["origin"] = json!("user");
-        assert_eq!(lang.post_describe("grep", user.clone(), &metas), user);
+        assert_eq!(plan.post_describe("grep", user.clone()), user);
     }
 
     #[test]
@@ -432,7 +440,7 @@ mod tests {
             meta(&["background", "start"]),
             meta(&["capabilities", "describe"]),
         ];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(
             !desc.contains("agents/start"),
             "unexpected delegate example: {desc}"
@@ -461,7 +469,7 @@ mod tests {
             meta(&["agents", "start"]),
             meta(&["agents", "run"]),
         ];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(desc.contains("background jobs, and delegated workers"));
         assert!(desc.contains("(agents/start (input 'task) #:name \"review\")"));
     }
@@ -473,7 +481,7 @@ mod tests {
             meta(&["files", "read"]),
             meta(&["capabilities", "describe"]),
         ];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(!desc.contains("background jobs"));
         assert!(!desc.contains("background/start"));
         assert!(!desc.contains("delegated workers"));
@@ -494,7 +502,7 @@ mod tests {
             meta(&["channels", "open"]),
             meta(&["channels", "send"]),
         ];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(desc.contains("peer discovery and agent channels"));
         assert!(desc.contains("(peers/list)"));
         assert!(desc.contains("(channels/open #:to \"frontend\" #:message \"...\")"));
@@ -512,7 +520,7 @@ mod tests {
             meta(&["mcp", "agentic_review", "get_findings"]),
             meta(&["mcp", "agentic_review", "get_status"]),
         ];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(desc.contains("- (files/read)"));
         assert!(desc.contains("- (example/inspect)"));
         assert!(!desc.contains("slack-send-message"));
@@ -526,7 +534,7 @@ mod tests {
     fn tool_description_documents_introspection_defaults_and_multiline_inputs() {
         let lang = SteelLanguage::new();
         let metas = vec![meta(&["files", "edit"]), meta(&["sessions", "prompt"])];
-        let desc = lang.tool_description(&metas);
+        let desc = lang.project(metas).tool_description();
         assert!(desc.contains("`(get rec 'k [default])`"));
         assert!(desc.contains("`(has? rec 'k)`"));
         assert!(desc.contains("`(keys rec)`"));
@@ -549,10 +557,9 @@ mod tests {
                 "bindings": { "type": "array", "items": { "type": "object", "properties": { "key": { "type": "string" } } } }
             }
         });
-        let described = lang.post_describe(
+        let described = lang.project(vec![cap]).post_describe(
             "room/list",
             json!({"origin": "builtin", "kind": "binding", "initialized": true}),
-            &[cap],
         );
         assert_eq!(
             described["capability"]["resultShape"],

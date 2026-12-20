@@ -17,7 +17,7 @@ const INVALID_STATE: &str = "Room computation state must be an object of at most
 impl SessionManager {
     pub(crate) async fn room_compute(
         &self,
-        steel: &dyn GuestLanguage,
+        provider: &dyn GuestLanguage,
         viewer: &str,
         channel_id: &str,
         pin: &RoomBindingRevision,
@@ -39,7 +39,7 @@ impl SessionManager {
         let provenance = input
             .map(|binding| inject_data(&mut state, &binding))
             .transpose()?;
-        let command = steel.runner_command()?;
+        let command = provider.runner_command()?;
         let request = RoomComputation {
             source,
             state,

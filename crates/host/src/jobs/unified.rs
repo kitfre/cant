@@ -3,14 +3,14 @@
 //! - Shared MCP `jobs` tool schema, typed request parser, and markdown formatters.
 
 use crate::capability::{
-    is_path_disabled, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    is_path_disabled, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
     CapabilityMeta,
 };
 use crate::jobs::MAX_OUTPUT_REPLY_BYTES;
 use async_trait::async_trait;
 use cant_protocol::daemon::{ChannelNotice, CompletionNotice, JobSummary, WorkspaceSummary};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -444,23 +444,6 @@ pub fn background_tool_entry(worker_driver: &str) -> Value {
     })
 }
 
-fn steel_hints(positional: &[&str], keywords: &[(&str, &str)]) -> Map<String, Value> {
-    let mut inner = Map::new();
-    if !positional.is_empty() {
-        inner.insert("positional".into(), json!(positional));
-    }
-    if !keywords.is_empty() {
-        let mut kw = Map::new();
-        for (json_key, scheme_kw) in keywords {
-            kw.insert((*json_key).into(), Value::String((*scheme_kw).into()));
-        }
-        inner.insert("keywords".into(), Value::Object(kw));
-    }
-    let mut m = Map::new();
-    m.insert("steel".into(), Value::Object(inner));
-    m
-}
-
 fn steel_job(job: &JobSummary) -> Value {
     json!({
         "id": job.id,
@@ -625,8 +608,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "hasMore": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&[], &[("activeOnly", "active-only")]),
+        arguments: Arguments::Inferred,
     })));
 
     catalog.register(Arc::new(JobsTail(CapabilityMeta {
@@ -657,8 +639,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "output": { "type": "string" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&["id"], &[("maxBytes", "max-bytes")]),
+        arguments: Arguments::positional(&["id"]),
     })));
 
     catalog.register(Arc::new(JobsCancel(CapabilityMeta {
@@ -681,8 +662,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "cancelled": { "type": "boolean" }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_hints(&["id"], &[]),
+        arguments: Arguments::positional(&["id"]),
     })));
 }
 

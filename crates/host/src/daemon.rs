@@ -22,12 +22,13 @@ use tokio_util::sync::CancellationToken;
 fn describe_repl_request(
     request: &cant_protocol::daemon::ReplRequest,
     language: &str,
+    installed: crate::language::Language,
 ) -> (String, String, Option<String>, Option<String>) {
     use cant_protocol::daemon::ReplRequest;
     match request {
         ReplRequest::Eval { code, .. } => {
-            let lang = if language.eq_ignore_ascii_case("steel") || language.is_empty() {
-                "scheme".to_string()
+            let lang = if language.eq_ignore_ascii_case(installed.id) || language.is_empty() {
+                installed.program_format.to_string()
             } else {
                 language.to_string()
             };
@@ -476,7 +477,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::Ping => DaemonResponse::Pong {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
-                languages: vec![cant_protocol::daemon::STEEL.into()],
+                languages: vec![manager.language().identity().id.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
             DaemonRequest::Status => {
@@ -509,8 +510,11 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 let call_meta = track_sid.as_ref().map(|sid| {
                     let call_id =
                         format!("repl-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-                    let (tool_name, summary, code, lang) =
-                        describe_repl_request(&request, &key.language);
+                    let (tool_name, summary, code, lang) = describe_repl_request(
+                        &request,
+                        &key.language,
+                        manager.language().identity(),
+                    );
                     manager.sessions().emit_repl_activity(
                         sid,
                         call_id.clone(),
@@ -1143,7 +1147,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 };
                 match manager
                     .sessions()
-                    .mount_prelude(manager.steel(), manager.catalog(), prelude)
+                    .mount_prelude(manager.language(), manager.catalog(), prelude)
                     .await
                 {
                     Ok((sha256, updated)) => DaemonResponse::PreludeMounted {
@@ -1197,7 +1201,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     _ = shutdown.cancelled() => return,
                     Ok([]) | Err(_) = reader.fill_buf() => return,
                     result = manager.sessions().room_compute(
-                        manager.steel(), &session_id, &channel_id, &pin, compute_data, state,
+                        manager.language(), &session_id, &channel_id, &pin, compute_data, state,
                     ) => result,
                 };
                 let RoomBindingRevision { key, revision } = pin;

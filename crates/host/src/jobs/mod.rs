@@ -588,7 +588,7 @@ mod unified_tests {
         CallContext {
             jobs,
             catalog,
-            language: Arc::new(StubLang),
+            bindings: StubLang::empty_plan(),
             session_id: session_id.into(),
             worker_driver: "test".into(),
             cwd: PathBuf::from("/repo"),

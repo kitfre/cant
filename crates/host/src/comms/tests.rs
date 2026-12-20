@@ -24,7 +24,7 @@ fn test_ctx(comms: Arc<CommsHub>, session_id: &str, cwd: &str) -> CallContext {
         workspace: Default::default(),
         catalog,
         extra_capabilities: Vec::new(),
-        language: Arc::new(StubLang),
+        bindings: StubLang::empty_plan(),
         jobs: Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         sessions: Arc::new(crate::sessions::SessionManager::new(Arc::clone(&comms))),
         comms,

@@ -4,12 +4,12 @@ use super::{
     workspaces::Target, OpenChannelOpts, OpenMode, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS,
 };
 use crate::capability::{
-    opt_str, req_str, steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog,
-    CapabilityError, CapabilityMeta,
+    opt_str, req_str, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
+    CapabilityMeta,
 };
 use async_trait::async_trait;
 use cant_protocol::daemon::{ChannelVisibility, ChannelWorkspace, ChannelWorkspaceInput};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -633,8 +633,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: json!({ "type": "array", "items": peer_summary_schema() }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -650,8 +649,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "properties": {}
             }),
             result_schema: peer_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -670,8 +668,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: peer_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -704,8 +701,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "deliveries": { "type": "array", "items": delivery_report_schema() }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -729,8 +725,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 
@@ -747,8 +742,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: json!({ "type": "array", "items": channel_summary_schema() }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::new(),
+            arguments: Arguments::Inferred,
         },
     }));
 
@@ -766,8 +760,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 
@@ -785,8 +778,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 
@@ -813,8 +805,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "deliveries": { "type": "array", "items": delivery_report_schema() }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel", "body"]),
+            arguments: Arguments::positional(&["channel", "body"]),
         },
     }));
 
@@ -841,8 +832,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "messages": { "type": "array", "items": channel_message_schema() }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 
@@ -867,8 +857,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "messages": { "type": "array", "items": channel_message_schema() }
                 }
             }),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 
@@ -886,8 +875,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "properties": { "channel": { "type": "string" } }
                 }),
                 result_schema: channel_summary_schema(),
-                argument_mode: ArgumentMode::Single,
-                language_hints: steel_pos(&["channel"]),
+                arguments: Arguments::positional(&["channel"]),
             },
         }));
     }
@@ -907,8 +895,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel", "workspaces"]),
+            arguments: Arguments::positional(&["channel", "workspaces"]),
         },
     }));
 
@@ -928,8 +915,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel", "path"]),
+            arguments: Arguments::positional(&["channel", "path"]),
         },
     }));
 
@@ -950,8 +936,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel", "path"]),
+            arguments: Arguments::positional(&["channel", "path"]),
         },
     }));
 
@@ -971,8 +956,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }),
             result_schema: channel_summary_schema(),
-            argument_mode: ArgumentMode::Single,
-            language_hints: steel_pos(&["channel"]),
+            arguments: Arguments::positional(&["channel"]),
         },
     }));
 }

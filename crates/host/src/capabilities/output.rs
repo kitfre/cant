@@ -1,10 +1,10 @@
 //! Workspace-local process output. IDs resolve only in this generation's store, never as paths.
 
 use crate::capability::{
-    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use async_trait::async_trait;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -237,8 +237,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "required": required, "properties": properties,
             }),
             result_schema,
-            argument_mode: ArgumentMode::Single,
-            language_hints: Map::from_iter([("steel".into(), json!({ "positional": required }))]),
+            arguments: Arguments::positional(&required),
         }, read)));
     }
 }

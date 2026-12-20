@@ -48,13 +48,17 @@ impl Previews {
     }
 }
 
-fn encoded_view(reply: &ReplToolResponse, accepts: impl FnOnce(&str) -> bool) -> Option<Box<[u8]>> {
+fn encoded_view(
+    reply: &ReplToolResponse,
+    format: &str,
+    accepts: impl FnOnce(&str) -> bool,
+) -> Option<Box<[u8]>> {
     if reply.is_error || reply.status != "ok" {
         return None;
     }
     let raw = reply.raw_value.as_ref()?;
     let view = raw.get("view")?;
-    if raw.get("kind")? != "scheme" || !accepts(view.get("kind")?.as_str()?) {
+    if raw.get("kind")? != format || !accepts(view.get("kind")?.as_str()?) {
         return None;
     }
     // The client owns the full schema and rendering checks.
@@ -126,7 +130,9 @@ impl SessionManager {
         call_id: &str,
         reply: &ReplToolResponse,
     ) {
-        let Some(view) = encoded_view(reply, |kind| self.preludes.accepts(kind)) else {
+        let Some(view) = encoded_view(reply, self.preludes.language.program_format, |kind| {
+            self.preludes.accepts(kind)
+        }) else {
             return;
         };
         let mut inner = self.inner.lock().unwrap();
@@ -227,30 +233,30 @@ mod tests {
             status: "ok".into(),
             raw_value: None,
         };
-        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
         for invalid in [
             json!({"kind":"other","view":view}),
             json!({"kind":"scheme","preview":view.to_string()}),
             json!({"kind":"scheme","view":{"kind":"demo.data/v1"}}),
         ] {
             reply.raw_value = Some(invalid);
-            assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
+            assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
         }
         let mut exact = view.clone();
         exact["text"] = json!("x".repeat(MAX_VIEW_BYTES - view.to_string().len()));
         reply.raw_value = Some(json!({"kind":"scheme","view":exact}));
         reply.is_error = true;
-        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
         reply.is_error = false;
         assert_eq!(
-            encoded_view(&reply, |kind| kind == "demo.card/v1")
+            encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1")
                 .unwrap()
                 .len(),
             MAX_VIEW_BYTES
         );
         reply.raw_value.as_mut().unwrap()["view"]["text"] =
             json!(format!("{}!", exact["text"].as_str().unwrap()));
-        assert!(encoded_view(&reply, |kind| kind == "demo.card/v1").is_none());
+        assert!(encoded_view(&reply, "scheme", |kind| kind == "demo.card/v1").is_none());
     }
 
     #[test]

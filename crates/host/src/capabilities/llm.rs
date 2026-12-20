@@ -14,8 +14,7 @@
 mod pi;
 
 use crate::capability::{
-    steel_pos, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityError,
-    CapabilityMeta,
+    Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
 };
 use crate::config::{CantConfig, LlmConfig, LlmDriver};
 use crate::pool::runtime::GroupChild;
@@ -1309,8 +1308,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             "required": ["ok", "value", "text", "structured", "model", "durationMs", "usage"],
             "properties": ask_result
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["prompt"]),
+        arguments: Arguments::positional(&["prompt"]),
     })));
 
     let mut item_result = turn_properties();
@@ -1351,8 +1349,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 }
             }
         }),
-        argument_mode: ArgumentMode::Single,
-        language_hints: steel_pos(&["prompt", "items"]),
+        arguments: Arguments::positional(&["prompt", "items"]),
     })));
 }
 
