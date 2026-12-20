@@ -127,6 +127,8 @@ Set `CANT_BIN` to the absolute path of the intended `cant` before launching Pi i
 - `/jobs` (or `/delegates`) opens the jobs overlay. Enter follows recent output; ↑ or Page Up pauses, End resumes, Esc returns to the list.
 - `/cant [status|strict|hybrid|off|driver pi|agy]` checks status, switches modes or changes the worker driver, not the REPL language.
 
+For a Pi SDK worker, omit `capabilities` to give it only the REPL, with `agents` and `background` disabled. Pass `[]` for a worker without tools. Pi rejects nonempty capability lists before starting the worker.
+
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
 ### Antigravity
