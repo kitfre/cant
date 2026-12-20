@@ -91,13 +91,14 @@ impl TurnAudience {
         }
     }
 
-    fn instruction(self, room: &str) -> Option<String> {
+    fn instruction(self, room: &str, language: &str) -> Option<String> {
         Some(match self {
             Self::Direct => return None,
             Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
-                 If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the channels/send capability."
+                 If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the {send} capability.",
+                send = if language == crate::language::STEEL.id { "channels/send" } else { "channels_send" },
             ),
         })
     }
@@ -1763,6 +1764,20 @@ impl SessionManager {
         })
     }
 
+    fn room_repl_guidance(&self) -> String {
+        let room_tools = if self.language.id == crate::language::STEEL.id {
+            "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`"
+        } else {
+            "`room_set`, `room_set_fn`, `room_get` and `room_watch`"
+        };
+        format!(
+            "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
+             - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
+            name = self.language.name,
+            id = self.language.id,
+        )
+    }
+
     fn build_room_primer(
         &self,
         session_id: &str,
@@ -1805,17 +1820,7 @@ impl SessionManager {
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).".into(),
         );
-        let room_tools = if steel {
-            "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`"
-        } else {
-            "`room_set`, `room_set_fn`, `room_get` and `room_watch`"
-        };
-        header.push(format!(
-            "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
-             - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
-            name = self.language.name,
-            id = self.language.id,
-        ));
+        header.push(self.room_repl_guidance());
         if let Some(prompts) = ch.prompts.as_ref() {
             if let Some(common) = prompts.common.as_deref() {
                 header.push(common.to_string());
@@ -3174,7 +3179,7 @@ impl SessionManager {
                 .sessions
                 .get(&session_id)
                 .is_some_and(|e| e.next_turn_seq == 0);
-        let mut primer_sent = is_resume && init_outcome.resumed_natively && !needs_primer;
+        let has_native_primer = is_resume && init_outcome.resumed_natively && !needs_primer;
         let started_from_checkpoint = mgr.has_pending_checkpoint_seed(&session_id);
         let mut seed_delivered_this_handle = false;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
@@ -3337,13 +3342,14 @@ impl SessionManager {
                     ticket.set(DrainPhase::Running, Some(turn_seq));
                     let prompt = match channel_id
                         .as_deref()
-                        .and_then(|room| audience.instruction(room))
+                        .and_then(|room| audience.instruction(room, mgr.language.id))
                     {
                         Some(instruction) => format!("{instruction}\n{prompt}"),
                         None => prompt,
                     };
-                    let effective_prompt = if !primer_sent {
-                        primer_sent = true;
+                    let effective_prompt = if turns_on_handle > 0 {
+                        prompt
+                    } else if !has_native_primer {
                         let base = if let Some(ref ch_id) = channel_id {
                             match mgr.build_room_primer(
                                 &session_id,
@@ -3364,10 +3370,18 @@ impl SessionManager {
                             Some(r) => format!("{r}\n\n{base}"),
                             None => base,
                         }
+                    } else if channel_id.is_some() {
+                        // Native history can retain a different guest's primer across restarts.
+                        // Refresh only the guest guidance, independent of skill discovery.
+                        format!(
+                            "[workbench-resume]\nCurrent `repl` syntax ({}) supersedes earlier REPL instructions. Do not replay prior calls.\n{}\n\n{prompt}",
+                            mgr.language.program_format,
+                            mgr.room_repl_guidance(),
+                        )
                     } else {
-                        prompt.clone()
+                        prompt
                     };
-                    // Deliver a pending checkpoint seed even if primer_sent was already true
+                    // Deliver a pending checkpoint seed even with a native primer
                     // (e.g. branched session initialized, restarted, natively resumed before first prompt).
                     let effective_prompt = match pending_seed {
                         Some(seed) => format!("{seed}\n\n{effective_prompt}"),

@@ -2758,6 +2758,94 @@ done
     mgr.shutdown_all();
 }
 
+#[tokio::test]
+async fn native_room_resume_refreshes_repl_once_without_bridged_skills() {
+    use crate::language::{STEEL, TEST_MONTY};
+
+    let fixture = MockAcpFixture::new(
+        r#"read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r session
+printf '%s' "$session" > session.json
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"demo","configOptions":[]}}'
+for id in 10 11; do
+    read -r prompt
+    printf '%s' "$prompt" > "$id.json"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+done"#,
+    );
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(fixture.dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let mut session_id = String::new();
+    for language in [STEEL, TEST_MONTY, STEEL] {
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let mgr = Arc::new(SessionManager::build(
+            Arc::new(CommsHub::with_store(store.clone())),
+            InteractiveLaunchConfig {
+                agy: fixture.launch_config(),
+                ..Default::default()
+            },
+            Some(store.clone()),
+            Arc::new(JobManager::new(Default::default())),
+            language,
+        ));
+        let mut events = mgr.subscribe_events();
+        let fresh = session_id.is_empty();
+        if fresh {
+            session_id = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: fixture.dir.path().display().to_string(),
+                    channel: Some("#demo".into()),
+                    system_prompt: Some("Keep replies short.".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .id;
+        } else {
+            mgr.wake_session(&session_id, false).await.unwrap();
+        }
+        wait_for_status(&mut events, &session_id, SessionStatus::Idle).await;
+        for prompt in ["first", "second"] {
+            mgr.prompt(&session_id, prompt.into()).await.unwrap();
+            wait_for_status(&mut events, &session_id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &session_id, SessionStatus::Idle).await;
+        }
+        let method = if fresh { "session/new" } else { "session/load" };
+        assert_eq!(fixture.read_json("session.json")["method"], method);
+        let first = fixture.read_json("10.json");
+        let first = first["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            first.contains(&format!("Active REPL: {}", language.name)),
+            "{first}"
+        );
+        assert!(first.contains(&format!("references/{}/index.md", language.id)));
+        assert_eq!(first.contains("room/watch"), language.id == "steel");
+        assert_eq!(first.contains("room_watch"), language.id == "monty");
+        assert_eq!(first.contains("channels/send"), language.id == "steel");
+        assert_eq!(first.contains("channels_send"), language.id == "monty");
+        assert_eq!(first.contains("[workbench-context]"), fresh);
+        assert_eq!(first.contains("Keep replies short."), fresh);
+        assert_eq!(first.contains("supersedes"), !fresh);
+        assert!(!first.contains("[room skills") && !first.contains("[resumed-session-context]"));
+        let second = fixture.read_json("11.json");
+        assert!(!second["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Active REPL"));
+        let (_, turns) = mgr.session_history(&session_id).unwrap();
+        assert!(turns
+            .iter()
+            .filter(|t| t.role == "user")
+            .all(|t| matches!(t.text.as_str(), "first" | "second")));
+        mgr.shutdown_all();
+        store.shutdown();
+    }
+}
+
 #[test]
 fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset() {
     let comms = Arc::new(CommsHub::new());
