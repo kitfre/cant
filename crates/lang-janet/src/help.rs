@@ -2,6 +2,9 @@ use crate::plan::{Call, Slot};
 use crate::{field_keyword, CheckedBinding, Type};
 use std::fmt::Write;
 
+pub(super) const SOURCE: &str = "Janet parses all forms first, then runs them in order and returns the last value. Definitions persist. Later errors do not undo earlier effects.";
+pub(super) const INPUTS: &str = r#"Read literal strings with (get inputs "key"). The immutable inputs map is fresh each eval; saved values persist."#;
+
 fn hint(ty: &Type) -> String {
     match ty {
         Type::Json => "JSON".into(),
@@ -24,6 +27,10 @@ pub(super) fn signature(name: &str, call: &Call, result: &Type) -> String {
         for (i, slot) in fields.iter().enumerate() {
             let operand = if i < positional {
                 slot.keyword.clone()
+            } else if let Type::Choice { values, .. } = &slot.ty {
+                // Only direct choice operands accept Janet keywords. Result
+                // choices and values inside JSON containers remain strings.
+                format!(":{} :{}", slot.keyword, values.join("|:"))
             } else {
                 format!(":{} {}", slot.keyword, hint(&slot.ty))
             };
@@ -67,13 +74,28 @@ pub(super) fn document(
             }
         }
     }
+    match wire.as_str() {
+        "room.set" | "room.setFn" => doc.push_str(
+            "\n:based-on 0 requires absence; a positive revision must match. Omit for an unconditional write. Conflicts raise RoomEnvError.",
+        ),
+        "room.get" => doc.push_str(
+            "\nMissing binding: RoomEnvError unless you pass :default. JSON keeps string keys, even with :meta true.",
+        ),
+        "background.start" => doc.push_str(
+            "\n:notify defaults to :active. :passive queues without waking; :off or explicit cancellation suppresses notice. The receipt's :notify is a string.",
+        ),
+        "jobs.tail" => doc.push_str("\nUse the receipt's :id. Reading :output does not advance the cursor."),
+        _ => (),
+    }
     let example = match wire.as_str() {
         "files.read" => r#"(get (files/read "README.md" :limit 80) :text)"#,
         "room.set" => r#"(room/put "room/report" {"buildID" "A7"} :based-on 0)"#,
         "room.setFn" => r#"(room/publish-fn "room/id" `(fn [x] x)` :based-on 0)"#,
         "room.get" => r#"(get (room/get "room/report") "buildID")"#,
-        "background.start" => r#"(jobs/start ["cargo" "test" "-q"] :notify :active)"#,
-        "jobs.tail" => r#"(jobs/tail (get test-run :id) :max-bytes 4096)"#,
+        "background.start" => {
+            r#"(def test-run (jobs/start ["cargo" "test" "-q"] :notify :active))"#
+        }
+        "jobs.tail" => r#"(get (jobs/tail "job-id" :max-bytes 4096) :output)"#,
         _ => return doc,
     };
     write!(doc, "\nExample: {example}").unwrap();
@@ -81,10 +103,11 @@ pub(super) fn document(
 }
 
 pub(super) fn overview(bindings: &[CheckedBinding]) -> String {
-    let mut text = String::from(
-        "Persistent Janet REPL. One form per eval. Use doc with a search string or an exact symbol, or op=search/describe. \
-         Brackets in signatures mark optional operands. Pass :keyword value pairs, not an options map. \
-         Record keys are keywords; JSON keys are exact strings. Missing is nil; JSON null is cant/null.",
+    let mut text = format!(
+        "{SOURCE} {INPUTS} Use doc with a search string or symbol, or op=search/describe. \
+         Brackets mark optional operands. Pass :keyword value pairs, not an options map. \
+         Records use keyword keys; JSON uses exact string keys. Native get returns nil for a missing key. JSON null is cant/null, distinct from false. \
+         (protect expr) returns [ok value-or-error]. Tool errors have :name, :message and :binding.",
     );
     if bindings.iter().any(|b| b.name() == "files/read") {
         text.push_str(" Try (doc \"files/\") and (doc files/read).");

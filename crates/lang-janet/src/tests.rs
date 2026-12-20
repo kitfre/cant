@@ -100,12 +100,21 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
     let checked = validate_snapshot(&bindings).unwrap();
     assert_eq!(checked.len(), 95);
     assert_eq!(checked.len(), plan.discovery().len());
+    // vm.install: serial and two u32-prefixed strings per binding. Docs are
+    // rendered after Execute is decoded, not included in its wire budget.
+    let install_bytes: usize = checked
+        .iter()
+        .map(|b| 12 + b.name().len() + b.doc().len())
+        .sum();
+    assert!(install_bytes <= 2 * 1024 * 1024, "{install_bytes} bytes");
+    assert!(plan.tool_description().len() <= 16 * 1024);
 
     for (b, discovered) in checked.iter().zip(plan.discovery()) {
         assert!(expected.remove(&discovered.meta.public_name()));
         assert_eq!(b.incarnation(), 0);
         assert_eq!(b.name(), discovered.name);
         assert_eq!(b.signature(), discovered.signature);
+        assert!(b.signature().len() <= 2048, "search clips {}", b.name());
         assert!(b.doc().starts_with(b.signature()));
         assert_eq!(b.describe()["doc"], b.doc());
         assert!(!matches!(
@@ -141,6 +150,48 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
     assert!(plan.tool_description().contains(read.signature()));
     let user = json!({"name":"files/read", "origin":"user"});
     assert_eq!(plan.post_describe(read.name(), user.clone()), user);
+}
+
+#[test]
+fn workflow_help_tracks_the_active_subset() {
+    let lang = language();
+    let empty = lang.project(vec![]).tool_description();
+    assert!(empty.contains(lang.source_description()) && empty.contains("last value"));
+    assert!(empty.contains(lang.inputs_description()) && empty.contains(r#"(get inputs "key")"#));
+    assert!(empty.contains("Native get returns nil") && empty.contains("cant/null"));
+    assert!(empty.contains("(protect expr)") && empty.contains(":binding"));
+    assert!(!empty.contains("room/get") && !empty.contains("jobs/start"));
+
+    let plan = lang.project(
+        metas()
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m.public_name().as_str(),
+                    "room.get" | "room.set" | "background.start" | "jobs.tail"
+                )
+            })
+            .collect(),
+    );
+    let overview = plan.tool_description();
+    let bindings = validate_snapshot(&snapshot(plan.as_ref())).unwrap();
+    assert_eq!(bindings.len(), 4);
+    for b in bindings {
+        assert!(overview.contains(b.signature()));
+        let doc = b.doc();
+        match b.name() {
+            "room/get" => assert!(doc.contains("RoomEnvError unless you pass :default")),
+            "room/put" => assert!(doc.contains(":based-on 0") && doc.contains("unconditional")),
+            "jobs/start" => {
+                assert!(b.signature().contains(":notify :active|:passive|:off"));
+                assert!(
+                    doc.contains(":notify is a string") && doc.contains("explicit cancellation")
+                );
+            }
+            "jobs/tail" => assert!(doc.contains(":output") && doc.contains("cursor")),
+            other => panic!("unexpected workflow {other}"),
+        }
+    }
 }
 
 #[test]
@@ -220,6 +271,31 @@ fn open_room_json_is_not_a_record_and_cas_is_never_defaulted() {
 }
 
 #[test]
+fn room_get_preserves_explicit_fallback_and_open_metadata() {
+    let get = route("room/get");
+    let key = || Json(json!("room/report"));
+    assert_eq!(wire(&get, &[key()]), json!({"key":"room/report"}));
+    assert!(get.encode(&[key(), kw("default"), Nil]).is_err());
+    for default in [json!(false), Value::Null] {
+        assert_eq!(
+            wire(&get, &[key(), kw("default"), Json(default.clone())]),
+            json!({"key":"room/report", "default":default})
+        );
+    }
+    assert_eq!(
+        wire(&get, &[key(), kw("meta"), Json(json!(true))]),
+        json!({"key":"room/report","meta":true})
+    );
+    let meta = json!({
+        "key":"room/report", "kind":"value", "value":{"buildID":"A7"},
+        "ownerHandle":"demo", "ownerSessionId":"s-demo", "shape":"hash", "rev":1, "updatedMs":10
+    });
+    let result = get.checked_result(meta.clone()).unwrap();
+    assert_eq!(result.ty, &Type::Json);
+    assert_eq!(result.value, meta);
+}
+
+#[test]
 fn argv_and_choice_lower_once() {
     let start = route("jobs/start");
     assert_eq!(start.path(), ["background", "start"]);
@@ -233,13 +309,34 @@ fn argv_and_choice_lower_once() {
     for bad in [json!([]), json!([1]), json!("cargo test")] {
         assert!(start.encode(&[Json(bad)]).is_err());
     }
+    let receipt = start
+        .checked_result(json!({
+            "id":"job1", "status":"running", "pid":null, "notify":"active"
+        }))
+        .unwrap();
+    assert!(matches!(receipt.ty, Type::Record { .. }));
+    assert_eq!(receipt.value["notify"], "active");
+    assert_eq!(receipt.value.get("pid"), Some(&Value::Null));
+    let tail = route("jobs/tail");
     assert_eq!(
         wire(
-            &route("jobs/tail"),
-            &[Json(json!("job1")), kw("max-bytes"), Json(json!(4096))]
+            &tail,
+            &[
+                Json(receipt.value["id"].clone()),
+                kw("max-bytes"),
+                Json(json!(4096))
+            ]
         ),
         json!({"id":"job1","maxBytes":4096})
     );
+    let result = tail
+        .checked_result(json!({
+            "id":"job1", "kind":"script", "name":"cargo", "status":"succeeded", "elapsedMs":10,
+            "startedAtMs":1, "finishedAtMs":11, "summary":"done", "output":"ok"
+        }))
+        .unwrap();
+    assert!(matches!(result.ty, Type::Record { .. }));
+    assert_eq!(result.value["output"], "ok");
 }
 
 fn external(incarnation: u64, arguments: Arguments) -> Bindings {

@@ -89,11 +89,11 @@ impl GuestLanguage for JanetLanguage {
     }
 
     fn source_description(&self) -> &'static str {
-        "One Janet form per eval. Definitions persist. Use doc with a search string or an exact symbol for live help."
+        help::SOURCE
     }
 
     fn inputs_description(&self) -> &'static str {
-        "Literal inputs are not supported by this Janet worker."
+        help::INPUTS
     }
 
     fn format_metadata(&self, value: &Value) -> String {

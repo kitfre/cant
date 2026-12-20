@@ -6,7 +6,14 @@ mod codec;
 mod tests;
 
 use codec::{Encoder, Reader};
-use std::{collections::HashSet, ffi::c_void, fmt, marker::PhantomData, ptr::NonNull, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::c_void,
+    fmt,
+    marker::PhantomData,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 const CAP: usize = 2 * 1024 * 1024;
 const CONSOLE: usize = 64 * 1024;
@@ -170,9 +177,18 @@ impl Vm {
         Ok(result)
     }
 
-    /// M1 accepts exactly one top-level form. Resolve each Call before eval.
-    pub fn eval(&mut self, source: &str) -> Result<Step, Error> {
-        self.step(Op::Eval, source.as_bytes())
+    /// Parse the entire submission, then run forms in order, returning the
+    /// last result. Resolve each Call with resume. An error stops evaluation
+    /// without rolling back earlier effects or definitions.
+    pub fn eval(&mut self, source: &str, inputs: &BTreeMap<String, String>) -> Result<Step, Error> {
+        let mut data = Encoder::default();
+        data.string(source)?;
+        data.count(inputs.len())?;
+        for (key, value) in inputs {
+            data.string(key)?;
+            data.string(value)?;
+        }
+        self.step(Op::Eval, &data.bytes)
     }
     pub fn resume(&mut self, reply: Result<&Value, &Value>) -> Result<Step, Error> {
         let (op, v) = match reply {

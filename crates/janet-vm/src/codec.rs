@@ -79,7 +79,7 @@ impl Encoder {
             Value::Opaque(_) => Err(Error("cannot resume with an opaque value")),
         }
     }
-    fn count(&mut self, n: usize) -> Result<(), Error> {
+    pub fn count(&mut self, n: usize) -> Result<(), Error> {
         if n > NODES - self.nodes {
             return Err(Error("Janet value limit"));
         }

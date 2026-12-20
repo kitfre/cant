@@ -11,7 +11,7 @@
 #endif
 
 /* Keep these declarations in sync with src/lib.rs. */
-enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536 };
+enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
 enum Op { START, INSTALL, LOOKUP, EVAL, RESUME, DENY };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, MISSING, HOST, USER, CORE };
 typedef struct { size_t len, printed; uint32_t serial; } Report;
@@ -21,7 +21,9 @@ typedef struct {
     JanetTable *base, *env;
     JanetFunction *factory;
     JanetFiber *pending;
-    Janet null;
+    JanetArray *forms, *input_cell;
+    int32_t next_form;
+    Janet null, inputs_key;
     size_t printed;
     uint8_t console[CONSOLE];
 } Bridge;
@@ -75,9 +77,19 @@ static void start(Bridge *b) {
     /* Native doc falls back to module/find on a miss. Give it no paths to
      * probe, so an unknown or retired symbol prints normal missing help. */
     janet_table_put(b->base, janet_ckeywordv("module-paths"), janet_wrap_tuple(janet_tuple_n(NULL, 0)));
-    /* The core protect macro expands through let. */
-    const char *allow[] = {"defn", "doc", "get", "print", "+", "=", "put", "error",
-                           "let", "protect", "int/s64", "int/u64", NULL};
+    const char *allow[] = {
+        "doc", "print", "error", "protect", "defn", "let", "->", "->>", "when", "unless",
+        "cond", "case", "and", "or", "each", "eachp", "for", "loop",
+        /* loop emits as-macro with literal transformers for :let, :when,
+         * :unless and :repeat. It applies that literal, not an evaluator. */
+        "as-macro",
+        "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
+        "nil?", "empty?", "type", "length", "get", "get-in", "has-key?", "put", "keys",
+        "values", "pairs", "first", "last", "slice", "range", "map", "filter", "reduce",
+        "partial", "identity", "apply", "array/push", "freeze", "thaw-keep-keys",
+        "string", "string/split", "string/join", "string/trim", "string/has-prefix?",
+        "string/has-suffix?", "string/find", "string/replace-all", NULL
+    };
     for (int i = 0; allow[i]; i++) {
         Janet key = janet_csymbolv(allow[i]);
         Janet entry = janet_table_rawget(core, key);
@@ -86,6 +98,16 @@ static void start(Bridge *b) {
     }
     b->null = janet_wrap_abstract(janet_abstract(&null_type, 1));
     janet_def(b->base, "cant/null", b->null, "Explicit JSON null, distinct from nil.");
+
+    /* A def would bake this submission's value into compiled closures. A
+     * dynamic def reads the same cell at runtime, but unlike a var cannot
+     * be assigned by set. Only this entry (not the env) gets :redef. */
+    janet_var(b->base, "inputs", janet_wrap_nil(),
+              "Immutable literal strings for this submission. (get inputs \"key\") returns nil if absent.");
+    b->inputs_key = janet_csymbolv("inputs");
+    JanetTable *entry = janet_unwrap_table(janet_table_rawget(b->base, b->inputs_key));
+    janet_table_put(entry, janet_ckeywordv("redef"), janet_wrap_true());
+    b->input_cell = janet_unwrap_array(janet_table_rawget(entry, janet_ckeywordv("ref")));
 
     /* Compile only constant bootstrap source, in a private environment.
      * Capture the serial and yield the ordered raw tail, never &named: that
@@ -303,40 +325,85 @@ static int lookup(Bridge *b, Reader *r, Writer *w, Report *out) {
     return owner == b->base ? CORE : USER;
 }
 
+/* Parse everything before compiling anything: even compilation can change
+ * the environment. Drain completed forms promptly since parser_produce
+ * shifts all remaining arguments. The parser is a GC-managed abstract and
+ * never crosses an unlock; only the forms and active fiber need roots. */
 static void prepare(Bridge *b, Reader *r) {
+    uint32_t len = word(r);
+    const uint8_t *source = take(r, len);
     JanetParser *p = janet_abstract(&janet_parser_type, sizeof(*p));
     janet_parser_init(p);
-    for (size_t i = 0; i < r->n; i++) janet_parser_consume(p, r->p[i]);
-    janet_parser_eof(p);
-    if (janet_parser_status(p) == JANET_PARSE_ERROR) janet_panic(janet_parser_error(p));
-    if (!janet_parser_has_more(p)) janet_panic("expected one Janet form");
-    Janet form = janet_parser_produce(p);
-    if (janet_parser_has_more(p)) janet_panic("expected one Janet form");
+    b->forms = janet_array(8);
+    janet_gcroot(janet_wrap_array(b->forms));
+    b->next_form = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len) janet_parser_eof(p);
+        else janet_parser_consume(p, source[i]);
+        if (janet_parser_status(p) == JANET_PARSE_ERROR) janet_panic(janet_parser_error(p));
+        while (janet_parser_has_more(p)) {
+            if (b->forms->count == FORMS) janet_panic("too many Janet forms");
+            janet_array_push(b->forms, janet_parser_produce(p));
+        }
+    }
+    if (!b->forms->count) janet_panic("expected a Janet form");
+
+    uint32_t count = word(r);
+    if (count > NODES) janet_panic("too many inputs");
+    JanetKV *inputs = janet_struct_begin((int32_t)count);
+    for (uint32_t i = 0; i < count; i++) {
+        Janet key = janet_wrap_string(string(r));
+        janet_struct_put(inputs, key, janet_wrap_string(string(r)));
+    }
+    if (r->n) janet_panic("trailing input");
+    b->input_cell->data[0] = janet_wrap_struct(janet_struct_end(inputs));
+}
+
+static void compile_next(Bridge *b) {
+    Janet form = b->forms->data[b->next_form++];
     JanetCompileResult cr = janet_compile(form, b->env, janet_cstring("repl"));
     if (cr.status != JANET_COMPILE_OK) janet_panics(cr.error);
+    /* Compilation installs top-level definitions, including destructuring.
+     * Local bindings are fine, but never let a global hide the fresh cell. */
+    if (!janet_checktype(janet_table_rawget(b->env, b->inputs_key), JANET_NIL))
+        janet_panic("cannot redefine inputs");
     b->pending = janet_fiber(janet_thunk(cr.funcdef), 64, 0, NULL);
     b->pending->env = b->env;
     janet_gcroot(janet_wrap_fiber(b->pending));
 }
 
-static void release(Bridge *b) {
+static void release_fiber(Bridge *b) {
     if (b->pending) janet_gcunroot(janet_wrap_fiber(b->pending));
     b->pending = NULL;
 }
 
+/* Also called on longjmp: no allocation, including on a failed compile. */
+static void finish(Bridge *b) {
+    release_fiber(b);
+    if (b->forms) janet_gcunroot(janet_wrap_array(b->forms));
+    b->forms = NULL;
+    b->input_cell->data[0] = janet_wrap_nil();
+    janet_table_remove(b->env, b->inputs_key);
+}
+
 static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int lock) {
     Janet input = janet_wrap_nil(), value;
+    JanetSignal sig = op == DENY ? JANET_SIGNAL_ERROR : JANET_SIGNAL_OK;
     if (op == EVAL) prepare(b, r);
     else {
         input = decode(r, 0);
         if (r->n) janet_panic("trailing input");
     }
-    // Do not suspend the collector during guest evaluation. The fiber is
-    // rooted across steps; the VM stores the input before executing code.
-    janet_gcunlock(lock);
-    JanetSignal sig = janet_continue_signal(b->pending, input, &value,
-        op == DENY ? JANET_SIGNAL_ERROR : JANET_SIGNAL_OK);
-    janet_gclock();
+    for (;;) {
+        if (!b->pending) compile_next(b);
+        /* Run unlocked. The fiber stores the input before executing code. */
+        janet_gcunlock(lock);
+        sig = janet_continue_signal(b->pending, input, &value, sig);
+        janet_gclock();
+        if (sig != JANET_SIGNAL_OK || b->next_form == b->forms->count) break;
+        release_fiber(b);
+        input = janet_wrap_nil();
+    }
     if (sig == JANET_SIGNAL_YIELD) {
         if (!janet_checktype(value, JANET_TUPLE)) return FATAL;
         JanetTuple pair = janet_unwrap_tuple(value);
@@ -347,7 +414,6 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
     }
     if (sig != JANET_SIGNAL_OK && sig != JANET_SIGNAL_ERROR) return FATAL;
     encode(w, value, 0, 1);
-    release(b);
     return sig == JANET_SIGNAL_OK ? COMPLETE : FAILED;
 }
 
@@ -360,7 +426,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
-        release(b);
+        if (op >= EVAL) finish(b);
         if (op < EVAL || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         JanetString message = janet_unwrap_string(b->trap.payload);
         if (janet_string_length(message) > CAP - 5) return FATAL;
@@ -383,6 +449,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
         case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         default: event = FATAL;
     }
+    if (op >= EVAL && event != CALL) finish(b);
     janet_restore(&b->trap); /* also restores the original GC lock */
     out->len = w.len;
     out->printed = b->printed;

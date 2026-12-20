@@ -10,11 +10,12 @@ use cant_janet_vm::{Event, Value, Vm};
 use cant_lang_janet::{CheckedBinding, JANET};
 use cant_protocol::runner::{
     encode_frame, ChildMessage as Child, ConsoleLevel, ParentMessage as Parent, RunnerIdentity,
-    RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, MAX_SOURCE_BYTES,
+    RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
     RUNNER_PROTOCOL_VERSION,
 };
 use serde_json::Value as Json;
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
 };
@@ -123,8 +124,9 @@ impl Wire {
         registry: &Registry,
         run: &str,
         source: &str,
+        inputs: &BTreeMap<String, String>,
     ) -> io::Result<Reply> {
-        let mut step = vm.eval(source).map_err(io::Error::other)?;
+        let mut step = vm.eval(source, inputs).map_err(io::Error::other)?;
         let mut calls = 0;
         loop {
             if !step.console.is_empty() {
@@ -192,7 +194,8 @@ impl Wire {
                 || program.format != JANET.program_format
                 || program.source.len() > MAX_SOURCE_BYTES
                 || !preludes.is_empty()
-                || !inputs.is_empty()
+                || serde_json::to_vec(&inputs)?.len() > MAX_INPUTS_BYTES
+                || (!inputs.is_empty() && !matches!(program.repl, Some(RunnerReplOp::Eval { .. })))
             {
                 return Err(io::Error::other("Invalid or unsupported Janet program"));
             }
@@ -202,7 +205,7 @@ impl Wire {
                 .ok_or_else(|| io::Error::other("Missing REPL operation"))?
             {
                 RunnerReplOp::Eval { .. } => {
-                    self.eval(&mut vm, &registry, &run_id, &program.source)?
+                    self.eval(&mut vm, &registry, &run_id, &program.source, &inputs)?
                 }
                 op => registry.metadata(&mut vm, op)?,
             };

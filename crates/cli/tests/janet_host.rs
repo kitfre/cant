@@ -14,7 +14,7 @@ use cant_protocol::{
         AdapterScope, DaemonResponse, ExternalCapabilitySpec, ReplRequest, ReplToolResponse,
         WorkspaceKey,
     },
-    runner::{ChildMessage, HostCallRequest, DEFAULT_MAX_PROTOCOL_BYTES},
+    runner::{ChildMessage, HostCallRequest, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -380,6 +380,73 @@ async fn real_host() {
     timeout(Duration::from_secs(20), host_gate()).await.unwrap();
 }
 
+#[tokio::test]
+async fn multi_form_files_and_literal_inputs() {
+    let (mut g, _capture) = Gate::start();
+    fs::write(g.dir.path().join("README.md"), "# Build\nA guide.\n# Run\n").unwrap();
+    let code = r##"(doc "files/")
+(doc files/read)
+(def headings
+  (->> (get (files/read "README.md" :limit 80) :text)
+       (string/split "\n")
+       (filter (partial string/has-prefix? "# "))))
+(first headings)"##;
+    let guide = g.eval(code).await;
+    assert_eq!(guide.raw_value, Some(json!("# Build")), "{}", guide.text);
+    let text = clean(&guide.text);
+    let desc = g.describe().await;
+    let doc = clean(desc["doc"].as_str().unwrap());
+    assert!(
+        text.split_once(&doc).unwrap().0.contains("files/read"),
+        "{text}"
+    );
+    assert_eq!(
+        g.calls(),
+        [("files/read".into(), json!({"path":"README.md","limit":80}))]
+    );
+    assert_eq!(
+        g.ok("(map string/trim headings)").await,
+        json!(["# Build", "# Run"])
+    );
+
+    let literal = "δ\0\n\" (files/read \"index.txt\")";
+    let reply = g
+        .run(ReplRequest::Eval {
+            code: r#"(defn body [] (get inputs "body"))
+(files/read "index.txt")
+[(body) (get inputs (get inputs "key"))]"#
+                .into(),
+            inputs: [
+                ("body".into(), literal.into()),
+                ("key".into(), "雪\0".into()),
+                ("雪\0".into(), "".into()),
+            ]
+            .into(),
+        })
+        .await;
+    assert_eq!(
+        reply.raw_value,
+        Some(json!([literal, ""])),
+        "{}",
+        reply.text
+    );
+    assert_eq!(g.ok("(nil? (body))").await, true);
+    let failed = g
+        .run(ReplRequest::Eval {
+            code: r#"(def prior (body)) (error "stop") (files/read "index.txt")"#.into(),
+            inputs: [("body".into(), "saved".into())].into(),
+        })
+        .await;
+    assert!(
+        failed.is_error && failed.text.contains("stop"),
+        "{}",
+        failed.text
+    );
+    assert_eq!(g.ok("[prior (nil? (body))]").await, json!(["saved", true]));
+    g.counts(2, 0);
+    g.mgr.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 fn assert_isolation(pid: u32) {
     for fd in 0..3 {
@@ -430,17 +497,28 @@ fn script(messages: &[Value], success: bool) -> Vec<Value> {
     #[cfg(target_os = "linux")]
     assert_isolation(child.id());
     let mut input = child.stdin.take().unwrap();
+    // Consume each call before supplying its response (or simulating loss by
+    // closing stdin). This also avoids filling both pipes on large transcripts.
+    let mut frames = output
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let mut replies = Vec::new();
     for msg in messages {
         input.write_all(format!("{msg}\n").as_bytes()).unwrap();
+        loop {
+            let frame = frames.next().expect("worker closed before replying");
+            let console = frame["type"] == "console";
+            replies.push(frame);
+            if !console {
+                break;
+            }
+        }
     }
     if success {
         writeln!(input, "{}", json!({"type":"shutdown"})).unwrap();
     }
     drop(input);
-    let replies = output
-        .lines()
-        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
-        .collect::<Vec<_>>();
+    replies.extend(frames);
     assert_eq!(child.wait().unwrap().success(), success, "{replies:?}");
     replies
 }
@@ -497,24 +575,33 @@ fn protocol_and_retirement() {
 }
 
 // Real catalog metadata, scripted replies only. No room or adapter is contacted.
-fn room(source: &str) -> Value {
+fn workflow(source: &str) -> Value {
     let catalog = CapabilityCatalog::new();
     capabilities::register_builtin_capabilities(&catalog);
     let metas = catalog
         .metas()
         .into_iter()
-        .filter(|m| m.api_path == ["room", "get"] || m.api_path == ["room", "set"])
+        .filter(|m| {
+            matches!(
+                m.api_path.join(".").as_str(),
+                "room.get" | "room.set" | "background.start" | "jobs.tail"
+            )
+        })
         .collect();
     projected(source, metas)
 }
 
 fn answer(value: Value) -> Value {
-    json!({"type":"tool_result","runId":"demo","callId":"1","ok":true,"value":value})
+    reply("1", value)
+}
+
+fn reply(id: &str, value: Value) -> Value {
+    json!({"type":"tool_result","runId":"demo","callId":id,"ok":true,"value":value})
 }
 
 #[test]
 fn parent_frame_limit_excludes_the_newline() {
-    let run = room(r#"(do (room/get "room/demo") 7)"#);
+    let run = workflow(r#"(do (room/get "room/demo") 7)"#);
     let n = DEFAULT_MAX_PROTOCOL_BYTES - answer(json!("")).to_string().len();
     for extra in [0, 1] {
         let result = answer(json!("x".repeat(n + extra)));
@@ -536,13 +623,13 @@ fn room_cas_and_open_objects() {
     let data = json!({"nextOffset":9_007_199_254_740_993_u64,"next-offset":false,"details":{"basedOn":null}});
     let frames = script(
         &[
-            room(r#"(room/put "room/demo" {} :based-on nil)"#),
-            room(r#"(room/put "room/demo" {} :based-on cant/null)"#),
-            room(r#"(def raw (room/get "room/demo"))"#),
+            workflow(r#"(room/put "room/demo" {} :based-on nil)"#),
+            workflow(r#"(room/put "room/demo" {} :based-on cant/null)"#),
+            workflow(r#"(def raw (room/get "room/demo"))"#),
             answer(data.clone()),
-            room(r#"(get (room/put "room/demo" raw :based-on 0) :channel-id)"#),
+            workflow(r#"(get (room/put "room/demo" raw :based-on 0) :channel-id)"#),
             answer(receipt.clone()),
-            room(r#"(room/put "room/demo" cant/null)"#),
+            workflow(r#"(room/put "room/demo" cant/null)"#),
             answer(receipt),
         ],
         true,
@@ -564,4 +651,157 @@ fn room_cas_and_open_objects() {
         json!({"name":"room/demo","value":null})
     );
     assert_eq!(frames[7]["ok"], true);
+}
+
+#[test]
+fn serialized_input_limit() {
+    let size = MAX_INPUTS_BYTES - json!({"x":"\n"}).to_string().len();
+    for extra in [0, 1] {
+        let mut run = execute(r#"(length (get inputs "x"))"#, false);
+        run["inputs"] = json!({"x":format!("\n{}", "x".repeat(size+extra))});
+        assert_eq!(run["inputs"].to_string().len(), MAX_INPUTS_BYTES + extra);
+        let frames = script(&[run], extra == 0);
+        assert_eq!(frames.len(), 1);
+        if extra == 0 {
+            assert_eq!(frames[0]["value"], size + 1);
+        } else {
+            assert_eq!(frames[0]["type"], "fatal");
+        }
+    }
+}
+
+fn expect_call(frame: &Value, id: &str, path: [&str; 2], args: Value) {
+    assert_eq!(
+        frame,
+        &json!({"type":"tool_call","runId":"demo","callId":id,"request":{"kind":"path","path":path,"args":args}})
+    );
+}
+
+const START: &str = r#"(def test-run (jobs/start ["cargo" "test" "-q"] :notify :active))"#;
+
+#[test]
+fn job_receipt_across_submissions_and_lost_reply() {
+    let start = workflow(START);
+    let args = json!({"script":"cargo","args":["test","-q"],"notify":"active"});
+    let frames = script(
+        &[
+            start.clone(),
+            answer(json!({"id":"demo-job","status":"running","pid":null,"notify":"active"})),
+            workflow("(-> test-run (get :id) (jobs/tail :max-bytes 4096) (get :output))"),
+            answer(
+                json!({"id":"demo-job","kind":"script","name":"cargo","status":"succeeded", "elapsedMs":7,"startedAtMs":11,"finishedAtMs":18,"summary":"done","output":"passed"}),
+            ),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 4, "{frames:?}");
+    expect_call(&frames[0], "1", ["background", "start"], args.clone());
+    assert_eq!(frames[1]["value"][":id"], "demo-job");
+    expect_call(
+        &frames[2],
+        "1",
+        ["jobs", "tail"],
+        json!({"id":"demo-job","maxBytes":4096}),
+    );
+    assert_eq!(frames[3]["value"], "passed");
+
+    // Accepted by the scripted parent, then EOF: outcome indeterminate. No retry.
+    let lost = script(&[start], false);
+    assert_eq!(lost.len(), 2);
+    expect_call(&lost[0], "1", ["background", "start"], args);
+    assert_eq!(lost[1]["type"], "fatal");
+}
+
+#[test]
+fn parse_before_dispatch_but_no_rollback_on_runtime_failure() {
+    let frames = script(
+        &[
+            workflow(&format!("(def never 1) (print 2) {START} (")),
+            workflow("never"),
+            workflow(&format!("{START} (error \"stop\") {START}")),
+            answer(json!({"id":"only","status":"running","pid":null,"notify":"active"})),
+            workflow("(get test-run :id)"),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 5, "{frames:?}");
+    for i in [0, 1, 3] {
+        assert_eq!(frames[i]["type"], "complete");
+        assert_eq!(frames[i]["ok"], false);
+    }
+    assert_eq!(frames[2]["request"]["path"], json!(["background", "start"]));
+    assert_eq!(frames[4]["value"], "only");
+}
+
+#[test]
+fn room_roundtrip_and_caught_conflict() {
+    let data = json!({"buildID":"A7","details":{"basedOn":false,"note":null}});
+    let conflict = json!({"type":"tool_result","runId":"demo","callId":"1","ok":false,"error":{"name":"RoomEnvError","message":"already present"}});
+    let frames = script(
+        &[
+            workflow(
+                r#"(def report (room/put "room/report"
+  {"buildID" "A7" "details" {"basedOn" false "note" cant/null}}
+  :based-on 0))
+(-> report (get :key) (room/get) (get-in ["details" "basedOn"]))"#,
+            ),
+            answer(
+                json!({"channelId":"ch-demo","key":"room/report","rev":1,"shape":"hash","op":"added","diff":null}),
+            ),
+            reply("2", data.clone()),
+            workflow(
+                r#"(def [ok result] (protect (room/put "room/report" {} :based-on 0)))
+[ok (get result :name)]"#,
+            ),
+            conflict,
+            workflow(
+                r#"(def [found err] (protect (room/get "room/absent")))
+(def message [(get result :message) found (get err :name)])
+(def details (get (room/get "room/report") "details"))
+[(nil? (get details "missing")) (= (get details "note") cant/null)]"#,
+            ),
+            json!({"type":"tool_result","runId":"demo","callId":"1","ok":false,"error":{"name":"RoomEnvError","message":"missing"}}),
+            reply("2", data.clone()),
+            workflow("message"),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 9, "{frames:?}");
+    expect_call(
+        &frames[0],
+        "1",
+        ["room", "set"],
+        json!({"name":"room/report","value":data,"basedOn":0}),
+    );
+    expect_call(
+        &frames[1],
+        "2",
+        ["room", "get"],
+        json!({"key":"room/report"}),
+    );
+    assert_eq!(frames[2]["value"], false);
+    expect_call(
+        &frames[3],
+        "1",
+        ["room", "set"],
+        json!({"name":"room/report","value":{},"basedOn":0}),
+    );
+    assert_eq!(frames[4]["value"], json!([false, "RoomEnvError"]));
+    expect_call(
+        &frames[5],
+        "1",
+        ["room", "get"],
+        json!({"key":"room/absent"}),
+    );
+    expect_call(
+        &frames[6],
+        "2",
+        ["room", "get"],
+        json!({"key":"room/report"}),
+    );
+    assert_eq!(frames[7]["value"], json!([true, true]));
+    assert_eq!(
+        frames[8]["value"],
+        json!(["already present", false, "RoomEnvError"])
+    );
 }
