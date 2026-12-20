@@ -3,12 +3,18 @@ use super::*;
 use cant_host::config::PersistenceConfig;
 use std::path::Path;
 
+#[path = "durable/finish.rs"]
+mod finish;
+#[path = "durable/restart.rs"]
+mod restart;
+
 struct Disk {
     mgr: ReplManager,
     key: WorkspaceKey,
     session: Arc<AdapterSession>,
     rx: mpsc::Receiver<DaemonResponse>,
     calls: Vec<Value>,
+    on_call: fn(&Value),
 }
 
 fn eval(code: &str) -> ReplRequest {
@@ -72,6 +78,7 @@ impl Disk {
             session,
             rx,
             calls: vec![],
+            on_call: |_| {},
         }
     }
 
@@ -86,6 +93,7 @@ impl Disk {
                         panic!("unexpected synthetic message")
                     };
                     assert_eq!(tool_name, "demo.read");
+                    (self.on_call)(&args);
                     self.calls.push(args.clone());
                     self.session.resolve_result(&call_id, true, Some(args), None);
                 }

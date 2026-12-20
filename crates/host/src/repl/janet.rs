@@ -1,5 +1,8 @@
 //! Private checkpoint lifecycle. A live runner and the cursor returned for
 //! that precise attempt move together. No retry after a dispatch fence.
+#[cfg(test)]
+mod tests;
+
 use super::*;
 use crate::{
     executor::{ExecutionOutput, PreparedRun},
