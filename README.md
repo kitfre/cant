@@ -2,189 +2,182 @@
 
 # Cant
 
-A local Steel Scheme REPL daemon, background jobs runner, and MCP server for coding agents.
+Cant is a local workbench for coding agents. Search a repository, keep the matches in a live REPL, then filter them on the next turn without rereading the files. Run jobs in the background and share selected data with other sessions on the same machine.
 
-Has adapters for [Pi](adapters/pi), [Antigravity](adapters/antigravity), [Codex](adapters/codex), and other harnesses plus a `cant` CLI and stdio MCP server.
+Use the CLI, stdio MCP server, or adapters for [Pi](#pi), [Antigravity](#antigravity) and [Codex](adapters/codex/). One daemon runs **Steel** (Scheme, the default) or **Monty** (a Python subset). Both call the same host operations. Available operations depend on the client and policy.
 
 ## Install
 
-Cant runs Steel in a native child process on Linux and macOS. One Cargo install puts both `cant` and `cant-steel-runner` side by side in Cargo's bin directory:
+On Linux or macOS with Rust 1.98 or newer:
 
-```bash
+```sh
 cargo install --locked --git https://github.com/kitfre/cant.git cant
 ```
 
-If Cargo refuses to overwrite a previously installed binary, rerun the command with `--force`.
+From a checkout, use `cargo install --locked --path crates/cli` instead. For a local build, run `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`. Keep `cant`, `cant-steel-runner` and `cant-monty-runner` together from the same build. No Python installation or container service is needed to evaluate code.
 
-From a checkout, use `cargo install --locked --path crates/cli` to install, or `cargo build --release --locked` to build both binaries into `target/release/`. The daemon finds the runner next to its own executable unless `CANT_STEEL_RUNNER` is set. No container service is needed.
+Use only [trusted projects and agents](#security--notes): host operations run with your permissions.
 
-### Pi
+## Quickstart
 
-```bash
-pi install /path/to/cant/adapters/pi
-```
-
-The extension picks up `target/release/cant` from the checkout automatically (or `CANT_BIN`, or `cant` on your `PATH`) and starts the daemon when needed.
-
-### Antigravity
-
-```bash
-export PATH="$PWD/target/release:$PATH"
-mkdir -p ~/.gemini/config/plugins
-ln -s "$(pwd)/adapters/antigravity" ~/.gemini/config/plugins/cant
-```
-
-Start Antigravity with `cant` on its `PATH`; both the MCP server and the hooks use it.
-
-Cant runs `agy` workers in a fresh local `agy acp --stdio` session (tested with Antigravity CLI 1.5.20). It selects Antigravity's `default` permission mode and denies permission requests sent to Cant, without prompting or remembering a decision. It uses `agy` on the daemon's `PATH` or `CANT_AGY_BIN`. For model overrides, use a model ID advertised by Antigravity.
-
-ACP workers reject `#:capabilities` and `#:output-schema` rather than treating them as suggestions.
-
-### Codex
-
-See [the Codex plugin](adapters/codex/) to install the Cant REPL and Steel skill in Codex. To use your local Codex login for a delegated worker without installing the plugin:
+On a fresh install, `cant repl` starts the daemon when needed. These two commands share the default CLI session in the current directory:
 
 ```sh
-cant repl '(agents/run "Reply with the word pong." #:driver "codex")'
+cant repl --language steel '(define timings (list 11 5 8)) (apply + timings)'
+cant repl --language steel '(filter (lambda (ms) (> ms 7)) timings)'
 ```
 
-`#:driver` overrides the workspace driver for that worker only. Use `#:model` alongside it to select a model. Both keywords also work on `agents/start`.
+Expect `24`, then the two measurements `11` and `8`. To try Python **without changing your normal daemon**, run this in a terminal:
 
-The daemon starts a private `codex app-server` for each worker (tested CLI: 0.171.0). It uses `codex` on the daemon’s `PATH`, or `CANT_CODEX_BIN`. Restart an older daemon before trying the new driver.
-
-### CLI
-
-```bash
-cant repl '(define xs (list 1 2 3)) (map (lambda (x) (* x 10)) xs)'
-cant repl --op inspect --origin user
-cant repl   # interactive
-
-cant jobs
-cant shutdown  # stop the daemon without starting one
-cant restart   # start a fresh daemon using this binary
+```sh
+(
+  set -eu
+  demo=$(mktemp -d /tmp/cant-demo.XXXXXXXX)
+  export CANT_CONFIG="$demo/config.json" CANT_SOCKET="$demo/cant.sock" CANT_DATA_DIR="$demo/data"
+  printf 'Demo socket: %s\n' "$CANT_SOCKET"
+  printf '%s\n' '{"language":"monty"}' > "$CANT_CONFIG"
+  cant repl --language monty 'timings = [11, 5, 8]
+sum(timings)'
+  cant repl --language monty '[ms for ms in timings if ms > 7]'
+  cant shutdown
+  rm -r "$demo"
+)
 ```
 
-Both lifecycle commands discard the old daemon’s in-memory REPL bindings and jobs. After updating Cant, run `cant restart` in a terminal, then `/reload` in Pi to reconnect. If you only built from a checkout, use `target/release/cant` in place of `cant`. Use `--socket PATH` to target a separate daemon for testing.
+The Python example returns the same values. For an interactive session, insert `cant repl` before `cant shutdown`. The terminal accepts one line at a time; pass multiline code as a single quoted argument as above. Use `:vars` and `:history` to look around, or `cant repl --session demo` for a different workspace. If the demo stops early, shut down its daemon with `cant --socket /path/to/demo/cant.sock shutdown` before deleting the temporary directory.
+
+## Switching languages
+
+1. Choose the daemon and save anything you need from its live sessions. Finish jobs first. To change your normal daemon, **merge** `"language": "monty"` into the top-level [config](#config) object. The only values are `steel` and `monty`, lowercase. Omission selects Steel on startup. `python` and `scheme` are program formats, not selectors.
+2. From a terminal with the intended binary and environment, run `cant restart --drain 30`. This replaces the daemon on that socket, waiting up to 30 seconds for admitted turns. Work still running can be interrupted. Editing config alone doesn't switch a running daemon.
+3. Check `cant ping` for `"languages": ["monty"]`, then verify with `cant repl --language monty '2 + 3'` (expect `5`). `cant repl --language steel` now rejects the mismatch. `cant mcp --language steel` checks when the bridge first needs the REPL, not necessarily at process startup. The flag asserts a language; it never changes one. Without it, clients use the sole language reported by the daemon, not the driver, source syntax or edited config. Offline `cant skills render --language …` selects documentation only.
+4. Reopen interactive terminals, restart MCP bridges and their clients, and reload Pi (`/reload`, or restart Pi for environment changes). Refresh cached plugins after upgrades. Clients pin the language for their lifetime. Wait for fresh tool help; don't resend old source on a timeout or mismatch. In a managed room, refresh [skills and processes](#skills-catalog--cross-harness-delivery) too.
+
+**Roll back** by setting `"language": "steel"`, restarting and refreshing clients the same way, then checking `cant repl --language steel '(+ 2 3)'`. Use the **new binaries** in both directions. The v22 database migration scopes installed helpers by language; changing the selector does not downgrade the database.
+
+**Troubleshooting:** Check `command -v cant` in the launching environment. Use an absolute executable path if another installation shadows it. The daemon looks for runners beside itself unless `CANT_STEEL_RUNNER` or `CANT_MONTY_RUNNER` overrides the corresponding path. An invalid `language` is an error, not a fallback to Steel. Correct the config and stale overrides; reinstall missing or mismatched runners together. A reachable socket alone doesn't prove evaluation works. If a restart is slow, check `cant status` and the expected socket before issuing another command. Don't switch interpreters to recover a failed request.
+
+**Custom clients:** require exactly one supported ID in `Ping`'s `languages` reply. Carry it explicitly on workspace keys, including for inspection, reset and close. If the route changes, reconnect and obtain fresh help rather than guessing a language or replaying a request.
+
+Use `--socket PATH` or `CANT_SOCKET` to target a daemon. A different socket alone does **not** isolate durable state. For parallel trials give each daemon its own absolute `CANT_CONFIG`, `CANT_SOCKET` and `CANT_DATA_DIR`, as in the demo. The working files and user permissions are still shared.
 
 ## Working with data
 
-The same [Steel library](skills/steel/references/data.md) is available in the CLI and agent workspaces. Filter and group records without writing a temporary script:
+From this checkout's root, run just the block for the active language. Find the install section, then read its heading using the saved line number on the next turn:
 
-```scheme
-(define rows (jsonl/parse (get (files/read "scores.jsonl") 'text)))
-(->> rows
-     (filter (lambda (row) (get row 'ok)))
-     (group-by 'team)
-     (map-values (lambda (team) (stats/describe (pluck 'score team)))))
+**Steel**
+
+```sh
+cant repl --language steel '(define hits (get (files/grep "^## Install$" #:path "README.md") "matches")) (length hits)'
+cant repl --language steel '(get (files/read "README.md" #:offset (get (car hits) "line") #:limit 1) "text")'
 ```
 
-Use `csv/parse` for CSV (fields stay strings), `sort-by` for stable ordering and `index-by` for keyed lookups. `repl` search finds pure procedures; `capabilities/describe` documents host operations.
+**Monty**
 
-- **Truncated preview?** Check `(results)` and `(shape (result 42))` using the submission number from the header. Narrow with `page`, `lines`, `sample` or `table`. Recent immutable results are bounded; use `define` for work you want to keep.
-- **Long process log?** Use `#:capture #t` on `system/exec` or `scripts/run`, then [search or page the captured streams](skills/steel/references/shell-and-output.md). Preview limits and process capture are separate.
-- **Runner restarted?** Inspect [history and pinned data](skills/steel/references/repl.md) before retrying. Nothing replays automatically. `cant repl --session demo` selects a named live session in the current directory. For data that must survive a daemon restart, explicitly `workspace/save` to a new JSON file and `workspace/load` it later. This never restores executable state.
-
-## Using it in Pi
-
-In Pi, Cant defaults to strict mode, which replaces the built-in file, bash, and `mcp__*` tools with the `repl` tool.
-
-If Pi's `codemode` tool is also active, prefer direct `repl` for ongoing workspace work and use codemode for Pi-specific tools or JavaScript orchestration. `tools.repl(...)` reaches the same Steel workspace as a direct call; codemode's `store()` and `load()` are separate. In Pi's `codemode.mode: "only"`, call Cant through `tools.repl(...)`.
-
-Cant also adds a few commands:
-
-- `/repl` opens an interactive Steel window attached to the same workspace the agent is using (`:vars`, `:history`, `:load <id>`, `:reset`).
-- `/jobs` (or `/delegates`) opens the jobs overlay. Enter follows the selected job’s recent output. Press ↑ or Page Up to pause and scroll back, End to resume following, or Esc to return to the list. When the running-jobs footer is visible and the prompt is empty, press ↓ to open the overlay.
-- `/cant [status|strict|hybrid|off|driver pi|agy]` checks daemon status, switches modes, or changes the worker driver (defaults to `pi`).
-
-### Examples
-
-Bind search results and keep working with them on later turns:
-
-```scheme
-(define crates (get (files/find "Cargo.toml") 'paths))
-(define manifests (files/read-many crates))
-
-(map (lambda (f)
-       (obj (path (get f 'path))
-            (lines (get f 'totalLines))))
-     manifests)
+```sh
+cant repl --language monty 'hits = files_grep("^## Install$", path="README.md")["matches"]
+len(hits)'
+cant repl --language monty 'files_read("README.md", offset=hits[0]["line"], limit=1)["text"]'
 ```
 
-Run a few independent calls at the same time:
+Expect `1`, then the line `## Install`. For a `repl` **tool** call, pass literal strings in `inputs` instead of interpolating them into source. Use the first request in Steel or the second in Monty; both return `5`:
 
-```scheme
-(parallel-calls
-  (grep "TODO|FIXME" "crates" #:glob "*.rs" #:context 2 #:limit 30)
-  (excerpt "README.md" 1 20)
-  (ls "crates"))
+```json
+{"op":"eval","code":"(string-length (input 'label))","inputs":{"label":"north"}}
 ```
 
-These [source views](skills/steel/references/files.md) display numbered code and compact listings but retain structured values. `grep` uses ripgrep libraries (no `rg` executable needed) and returns a list of hits. `excerpt` reads 1-based inclusive lines. For example, `(pluck 'path (car (last-result)))` reuses the first result above without another search.
-
-Kick off background work or hand something to a Pi subagent (both show up live in `/jobs` and notify when they finish):
-
-```scheme
-(background/start (scripts/inline "sh" "cargo test --workspace"))
-
-(define audit (agents/start "Audit crates/host for unwrap() calls in non-test code"
-                            #:name "unwrap-audit"))
-;; After completion:
-(agents/result (get audit 'id))
+```json
+{"op":"eval","code":"len(input_text('label'))","inputs":{"label":"north"}}
 ```
 
-Coordinate two Pi sessions connected to the same local Cant daemon. In the first session’s `/repl`, announce a handle and open a room:
+Inputs last one submission. `cant repl --op search --query files` finds operations; describe a name with `cant repl --op describe --name files/read` (Steel) or `cant repl --op describe --name files_read` (Monty). Use `cant repl --op inspect --origin user` for your own bindings. Examples of the live tool's signatures:
 
-```scheme
-(peers/announce #:name "demo-parser" #:topic "Parser examples")
-(channels/open #:name "parser-demo" #:topic "Agree on sample inputs")
+| Task | Steel | Monty |
+| --- | --- | --- |
+| Inspect a command result | `(get (system/exec "git" '("status" "--short")) 'exitCode)` | `system_exec("git", ["status", "--short"])["exitCode"]` |
+| List active jobs | `(jobs/list #:active-only #t)` | `jobs_list(active_only=True)` |
+| Find local peers | `(peers/list)` | `peers_list()` |
+| List recent results | `(results)` | `results()` |
+| Revisit submission 3 | `(result 3)` | `result(3)` |
+| Recall the last result | `(last-result)` | `last_result()` |
+
+[Steel](skills/repl/references/steel/index.md) uses slash/kebab-case names and includes [data helpers](skills/repl/references/steel/data.md) and [source views](skills/repl/references/steel/files.md). [Monty](skills/repl/references/monty/index.md) uses flat snake_case names and keyword arguments (`as_` for Python's `as`). Returned JSON keys keep their spelling, including `exitCode` and `totalLines`. Monty is not CPython: don't assume the full standard library, installed packages, local imports or direct OS access. Use host operations for files, processes and HTTP. Running an external Python script is a separate host process, not part of the REPL.
+
+### What survives?
+
+- **Next submission:** define or assign values in the same session and directory. Recent results are bounded. A truncated display need not mean a truncated value; process output limits are separate. Request capture on supported commands for large logs and use the output operations to search them.
+- **Runner loss:** bindings, recent results and captured output can disappear. Inspect `cant repl --op history` and explicit data pins (`workspace/pins` or `workspace_pins`). A failed evaluation may already have changed state or run commands. Cant doesn't undo or replay those effects.
+- **Reset, close or daemon restart:** even the live history and pins go away. `cant shutdown` stops the daemon without starting one. Save important data explicitly, for example as a JSON file. With persistence enabled, room data, published documents and context records are stored separately under retention limits. They don't restore a live interpreter or running jobs.
+
+## Connect an agent
+
+For a generic MCP client, configure `cant mcp` as a stdio server with `cant` on the client's `PATH`. Use `cant-repl` in the bundled adapters and follow only the references selected by the live tool. For native names, permissions and fallbacks, see [capability bindings](docs/capability-bindings.md).
+
+### Pi
+
+From a checkout:
+
+```sh
+pi install "$PWD/adapters/pi"
 ```
 
-In the second session’s `/repl`, find the peer, join the room, and send a question:
+Set `CANT_BIN` to the absolute path of the intended `cant` before launching Pi if needed. By default strict mode replaces the built-in file, bash and `mcp__*` tools with `repl`. If Pi's codemode is active, `tools.repl(...)` reaches the same workspace as a direct call; codemode's `store()` and `load()` are separate. In `codemode.mode: "only"`, use `tools.repl(...)`.
 
-```scheme
-(peers/list #:query "demo-parser")
-(channels/join "#parser-demo")
-(channels/send "#parser-demo" "Should the empty input be a valid example?")
-```
-
-Back in the first session, read the conversation and reply:
-
-```scheme
-(channels/read "#parser-demo" #:unread #f)
-(channels/send "#parser-demo" "Yes, include it alongside a nonempty input.")
-```
-
-Named rooms created by `channels/open` are discoverable by other local peers. For a one-to-one conversation instead, use `(channels/open #:to "demo-parser" #:message "Can you review the sample inputs?")` from the second session. See [peers and channels](skills/steel/references/channels.md) for waiting on replies and attaching workers.
-
-Call any MCP tools loaded in Pi from Scheme under `mcp/<server>/<tool>`:
-
-```scheme
-(capabilities/search "mcp/")
-```
-
-You can check the arguments for any capability with `(capabilities/describe 'files/edit)`. For implementation details, see [how Cant projects capability bindings](docs/capability-bindings.md).
+- `/repl` opens the agent's workspace (`:vars`, `:history`, `:load <id>`, `:reset`).
+- `/jobs` (or `/delegates`) opens the jobs overlay. Enter follows recent output; ↑ or Page Up pauses, End resumes, Esc returns to the list.
+- `/cant [status|strict|hybrid|off|driver pi|agy]` checks status, switches modes or changes the worker driver, not the REPL language.
 
 Trusted Pi extensions can opt in to REPL-only capabilities via the `cant:repl:collect:v1` event (see [`repl-providers.ts`](adapters/pi/src/repl-providers.ts)). Register a `pi.events.on` listener in the extension factory and append `{ spec, invoke }` entries to the supplied array synchronously. Cant collects them at interactive session start and calls them only during an active agent REPL call. A provider owns argument validation, authorization, and any user confirmations; no direct Pi tool is registered.
 
-## Client-mounted Steel preludes and previews
+### Antigravity
 
-Trusted local clients can install pure Steel helpers across workspaces using the daemon socket. For example:
+With `cant` on `PATH` for both the MCP server and hooks, link the plugin from the checkout root:
+
+```sh
+mkdir -p ~/.gemini/config/plugins
+ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant
+```
+
+Use native Antigravity subagents and its background MCP tool in the plugin. Separately, Cant's `agy` workers use a fresh local `agy acp --stdio` session (tested with Antigravity CLI 1.5.20). The daemon uses `agy` on its `PATH` or `CANT_AGY_BIN`, selects the `default` permission mode and denies permission requests sent to Cant without prompting or remembering a decision. Use an advertised model ID. ACP workers reject explicit capability lists and output schemas.
+
+### Codex
+
+See the [Codex plugin](adapters/codex/) for installation, hook approval, statusline, terminal attachment and a separate CLI worker example. The plugin uses native subagents. For Cant delegates the daemon starts a private `codex app-server` for each worker (tested CLI: 0.171.0), using `codex` on its `PATH` or `CANT_CODEX_BIN`.
+
+## Background work and rooms
+
+Use `cant jobs` to inspect ongoing work. Where enabled, start a build with `(background/start "cargo" '("check"))` or `background_start("cargo", ["check"])`. For delegates the `driver` and `model` options apply to that worker only. Use completion notifications instead of polling.
+
+Sessions on the same daemon can discover peers, open channels and coordinate in rooms. Named public rooms are discoverable by other local peers. See the [Steel](skills/repl/references/steel/channels.md) or [Monty](skills/repl/references/monty/channels.md) channel guide and the [workspace pool guide](docs/workspace-pool.md) for separate checkouts.
+
+A room can hold shared JSON values and source-backed functions. Plain data remains data across a language switch. A function belongs to the guest that published it (legacy entries are Steel). Switching doesn't translate it or authorize running it under another guest. To use a different implementation, review and publish matching source deliberately.
+
+Clients can explicitly invoke a **room computation** pinned to a shared function's key and exact revision. Use a self-contained function expression such as `(lambda (state) (get state 'label))` in Steel or `lambda state: state["label"]` in Monty. Each call uses a fresh runner with matching mounts, not live bindings, history or host operations. The client supplies a JSON object; only Cant may inject `state.data` from a shared value. Limits are 64 KiB of input and 512 KiB of JSON output. See [Steel](skills/repl/references/steel/room-env.md) or [Monty](skills/repl/references/monty/room-env.md) for publication and revision checks.
+
+## Client-mounted helpers and previews
+
+A trusted local client can install helpers over the daemon socket. Send only the version matching the active guest. For example, these requests define the same card format:
 
 ```json
 {"type":"mount_prelude","name":"demo.card","language":"steel","preview_kinds":["demo.card/v1"],"source":"(define (demo/card label) (obj (kind \"demo.card/v1\") (text label)))","exports":[{"name":"demo/card","signature":"(demo/card label)","doc":"Build a labeled card."}]}
 ```
 
-The host hashes the language, preview kinds, source and exports, checks changed source in a fresh sandboxed Steel VM process without host capabilities, then saves it. The `prelude_mounted` reply includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` returns the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes a mount. Every definition, including private helpers and syntax-rules macros, must be distinct from built-ins and other mounts. Live user bindings take precedence. If installation fails in a workspace, the request fails without resetting it; update or remove the failing mount before retrying. Only install trusted source: the check is not a proof of purity. Mounts run in live workspaces on the next request and in fresh room computations. Existing user closures may retain previous bindings.
+```json
+{"type":"mount_prelude","name":"demo.card","language":"monty","preview_kinds":["demo.card/v1"],"source":"def demo_card(label):\n    return {'kind': 'demo.card/v1', 'text': label}\n","exports":[{"name":"demo_card","signature":"demo_card(label)","doc":"Build a labeled card."}]}
+```
 
-Names match `[a-z][a-z0-9._-]{0,63}`. Each mount supports up to 64 KiB of source, 8 preview kinds and 128 documented exports; the full set is limited to 32 mounts and 512 KiB of encoded JSON. `describe` and `search` expose signatures and docs. Mounted bindings are excluded from the default user inventory.
+The host hashes the language, preview kinds, source and exports, and checks changed source in a fresh runner without host capabilities before saving. This check isn't proof of purity. `prelude_mounted` includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` lists the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes the active guest's mount, not the other guest's copy.
 
-A successful top-level Steel record with a registered string `kind` can carry a structured JSON preview independent of display truncation. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created.
+- Use distinct names for definitions, including private helpers. Use plain top-level `def` statements with literal defaults for Monty, without decorators or annotations. Treat a changed Monty mount set as a workspace generation change; don't rely on existing bindings surviving it. Steel can update helpers on the next request, but existing closures may retain older definitions.
+- Mount names match `[a-z][a-z0-9._-]{0,63}`. Limits: 64 KiB of source, 8 preview kinds and 128 documented exports per mount; 32 mounts and 512 KiB of encoded JSON per active set. Use `search` and `describe` to discover exports. For instance, Kea supplies view constructors and client helpers such as `kea_view_context` in Monty. Don't assume those exist on a standalone daemon.
+
+A successful top-level record (Steel) or dictionary (Monty) with a registered string `kind` can carry a structured JSON preview independent of display truncation. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created. To try the examples, return `(demo/card "North")` or `demo_card("North")` directly after mounting. The client should receive a `demo.card/v1` view in the matching `scheme` or `python` result.
 
 The trusted local viewer can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. The same-user management socket is the trust boundary, not authentication by session ID.
 
 ## Published room documents
 
-A preview stays private until someone explicitly publishes it in Kea. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can [list metadata and read a saved value from Steel](skills/steel/references/room-env.md#reading-published-room-documents). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
+A preview stays private until someone explicitly publishes it in Kea. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can list metadata and read a saved value (`room/documents` and `room/document` in Steel; `room_documents` and `room_document` in Monty). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
 
 The trusted local Kea client uses the same identity and exact room ID checks as previews. For example:
 
@@ -204,19 +197,21 @@ A room client can advertise up to 16 `reply_capabilities` on `channel_send` and 
 
 ## Live capability changes
 
-A matching Steel runner adds adapter and reply procedures without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. `bound?` can stay true after removal. Check `capabilities/describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
+Matching runners can add adapter and reply functions without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A saved name isn't proof of availability. Check `capabilities/describe` or `capabilities_describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
 
-Within one generation, each path reserves its tool and normalized Steel name, owner (session adapter, global adapter or reply), input schema and argument hints. A compatible return can revive a saved procedure. If two new adapter paths normalize to the same Steel name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. User bindings and macros win name conflicts. Disabled namespaces still apply on every request.
+Within one generation, each path reserves its tool and normalized guest name, owner (session adapter, global adapter or reply), input schema and argument hints. A compatible return can revive a saved procedure. If two new adapter paths normalize to the same guest name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. Disabled namespaces still apply on every request.
 
 Exact tool names take precedence over dotted or slash path fallbacks, independent of registration order. If an exact target is disabled or incompatible, its competing external path is withheld too. External paths beginning with the literal `tools.` namespace are withheld because that prefix already addresses dotted bindings.
 
-The entire runner request (including projected bindings, preludes, source and inputs) must fit in 2 MiB. Oversize requests fail before submission without consuming an ID, reserving names or resetting Steel. If even an empty evaluation would exceed the limit, `tool_info` returns an error instead of advertising that projection.
+The entire runner request (including projected bindings, preludes, source and inputs) must fit in 2 MiB. Oversize requests fail before submission without consuming an ID, reserving names or resetting the workspace. If even an empty evaluation would exceed the limit, `tool_info` returns an error instead of advertising that projection.
 
-The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Older runners only get initial names. A change to built-ins or which built-ins are visible still restarts the workspace before submission. Nothing is replayed.
+The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). A change to built-ins or which built-ins are visible still restarts the workspace before submission. Nothing is replayed.
 
 ## Skills catalog & cross-harness delivery
 
 A trusted local client can include `workbench_skills` on a room-bound `session_start` request. The array contains complete, self-contained `SKILL.md` strings, not paths. The snapshot replaces the room's workbench catalog after process spawn. Omit it to reuse the catalog, or send `[]` to clear it. No agent-facing registration tool is exposed.
+
+**After an upgrade or language switch**, don't rely on a cached plain skill containing examples for the other guest. Before resuming existing managed sessions, have the trusted client register the complete current workbench sources on a new authorized room launch. Prompt sync and remounting helpers don't replace that catalog. Start fresh driver processes to restage skills and verify the active references and live skill reads. Respect disabled, conflicting or unavailable skills.
 
 Workbench snapshots use a strict two-field header (`---`, `name: demo-guide`, `description: Explain the example.`, `---` on separate lines) and a nonempty Markdown body. Names are lowercase ASCII slugs starting with a letter (64 bytes max). A snapshot is limited to 32 documents and 256 KiB in total.
 
@@ -237,11 +232,11 @@ The administrative `skills` RPC manages reviewed snapshots and non-destructive S
 Cross-harness delivery is honest about driver capabilities:
 - **Pi**: stages validated, normalized `SKILL.md` snapshots into a private `0700` `--skill` directory for the process lifetime, passing `--no-skills` when at least one Pi-native or package skill is disabled or conflicted, or as a fail-closed fallback if skill discovery errors or hits its scan limit (reserving slots for trusted local Pi package skills unless disabled/conflicted).
 - **Antigravity (`agy`) & Codex**: bridges non-native active skills via a bounded `[room skills]` launch index and marks disabled native skills via `[disabled room skills]`, reporting delivery modes from the final bounded launch plan.
-- **Steel REPL**: live managed sessions can inspect and read their authorized effective-enabled skills via read-only `(skills/list)` and `(skills/read "<name>")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
+- **REPL**: live managed sessions can inspect enabled skills via read-only `(skills/list)` and `(skills/read "demo-guide")` or `skills_list()` and `skills_read("demo-guide")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
 
 ## Pure sub-LM calls (`llm/ask` & `llm/map`)
 
-Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks in Steel outside its main chat window:
+Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks outside its main chat window. These calls send data to the selected model provider. Signatures below are Steel; in Monty use `llm_ask(prompt, input=data)` and `llm_map(prompt, items, concurrency=4)`.
 
 - `(llm/ask prompt [#:input data] [#:driver driver] [#:model model] [#:schema json-schema] [#:timeout-seconds secs])` — single pure turn returning `{ok, value, text, structured, model, durationMs, usage, error?}` (`value` holds the structured result when `#:schema` is passed, else `text`).
 - `(llm/map prompt items [#:driver driver] [#:model model] [#:schema json-schema] [#:concurrency n] [#:max-items n] [#:timeout-seconds secs])` — bounded concurrent map (default concurrency `4`, hard max `8`; default `max-items` `64`, hard max `128`; `128 KiB` per serialized item; `32 KiB` prompt; `5..=300s` timeout) preserving input order with per-item error isolation.
@@ -250,7 +245,7 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 - **Pi** defaults to `openai-codex/gpt-6-luna`. Use an exact built-in `provider/model` (up to 128 bytes; each `/`-separated segment must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, so `:suffix` IDs are unsupported) with a current Pi OAuth login; no fuzzy matching, API keys, custom providers or credential refresh. Pi requests disable catalog fallbacks, reject reported model substitutions and omit commentary from the answer. If a login is missing or needs refresh, renew it in Pi. Example: `(llm/ask "Return only the sum" #:driver "pi" #:input "2 + 3")`.
 - **Pi `#:schema`** uses native strict JSON Schema on `openai-codex` Responses models only. Use an inline object schema (max `32 KiB`), with `additionalProperties: false` and every property listed in `required` on every object. Use typed properties, `items` for arrays and nested `anyOf` for alternatives; no references. Use strings for integers outside JavaScript's safe range. Unsupported providers and invalid root shapes raise upfront, even for empty maps. Pi's installed `pi-schema` checks each answer locally without coercion; missing validation support, schema compilation failures and malformed or mismatched answers yield `error.kind = "schema"`. No prompt or tool fallback.
 - **Pi installation:** requires a trusted Node >=22.19 on the daemon's `PATH` and a managed or npm Pi installation with the `ModelRuntime` SDK (tested with Pi 1.10.0). Cant locates that SDK via the absolute `$CANT_PI_BIN` or `pi` on `PATH`; point directly at the launcher, not a shim. Login location: `$PI_CODING_AGENT_DIR/auth.json` (absolute profile directory) or `~/.pi/agent/auth.json`. These paths come from the daemon, not call arguments.
-- **Runner protocol ceilings:** Steel-to-host tool requests are capped at `2 MiB` aggregate per call (`DEFAULT_MAX_PROTOCOL_BYTES`), and `llm/*` replies are budgeted to `1920 KiB` aggregate (dropping duplicate `text` before converting excess rows to bounded `error.kind = "size"` entries so successful siblings are never lost).
+- **Runner protocol ceilings:** Runner-to-host tool requests are capped at `2 MiB` aggregate per call (`DEFAULT_MAX_PROTOCOL_BYTES`), and `llm/*` replies are budgeted to `1920 KiB` aggregate (dropping duplicate `text` before converting excess rows to bounded `error.kind = "size"` entries so successful siblings are never lost).
 - **Isolation:** each turn has an empty temporary `HOME` / `XDG_*` profile and private working directory. `agy --no-server` stages only cached OAuth credentials, a tool-less agent and deny-all settings, with slash commands disabled. Pi uses one SDK completion, **not** a CLI or agent session. Its Node child has a cleared environment, read permission for installed modules and the login file, no filesystem writes or child processes, and no settings, extensions, context files, tools, MCP or session persistence. Both receive prompts over stdin, run in supervised process groups killed on exit/timeout/cancellation, and set `CANT_SUB_LLM=1` to block nested Cant calls. This is profile isolation, not an OS sandbox against arbitrary same-user processes.
 
 ```scheme
@@ -263,10 +258,10 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 
 ## Durable context frames, checkpoints & auto-rotation (`ctx/*`)
 
-Cant records an append-only durable frame log in SQLite (schema v20: `context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
+Cant records an append-only durable frame log in SQLite (`context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
 
 - **Passive capture:** `user` and `assistant` turns plus session-scoped `repl_eval` executions (with bounded 256 KiB bodies and per-session retention GC that preserves pinned frames and checkpoint-cited frames) are recorded automatically.
-- **Steel `ctx/*` capabilities:**
+- **Context operations** (Steel signatures below; Monty examples: `ctx_log(limit=10)`, `ctx_frame(id)`, `ctx_checkpoint(brief="Review tests", rotate=False)`):
   - `(ctx/log [#:since cp] [#:kind kind] [#:limit n] [#:pinned #t/#f])` — cheap metadata inventory (never dumps raw bodies).
   - `(ctx/frame id [#:offset n] [#:limit n])` — lossless full-body fetch with UTF-8 byte paging (`nextOffset`).
   - `(ctx/pin id)` / `(ctx/unpin id)` — protect owned frames from observation masking and retention GC.
@@ -279,18 +274,19 @@ Cant records an append-only durable frame log in SQLite (schema v20: `context_fr
 
 ## Security & notes
 
-**Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with [channels/update](skills/steel/references/channels.md#updating-a-room) exposes its existing chat history and Room Env to other local peers.
+**Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with `channels/update` or `channels_update` exposes its existing chat history and Room Env to other local peers.
 
 The local Unix socket (mode `0600`) is an administrative interface. Unscoped requests, including search and event subscriptions, are trusted, and clients supply their own session IDs. Private rooms are not encrypted or a sandbox against processes running as the same OS user: such processes can use the socket directly or read local files. A workbench exposing `ui/*` to agents must check the daemon-supplied caller ID against its displayed and cached rooms; legacy UI adapters are denied these capabilities.
 
-**Use Cant only with trusted projects and agents.** Steel runs in a separate process using Steel’s sandboxed VM (`Engine::new_sandboxed()`), with a cleared environment, private working directory, `/dev/null` stdio, resource limits, and timeouts. This is not an OS-level or filesystem sandbox; OS sandboxing belongs at a higher layer (e.g. containers or VM isolation). Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
+**Use Cant only with trusted projects and agents.** Each guest runs in a separate native process with a cleared environment, private working directory, resource limits and timeouts. This is not an OS-level or filesystem sandbox; OS sandboxing belongs at a higher layer (e.g. containers or VM isolation). Host capabilities and delegated workers intentionally run with your user permissions, independently of those runner limits. The default Antigravity driver denies permission requests sent to Cant. This is not a sandbox: Antigravity can still run actions its own configuration permits without asking. Pi strict mode routes tools through Cant; it is not a security boundary.
 
 ## Config
 
-Optional config lives at `~/.config/cant/config.json` (or `$CANT_CONFIG`):
+Config lookup: `$CANT_CONFIG`, then `$XDG_CONFIG_HOME/cant/config.json` if set, otherwise `~/.config/cant/config.json`. State directory: `$CANT_DATA_DIR`, then `persistence.dataDir`, then `$XDG_DATA_HOME/cant` or `~/.local/share/cant`. Example config:
 
 ```json
 {
+  "language": "steel",
   "disabledNamespaces": [],
   "workerDriver": "agy",
   "workerModel": null,
@@ -307,4 +303,4 @@ Optional config lives at `~/.config/cant/config.json` (or `$CANT_CONFIG`):
 
 ## License
 
-MIT
+Cant is [MIT-licensed](LICENSE). When redistributing `cant-monty-runner`, include the [Monty 1.7.0 MIT license](third-party/monty/LICENSE) and the [CPython license](third-party/monty/stdlib/LICENSE) and [modification notice](third-party/monty/stdlib/NOTICE) for its embedded standard library modules. These files are reproduced from the [Monty crate](https://crates.io/crates/monty/1.7.0), which vendors selected modules from CPython 3.14.10.

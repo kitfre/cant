@@ -31,25 +31,52 @@ still checks the live route. See [live changes](../README.md#live-capability-cha
 The adapter edge retains `steelPositional` and the contract byte encoding;
 omission and an explicit empty array are distinct.
 
-Steel is the only installed provider. A provider implements `GuestLanguage`
-(`crates/host/src/language.rs`), including a collision key consistent with its
-projection, runner command and identity. The CLI injects it at startup, not per
-request. Program format and language ID determine execution and prelude routing.
-There is no runtime language switch.
+Steel and Monty project the same `api_path` (`["files", "read"]`). For example,
+`(files/read "README.md" #:limit 1)` and `files_read("README.md", limit=1)` both send
+`{"path":"README.md","limit":1}`. The reply field `totalLines` keeps that exact
+spelling. A display name is not a wire path, and an operation need not have the
+same name as its exact tool. Consult the live `describe` output instead of
+transliterating an arbitrary tool name.
 
-## What remains Steel-specific
+Steel's slash/kebab spelling, dotted `tools.*` fallback, `x-steel-symbols`
+and macros are guest-specific. Monty projects flat snake_case functions
+and keyword arguments. Its `MontyBinding::encode` translates arguments back
+to wire keys before a `HostCallRequest::Path`. An opaque object may take
+one dictionary rather than a series of keywords. Neither guest's convenient
+syntax changes the operation's schema or grants access.
 
-- `crates/lang-steel/src`: native slash/kebab spelling, reservations, dotted
-  `tools.*` fallback, `x-steel-symbols`, source views, signatures, tool prose
-  and literal rendering. A collision in projection falls back to dotted calls;
-  conflicting external names can instead be withheld **before** projection.
-- `crates/cli/steel`: descriptor validation and Steel value conversion, exact
-  tool/raw calls, constructors, macros, pure helpers and VM behavior.
-- Clients, skills, examples, existing capability prose and the protocol default
-  still target Steel. Room functions and client-mounted source are native code,
-  not operation declarations. Clients own their prelude exports and preview
-  schemas; Cant's mount protocol is unchanged.
+## Adding a language
 
-`cargo test --locked -p cant --bin cant-steel-runner bindings::` checks the
-built-in inventory and representative argument encodings. `crates/cli/tests/lifecycle.rs`
-exercises real runner fallback, policy, hot swaps and preflight.
+A provider is compiled in, not loaded from a user script. Keep the interpreter
+out of the host process. Follow `crates/lang-steel` and `crates/lang-monty` for
+projection and `crates/cli/{steel,monty}` for the separate runner binaries.
+
+1. Implement `GuestLanguage` from `crates/host/src/language.rs`: stable ID,
+   display name, program format, runner command, collision key, projection and
+   guest-specific help/metadata. For example, Monty's ID is `monty` but its
+   program format is `python`. Keep these distinct in source and preview routing.
+2. Project the **whole** visible catalog into a `BindingPlan`. Paths competing
+   for the same native spelling must have equal `binding_key`s. Derive names,
+   signatures and argument encoders from `CallShape` and the same collision set.
+   Reuse them for serialized `descriptors`, `discovery`, `tool_description`
+   and `post_describe`. Reserve runtime helpers. Provide an unambiguous fallback
+   for shapes the guest cannot express natively; don't drop unknown fields or
+   synthesize a call to an operation withheld by policy.
+3. Implement the runner protocol in `crates/protocol/src/runner.rs`. Check the
+   guest identity and descriptors, encode native calls against the current plan,
+   and dispatch their original paths. Bound requests, conversions, evaluation,
+   history, inspection and output. Keep literal inputs submission-local. Never
+   replay effects to reconstruct state. Validate mounts and run explicit room
+   computations separately from the live workspace, without host calls.
+4. Wire the ID into config and startup, package the sibling runner, and expose
+   just the selected provider in the daemon's ping. Clients must pin that ID,
+   reject mismatches and present its syntax. Review saved function and mount
+   routing, preview format, [skill projections](skill-projection.md), native
+   packages and adapter help. A new guest cannot inherit another guest's source.
+
+Exercise the real catalog and runner: compare help to encoded arguments, check
+reserved names, opaque schemas and collisions, and test disabled paths, stale
+aliases, oversized frames, failed mounts and cross-language restarts. For a
+Steel-specific example, run the built-in and argument encoding tests with
+`cargo test --locked -p cant --bin cant-steel-runner bindings::`. See
+`crates/cli/tests/lifecycle.rs` for end-to-end policy and runner tests.
