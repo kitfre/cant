@@ -1,0 +1,135 @@
+//! Private Janet image socket only. These are not runner NDJSON messages.
+//! The native body follows its header verbatim and is never a serde field.
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+pub const FD_ARG: &str = "--janet-image-fd=";
+/// Includes the big-endian u16 length prefix.
+pub const MAX_HEADER: usize = 1024;
+pub const MAX_BODY: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Offer {
+    pub version: u32,
+    pub executable: [u8; 32],
+    pub stamp: [u8; 32],
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frontier {
+    pub attempt: u64,
+    pub submission: u64,
+    pub serial: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    pub launch: u64,
+    pub offer: Offer,
+    pub start: Start,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Start {
+    Fresh,
+    Restore { frontier: Frontier, length: u32 },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Accepted {
+    pub launch: u64,
+    pub frontier: Frontier,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    pub launch: u64,
+    pub run_id: String,
+    pub frontier: Frontier,
+    pub outcome: Outcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Outcome {
+    Image { length: u32 },
+    Unavailable(Issue),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Issue {
+    Unsupported,
+    Limit,
+}
+
+/// One absolute deadline for a whole exchange, including short reads/writes.
+/// Both endpoints use blocking sockets with a single owner on each side.
+pub struct Transfer<'a> {
+    socket: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl<'a> Transfer<'a> {
+    pub fn new(socket: &'a UnixStream, deadline: Instant) -> Self {
+        Self { socket, deadline }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(io::ErrorKind::TimedOut.into())
+    }
+
+    pub fn send(&mut self, header: &impl Serialize) -> io::Result<()> {
+        let bytes = serde_json::to_vec(header).map_err(|_| io::ErrorKind::InvalidData)?;
+        if bytes.len() > MAX_HEADER - 2 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.write_all(&(bytes.len() as u16).to_be_bytes())?;
+        self.write_all(&bytes)
+    }
+
+    pub fn receive<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        let mut length = [0; 2];
+        self.read_exact(&mut length)?;
+        let mut buf = [0; MAX_HEADER - 2];
+        let bytes = buf
+            .get_mut(..u16::from_be_bytes(length) as usize)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.read_exact(bytes)?;
+        serde_json::from_slice(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+}
+
+impl Read for Transfer<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        let n = self.socket.read(buf)?;
+        self.remaining()?;
+        Ok(n)
+    }
+}
+
+impl Write for Transfer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        let n = self.socket.write(buf)?;
+        self.remaining()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

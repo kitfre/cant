@@ -34,6 +34,10 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "janet_host/images.rs"]
+mod images;
+
 const WORKER: &str = env!("CARGO_BIN_EXE_cant-janet-runner");
 const FILE: &str = "north\nsouth";
 const SID: &str = "demo-session";

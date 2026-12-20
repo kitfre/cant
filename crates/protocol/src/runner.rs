@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub mod janet;
+
 pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PROTOCOL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;

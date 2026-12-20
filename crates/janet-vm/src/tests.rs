@@ -1318,3 +1318,294 @@ fn presentation_and_uncaught_errors_never_use_guest_printers() {
         assert!(p.truncated && p.preview.contains("invalid UTF-8"));
     }
 }
+
+// Only complete images from this exact test executable. Never format the
+// bytes, even on assertion failures, or feed arbitrary data to the decoder.
+struct TestImage(Vec<u8>);
+impl TestImage {
+    fn save(vm: &mut Vm) -> Self {
+        match vm.snapshot().unwrap() {
+            Snapshot::Saved(bytes) => Self(bytes.to_vec()),
+            Snapshot::Unavailable(reason) => panic!("image unavailable: {reason:?}"),
+        }
+    }
+    fn restore(&self, vm: &mut Vm) -> Result<(), Error> {
+        // SAFETY: original output of save() in this process, never modified.
+        unsafe { vm.restore_verified(&self.0) }
+    }
+    fn open(self) -> Vm {
+        let mut vm = Vm::new().unwrap();
+        self.restore(&mut vm).unwrap();
+        vm
+    }
+}
+
+#[test]
+fn image_preserves_shared_cells_cycles_macros_and_docs() {
+    let mut vm = vm();
+    let code = r#"
+        (defn pair [start]
+          (var n start)
+          [(fn [] (set n (+ n 1))) (fn [] n)])
+        (def [bump peek-n] (pair 40))
+        (var total 1)
+        (defn add-total [n] (set total (+ total n)))
+        (def state @{:items @[1]})
+        (def alias state)
+        (put state :self state)
+        (def twice :macro "Double a form." (fn [x] ~(+ ,x ,x)))
+        (defn double "Use a macro." [n] (twice n))
+        (def inc-two (partial + 2))
+        (defn safe [x] (protect (inc-two x)))
+        (defn help [] (doc double))
+        (defn sum [xs] (var s 0) (each x xs (set s (+ x s))) s)
+        (defn build []
+          (def out @[])
+          (loop [i :range [1 5] :when (> i 1) :unless (= i 3) :let [n (* i 10)] :repeat 2]
+            (array/push out n))
+          (eachp [k x] {:entry 1} (array/push out x))
+          (sum out))
+        (bump)"#;
+    assert_eq!(eval(&mut vm, code), "41");
+    let doc = |vm: &mut Vm| {
+        vm.eval("(help) (doc twice)", &BTreeMap::new(), None)
+            .unwrap()
+            .console
+    };
+    let expected = doc(&mut vm);
+    assert!(expected.contains("Double a form.") && expected.contains("Use a macro."));
+    let image = TestImage::save(&mut vm);
+    drop(vm);
+    let mut vm = image.open();
+    assert_eq!(doc(&mut vm), expected);
+    assert_eq!(eval(&mut vm, "(peek-n)"), "41");
+    assert_eq!(eval(&mut vm, "(bump) (peek-n)"), "42");
+    assert_eq!(eval(&mut vm, "(add-total 3) total"), "4");
+    assert_eq!(
+        eval(
+            &mut vm,
+            "(array/push (get alias :items) 2) (sum (get-in state [:self :items]))"
+        ),
+        "3"
+    );
+    assert_eq!(eval(&mut vm, "(last (safe (twice 20)))"), "42");
+    assert_eq!(eval(&mut vm, "(build)"), "121");
+    let image = TestImage::save(&mut vm);
+    drop(vm);
+    let mut vm = image.open();
+    assert_eq!(eval(&mut vm, "(bump) (peek-n)"), "43");
+    assert_eq!(eval(&mut vm, "(double total)"), "8");
+}
+
+#[test]
+fn image_empty_pristine_only() {
+    let (stamp, _) = Vm::image_abi();
+    assert_ne!(stamp, [0; 32]);
+    let mut first = Vm::new().unwrap();
+    let image = TestImage::save(&mut first);
+    assert!(image.restore(&mut first).is_err());
+    drop(first);
+    let mut fresh = Vm::new().unwrap();
+    image.restore(&mut fresh).unwrap();
+    assert!(image.restore(&mut fresh).is_err());
+    drop(fresh);
+    let mut installed = vm();
+    assert!(image.restore(&mut installed).is_err());
+}
+
+#[test]
+fn image_rebinds_private_identities_without_implicit_request_state() {
+    let mut vm = vm();
+    let inputs = BTreeMap::from([
+        ("key".into(), "old".into()),
+        ("unused".into(), "omitted-input-marker".into()),
+    ]);
+    submit(&mut vm, "\"omitted-ledger-marker\"", 1);
+    submit(&mut vm, "42", 2);
+    let source = r#"
+        (defn read-key [] (get inputs "key"))
+        (def saved-key (read-key))
+        (def recall results/last)
+        (def saved-result (recall))
+        (def lookup get)
+        (def sentinel cant/null)
+        (def wide [(int/s64 "-9223372036854775808") (int/u64 "18446744073709551615")])
+        (def syntax '[1 2])
+        (def results/list-alias results/list)
+        (def results/list (fn [] :shadow))
+        (print "omitted-console-marker")"#;
+    let step = vm.eval(source, &inputs, None).unwrap();
+    assert_eq!(step.console, "omitted-console-marker\n");
+    let image = TestImage::save(&mut vm);
+    for marker in [
+        "omitted-ledger-marker",
+        "omitted-input-marker",
+        "omitted-console-marker",
+        "Read a fixture.",
+    ] {
+        assert!(
+            !image
+                .0
+                .windows(marker.len())
+                .any(|s| s == marker.as_bytes())
+        );
+    }
+    drop(vm);
+    let mut vm = image.open();
+    assert_eq!(exact(&mut vm, "demo/read"), None);
+    assert_eq!(eval(&mut vm, "(results/list-alias)"), "[]");
+    assert_eq!(eval(&mut vm, "(results/list)"), ":shadow");
+    assert_eq!(eval(&mut vm, "(first (protect (recall)))"), "false");
+    assert_eq!(eval(&mut vm, "(lookup {:item saved-result} :item)"), "42");
+    assert_eq!(eval(&mut vm, "(= sentinel cant/null)"), "true");
+    assert_eq!(eval(&mut vm, "syntax"), "[1 2]");
+    assert_eq!(eval(&mut vm, "saved-key"), r#""old""#);
+    let fresh = BTreeMap::from([("key".into(), "new".into())]);
+    assert_eq!(
+        complete(vm.eval("(read-key)", &fresh, NonZeroU64::new(3)).unwrap()).preview,
+        r#""new""#
+    );
+    assert_eq!(eval(&mut vm, "(recall)"), r#""new""#);
+    vm.install(&[tool(2)]).unwrap();
+    assert_eq!(
+        call(&mut vm, "(demo/read sentinel ;wide)").1,
+        [Value::Null, Value::I64(i64::MIN), Value::U64(u64::MAX)]
+    );
+}
+
+#[test]
+fn image_carries_retired_serials_not_live_routes() {
+    let mut vm = vm();
+    assert_eq!(call(&mut vm, "(def receipt (demo/read :once))").0, 1);
+    reply(&mut vm, &Value::I64(7));
+    let code = "(def old demo/read)
+        (defn captured [] (demo/read receipt))
+        (def bound (partial old receipt))
+        (var flag 0) (set flag 1) (error :stop)";
+    assert!(matches!(
+        vm.eval(code, &BTreeMap::new(), None).unwrap().event,
+        Event::Failed(_)
+    ));
+    for serial in [2, 3] {
+        vm.install(&[]).unwrap();
+        let image = TestImage::save(&mut vm);
+        drop(vm);
+        vm = image.open();
+        vm.install(&[]).unwrap();
+        assert_eq!(exact(&mut vm, "demo/read"), None);
+        vm.install(&[tool(serial)]).unwrap();
+        assert_eq!(eval(&mut vm, "flag"), "1");
+        // The runner owns the serial ceiling and denies these before IPC.
+        for code in ["(old receipt)", "(captured)", "(bound)"] {
+            assert_eq!(call(&mut vm, code), (1, vec![Value::I64(7)]));
+            assert!(matches!(
+                vm.resume(Err(&Value::Null)).unwrap().event,
+                Event::Failed(_)
+            ));
+        }
+        assert_eq!(
+            call(&mut vm, "(demo/read receipt)"),
+            (serial, vec![Value::I64(7)])
+        );
+        reply(&mut vm, &Value::Nil);
+    }
+}
+
+#[test]
+fn image_refusals_preserve_the_live_graph_and_later_saves() {
+    let mut vm = vm();
+    eval(
+        &mut vm,
+        "(def saved @[40]) (def alias saved) (defn twice [x] [x x])",
+    );
+    call(&mut vm, "(def bad (demo/read))");
+    assert!(vm.snapshot().is_err());
+    reply(&mut vm, &Value::F64(-0.0));
+    assert!(matches!(
+        vm.snapshot().unwrap(),
+        Snapshot::Unavailable(SaveIssue::Unsupported)
+    ));
+    assert!(
+        matches!(exact(&mut vm, "bad").unwrap().sample, Sample::Number(n) if n == 0.0 && n.is_sign_negative())
+    );
+    for code in [
+        format!("(def bad \"{}\") nil", "x".repeat(MAX_IMAGE_BYTES)),
+        format!("(def bad {}1{}) nil", "(twice ".repeat(35), ")".repeat(35)),
+        "(def bad (range 100000)) nil".into(),
+        "(def bad @[]) (var cursor bad)
+         (for i 0 70 (array/push cursor @[]) (set cursor (first cursor))) nil"
+            .into(),
+    ] {
+        eval(&mut vm, &code);
+        assert!(matches!(
+            vm.snapshot().unwrap(),
+            Snapshot::Unavailable(SaveIssue::Limit)
+        ));
+        assert_eq!(exact(&mut vm, "demo/read").unwrap().origin, Origin::Host(1));
+        assert_eq!(
+            eval(&mut vm, "(put alias 0 (+ 1 (first saved))) (first saved)"),
+            "41"
+        );
+        eval(&mut vm, "(put saved 0 40)");
+    }
+    eval(&mut vm, "(def bad nil) (put alias 0 42)");
+    let image = TestImage::save(&mut vm);
+    drop(vm);
+    assert_eq!(eval(&mut image.open(), "(first saved)"), "42");
+}
+
+#[test]
+fn image_rehash_keeps_shared_tails_and_cycles() {
+    // A grown, emptied table visits :tail first. The pinned decoder builds a
+    // smaller table from the two live entries, reversing their physical order.
+    for (extra, cycle) in [
+        (40, false),
+        (2, false),
+        (21, false),
+        (22, false),
+        (40, true),
+    ] {
+        let mut vm = vm();
+        let setup = format!(
+            "(def state (let [t @{{}}]
+               (for i 0 6 (put t i i)) (for i 0 6 (put t i nil))
+               (var xs @[]) (for i 0 40 (set xs @[xs])) (put t :tail xs)
+               (for i 0 {extra} (set xs @[xs])) (put t :head xs) t)) (keys state)"
+        );
+        eval(&mut vm, &setup);
+        assert_eq!(eval(&mut vm, "(first (keys state))"), ":tail");
+        if cycle {
+            eval(&mut vm, "(array/push (state :tail) (state :head)) nil");
+        }
+        let image = TestImage::save(&mut vm);
+        drop(vm);
+        let mut vm = image.open();
+        assert_eq!(eval(&mut vm, "(first (keys state))"), ":head");
+        let check = format!(
+            "(let [] (var xs (state :head)) (for i 0 {extra} (set xs (first xs)))
+               (= xs (state :tail)))"
+        );
+        assert_eq!(eval(&mut vm, &check), "true");
+        if cycle {
+            assert_eq!(
+                eval(&mut vm, "(= (last (state :tail)) (state :head))"),
+                "true"
+            );
+        }
+        // A *new* marshal must still respect the native depth bound in the
+        // new order. At 43 + 22 edges this is a recoverable refusal.
+        if extra > 21 {
+            assert!(matches!(
+                vm.snapshot().unwrap(),
+                Snapshot::Unavailable(SaveIssue::Limit)
+            ));
+            assert_eq!(eval(&mut vm, &check), "true");
+            eval(&mut vm, "(def state @{:head 42}) nil");
+            let image = TestImage::save(&mut vm);
+            drop(vm);
+            assert_eq!(eval(&mut image.open(), "(state :head)"), "42");
+        } else {
+            TestImage::save(&mut vm);
+        }
+    }
+}

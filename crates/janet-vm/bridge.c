@@ -12,8 +12,8 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { START, INSTALL, SCAN, EXACT, EVAL, RESUME, DENY };
-enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT };
+enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, EVAL, RESUME, DENY };
+enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed; uint32_t serial; } Report;
 
 #define SAFE_MAX INT64_C(9007199254740991)
@@ -35,6 +35,7 @@ typedef struct {
     JanetFunction *factory;
     JanetFiber *pending;
     JanetArray *forms, *input_cell;
+    int pristine;
     int32_t next_form;
     Janet null, inputs_key;
     size_t printed;
@@ -129,12 +130,25 @@ static Janet result_list(int32_t argc, Janet *argv) {
     return janet_wrap_tuple(tuple);
 }
 
+static const char *const allow[] = {
+    "doc", "print", "error", "protect", "defn", "let", "->", "->>", "when", "unless",
+    "cond", "case", "and", "or", "each", "eachp", "for", "loop",
+    /* loop emits as-macro with literal transformers for :let, :when,
+     * :unless and :repeat. It applies that literal, not an evaluator. */
+    "as-macro",
+    "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
+    "nil?", "empty?", "type", "length", "get", "get-in", "has-key?", "put", "keys",
+    "values", "pairs", "first", "last", "slice", "range", "map", "filter", "reduce",
+    "partial", "identity", "apply", "array/push", "freeze", "thaw-keep-keys",
+    "string", "string/split", "string/join", "string/trim", "string/has-prefix?",
+    "string/has-suffix?", "string/find", "string/replace-all", NULL
+};
+
 static void start(Bridge *b) {
     janet_sandbox(JANET_SANDBOX_ALL);
     JanetTable *core = janet_core_env(NULL);
     /* janet/config-bits describes the boot image producer, not this target
-     * (pointer shifts can differ on ARM64). Any future snapshot ABI must
-     * use the target's JANET_CURRENT_CONFIG_BITS instead. */
+     * (pointer shifts can differ on ARM64). Use JANET_CURRENT_CONFIG_BITS for images. */
     if (!core_is("janet/version", JANET_VERSION) || !core_is("janet/build", "b80a5a9"))
         janet_panic("Janet release mismatch");
 
@@ -143,19 +157,6 @@ static void start(Bridge *b) {
     /* Native doc falls back to module/find on a miss. Give it no paths to
      * probe, so an unknown or retired symbol prints normal missing help. */
     janet_table_put(b->base, janet_ckeywordv("module-paths"), janet_wrap_tuple(janet_tuple_n(NULL, 0)));
-    const char *allow[] = {
-        "doc", "print", "error", "protect", "defn", "let", "->", "->>", "when", "unless",
-        "cond", "case", "and", "or", "each", "eachp", "for", "loop",
-        /* loop emits as-macro with literal transformers for :let, :when,
-         * :unless and :repeat. It applies that literal, not an evaluator. */
-        "as-macro",
-        "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
-        "nil?", "empty?", "type", "length", "get", "get-in", "has-key?", "put", "keys",
-        "values", "pairs", "first", "last", "slice", "range", "map", "filter", "reduce",
-        "partial", "identity", "apply", "array/push", "freeze", "thaw-keep-keys",
-        "string", "string/split", "string/join", "string/trim", "string/has-prefix?",
-        "string/has-suffix?", "string/find", "string/replace-all", NULL
-    };
     for (int i = 0; allow[i]; i++) {
         Janet key = janet_csymbolv(allow[i]);
         Janet entry = janet_table_rawget(core, key);
@@ -823,15 +824,22 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
     return COMPLETE;
 }
 
+#include "image.inc"
+
 /* Janet's setjmp target lives entirely inside this call. Only b and out
  * (not modified automatic locals) carry state across longjmp. */
 int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
                     uint8_t *buf, size_t cap, Report *out) {
     if (b != current || n > CAP || cap != CAP + CONSOLE) return FATAL;
     if ((op == START) != !b->base || !!b->pending != (op == RESUME || op == DENY)) return FATAL;
+    if (op == RESTORE && !b->pristine) return FATAL;
+    b->pristine = op == START;
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
+        if (op == SNAPSHOT && janet_checktype(b->trap.payload, JANET_STRING) &&
+            !janet_cstrcmp(janet_unwrap_string(b->trap.payload), "buffer cannot reallocate pinned memory"))
+            return LIMIT;
         if (op >= EVAL) finish(b);
         if (op < EVAL || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         Writer error = {buf, 0, 0};
@@ -853,6 +861,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             event = discover(b, &r, &w, op == EXACT);
             if (event != OK) w.len = 0;
             break;
+        case SNAPSHOT: case RESTORE: event = transfer_image(b, op, &r, &w); break;
         case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         default: event = FATAL;
     }

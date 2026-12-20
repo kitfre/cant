@@ -3,6 +3,10 @@ use std::{env, fs, path::Path};
 
 fn main() {
     let upstream = Path::new("../../third-party/janet");
+    // A compatibility stamp, not authentication. Include the registry and
+    // validation policy as well as the pinned release and target ABI.
+    let mut image = Sha256::new();
+    image.update(b"cant-janet-image-v1\0");
     for (name, expected) in [
         (
             "janet.c",
@@ -21,8 +25,22 @@ fn main() {
             expected,
             "unexpected Janet {name} (see third-party/janet)"
         );
+        image.update(digest);
     }
-    println!("cargo:rerun-if-changed=bridge.c");
+    for path in ["bridge.c", "image.inc"] {
+        println!("cargo:rerun-if-changed={path}");
+        image.update(Sha256::digest(fs::read(path).expect("read Janet bridge")));
+    }
+    for key in [
+        "TARGET",
+        "CARGO_CFG_TARGET_ENDIAN",
+        "CARGO_CFG_TARGET_POINTER_WIDTH",
+    ] {
+        image.update(env::var(key).expect("Cargo target ABI"));
+        image.update([0]);
+    }
+    let out = env::var_os("OUT_DIR").expect("Cargo output directory");
+    fs::write(Path::new(&out).join("image-abi"), image.finalize()).expect("write image ABI");
     // One include path and the release's default features in both TUs. In
     // particular, never toggle features under the precompiled boot image.
     let mut build = cc::Build::new();

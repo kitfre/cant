@@ -1,6 +1,8 @@
 //! Persistent Janet worker. Only this process owns a native VM. One outstanding
 //! synchronous call; a transport failure discards the VM rather than replaying.
 mod bindings;
+#[cfg(target_os = "linux")]
+mod image;
 #[path = "../steel/process_setup.rs"]
 mod process_setup;
 mod values;
@@ -34,6 +36,8 @@ fn error(name: &str, message: impl Into<String>) -> SerializedError {
 struct Wire {
     input: BufReader<File>,
     output: File,
+    #[cfg(target_os = "linux")]
+    inherited: Option<image::Inherited>,
 }
 
 impl Wire {
@@ -176,6 +180,15 @@ impl Wire {
                 mounted_preludes: false,
             },
         })?;
+        #[cfg(target_os = "linux")]
+        let mut images = self
+            .inherited
+            .take()
+            .map(|port| {
+                port.admit(&mut vm, &mut registry, &mut last_submission)
+                    .map_err(|_| io::Error::other("Janet image admission failed"))
+            })
+            .transpose()?;
         loop {
             let frame = self.read()?;
             let Parent::Execute {
@@ -215,6 +228,13 @@ impl Wire {
                 }
                 last_submission = id.get();
             }
+            #[cfg(target_os = "linux")]
+            if let Some(port) = &mut images {
+                if matches!(op, RunnerReplOp::Eval { .. }) && id.is_none() {
+                    return Err(io::Error::other("Missing Janet submission ID"));
+                }
+                port.begin(&run_id)?;
+            }
             registry.sync(&mut vm, &bindings)?;
             let reply = match op {
                 RunnerReplOp::Eval { .. } => {
@@ -233,19 +253,29 @@ impl Wire {
                 error,
                 usage: None,
             })?;
+            #[cfg(target_os = "linux")]
+            if let Some(port) = &images {
+                port.save(&mut vm, registry.high_water(), last_submission)
+                    .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+            }
         }
     }
 }
 
 fn main() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let inherited = image::inherited()?;
     let (input, output) = process_setup::private_protocol()?;
     process_setup::resource_limits()?;
+    #[cfg(not(target_os = "linux"))]
     if std::env::args_os().len() != 1 {
         return Err(io::Error::other("Unexpected argument"));
     }
     let mut wire = Wire {
         input: BufReader::new(input),
         output,
+        #[cfg(target_os = "linux")]
+        inherited,
     };
     let result = wire.run();
     if let Err(e) = &result {

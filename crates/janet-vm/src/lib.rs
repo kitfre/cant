@@ -20,6 +20,22 @@ const CAP: usize = 2 * 1024 * 1024;
 const CONSOLE: usize = 64 * 1024;
 const DEPTH: usize = 64;
 const NODES: usize = 65536;
+pub const MAX_IMAGE_BYTES: usize = 1 << 20;
+
+/// Private transfer only. Do not format or expose image bytes to a guest.
+pub enum Snapshot<'a> {
+    Saved(&'a [u8]),
+    Unavailable(SaveIssue),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveIssue {
+    /// A value cannot be faithfully restored (e.g. negative zero, a live
+    /// fiber, an inherited dictionary or an unregistered native function).
+    Unsupported,
+    /// The graph exceeds the traversal, storage or encoded byte budget.
+    Limit,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -147,10 +163,13 @@ enum Op {
     Install,
     Scan,
     Exact,
+    Snapshot,
     Eval,
     Resume,
     Deny,
 }
+// Deliberately not an Op: no safe byte-oriented dispatch to the decoder.
+const RESTORE: i32 = -1;
 #[repr(C)]
 #[derive(Default)]
 struct Report {
@@ -159,6 +178,7 @@ struct Report {
     serial: u32,
 }
 unsafe extern "C" {
+    fn cant_janet_config_bits() -> u32;
     fn cant_janet_new() -> *mut c_void;
     fn cant_janet_drop(vm: *mut c_void);
     fn cant_janet_step(
@@ -197,6 +217,54 @@ impl Vm {
         };
         vm.control(Op::Start, &[])?;
         Ok(vm)
+    }
+
+    /// Combine with the running worker's exact identity before admission.
+    pub fn image_abi() -> ([u8; 32], u32) {
+        // SAFETY: the target configuration is a compile-time C constant.
+        let bits = unsafe { cant_janet_config_bits() };
+        (
+            *include_bytes!(concat!(env!("OUT_DIR"), "/image-abi")),
+            bits,
+        )
+    }
+
+    /// Save the idle user graph, not the capability projection or result ledger.
+    /// An unavailable image leaves the live VM usable. Native images preserve
+    /// mutable aliases but not table iteration order, immutable allocation
+    /// identity or syntax tuples' parser coordinates. No cross-build support.
+    pub fn snapshot(&mut self) -> Result<Snapshot<'_>, Error> {
+        let (tag, r) = self.run(Op::Snapshot, &[])?;
+        match (tag, r.len, r.printed) {
+            (0, 1..=MAX_IMAGE_BYTES, 0) => Ok(Snapshot::Saved(&self.buffer[..r.len])),
+            (4, 0, 0) => Ok(Snapshot::Unavailable(SaveIssue::Limit)),
+            (5, 0, 0) => Ok(Snapshot::Unavailable(SaveIssue::Unsupported)),
+            _ => Err(Error("invalid Janet snapshot response")),
+        }
+    }
+
+    /// One shot on a pristine VM. Discard the worker on failure. The caller
+    /// must reseed the retired serial frontier before projecting any bindings.
+    ///
+    /// # Safety
+    /// Janet's native decoder is not safe for untrusted data. The trusted
+    /// parent must establish that these are exactly the complete, unmodified
+    /// bytes from a successful snapshot of the same executable and image ABI.
+    /// A length check or digest supplied alongside arbitrary bytes is not proof.
+    pub unsafe fn restore_verified(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if !(1..=MAX_IMAGE_BYTES).contains(&bytes.len()) {
+            return Err(Error("invalid Janet image length"));
+        }
+        // SAFETY: caller guarantees exact native image provenance above.
+        match unsafe { self.invoke(RESTORE, bytes) }? {
+            (
+                0,
+                Report {
+                    len: 0, printed: 0, ..
+                },
+            ) => Ok(()),
+            _ => Err(Error("invalid Janet restore response")),
+        }
     }
 
     /// Replace the complete visible host layer, not user definitions. The
@@ -307,6 +375,11 @@ impl Vm {
         Ok(Step { console, event })
     }
     fn run(&mut self, op: Op, data: &[u8]) -> Result<(i32, Report), Error> {
+        // SAFETY: Op excludes RESTORE. All other payloads are checked by C.
+        unsafe { self.invoke(op as i32, data) }
+    }
+    // RESTORE requires the provenance guarantees of restore_verified.
+    unsafe fn invoke(&mut self, op: i32, data: &[u8]) -> Result<(i32, Report), Error> {
         if data.len() > CAP {
             return Err(Error("Janet input too large"));
         }
@@ -316,7 +389,7 @@ impl Vm {
         let tag = unsafe {
             cant_janet_step(
                 self.handle.as_ptr(),
-                op as i32,
+                op,
                 data.as_ptr(),
                 data.len(),
                 self.buffer.as_mut_ptr(),

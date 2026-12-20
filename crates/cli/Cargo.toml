@@ -28,7 +28,7 @@ path = "tests/janet_host.rs"
 required-features = ["janet"]
 
 [features]
-janet = ["dep:cant-lang-janet", "dep:cant-janet-vm"]
+janet = ["dep:cant-lang-janet", "dep:cant-janet-vm", "dep:sha2", "cant-protocol/janet-images"]
 
 [dependencies]
 cant-host = { path = "../host" }
@@ -47,6 +47,7 @@ ruff_python_ast = "=0.0.21"
 ruff_python_parser = "=0.0.21"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 steel-core = { version = "=0.8.3", default-features = false, features = ["std", "sandbox"] }
 tokio = { workspace = true }
 

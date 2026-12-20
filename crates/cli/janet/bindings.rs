@@ -14,6 +14,23 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[cfg(target_os = "linux")]
+    pub fn reseed(&mut self, vm: &mut Vm, last: u32) -> io::Result<()> {
+        // Even an empty first projection must replace the prototype. Only the
+        // high-water mark travels; no descriptor is live across workers.
+        vm.install(&[]).map_err(io::Error::other)?;
+        *self = Self {
+            last,
+            live: BTreeMap::new(),
+        };
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn high_water(&self) -> u32 {
+        self.last
+    }
+
     pub fn sync(&mut self, vm: &mut Vm, snapshot: &Bindings) -> io::Result<()> {
         let checked = validate_snapshot(snapshot).map_err(io::Error::other)?;
         let old: BTreeMap<_, _> = self
