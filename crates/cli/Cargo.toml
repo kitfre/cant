@@ -17,8 +17,23 @@ path = "steel/main.rs"
 name = "cant-monty-runner"
 path = "monty/main.rs"
 
+[[bin]]
+name = "cant-janet-runner"
+path = "janet/main.rs"
+required-features = ["janet"]
+
+[[test]]
+name = "janet_host"
+path = "tests/janet_host.rs"
+required-features = ["janet"]
+
+[features]
+janet = ["dep:cant-lang-janet", "dep:cant-janet-vm"]
+
 [dependencies]
 cant-host = { path = "../host" }
+cant-janet-vm = { path = "../janet-vm", optional = true }
+cant-lang-janet = { path = "../lang-janet", optional = true }
 cant-lang-monty = { path = "../lang-monty" }
 cant-lang-steel = { path = "../lang-steel" }
 cant-protocol = { path = "../protocol" }
@@ -34,3 +49,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 steel-core = { version = "=0.8.3", default-features = false, features = ["std", "sandbox"] }
 tokio = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "cant-janet-vm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = "1"
+sha2 = "0.10"

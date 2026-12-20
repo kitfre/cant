@@ -342,7 +342,10 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cant"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "cant-host",
+ "cant-janet-vm",
+ "cant-lang-janet",
  "cant-lang-monty",
  "cant-lang-steel",
  "cant-protocol",
@@ -356,7 +359,9 @@ dependencies = [
  "ruff_python_parser",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "steel-core",
+ "tempfile",
  "tokio",
 ]
 
@@ -391,6 +396,24 @@ dependencies = [
  "url",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "cant-janet-vm"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "cant-lang-janet"
+version = "0.1.0"
+dependencies = [
+ "cant-host",
+ "cant-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

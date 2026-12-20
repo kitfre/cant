@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
+exclude = ["crates/janet-vm"]
 members = [
     "crates/protocol",
     "crates/host",
+    "crates/lang-janet",
     "crates/lang-monty",
     "crates/lang-steel",
     "crates/cli",

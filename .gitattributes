@@ -1,0 +1,3 @@
+# Preserve the release bytes, including spaces after generated boot image rows.
+third-party/janet/janet.c -text whitespace=-blank-at-eol
+third-party/janet/janet.h -text

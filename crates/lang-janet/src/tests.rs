@@ -1,0 +1,316 @@
+use super::*;
+use crate::plan::Call;
+use cant_host::capabilities::register_builtin_capabilities;
+use cant_host::capability::{Arguments, CapabilityCatalog};
+use cant_protocol::runner::{
+    encode_frame, Bindings, HostCallRequest, ParentMessage, Program, DEFAULT_MAX_PROTOCOL_BYTES,
+};
+use serde_json::json;
+use std::collections::HashSet;
+use Arg::{Json, Nil};
+
+fn language() -> JanetLanguage {
+    JanetLanguage::new("/workspace/demo/cant-janet-runner".into())
+}
+
+fn metas() -> Vec<CapabilityMeta> {
+    let catalog = CapabilityCatalog::new();
+    register_builtin_capabilities(&catalog);
+    catalog.metas()
+}
+
+fn snapshot(plan: &dyn BindingPlan) -> Bindings {
+    Bindings {
+        api_paths: plan.metas().iter().map(|m| m.api_path.clone()).collect(),
+        spread_api_paths: plan
+            .metas()
+            .iter()
+            .filter(|m| m.arguments == Arguments::Spread)
+            .map(|m| m.api_path.clone())
+            .collect(),
+        language_bindings: plan.descriptors(),
+    }
+}
+
+fn route(name: &str) -> CheckedBinding {
+    let meta = metas()
+        .into_iter()
+        .find(|m| language().binding_key(&m.api_path) == name)
+        .unwrap();
+    validate_snapshot(&snapshot(language().project(vec![meta]).as_ref()))
+        .unwrap()
+        .pop()
+        .unwrap()
+}
+
+fn kw(word: &str) -> Arg {
+    Arg::Keyword(word.into())
+}
+
+fn wire(binding: &CheckedBinding, args: &[Arg]) -> Value {
+    let HostCallRequest::Path { path, args } = binding.encode(args).unwrap() else {
+        panic!("expected path")
+    };
+    assert_eq!(path, binding.path());
+    args
+}
+
+fn check_fields(ty: &Type) {
+    match ty {
+        Type::Record { fields, .. } => {
+            let mut keys = HashSet::new();
+            for field in fields {
+                let key = field_keyword(&field.wire);
+                assert!(!key.is_empty() && keys.insert(key), "{}", field.wire);
+                check_fields(&field.ty);
+            }
+        }
+        Type::List { item, .. } | Type::Map(item) => check_fields(item),
+        Type::Union(variants) => variants.iter().for_each(check_fields),
+        _ => (),
+    }
+}
+
+#[test]
+fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
+    let plan = language().project(metas());
+    let mut expected: HashSet<_> = vocabulary::REVIEWED
+        .iter()
+        .flat_map(|(root, words)| {
+            words
+                .split_ascii_whitespace()
+                .map(move |word| format!("{root}.{word}"))
+        })
+        .collect();
+    let request = ParentMessage::Execute {
+        run_id: "demo".into(),
+        program: Program {
+            format: JANET.program_format.into(),
+            source: "nil".into(),
+            repl: None,
+        },
+        bindings: snapshot(plan.as_ref()),
+        inputs: Default::default(),
+        preludes: vec![],
+    };
+    let frame = encode_frame(&request, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+    let ParentMessage::Execute { bindings, .. } = serde_json::from_str(&frame).unwrap() else {
+        unreachable!()
+    };
+    let checked = validate_snapshot(&bindings).unwrap();
+    assert_eq!(checked.len(), 95);
+    assert_eq!(checked.len(), plan.discovery().len());
+
+    for (b, discovered) in checked.iter().zip(plan.discovery()) {
+        assert!(expected.remove(&discovered.meta.public_name()));
+        assert_eq!(b.incarnation(), 0);
+        assert_eq!(b.name(), discovered.name);
+        assert_eq!(b.signature(), discovered.signature);
+        assert!(b.doc().starts_with(b.signature()));
+        assert_eq!(b.describe()["doc"], b.doc());
+        assert!(!matches!(
+            b.name(),
+            "file/read" | "cant/null" | "int/s64" | "int/u64"
+        ));
+        let slots = match &b.descriptor.call {
+            Call::Fields { fields, .. } => fields,
+            Call::Argv { options, .. } => options,
+            _ => panic!("unexpected fallback for {}", b.name()),
+        };
+        let mut keys = HashSet::new();
+        for s in slots {
+            assert!(
+                keys.insert(&s.keyword) && !s.keyword.is_empty() && s.ty.valid_parameter(),
+                "{}: {s:?}",
+                b.name()
+            );
+        }
+        check_fields(b.result_type());
+    }
+    assert!(expected.is_empty());
+    let read = route("files/read");
+    assert!(checked.contains(&read));
+    assert!(!language().admits_path(read.path()));
+    let filtered = language().project(vec![]);
+    assert!(!filtered.tool_description().contains("files/read"));
+    assert!(validate_snapshot(&snapshot(filtered.as_ref()))
+        .unwrap()
+        .is_empty());
+    assert!(read.signature().contains("FileRead"));
+    assert!(read.doc().contains(":next-offset"));
+    assert!(plan.tool_description().contains(read.signature()));
+    let user = json!({"name":"files/read", "origin":"user"});
+    assert_eq!(plan.post_describe(read.name(), user.clone()), user);
+}
+
+#[test]
+fn raw_tail_keeps_omission_nil_and_duplicates_distinct() {
+    let read = route("files/read");
+    let path = || Json(json!("README.md"));
+    let one = || Json(json!(1));
+    assert_eq!(wire(&read, &[path()]), json!({"path":"README.md"}));
+    assert_eq!(
+        wire(&read, &[path(), kw("limit"), one()]),
+        json!({"path":"README.md", "limit":1})
+    );
+    for args in [
+        vec![],
+        vec![path(), kw("limit")],
+        vec![path(), kw("limit"), Nil],
+        vec![path(), kw("limit"), one(), kw("limit"), Nil],
+        vec![path(), kw("limit"), one(), kw("limit"), one()],
+        vec![path(), Json(json!("limit")), one()],
+        vec![path(), kw("path"), path()],
+        vec![path(), kw("unknown"), one()],
+        vec![path(), kw("limit"), Json(json!(0))],
+        vec![path(), kw("limit"), Json(json!(2001))],
+        vec![kw("limit"), one()],
+    ] {
+        assert!(read.encode(&args).is_err(), "{args:?}");
+    }
+    assert_eq!(
+        wire(
+            &route("files/list"),
+            &[kw("include-hidden"), Json(json!(false))]
+        ),
+        json!({"includeHidden":false})
+    );
+    assert_eq!(
+        wire(
+            &route("agents/start"),
+            &[Json(json!("task")), kw("timeout-seconds"), Json(json!(60))]
+        ),
+        json!({"task":"task", "timeoutSec":60})
+    );
+}
+
+#[test]
+fn open_room_json_is_not_a_record_and_cas_is_never_defaulted() {
+    let put = route("room/put");
+    let name = || Json(json!("room/report"));
+    let data = json!({"buildID": "A7", "details":{"basedOn":false, "note":null}, "nextOffset":u64::MAX, "next-offset":9007199254740993_i64});
+    let value = || Json(data.clone());
+    assert_eq!(
+        wire(&put, &[name(), value(), kw("based-on"), Json(json!(0))]),
+        json!({"name":"room/report", "value":data, "basedOn":0})
+    );
+    assert_eq!(
+        wire(&put, &[name(), Json(Value::Null)]),
+        json!({"name":"room/report", "value":null})
+    );
+    for bad in [Nil, Json(Value::Null), Json(json!(-1))] {
+        assert!(put.encode(&[name(), value(), kw("based-on"), bad]).is_err());
+    }
+    let get = route("room/get");
+    let result = get.checked_result(data.clone()).unwrap();
+    assert_eq!(result.ty, &Type::Json);
+    assert_eq!(result.value, data);
+    assert!(get.checked_result(Value::Null).is_ok());
+    assert!(put.checked_result(data).is_err());
+    let receipt = json!({"channelId":"ch-demo","key":"room/report","rev":1,"shape":"hash","op":"added","diff":null});
+    assert!(matches!(
+        put.checked_result(receipt).unwrap().ty,
+        Type::Record { .. }
+    ));
+    let source = "(fn [s] (get s \"buildID\"))";
+    assert_eq!(
+        wire(&route("room/publish-fn"), &[name(), Json(json!(source))]),
+        json!({"name":"room/report","source":source})
+    );
+}
+
+#[test]
+fn argv_and_choice_lower_once() {
+    let start = route("jobs/start");
+    assert_eq!(start.path(), ["background", "start"]);
+    let argv = || Json(json!(["cargo", "test", "-q"]));
+    assert_eq!(
+        wire(&start, &[argv(), kw("notify"), kw("active")]),
+        json!({"script":"cargo","args":["test","-q"],"notify":"active"})
+    );
+    assert!(start.encode(&[argv(), kw("notify"), kw("later")]).is_err());
+    assert!(start.encode(&[argv(), kw("args"), argv()]).is_err());
+    for bad in [json!([]), json!([1]), json!("cargo test")] {
+        assert!(start.encode(&[Json(bad)]).is_err());
+    }
+    assert_eq!(
+        wire(
+            &route("jobs/tail"),
+            &[Json(json!("job1")), kw("max-bytes"), Json(json!(4096))]
+        ),
+        json!({"id":"job1","maxBytes":4096})
+    );
+}
+
+fn external(incarnation: u64, arguments: Arguments) -> Bindings {
+    let meta = CapabilityMeta {
+        api_path: vec!["demo".into(), "read".into()],
+        tool_name: "demo/read".into(),
+        params_schema: json!({"type":"object", "properties":{}, "additionalProperties":false}),
+        result_schema: json!({"type":"object", "properties":{"buildID":{"type":"string"}}}),
+        description: "Read fixture data.".into(),
+        arguments,
+    };
+    let ids = HashMap::from([(meta.api_path.clone(), incarnation)]);
+    snapshot(language().project_live(vec![meta], &ids).as_ref())
+}
+
+#[test]
+fn external_names_fit_the_describe_limit_including_namespace() {
+    for (length, admitted) in [(1018, true), (1019, false)] {
+        let path = vec!["a".repeat(length)];
+        assert_eq!(language().binding_key(&path).len() <= 1024, admitted);
+        assert_eq!(language().admits_path(&path), admitted);
+
+        let mut snap = external(1, Arguments::Inferred);
+        snap.language_bindings[0]["path"] = json!(path);
+        snap.api_paths[0] = path;
+        assert_eq!(validate_snapshot(&snap).is_ok(), admitted);
+    }
+}
+
+#[test]
+fn registry_checks_contract_membership_and_identical_path_replacement() {
+    let snap = external(1, Arguments::Inferred);
+    let first = validate_snapshot(&snap).unwrap().remove(0);
+    let next = validate_snapshot(&external(2, Arguments::Inferred))
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.name(), "tools/demo/read");
+    assert!(language().admits_path(first.path()));
+    assert_ne!(
+        language().binding_key(&["demo".into(), "doThing".into()]),
+        language().binding_key(&["demo".into(), "do_thing".into()])
+    );
+    assert_eq!(language().binding_root(first.name()), "tools/demo/read");
+    assert_eq!(first.describe(), next.describe());
+    assert_ne!(first, next);
+    assert_eq!(wire(&first, &[Json(json!({}))]), json!({}));
+    assert!(first.encode(&[]).is_err());
+    assert_eq!(first.result_type(), &Type::Json);
+    assert!(validate_snapshot(&external(0, Arguments::Inferred)).is_err());
+    let mut spread = external(3, Arguments::Spread);
+    let b = &validate_snapshot(&spread).unwrap()[0];
+    assert_eq!(
+        wire(b, &[Json(json!(false)), Json(Value::Null)]),
+        json!([false, null])
+    );
+    spread.spread_api_paths.clear();
+    assert!(validate_snapshot(&spread).is_err());
+    let mut duplicate = snap.clone();
+    duplicate.api_paths.extend(snap.api_paths.clone());
+    duplicate.language_bindings = json!([snap.language_bindings[0], snap.language_bindings[0]]);
+    assert!(validate_snapshot(&duplicate).is_err());
+    let mut bad = snap.clone();
+    bad.api_paths[0][1] = "other".into();
+    assert!(validate_snapshot(&bad).is_err());
+    let mut bad = snap.clone();
+    bad.language_bindings[0]["name"] = json!("file/read");
+    assert!(validate_snapshot(&bad).is_err());
+    let mut bad = snap.clone();
+    bad.language_bindings[0]["call"] = json!({"single":{"record":{"name":"FileRead","fields":[]}}});
+    assert!(validate_snapshot(&bad).is_err());
+    let mut bad = snapshot(language().project(metas()).as_ref());
+    bad.language_bindings[0]["call"] = json!({"single":"json"});
+    assert!(validate_snapshot(&bad).is_err());
+}
