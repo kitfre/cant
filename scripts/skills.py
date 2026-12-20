@@ -1,6 +1,7 @@
 """Generate or check Cant's plain, checked-in Steel skill bundles from the repo root."""
 
 import argparse
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -10,9 +11,29 @@ SOURCES = Path("skill-sources")
 PI = Path("skills")
 
 
+def disabled_calls(profile):
+    if profile == "pi":
+        return []
+    disabled = {"agents": b"(agents/"}
+    if profile == "antigravity":
+        config = Path("adapters/antigravity/mcp_config.json")
+        disabled.update({"web": b"(web/", "background.start": b"(background/start"})
+    else:
+        config = Path("adapters/codex/.mcp.json")
+    args = json.loads(config.read_bytes())["mcpServers"]["cant"]["args"]
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--disable", action="append", default=[])
+    flags, _ = parser.parse_known_args(args)
+    if set(flags.disable) != disabled.keys():
+        raise SystemExit(f"{config}: expected --disable {sorted(disabled)}, got {flags.disable}")
+    return disabled.values()
+
+
 def steel_docs(profile):
     # Pi's discoverable Steel-only guide and references are already plain Markdown.
     root = PI / "steel"
+    if not (root / "SKILL.md").is_file():
+        raise SystemExit(f"Missing root guide: {root}/SKILL.md")
     docs = {p.relative_to(root): p.read_bytes() for p in sorted(root.rglob("*.md"))}
     if profile == "pi":
         return docs
@@ -29,16 +50,14 @@ def steel_docs(profile):
     if profile == "antigravity":
         http = refs / "http.md"
         text = docs[http]
-        docs[http] = text[:text.index(b"\n## Public web search and pages")]
+        before, heading, web = text.partition(b"\n## Public web search and pages\n")
+        if not heading or re.search(rb"^ {0,3}#{1,2}(?:[ \t]|$)", web, re.MULTILINE):
+            raise SystemExit(f"{http}: expected public web to be the final section")
+        docs[http] = before
     return docs
 
 
-def check_content(profile, docs):
-    forbidden = [b"<!--cant:"]
-    if profile != "pi":
-        forbidden += [b"(agents/"]
-    if profile == "antigravity":
-        forbidden += [b"(web/", b"(background/start"]
+def check_content(profile, docs, forbidden):
     for name, data in docs.items():
         for token in forbidden:
             if token in data:
@@ -59,10 +78,11 @@ def main():
     )
     problems = []
     for profile in ("pi", "codex", "antigravity"):
+        forbidden = [b"<!--cant:", *disabled_calls(profile)]
         parent = PI if profile == "pi" else Path("adapters") / profile / "skills"
         for name, docs in (("steel", steel_docs(profile)), ("pools", {Path("SKILL.md"): pools})):
             root = parent / (name if profile == "pi" else f"cant-{name}")
-            check_content(profile, docs)
+            check_content(profile, docs, forbidden)
             for file in sorted(root.rglob("*")):
                 if file.is_symlink() or (file.is_file() and file.relative_to(root) not in docs):
                     raise SystemExit(f"Unexpected native skill file: {file}")
