@@ -32,7 +32,7 @@ impl SteelLanguage {
             return Ok(sibling);
         }
         Err(format!(
-            "Steel runner not found at {}. Reinstall the cant package to install both binaries, build both with cargo build, or set CANT_STEEL_RUNNER.",
+            "Steel runner not found at {}. Reinstall the cant package, run cargo build -p cant --bins, or set CANT_STEEL_RUNNER.",
             sibling.display()
         ))
     }

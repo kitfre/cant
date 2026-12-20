@@ -17,6 +17,50 @@ def cpu_limit():
     resource.setrlimit(resource.RLIMIT_CPU, (limit, limit))
 
 
+def exercise(cant, stage, language):
+    runner = cant.with_name(f"cant-{language}-runner")
+    assert runner.is_file(), f"Cargo must install {runner.name}"
+    stage.mkdir()
+    config = stage / "config.json"
+    if language == "monty":  # Leave Steel on the default.
+        config.write_text('{"language":"monty"}')
+    # No inherited daemon settings or runner overrides: exercise sibling discovery.
+    env = dict(PATH=os.defpath, HOME=str(stage), CANT_SOCKET=str(stage / "cant.sock"),
+               CANT_CONFIG=str(config), CANT_DATA_DIR=str(stage / "data"))
+
+    def call(*args, expect=0):
+        result = subprocess.run([cant, *args], cwd=stage, env=env, capture_output=True,
+                                text=True, timeout=30, preexec_fn=cpu_limit)
+        assert result.returncode == expect, (result.stdout, result.stderr)
+        return result.stdout + result.stderr if expect else result.stdout
+
+    try:
+        moved_runner = runner.with_suffix(".disabled")
+        runner.rename(moved_runner)
+        try:
+            code = "(+ 2 3)" if language == "steel" else "2 + 3"
+            assert "runner not found" in call("repl", code, expect=1)
+        finally:
+            moved_runner.rename(runner)
+        assert "⇒ 5" in call("repl", code)
+        (stage / "sentinel").write_text("host-callback-ok")
+        if language == "steel":
+            assert "host-callback-ok" in call("repl", '(get (files/read "sentinel") (quote text))')
+            call("repl", '(workspace/pin "count" 12)')
+            assert "lost" in call("repl", "(let loop () (loop))", expect=1)
+            assert "lost" in call("repl", "--op", "history")
+            assert "⇒ 12" in call("repl", '(get (workspace/pins) "count")')
+            assert "⇒ 7" in call("repl", "(+ 3 4)")
+        else:
+            call("repl", 'saved = files_read("sentinel", limit=1)["text"]')
+            assert "SyntaxError" in call("repl", "if :", expect=1)
+            mismatch = call("repl", "--language", "steel", "saved = None", expect=1)
+            assert "steel" in mismatch.lower() and "monty" in mismatch.lower(), mismatch
+            assert "host-callback-ok" in call("repl", "--language", "monty", "saved")
+    finally:
+        call("shutdown")
+
+
 def main():
     # Keep the socket path short enough for sockaddr_un on macOS.
     with tempfile.TemporaryDirectory(prefix="cant-", dir="/tmp") as tmp:
@@ -24,40 +68,14 @@ def main():
         install = stage / "install"
         subprocess.run(
             ["cargo", "install", "--locked", "--path", str(ROOT / "crates/cli"),
-             "--root", str(install), "--target-dir", str(ROOT / "target")],
+             "--root", str(install), "--target-dir", str(stage / "target")],
             cwd=ROOT, check=True,
         )
         cant = install / "bin/cant"
-        runner = install / "bin/cant-steel-runner"
-        assert cant.is_file() and runner.is_file(), "Cargo must install both binaries"
-        env = dict(os.environ, CANT_SOCKET=str(stage / "cant.sock"),
-                   CANT_CONFIG=str(stage / "config.json"), CANT_DATA_DIR=str(stage / "data"))
-        env.pop("CANT_STEEL_RUNNER", None)
-
-        def call(*args, expect=0):
-            result = subprocess.run([cant, *args], cwd=stage, env=env, capture_output=True,
-                                    text=True, timeout=30, preexec_fn=cpu_limit)
-            assert result.returncode == expect, (result.stdout, result.stderr)
-            return result.stdout
-
-        try:
-            moved_runner = runner.with_suffix(".disabled")
-            runner.rename(moved_runner)
-            try:
-                assert "runner not found" in call("repl", "(+ 2 3)", expect=1)
-            finally:
-                moved_runner.rename(runner)
-            assert "⇒ 5" in call("repl", "(+ 2 3)")
-            (stage / "sentinel").write_text("host-callback-ok")
-            assert "host-callback-ok" in call("repl", '(get (files/read "sentinel") (quote text))')
-            call("repl", '(workspace/pin "count" 12)')
-            assert "lost" in call("repl", "(let loop () (loop))", expect=1)
-            assert "lost" in call("repl", "--op", "history")
-            assert "⇒ 12" in call("repl", '(get (workspace/pins) "count")')
-            assert "⇒ 7" in call("repl", "(+ 3 4)")
-        finally:
-            call("shutdown")
-    print("Cargo install: both binaries, sibling discovery, eval, host callback, CPU interruption, recovery OK")
+        assert cant.is_file(), "Cargo must install cant"
+        for language in ("steel", "monty"):
+            exercise(cant, stage / language, language)
+    print("Cargo install: Steel and Monty siblings, host callbacks, recovery and language checks OK")
 
 
 if __name__ == "__main__":
