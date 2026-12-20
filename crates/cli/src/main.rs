@@ -4,7 +4,7 @@ mod pool_cli;
 use cant_host::adapter::{AdapterHub, AdapterWorkerDriver};
 use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
-use cant_host::config::CantConfig;
+use cant_host::config::{CantConfig, GuestId};
 use cant_host::daemon::{
     default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, stop_daemon,
     StopMode,
@@ -13,13 +13,15 @@ use cant_host::jobs::driver::{
     agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, WorkerDriverRegistry,
 };
 use cant_host::jobs::JobManager;
-use cant_host::mcp::{run_mcp_stdio, McpOptions};
+use cant_host::language::GuestLanguage;
+use cant_host::mcp::{run_mcp_stdio, GuestPin, McpOptions};
 use cant_host::repl::ReplManager;
 use cant_host::store::StateStore;
+use cant_lang_monty::MontyLanguage;
 use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
-    STEEL, SUB_LLM_ENV,
+    SUB_LLM_ENV,
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -32,7 +34,7 @@ use std::sync::Arc;
 #[command(
     name = "cant",
     version,
-    about = "Local Steel REPL host, jobs daemon & MCP server"
+    about = "Local Steel or Monty REPL host, jobs daemon & MCP server"
 )]
 struct Cli {
     /// Override daemon Unix socket path (defaults to $CANT_SOCKET or OS runtime dir)
@@ -80,7 +82,7 @@ enum Commands {
     /// Work with skill documents offline
     #[command(subcommand)]
     Skills(SkillCommand),
-    /// Run the local Cant daemon listening on a Unix socket
+    /// Start Cant on a Unix socket using config.json language (steel by default, or monty)
     Daemon,
     /// Run the stdio MCP server bridge (auto-starts daemon if needed)
     Mcp {
@@ -90,8 +92,9 @@ enum Commands {
         /// Worker driver for agents/* (default: agy)
         #[arg(long)]
         driver: Option<String>,
-        #[arg(long, hide = true, default_value = STEEL, value_parser = [STEEL])]
-        language: String,
+        /// Require this daemon language; to switch, edit config.json and restart Cant
+        #[arg(long, value_name = "steel|monty")]
+        language: Option<GuestId>,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
         background_tool: bool,
@@ -112,8 +115,9 @@ enum Commands {
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        #[arg(long, hide = true, default_value = STEEL, value_parser = [STEEL])]
-        language: String,
+        /// Require this daemon language; to switch, edit config.json and restart Cant
+        #[arg(long, value_name = "steel|monty")]
+        language: Option<GuestId>,
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
         disable: Vec<String>,
@@ -132,7 +136,7 @@ enum Commands {
         /// Optional origin: user or all
         #[arg(long)]
         origin: Option<String>,
-        /// Code to evaluate (for op=eval)
+        /// Source in the active language (quote multiline input as one argument)
         code: Option<String>,
     },
     /// Monitor and control background scripts and delegates
@@ -277,7 +281,7 @@ enum ChannelsCommand {
 
 #[derive(Subcommand)]
 enum SkillCommand {
-    /// Read a SKILL.md from stdin and write the selected Markdown to stdout
+    /// Render SKILL.md from stdin offline; --language here does not select a runtime
     Render {
         #[arg(long)]
         language: String,
@@ -299,6 +303,10 @@ fn render_skill(language: &str) -> Result<(), String> {
 }
 
 fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
+    let language: Arc<dyn GuestLanguage> = match cfg.validated_language()? {
+        GuestId::Steel => Arc::new(SteelLanguage),
+        GuestId::Monty => Arc::new(MontyLanguage),
+    };
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
@@ -319,7 +327,7 @@ fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
     }
     let store = Arc::new(st);
     Ok(Arc::new(
-        ReplManager::with_store(Arc::new(SteelLanguage), catalog, adapters, jobs, store)
+        ReplManager::with_store(language, catalog, adapters, jobs, store)
             .with_pool_config(cfg.clone()),
     ))
 }
@@ -350,19 +358,28 @@ async fn main() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
+    if let Err(e) = run(cli).await {
+        eprintln!("cant error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
     let cfg = std::cell::LazyCell::new(CantConfig::load);
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
-    let res = match cli.command {
+    match cli.command {
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
         Commands::Daemon => run_daemon_with(&socket, || build_manager(&cfg)).await,
         Commands::Mcp {
             disable,
             driver,
-            language: _,
+            language,
             background_tool,
         } => {
+            cfg.validated_language()?;
             let options = McpOptions {
+                guest: GuestPin::new(language),
                 disabled_namespaces: merge_disabled(&cfg, disable),
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())
@@ -681,7 +698,9 @@ async fn main() {
                             .unwrap_or_else(|_| PathBuf::from("."))
                             .to_string_lossy()
                             .into_owned();
-                        lookup_attached_session(&socket, &cwd).await?
+                        lookup_attached_session(&socket, &cwd)
+                            .await?
+                            .map(|ws| ws.session_id)
                     } else {
                         session
                     };
@@ -761,12 +780,16 @@ async fn main() {
         Commands::Shutdown(args) => stop_daemon(&socket, args.mode(StopMode::Immediate))
             .await
             .map(|()| println!("Cant daemon shut down.")),
-        Commands::Restart(args) => restart_daemon(
-            &socket,
-            args.mode(StopMode::Drain(std::time::Duration::from_secs(30))),
-        )
-        .await
-        .map(|()| println!("Cant daemon restarted.")),
+        Commands::Restart(args) => {
+            // Don't stop a working daemon if its replacement cannot select a guest.
+            cfg.validated_language()?;
+            restart_daemon(
+                &socket,
+                args.mode(StopMode::Drain(std::time::Duration::from_secs(30))),
+            )
+            .await
+            .map(|()| println!("Cant daemon restarted."))
+        }
         Commands::Repl {
             session,
             attach,
@@ -780,30 +803,36 @@ async fn main() {
             origin,
             code,
         } => {
-            let cwd_str = cwd
+            let configured = cfg.validated_language()?;
+            let active = GuestPin::new(language).resolve(&socket).await?;
+            if configured != active {
+                eprintln!(
+                    "Using active daemon language {} (config: {}; restart Cant to apply).",
+                    active.as_str(),
+                    configured.as_str()
+                );
+            }
+            let cwd = cwd
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."))
                 .to_string_lossy()
                 .into_owned();
-            let session_id = if attach {
-                match lookup_attached_session(&socket, &cwd_str).await {
-                    Ok(Some(id)) => id,
-                    Ok(None) => {
-                        eprintln!("cant error: No active workspace found for {cwd_str}. Run `cant workspaces` to inspect active sessions.");
-                        std::process::exit(1);
-                    }
-                    Err(e) => {
-                        eprintln!("cant error: {e}");
-                        std::process::exit(1);
-                    }
+            let (session_id, cwd) = if attach {
+                let ws = lookup_attached_session(&socket, &cwd).await?
+                    .filter(|ws| Path::new(&cwd).starts_with(&ws.cwd))
+                    .ok_or_else(|| format!("No workspace found for {cwd}. Run `cant workspaces` to inspect active sessions."))?;
+                if ws.language != active.as_str() {
+                    return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
                 }
+                // Both fields form the workspace identity, even when attaching from a subdirectory.
+                (ws.session_id, ws.cwd)
             } else {
-                session
+                (session, cwd)
             };
             let key = WorkspaceKey {
                 session_id,
-                cwd: cwd_str,
-                language,
+                cwd,
+                language: active.as_str().into(),
                 disabled_namespaces: merge_disabled(&cfg, disable),
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())
@@ -869,15 +898,13 @@ async fn main() {
                 }
             }
         }
-    };
-
-    if let Err(e) = res {
-        eprintln!("cant error: {e}");
-        std::process::exit(1);
     }
 }
 
-fn resolve_attached_session(workspaces: &[WorkspaceSummary], cwd: &str) -> Option<String> {
+fn resolve_attached_session<'a>(
+    workspaces: &'a [WorkspaceSummary],
+    cwd: &str,
+) -> Option<&'a WorkspaceSummary> {
     let target = PathBuf::from(cwd);
     let matches_cwd =
         |ws: &WorkspaceSummary| ws.cwd == cwd || target.starts_with(PathBuf::from(&ws.cwd));
@@ -887,18 +914,18 @@ fn resolve_attached_session(workspaces: &[WorkspaceSummary], cwd: &str) -> Optio
         .iter()
         .find(|w| w.active && w.session_id.starts_with("codex-") && matches_cwd(w))
     {
-        return Some(ws.session_id.clone());
+        return Some(ws);
     }
     // 2. Any active workspace matching this cwd
     if let Some(ws) = workspaces.iter().find(|w| w.active && matches_cwd(w)) {
-        return Some(ws.session_id.clone());
+        return Some(ws);
     }
     // 3. Any Codex workspace matching this cwd
     if let Some(ws) = workspaces
         .iter()
         .find(|w| w.session_id.starts_with("codex-") && matches_cwd(w))
     {
-        return Some(ws.session_id.clone());
+        return Some(ws);
     }
     // 4. Unique active Codex workspace anywhere
     let active_codex: Vec<&WorkspaceSummary> = workspaces
@@ -906,14 +933,19 @@ fn resolve_attached_session(workspaces: &[WorkspaceSummary], cwd: &str) -> Optio
         .filter(|w| w.active && w.session_id.starts_with("codex-"))
         .collect();
     if active_codex.len() == 1 {
-        return Some(active_codex[0].session_id.clone());
+        return Some(active_codex[0]);
     }
     None
 }
 
-async fn lookup_attached_session(socket: &Path, cwd: &str) -> Result<Option<String>, String> {
+async fn lookup_attached_session(
+    socket: &Path,
+    cwd: &str,
+) -> Result<Option<WorkspaceSummary>, String> {
     match send_daemon_request(socket, &DaemonRequest::ListWorkspaces).await? {
-        DaemonResponse::Workspaces { workspaces } => Ok(resolve_attached_session(&workspaces, cwd)),
+        DaemonResponse::Workspaces { workspaces } => {
+            Ok(resolve_attached_session(&workspaces, cwd).cloned())
+        }
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected daemon response.".into()),
     }
@@ -955,7 +987,7 @@ async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), St
         "cant interactive REPL (session={}, lang={}, cwd={})",
         key.session_id, key.language, key.cwd
     );
-    println!("Enter Scheme expressions; :vars [name], :history [id], :jobs, :reset, :help, :quit");
+    println!("Enter one line of source at a time; :vars [name], :history [id], :jobs, :reset, :help, :quit");
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
@@ -1086,7 +1118,7 @@ mod tests {
             ws("codex-other", "/other", true),
         ];
         assert_eq!(
-            resolve_attached_session(&workspaces, "/repo").as_deref(),
+            resolve_attached_session(&workspaces, "/repo").map(|ws| ws.session_id.as_str()),
             Some("codex-live")
         );
     }
@@ -1098,21 +1130,35 @@ mod tests {
             ws("codex-other", "/other", true),
         ];
         assert_eq!(
-            resolve_attached_session(&same_cwd, "/repo").as_deref(),
+            resolve_attached_session(&same_cwd, "/repo").map(|ws| ws.session_id.as_str()),
             Some("pi-abc")
         );
 
         let subdir = vec![ws("codex-live", "/repo", true)];
-        assert_eq!(
-            resolve_attached_session(&subdir, "/repo/crates/cli").as_deref(),
-            Some("codex-live")
-        );
+        let attached = resolve_attached_session(&subdir, "/repo/crates/cli").unwrap();
+        assert_eq!(attached.session_id, "codex-live");
+        assert_eq!(attached.cwd, "/repo");
 
         let ambiguous = vec![
             ws("codex-a", "/other-a", true),
             ws("codex-b", "/other-b", true),
         ];
-        assert_eq!(resolve_attached_session(&ambiguous, "/repo"), None);
+        assert!(resolve_attached_session(&ambiguous, "/repo").is_none());
+    }
+
+    #[test]
+    fn language_flags_assert_a_guest_except_for_offline_render() {
+        for command in ["mcp", "repl"] {
+            let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
+            assert!(parse("steel").is_ok());
+            assert!(parse("monty").is_ok());
+            assert!(parse("python").is_err());
+            assert!(matches!(
+                Cli::try_parse_from(["cant", command]).unwrap().command,
+                Commands::Mcp { language: None, .. } | Commands::Repl { language: None, .. }
+            ));
+        }
+        assert!(Cli::try_parse_from(["cant", "skills", "render", "--language", "mock"]).is_ok());
     }
 
     #[test]
@@ -1123,7 +1169,7 @@ mod tests {
             &Commands::Mcp {
                 disable: Vec::new(),
                 driver: None,
-                language: "steel".into(),
+                language: None,
                 background_tool: false,
             },
             marker,

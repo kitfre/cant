@@ -6,9 +6,52 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// The one guest selected at daemon startup, independent of the worker driver.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuestId {
+    #[default]
+    Steel,
+    Monty,
+}
+
+impl GuestId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Steel => "steel",
+            Self::Monty => "monty",
+        }
+    }
+}
+
+impl std::str::FromStr for GuestId {
+    type Err = &'static str;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        match id {
+            "steel" => Ok(Self::Steel),
+            "monty" => Ok(Self::Monty),
+            _ => Err("expected 'steel' or 'monty'"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GuestId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CantConfig {
+    /// Default to Steel only when the setting is absent.
+    #[serde(default)]
+    pub language: GuestId,
+    #[serde(skip)]
+    pub language_parse_error: bool,
     /// Capability namespaces disabled by default (e.g., `["web"]`).
     #[serde(default)]
     pub disabled_namespaces: Vec<String>,
@@ -604,36 +647,33 @@ impl CantConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
                 return Self::default()
             }
-            Err(_) => {
-                return Self {
-                    pool_parse_error: true,
-                    llm_parse_error: true,
-                    context_parse_error: true,
-                    ..Self::default()
-                }
-            }
+            Err(_) => return Self::invalid(),
         };
+        // Serde structs also accept positional sequences. Config must be an object.
+        if !text.trim_start().starts_with('{') {
+            return Self::invalid();
+        }
         if let Ok(config) = serde_json::from_str::<Self>(&text) {
             if config.context.validate().is_ok() {
                 return config;
             }
         }
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Self {
-                pool_parse_error: true,
-                llm_parse_error: true,
-                context_parse_error: true,
-                ..Self::default()
-            };
+            return Self::invalid();
         };
         let Some(fields) = value.as_object_mut() else {
-            return Self {
-                pool_parse_error: true,
-                llm_parse_error: true,
-                context_parse_error: true,
-                ..Self::default()
-            };
+            return Self::invalid();
         };
+        // Recheck the original bytes: Value alone would collapse duplicate language keys.
+        #[derive(Deserialize)]
+        struct Selector {
+            #[serde(default, rename = "language")]
+            _language: GuestId,
+        }
+        let language_bad = serde_json::from_str::<Selector>(&text).is_err();
+        if language_bad {
+            fields.remove("language");
+        }
         let pool_bad = fields
             .get("pool")
             .is_some_and(|v| serde_json::from_value::<PoolConfig>(v.clone()).is_err())
@@ -659,7 +699,7 @@ impl CantConfig {
         if context_bad {
             fields.remove("context");
         }
-        let any_known_bad = pool_bad || llm_bad || context_bad;
+        let any_known_bad = pool_bad || llm_bad || context_bad || language_bad;
         if !any_known_bad {
             fields.remove("pool");
             fields.remove("poolDir");
@@ -671,15 +711,31 @@ impl CantConfig {
                 config.pool_parse_error = pool_bad || !any_known_bad;
                 config.llm_parse_error = llm_bad || !any_known_bad;
                 config.context_parse_error = context_bad || !any_known_bad;
+                config.language_parse_error = language_bad || !any_known_bad;
                 config
             }
-            Err(_) => Self {
-                pool_parse_error: true,
-                llm_parse_error: true,
-                context_parse_error: true,
-                ..Self::default()
-            },
+            Err(_) => Self::invalid(),
         }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            language_parse_error: true,
+            pool_parse_error: true,
+            llm_parse_error: true,
+            context_parse_error: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn validated_language(&self) -> Result<GuestId, String> {
+        if self.language_parse_error {
+            return Err(
+                "Cant config is unreadable or invalid; 'language' must be 'steel' or 'monty'."
+                    .into(),
+            );
+        }
+        Ok(self.language)
     }
 
     pub fn validated_llm(&self) -> Result<&LlmConfig, String> {
@@ -781,7 +837,11 @@ impl CantConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if self.pool_parse_error || self.llm_parse_error || self.context_parse_error {
+        if self.pool_parse_error
+            || self.llm_parse_error
+            || self.context_parse_error
+            || self.language_parse_error
+        {
             return Err(PoolError::InvalidConfig.to_string());
         }
         if let Some(parent) = path.parent() {
@@ -801,6 +861,37 @@ impl CantConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_selection_is_strict_and_survives_config_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || CantConfig::load_from(&path);
+        assert_eq!(load().validated_language().unwrap(), GuestId::Steel);
+        for bad in [
+            "{",
+            "null",
+            "[]",
+            r#"{"language":"python"}"#,
+            r#"{"language":"Monty"}"#,
+            r#"{"language":null}"#,
+            r#"{"language":{"monty":null}}"#,
+            r#"{"language":"monty","language":"steel"}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let cfg = load();
+            assert!(cfg.validated_language().is_err(), "{bad}");
+            assert!(cfg.save_to(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+        std::fs::write(&path, r#"{"language":"monty","pool":{"sccache":"bad"}}"#).unwrap();
+        assert_eq!(load().validated_language().unwrap(), GuestId::Monty);
+        std::fs::write(&path, r#"{"language":"monty"}"#).unwrap();
+        let mut cfg = load();
+        cfg.strict = Some(true);
+        cfg.save_to(&path).unwrap();
+        assert_eq!(load().validated_language().unwrap(), GuestId::Monty);
+    }
 
     #[test]
     fn pool_parse_failures_do_not_enable_defaults_or_drop_non_pool_settings() {

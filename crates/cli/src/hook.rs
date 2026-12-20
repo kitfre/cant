@@ -212,15 +212,9 @@ fn is_allowed_internal_or_media_path(tool_name: &str, path: &str) -> bool {
 
 fn strict_redirect_reason(tool_name: &str) -> &'static str {
     match tool_name {
-        "read_file" | "view_file" => "Strict Cant mode: use cant repl with (excerpt path start end), (files/read path) or (files/read-many paths) instead.",
-        "write_file" | "write_to_file" => "Strict Cant mode: use cant repl with (files/write path content) or (files/replace path content #:expected-sha256 sha) instead.",
-        "edit_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" => "Strict Cant mode: use cant repl with (files/edit path (list (replace-text old new))) or (files/write ...) instead.",
-        "grep_search" => "Strict Cant mode: use cant repl with (grep pattern path #:context 2) instead.",
-        "find_by_name" => "Strict Cant mode: use cant repl with (files/find pattern ...) instead.",
-        "list_dir" => "Strict Cant mode: use cant repl with (ls path) instead.",
-        "run_command" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), or (scripts/run ...), or the cant background tool for long-running background commands.",
-        "Bash" => "Strict Cant mode: use cant repl with (system/exec cmd args), (system/pipeline ...), (scripts/run ...), or (background/start ...) instead.",
-        _ => "Strict Cant mode: use the cant repl tool instead.",
+        "run_command" => "Strict Cant mode: use cant repl for commands or the cant background tool for long-running work.",
+        "Bash" => "Strict Cant mode: use cant repl for commands and background jobs.",
+        _ => "Strict Cant mode: use the file capabilities listed by cant repl in its active language.",
     }
 }
 
@@ -898,6 +892,15 @@ mod tests {
     }
 
     #[test]
+    fn strict_redirects_do_not_assume_a_guest() {
+        for tool in ["apply_patch", "read_file", "run_command", "Bash"] {
+            let reason = strict_redirect_reason(tool);
+            assert!(reason.contains("cant repl"));
+            assert!(!reason.contains('('));
+        }
+    }
+
+    #[test]
     fn formats_channel_messages_for_agy_and_codex_hooks() {
         use cant_protocol::daemon::{ChannelNotice, HarnessKind};
         let ch = vec![ChannelNotice {
@@ -918,7 +921,7 @@ mod tests {
         assert!(msg.contains("ch-1"));
         assert!(msg.contains("frontend"));
         assert!(msg.contains("Does /login expect access_token?"));
-        assert!(msg.contains("channels/send"));
+        assert!(msg.to_ascii_lowercase().contains("reply"));
 
         let agy = format_notice_response(HookHost::Agy, "PreInvocation", &[], &ch);
         assert!(agy["injectSteps"][0]["systemMessage"]["systemMessage"]

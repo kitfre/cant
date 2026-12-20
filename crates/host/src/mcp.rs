@@ -6,6 +6,7 @@
 
 use crate::capability::is_path_disabled;
 use crate::comms::infer_harness;
+use crate::config::GuestId;
 use crate::daemon::{open_subscription, send_daemon_request, send_daemon_request_if_running};
 use crate::jobs::unified::{
     background_tool_entry, format_job_tail, format_status_markdown, format_watched_notices,
@@ -16,7 +17,7 @@ use crate::statusline::{
     STATUSLINE_RESOURCE_URI,
 };
 use cant_protocol::daemon::{
-    forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, STEEL,
+    forwarded_env, DaemonEvent, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey,
     SUB_LLM_ENV,
 };
 use serde_json::{json, Value};
@@ -30,8 +31,51 @@ use tokio_util::sync::CancellationToken;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const STATUSLINE_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 
+/// Pin the first observed guest for a CLI session or MCP process. A daemon
+/// replacement must reject stale requests, never reinterpret their source.
+/// Resolve lazily so jobs/statusline-only clients still don't start a daemon.
+#[derive(Debug, Clone, Default)]
+pub struct GuestPin {
+    expected: Option<GuestId>,
+    active: tokio::sync::OnceCell<GuestId>,
+}
+
+impl GuestPin {
+    pub fn new(expected: Option<GuestId>) -> Self {
+        Self {
+            expected,
+            ..Self::default()
+        }
+    }
+
+    pub async fn resolve(&self, socket: &Path) -> Result<GuestId, String> {
+        let active = *self
+            .active
+            .get_or_try_init(|| async {
+                match send_daemon_request(socket, &DaemonRequest::Ping).await? {
+                    DaemonResponse::Pong { languages, .. } => match languages.as_slice() {
+                        [id] => id
+                            .parse::<GuestId>()
+                            .map_err(|e| format!("Unsupported daemon language: {e}.")),
+                        _ => Err("Expected exactly one active daemon language.".into()),
+                    },
+                    DaemonResponse::Error { message } => Err(message),
+                    _ => Err("Unexpected daemon response to ping.".into()),
+                }
+            })
+            .await?;
+        if let Some(expected) = self.expected {
+            if active != expected {
+                return Err(format!("Daemon on {} uses {}, not {}. Set 'language' in the Cant config, restart the daemon and reload the client to switch.", socket.display(), active.as_str(), expected.as_str()));
+            }
+        }
+        Ok(active)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpOptions {
+    pub guest: GuestPin,
     pub disabled_namespaces: Vec<String>,
     pub worker_driver: String,
     pub enable_background_tool: bool,
@@ -40,6 +84,7 @@ pub struct McpOptions {
 impl Default for McpOptions {
     fn default() -> Self {
         Self {
+            guest: GuestPin::default(),
             disabled_namespaces: Vec::new(),
             worker_driver: "agy".into(),
             enable_background_tool: false,
@@ -246,10 +291,14 @@ async fn handle_mcp_request_with_cancel(
         }
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => {
+            let language = match options.guest.resolve(socket_path).await {
+                Ok(guest) => guest.as_str(),
+                Err(message) => return Some(jsonrpc_error(id, -32603, &message)),
+            };
             match send_daemon_request(
                 socket_path,
                 &DaemonRequest::ToolInfo {
-                    language: STEEL.into(),
+                    language: language.into(),
                     disabled_namespaces: options.disabled_namespaces.clone(),
                     session_id: None,
                 },
@@ -340,14 +389,18 @@ async fn handle_mcp_request_with_cancel(
                         .unwrap_or_else(|| fallback_session.to_string());
                     let cwd = take_string_field(&mut args, "cwd")
                         .unwrap_or_else(|| fallback_cwd.to_string());
+                    let language = match options.guest.resolve(socket_path).await {
+                        Ok(guest) => guest.as_str(),
+                        Err(message) => return Some(mcp_tool_result(id, message, true)),
+                    };
                     if args
                         .as_object_mut()
                         .and_then(|args| args.remove("language"))
-                        .is_some_and(|lang| lang != STEEL)
+                        .is_some_and(|lang| lang != language)
                     {
                         return Some(mcp_tool_result(
                             id,
-                            "Only Steel is supported (language: steel).".into(),
+                            format!("This MCP process is pinned to language: {language}."),
                             true,
                         ));
                     }
@@ -360,7 +413,7 @@ async fn handle_mcp_request_with_cancel(
                                 key: WorkspaceKey {
                                     session_id,
                                     cwd,
-                                    language: STEEL.into(),
+                                    language: language.into(),
                                     disabled_namespaces: options.disabled_namespaces.clone(),
                                     worker_driver: options.worker_driver.clone(),
                                     env: forwarded_env(),
@@ -1541,6 +1594,86 @@ mod tests {
         let _ = daemon_handle.await;
     }
 
+    async fn exchange(listener: &tokio::net::UnixListener, response: Value) -> Value {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut io = BufReader::new(stream);
+        let mut line = String::new();
+        io.read_line(&mut line).await.unwrap();
+        write_json_line(io.get_mut(), &response).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn pong(languages: &[&str]) -> Value {
+        json!({"type":"pong", "languages":languages, "version":"test", "pid":1, "drivers":[]})
+    }
+
+    #[tokio::test]
+    async fn pin_requires_one_known_guest_and_honors_assertions() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cant.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        for ids in [&[][..], &["steel", "monty"], &["python"], &["steel"]] {
+            let pin = GuestPin::new(Some(GuestId::Monty));
+            let (request, pinned) =
+                tokio::join!(exchange(&listener, pong(ids)), pin.resolve(&socket));
+            assert_eq!(request["type"], "ping");
+            assert!(pinned.is_err(), "{ids:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_pins_help_and_calls_across_a_daemon_language_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cant.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let options = McpOptions::default();
+        let server = async {
+            assert_eq!(exchange(&listener, pong(&["monty"])).await["type"], "ping");
+            let info = exchange(&listener, json!({"type":"tool_info", "name":"repl", "description":"Monty", "input_schema":{}})).await;
+            assert_eq!(info["type"], "tool_info");
+            assert_eq!(info["language"], "monty");
+            // A replacement daemon rejects the old key. No retry or renegotiation.
+            let call = exchange(
+                &listener,
+                json!({"type":"error", "message":"guest changed"}),
+            )
+            .await;
+            assert_eq!(call["type"], "repl");
+            assert_eq!(call["key"]["language"], "monty");
+            assert_eq!(call["request"]["op"], "eval");
+        };
+        let client = async {
+            let request = async |params: &Value| {
+                handle_mcp_request(&socket, &options, "demo", "/workspace/demo", params)
+                    .await
+                    .unwrap()
+            };
+            let list = request(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"})).await;
+            assert_eq!(list["result"]["tools"][0]["description"], "Monty");
+            let mut call = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"repl", "arguments":{"op":"eval", "code":"1 + 1"}}});
+            for bad in [json!("steel"), json!(null), json!(42)] {
+                call["params"]["arguments"]["language"] = bad;
+                let err = request(&call).await;
+                assert_eq!(err["result"]["isError"], true);
+                assert!(err["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pinned"));
+            }
+            call["params"]["arguments"]
+                .as_object_mut()
+                .unwrap()
+                .remove("language");
+            let err = request(&call).await;
+            assert_eq!(err["result"]["content"][0]["text"], "guest changed");
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn mcp_io_handles_concurrent_requests_without_head_of_line_blocking() {
         use std::sync::Arc;
@@ -1554,6 +1687,8 @@ mod tests {
         let gate_srv = Arc::clone(&gate);
 
         let server = tokio::spawn(async move {
+            // Both concurrent call-before-list requests share one ping.
+            assert_eq!(exchange(&listener, pong(&["monty"])).await["type"], "ping");
             for _ in 0..2 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let g = Arc::clone(&gate_srv);
@@ -1562,6 +1697,10 @@ mod tests {
                     let mut br = BufReader::new(r);
                     let mut line = String::new();
                     let _ = br.read_line(&mut line).await;
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&line).unwrap()["key"]["language"],
+                        "monty"
+                    );
                     if line.contains("\"s1\"") {
                         // s1 blocks until s2 arrives concurrently!
                         g.notified().await;
@@ -1663,6 +1802,7 @@ mod tests {
         assert!(!default_names.contains(&"background"));
 
         let agy_opts = McpOptions {
+            guest: GuestPin::default(),
             disabled_namespaces: vec!["background.start".into()],
             worker_driver: "agy".into(),
             enable_background_tool: true,
