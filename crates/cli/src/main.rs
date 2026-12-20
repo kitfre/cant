@@ -694,12 +694,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             JobsCommand::List { session, attach } => {
                 async {
                     let session_id = if attach {
-                        let cwd = std::env::current_dir()
-                            .unwrap_or_else(|_| PathBuf::from("."))
-                            .to_string_lossy()
-                            .into_owned();
                         Some(
-                            lookup_attached_session(&socket, &cwd, session.as_deref())
+                            lookup_attached_session(&socket, None, session)
                                 .await?
                                 .session_id,
                         )
@@ -814,18 +810,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                     configured.as_str()
                 );
             }
-            let cwd = cwd
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."))
-                .to_string_lossy()
-                .into_owned();
             let (session_id, cwd, attached) = if attach {
-                let ws = lookup_attached_session(&socket, &cwd, session.as_deref()).await?;
+                let ws = lookup_attached_session(&socket, cwd, session).await?;
                 if ws.language != active.as_str() {
                     return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
                 }
                 (ws.session_id, ws.cwd, Some(ws.workspace_id))
             } else {
+                let cwd = cwd
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .to_string_lossy()
+                    .into_owned();
                 (session.unwrap_or_else(|| "cli".into()), cwd, None)
             };
             let key = WorkspaceKey {
@@ -904,34 +900,45 @@ async fn run(cli: Cli) -> Result<(), String> {
 
 fn resolve_attached_session<'a>(
     workspaces: &'a [WorkspaceSummary],
-    cwd: &str,
+    cwd: &Path,
     session: Option<&str>,
 ) -> Result<&'a WorkspaceSummary, String> {
-    let target = Path::new(cwd);
+    const UTF8_ERROR: &str = "The attach directory must be valid UTF-8.";
+    let cwd = cwd.to_str().ok_or(UTF8_ERROR)?;
+    let target = std::fs::canonicalize(cwd)
+        .map_err(|e| format!("Cannot resolve attach directory {cwd}: {e}"))?;
+    target.to_str().ok_or(UTF8_ERROR)?;
+    if !target.is_dir() {
+        return Err(format!("Not a directory: {cwd}"));
+    }
+
+    // Compare physical ancestors but keep the exact daemon key for dispatch.
+    // A relative daemon cwd has no known base in this client.
     let mut candidates: Vec<_> = workspaces
         .iter()
-        .filter(|ws| {
-            ws.active
-                && !ws.cwd.is_empty()
-                && target.starts_with(&ws.cwd)
-                && session.is_none_or(|sid| ws.session_id == sid)
+        .filter(|ws| ws.active && session.is_none_or(|sid| ws.session_id == sid))
+        .filter_map(|ws| {
+            let root = Path::new(&ws.cwd);
+            if !root.is_absolute() {
+                return None;
+            }
+            let root = root.canonicalize().ok()?;
+            if !root.is_dir() || !target.starts_with(&root) {
+                return None;
+            }
+            let rank = (
+                root.components().count(),
+                ws.session_id.starts_with("codex-"),
+            );
+            Some((rank, ws))
         })
         .collect();
     // Most specific root first, with Codex preferred among co-located clients.
-    let rank = |ws: &&WorkspaceSummary| {
-        (
-            Path::new(&ws.cwd).components().count(),
-            ws.session_id.starts_with("codex-"),
-        )
-    };
-    candidates.sort_unstable_by_key(rank);
-    let best = candidates.pop().ok_or_else(|| {
+    candidates.sort_unstable_by_key(|(rank, _)| *rank);
+    let (rank, best) = candidates.pop().ok_or_else(|| {
         format!("No matching active workspace for {cwd}. Check `cant workspaces`.")
     })?;
-    if candidates
-        .last()
-        .is_some_and(|other| rank(other) == rank(&best))
-    {
+    if candidates.last().is_some_and(|(other, _)| *other == rank) {
         return Err(format!(
             "Multiple active workspaces for {cwd}. Check `cant workspaces` and specify --session."
         ));
@@ -941,13 +948,16 @@ fn resolve_attached_session<'a>(
 
 async fn lookup_attached_session(
     socket: &Path,
-    cwd: &str,
-    session: Option<&str>,
+    cwd: Option<PathBuf>,
+    session: Option<String>,
 ) -> Result<WorkspaceSummary, String> {
     match send_daemon_request(socket, &DaemonRequest::ListWorkspaces).await? {
-        DaemonResponse::Workspaces { workspaces } => {
-            resolve_attached_session(&workspaces, cwd, session).cloned()
-        }
+        DaemonResponse::Workspaces { workspaces } => tokio::task::spawn_blocking(move || {
+            let cwd = cwd.as_deref().unwrap_or(Path::new("."));
+            resolve_attached_session(&workspaces, cwd, session.as_deref()).cloned()
+        })
+        .await
+        .map_err(|e| format!("Workspace lookup failed: {e}"))?,
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected daemon response.".into()),
     }
@@ -1106,10 +1116,10 @@ mod tests {
         ));
     }
 
-    fn ws(session_id: &str, cwd: &str, active: bool) -> WorkspaceSummary {
+    fn ws(session_id: &str, cwd: &Path, active: bool) -> WorkspaceSummary {
         WorkspaceSummary {
             session_id: session_id.into(),
-            cwd: cwd.into(),
+            cwd: cwd.to_str().unwrap().into(),
             language: "steel".into(),
             workspace_id: "ws-1".into(),
             generation: 1,
@@ -1119,27 +1129,79 @@ mod tests {
     }
 
     #[test]
-    fn attach_requires_an_unambiguous_active_ancestor() {
-        let mut rows = vec![
-            ws("codex-parent", "/workspace", true),
-            ws("pi-demo", "/workspace/demo", true),
-            ws("codex-old", "/workspace/demo", false),
+    fn attach_resolves_dot_but_not_relative_daemon_roots() {
+        let dot = Path::new(".");
+        let rows = [
+            ws("codex-relative", dot, true),
+            ws("pi-current", &std::env::current_dir().unwrap(), true),
         ];
-        let root = "/workspace/demo/src";
-        let pick = |rows: &[WorkspaceSummary], sid| {
-            resolve_attached_session(rows, root, sid).map(|ws| ws.session_id.clone())
+        assert_eq!(
+            resolve_attached_session(&rows, dot, None)
+                .unwrap()
+                .session_id,
+            "pi-current"
+        );
+        assert!(resolve_attached_session(&rows[..1], dot, None).is_err());
+    }
+
+    #[test]
+    fn attach_requires_an_unambiguous_active_physical_ancestor() {
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("cant-attach-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let src = b.join("src");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        let alias = a.join("link");
+        symlink(&b, &alias).unwrap();
+        let mut rows = vec![
+            ws("codex-parent", &dir, true),
+            ws("codex-a", &a, true),
+            ws("pi-b", &b, true),
+            ws("codex-old", &b, false),
+        ];
+        let pick = |rows: &[WorkspaceSummary], path: &Path, sid| {
+            resolve_attached_session(rows, path, sid).map(|ws| ws.session_id.clone())
         };
-        assert_eq!(pick(&rows, None).unwrap(), "pi-demo");
-        rows.push(ws("codex-live", "/workspace/demo", true));
-        assert_eq!(pick(&rows, None).unwrap(), "codex-live");
-        rows.push(ws("codex-other", "/workspace/demo", true));
+        for path in [a.join("../b"), alias.join("src"), src.clone()] {
+            assert_eq!(pick(&rows, &path, None).unwrap(), "pi-b");
+        }
+        assert_eq!(
+            pick(&rows, &alias.join(".."), None).unwrap(),
+            "codex-parent"
+        );
+        assert!(pick(&rows[1..2], &src, None).is_err());
+        rows.push(ws("codex-live", &alias, true));
+        let selected = resolve_attached_session(&rows, &src, None).unwrap();
+        assert_eq!(selected.session_id, "codex-live");
+        assert_eq!(Path::new(&selected.cwd), alias);
+        rows.push(ws("codex-other", &a.join("../b"), true));
         for _ in 0..2 {
-            assert!(pick(&rows, None).unwrap_err().contains("--session"));
-            assert_eq!(pick(&rows, Some("codex-live")).unwrap(), "codex-live");
-            assert!(pick(&rows, Some("codex-old")).is_err());
+            assert!(pick(&rows, &src, None).unwrap_err().contains("--session"));
+            assert_eq!(pick(&rows, &src, Some("codex-live")).unwrap(), "codex-live");
+            assert!(pick(&rows, &src, Some("codex-old")).is_err());
             rows.reverse();
         }
-        assert!(resolve_attached_session(&rows[..1], "/unrelated", None).is_err());
+        let file = a.join("file");
+        fs::write(&file, b"").unwrap();
+        let bytes = a.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        for invalid in [a.join("missing"), file] {
+            assert!(pick(&rows, &invalid, None).is_err());
+        }
+        assert!(pick(&rows, &bytes, None).unwrap_err().contains("UTF-8"));
+        // Not all filesystems permit non-UTF-8 directory names.
+        if fs::create_dir(&bytes).is_ok() {
+            let lossy = a.join("lossy");
+            symlink(&bytes, &lossy).unwrap();
+            assert!(pick(&rows, &lossy, None).unwrap_err().contains("UTF-8"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

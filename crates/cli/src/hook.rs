@@ -921,7 +921,7 @@ mod tests {
         assert!(msg.contains("ch-1"));
         assert!(msg.contains("frontend"));
         assert!(msg.contains("Does /login expect access_token?"));
-        assert!(msg.to_ascii_lowercase().contains("reply"));
+        assert!(msg.contains("Send replies to channel ch-1."));
 
         let agy = format_notice_response(HookHost::Agy, "PreInvocation", &[], &ch);
         assert!(agy["injectSteps"][0]["systemMessage"]["systemMessage"]
