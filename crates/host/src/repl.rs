@@ -496,6 +496,7 @@ impl ReplWorkspace {
             .installed_catalog
             .as_ref()
             .is_some_and(|prev| *prev != plan.installed)
+            || !contracts.reserve_exports(&plan.preludes)
         {
             return Err(WorkspaceLoss::CatalogChanged);
         }

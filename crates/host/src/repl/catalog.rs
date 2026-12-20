@@ -18,6 +18,7 @@ enum Owner {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Contract {
+    binding: String,
     owner: Owner,
     spread: bool,
     shape: blake3::Hash,
@@ -26,6 +27,7 @@ struct Contract {
 #[derive(Clone, Default)]
 pub(super) struct GenerationContracts {
     paths: HashMap<String, Contract>,
+    exports: HashSet<String>,
     names: HashSet<String>,
     bytes: usize,
     replies: usize,
@@ -44,6 +46,25 @@ fn names(meta: &CapabilityMeta, language: &dyn GuestLanguage) -> [String; 3] {
 }
 
 impl GenerationContracts {
+    // Steel adds host procedures before synchronizing mounts, and can keep old
+    // slots after unmount. Never reuse a native name in either direction within
+    // a generation. Ordinary mount refreshes don't invalidate host procedures.
+    pub(super) fn reserve_exports(
+        &mut self,
+        mounts: &[cant_protocol::runner::MountedPrelude],
+    ) -> bool {
+        self.exports.extend(
+            mounts
+                .iter()
+                .flat_map(|p| p.exports.iter().map(|e| e.name.clone())),
+        );
+        self.exports.len() <= MAX_BINDINGS
+            && self
+                .paths
+                .values()
+                .all(|c| !self.exports.contains(&c.binding))
+    }
+
     fn admit(
         &mut self,
         owner: Owner,
@@ -55,6 +76,7 @@ impl GenerationContracts {
             return false;
         };
         let contract = Contract {
+            binding: names[1].clone(),
             owner,
             spread: meta.arguments == Arguments::Spread,
             shape: blake3::hash(&shape),
@@ -129,12 +151,11 @@ impl CallCatalog {
         };
         let builtins = metas.len();
         let mut extra = Vec::new();
-        // A frozen mount owns its exported names for the entire generation.
+        // A mounted export owns its name for both guests.
         // Reserve them before admitting dynamic adapters or reply routes, using
         // exactly the snapshot sent with Execute (also for tool discovery).
         let reserved: HashSet<_> = preludes
             .iter()
-            .filter(|p| p.language != crate::language::STEEL.id)
             .flat_map(|p| p.exports.iter().map(|e| e.name.as_str()))
             .collect();
         // Two fresh paths that normalize alike would both project as dotted.

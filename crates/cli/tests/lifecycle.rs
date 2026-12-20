@@ -1205,6 +1205,56 @@ fn failed_live_mount_is_recoverable_in_the_same_generation() {
 }
 
 #[test]
+fn steel_exports_precede_adapters_and_incompatible_changes_stop_before_submission() {
+    let (_dir, socket, _) = compute_daemon("mount-adapter");
+    let rpc = |msg| exchange(&socket, msg).0;
+    let mount = || {
+        let reply = rpc(json!({"type":"mount_prelude", "name":"demo",
+            "source":"(define (fixture/echo n) (+ n 2))",
+            "exports":[{"name":"fixture/echo","signature":"(fixture/echo n)"}]}));
+        assert_eq!(reply["updated"], true, "{reply}");
+    };
+    let unmount = || {
+        assert_eq!(
+            rpc(json!({"type":"unmount_prelude", "name":"demo"}))["type"],
+            "ok"
+        )
+    };
+    let connect = || attach(&socket, "session-a", "demo", json!([fixture_cap("echo")]));
+    let run = |code| eval(&socket, code);
+    let lost = |generation| {
+        let reply = run("(error \"must not execute\")");
+        assert_eq!(reply["status"], "lost", "{reply}");
+        assert_eq!(reply["generation"], generation);
+        assert!(reply.get("submissionId").is_none());
+        assert!(reply["text"].as_str().unwrap().contains("catalog_changed"));
+    };
+    let mounted =
+        "(and (equal? (capabilities/describe 'fixture/echo) json-null) (fixture/echo 40))";
+    mount();
+    let mut adapter = connect();
+    assert_eval(run(mounted), 1, "42");
+    unmount();
+    lost(2);
+    answer_once(&mut adapter, "fixture/echo", || {
+        assert_eval(run("(fixture/echo 41)"), 2, "42")
+    });
+    mount();
+    lost(3);
+    detach(adapter);
+    assert_eval(run(mounted), 3, "42");
+    let adapter = connect();
+    assert_eval(run(mounted), 3, "42");
+    detach(adapter);
+    unmount();
+    assert_eval(run("(+ 1 1)"), 3, "2");
+    let adapter = connect();
+    lost(4);
+    detach(adapter);
+    cli(&socket, "shutdown");
+}
+
+#[test]
 fn mount_rejects_private_collisions_and_reserved_repl_names() {
     let (_dir, socket, _) = compute_daemon("mount-conflicts");
     let rpc = |msg| exchange(&socket, msg).0;
