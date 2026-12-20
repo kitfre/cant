@@ -173,7 +173,12 @@ impl Capability for RoomGet {
 
         let (_channel_id, outcome) = ctx
             .comms
-            .room_env_get(&ctx.session_id, channel.as_deref(), key)
+            .room_env_get(
+                &ctx.session_id,
+                channel.as_deref(),
+                key,
+                ctx.sessions.language.id,
+            )
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         let binding = match outcome {
@@ -186,11 +191,6 @@ impl Capability for RoomGet {
             }
         };
 
-        // room/use and room/import consume the meta form as executable source.
-        if let RoomBindingKind::Fn { language, .. } = &binding.kind {
-            super::env::check_function_language(language, ctx.sessions.language.id)
-                .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
-        }
         if meta_only {
             return serde_json::to_value(&binding)
                 .map_err(|e| CapabilityError::exec("RoomEnvError", e.to_string()));

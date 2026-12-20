@@ -1360,6 +1360,65 @@ fn ordered_mounts_keep_attribution_and_reject_partial_or_unauthorized_edits() {
 }
 
 #[tokio::test]
+async fn guest_boundary_rejected_function_reads_do_not_create_or_advance_cursors() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = "/workspace/demo";
+    let room = hub
+        .open_channel(
+            "writer",
+            Path::new(cwd),
+            OpenChannelOpts {
+                name: Some("demo".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.join_channel("reader", Path::new(cwd), &room.id)
+        .unwrap();
+    let mut writer = test_ctx(hub.clone(), "writer", cwd);
+    let reader = test_ctx(hub.clone(), "reader", cwd);
+    let set_fn = writer
+        .catalog
+        .get_by_api_path(&["room".into(), "setFn".into()])
+        .unwrap();
+    let get = reader
+        .catalog
+        .get_by_api_path(&["room".into(), "get".into()])
+        .unwrap();
+    set_fn
+        .call(
+            &writer,
+            json!({"name":"room/seen","source":"(lambda (x) x)"}),
+        )
+        .await
+        .unwrap();
+    get.call(&reader, json!({"key":"room/seen","meta":true}))
+        .await
+        .unwrap();
+    Arc::get_mut(&mut writer.sessions).unwrap().language = crate::language::TEST_MONTY;
+    for key in ["room/seen", "room/unseen"] {
+        let args = json!({"name":key, "source":"lambda x: x"});
+        set_fn.call(&writer, args.clone()).await.unwrap();
+        // Both ordinary reads and the metadata used by room/use and room/import must fail.
+        for meta in [false, true] {
+            let err = get
+                .call(&reader, json!({"key":key,"meta":meta}))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("requires monty"));
+        }
+        set_fn.call(&writer, args).await.unwrap();
+    }
+    let delta = hub.take_env_delta_for_session("reader").unwrap();
+    assert!(!delta.contains("! stale-read: room/unseen"), "{delta}");
+    assert!(
+        delta.contains("! stale-read: room/seen (r1 → r3"),
+        "{delta}"
+    );
+}
+
+#[tokio::test]
 async fn room_functions_keep_their_guest_across_restart_and_cas() {
     use crate::{
         config::PersistenceConfig,
@@ -2358,6 +2417,9 @@ async fn private_room_checks_membership_before_lookup_mutation_and_worker_admiss
         assert!(rename(&hub, sid, ch, "renamed").is_err());
         assert!(hub.close_channel(sid, ch, None).is_err());
         assert!(hub.room_env_snapshot(Some(sid), ch).is_err());
+        assert!(hub
+            .room_env_get(sid, Some(ch), "room/goal", "steel")
+            .is_err());
         assert!(hub.room_env_history(sid, Some(ch), 5).is_err());
         assert!(hub
             .room_env_watch(

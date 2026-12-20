@@ -1032,7 +1032,7 @@ impl ReplManager {
         &self.adapters
     }
 
-    fn require_language(&self, requested: &str) -> Result<(), String> {
+    pub(crate) fn require_language(&self, requested: &str) -> Result<(), String> {
         let language = self.language.identity();
         if requested != language.id {
             return Err(format!(

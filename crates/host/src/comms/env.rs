@@ -330,7 +330,7 @@ pub struct RoomEnv {
     next_watch_seq: u64,
 }
 
-pub(super) fn check_function_language(language: &str, active: &str) -> Result<(), String> {
+fn check_function_language(language: &str, active: &str) -> Result<(), String> {
     if language != active {
         return Err(format!(
             "This room function requires {language}; the active REPL is {active}. Switch guests or publish a new {active} function."
@@ -639,6 +639,7 @@ impl RoomEnv {
         viewer_sid: &str,
         viewer_handle: &str,
         raw_key: &str,
+        active: &str,
     ) -> Result<RoomGetOutcome, String> {
         let resolved_key = match self.lookup_key(viewer_handle, raw_key)? {
             KeyLookup::Found(key) => key,
@@ -647,8 +648,12 @@ impl RoomEnv {
         let binding = self
             .bindings
             .get(&resolved_key)
-            .map(|b| b.as_ref().clone())
             .ok_or_else(|| format!("Unknown room binding '{resolved_key}'."))?;
+        // Metadata is executable input to room/use and room/import. A rejected
+        // read must neither create a cursor nor replace an earlier valid one.
+        if let RoomBindingKind::Fn { language, .. } = &binding.kind {
+            check_function_language(language, active)?;
+        }
 
         self.read_sets
             .entry(viewer_sid.to_string())
@@ -660,7 +665,7 @@ impl RoomEnv {
                     warned_rev: binding.rev,
                 },
             );
-        Ok(RoomGetOutcome::Found(binding))
+        Ok(RoomGetOutcome::Found(binding.as_ref().clone()))
     }
 
     pub(super) fn delete(
@@ -872,7 +877,7 @@ impl RoomEnv {
 
         if truncated {
             lines.push(format!(
-                "  (changelog wrapped; {} live bindings — call (room/list) for full manifest)",
+                "  (changelog wrapped; {} live bindings — list room bindings for the full manifest)",
                 self.bindings.len()
             ));
         }
@@ -902,7 +907,9 @@ impl RoomEnv {
             ));
         }
         if overflow > 0 {
-            lines.push(format!("  … +{overflow} more changes (call (room/list))"));
+            lines.push(format!(
+                "  … +{overflow} more changes (list room bindings for the full manifest)"
+            ));
         }
         lines.extend(stale_lines);
 
@@ -1371,13 +1378,14 @@ mod tests {
         assert!(err.contains("Cannot write to 'dev/sites'"));
 
         // Bare read falls back to room/scope
-        let RoomGetOutcome::Found(got) = env.get("s-cli", "cli", "scope").unwrap() else {
+        let RoomGetOutcome::Found(got) = env.get("s-cli", "cli", "scope", "steel").unwrap() else {
             panic!("expected room/scope to be found");
         };
         assert_eq!(got.key, "room/scope");
 
         // Bare read for someone else's personal binding gives helpful hint
-        let RoomGetOutcome::Missing(hint) = env.get("s-cli", "cli", "sites").unwrap() else {
+        let RoomGetOutcome::Missing(hint) = env.get("s-cli", "cli", "sites", "steel").unwrap()
+        else {
             panic!("expected missing outcome with hint");
         };
         assert!(hint.contains("dev/sites"));
@@ -1506,6 +1514,32 @@ mod tests {
     }
 
     #[test]
+    fn guest_boundary_wrapped_and_overflow_deltas_are_language_neutral() {
+        let mut env = RoomEnv::default();
+        for n in 0..=MAX_CHANGELOG_LEN + 1 {
+            env.set(
+                "writer",
+                "writer",
+                RoomSetOpts {
+                    name: format!("item{n}"),
+                    kind: RoomBindingKind::Value { value: json!(n) },
+                    doc: None,
+                    shared: true,
+                    expectation: CasExpectation::Any,
+                },
+                100,
+            )
+            .unwrap();
+            if n == 0 {
+                env.take_delta("reader", "#demo").unwrap();
+            }
+        }
+        let delta = env.take_delta("reader", "#demo").unwrap();
+        assert!(delta.contains("changelog wrapped") && delta.contains("more changes"));
+        assert!(!delta.contains("(room/list)") && !delta.contains("room_list()"));
+    }
+
+    #[test]
     fn delta_envelopes_and_stale_read_warnings() {
         let mut env = RoomEnv::default();
         env.set(
@@ -1537,7 +1571,7 @@ mod tests {
         assert!(env.take_delta("s-cli", "#workbench").is_none());
 
         // Peer reads room/scope@r1
-        env.get("s-cli", "cli", "room/scope").unwrap();
+        env.get("s-cli", "cli", "room/scope", "steel").unwrap();
 
         // Human updates room/scope to r2
         env.set(
@@ -1567,7 +1601,7 @@ mod tests {
         assert!(env.take_delta("s-cli", "#workbench").is_none());
 
         // Re-reading clears staleness; subsequent update warns with new base rev
-        env.get("s-cli", "cli", "room/scope").unwrap();
+        env.get("s-cli", "cli", "room/scope", "steel").unwrap();
         env.delete(
             "s-alice",
             "alice",

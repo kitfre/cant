@@ -3407,6 +3407,7 @@ impl CommsHub {
         caller_id: &str,
         channel: Option<&str>,
         key: &str,
+        active: &str,
     ) -> Result<(String, env::RoomGetOutcome), String> {
         let mut inner = self.inner.lock().unwrap();
         let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
@@ -3420,7 +3421,7 @@ impl CommsHub {
             .get_mut(&ch_id)
             .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
         ch.ensure_access(Some(caller_id))?;
-        let outcome = ch.env.get(caller_id, &handle, key)?;
+        let outcome = ch.env.get(caller_id, &handle, key, active)?;
         Ok((ch_id, outcome))
     }
 

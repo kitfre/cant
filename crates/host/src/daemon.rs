@@ -523,7 +523,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
             }
             DaemonRequest::Repl { key, request }
-            | DaemonRequest::ReplAttached { key, request, .. } => {
+            | DaemonRequest::ReplAttached { key, request, .. } => 'repl: {
+                // A stale client can still name a restored session. Reject it
+                // before emitting or persisting activity for that session.
+                if let Err(message) = manager.require_language(&key.language) {
+                    break 'repl DaemonResponse::Error { message };
+                }
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
                 let track_sid = manager
@@ -4001,8 +4006,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn session_remove_rpc_deletes_session_and_broadcasts_removed() {
+    fn restored_session() -> (tempfile::TempDir, Arc<ReplManager>) {
         use crate::config::PersistenceConfig;
         use crate::store::{SessionRow, StateStore, StoreOp};
         use cant_protocol::daemon::{AgentRole, SessionStatus, SessionSummary};
@@ -4057,9 +4061,54 @@ pub(crate) mod tests {
             Arc::new(CapabilityCatalog::new()),
             Arc::new(AdapterHub::new()),
             Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
-            Arc::clone(&store),
+            store,
         ));
+        (dir, manager)
+    }
 
+    #[tokio::test]
+    async fn guest_boundary_rejected_eval_does_not_touch_restored_session() {
+        let (_dir, manager) = restored_session();
+        let sessions = manager.sessions();
+        let events = sessions.subscribe_events();
+        let key: cant_protocol::daemon::WorkspaceKey = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_dead", "cwd": "/workspace/demo", "language": "monty"
+        }))
+        .unwrap();
+        let request = cant_protocol::daemon::ReplRequest::Eval {
+            code: "answer = 42".into(),
+            inputs: Default::default(),
+        };
+        for call in [
+            DaemonRequest::Repl {
+                key: key.clone(),
+                request: request.clone(),
+            },
+            DaemonRequest::ReplAttached {
+                key,
+                request,
+                workspace_id: "old-workspace".into(),
+            },
+        ] {
+            assert!(matches!(rpc(&manager, &call).await,
+                DaemonResponse::Error { message } if message.contains("Requested REPL language")));
+        }
+        manager.store().flush();
+        let rows = sessions.session_activities("sess_dead", 10).unwrap();
+        assert!(manager.list_workspaces().await.is_empty());
+        assert!(
+            events.is_empty() && rows.is_empty(),
+            "events: {}, records: {}",
+            events.len(),
+            rows.len()
+        );
+        manager.store().shutdown();
+    }
+
+    #[tokio::test]
+    async fn session_remove_rpc_deletes_session_and_broadcasts_removed() {
+        let (_dir, manager) = restored_session();
+        let store = manager.store();
         let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
         let (srv_r, srv_w) = sub_srv.into_split();
         let shutdown = CancellationToken::new();
