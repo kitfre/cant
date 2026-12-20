@@ -1,6 +1,9 @@
 //! Unified read-only skill discovery, non-destructive room/workspace overrides,
 //! and honest cross-harness delivery (`pi`, `agy`, `codex`).
 
+mod render;
+pub use render::render;
+
 use super::driver::{DriverSessionHandle, InteractiveDriver};
 use super::{SessionManager, SessionsInner};
 use cant_protocol::daemon::{
@@ -15,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const MAX_SKILLS: usize = 32;
-pub(crate) const MAX_BYTES: usize = 256 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_SCANNED_ENTRIES: usize = 512;
 const MAX_DISCOVERED_SKILLS: usize = 128;
 const MAX_DISCOVERED_BYTES: usize = 2 * 1024 * 1024;
@@ -370,12 +373,12 @@ struct ParsedSkill {
 }
 
 pub(crate) fn is_valid_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
+    is_slug(name) && !["true", "false", "null"].contains(&name)
+}
+
+fn is_slug(name: &str) -> bool {
+    name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && !["true", "false", "null"]
-            .iter()
-            .any(|word| name.eq_ignore_ascii_case(word))
         && name.split('-').all(|part| {
             !part.is_empty()
                 && part

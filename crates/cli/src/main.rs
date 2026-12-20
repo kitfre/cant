@@ -77,6 +77,9 @@ enum ReplOp {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Work with skill documents offline
+    #[command(subcommand)]
+    Skills(SkillCommand),
     /// Run the local Cant daemon listening on a Unix socket
     Daemon,
     /// Run the stdio MCP server bridge (auto-starts daemon if needed)
@@ -272,6 +275,29 @@ enum ChannelsCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum SkillCommand {
+    /// Read a SKILL.md from stdin and write the selected Markdown to stdout
+    Render {
+        #[arg(long)]
+        language: String,
+    },
+}
+
+fn render_skill(language: &str) -> Result<(), String> {
+    use cant_host::sessions::skills::{render, MAX_BYTES};
+    use std::io::Read;
+    let mut source = String::new();
+    io::stdin()
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut source)
+        .map_err(|e| e.to_string())?;
+    let markdown = render(&source, language)?;
+    io::stdout()
+        .write_all(markdown.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
 fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
@@ -324,10 +350,11 @@ async fn main() {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
-    let cfg = CantConfig::load();
+    let cfg = std::cell::LazyCell::new(CantConfig::load);
     let socket = cli.socket.unwrap_or_else(default_socket_path);
 
     let res = match cli.command {
+        Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
         Commands::Daemon => run_daemon_with(&socket, || build_manager(&cfg)).await,
         Commands::Mcp {
             disable,
@@ -559,7 +586,7 @@ async fn main() {
         }
         Commands::Pool { action, status } => {
             let action = action.unwrap_or(pool_cli::PoolCommand::Status(status));
-            pool_cli::run(&socket, cfg, action).await
+            pool_cli::run(&socket, cfg.clone(), action).await
         }
         Commands::Storage { action } => match action.unwrap_or(StorageCommand::Status) {
             StorageCommand::Status => {
