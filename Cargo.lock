@@ -381,6 +381,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",

@@ -54,6 +54,15 @@ fn digest(mut exe: File) -> [u8; 32] {
     hash.finalize().into()
 }
 
+// read_exact retries EINTR (e.g. another isolated child exiting) while
+// preserving Transfer's absolute deadline. No byte is allowed before EOF.
+fn expect_eof(mut input: impl Read) {
+    assert_eq!(
+        input.read_exact(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
 fn frame(reader: &mut impl BufRead) -> Value {
     let mut line = Vec::new();
     reader
@@ -391,7 +400,7 @@ fn lost_save_does_not_replay_an_accepted_call() {
     let done = frame(&mut io);
     assert!(done["type"] == "complete" && done["value"]["preview"] == "7");
     assert_eq!(frame(&mut io)["type"], "fatal");
-    assert_eq!(io.read(&mut [0]).unwrap(), 0);
+    expect_eof(io);
 }
 
 #[test]
@@ -413,20 +422,14 @@ fn ordinary_stdio_never_admits_images() {
     assert_eq!(frame(&mut io)["value"]["preview"], "8");
     writeln!(io.get_mut(), "{fake}").unwrap();
     assert_eq!(frame(&mut io)["type"], "fatal");
-    assert_eq!(
-        Transfer::new(&worker.side, deadline)
-            .read(&mut [0])
-            .unwrap(),
-        0
-    );
+    expect_eof(Transfer::new(&worker.side, deadline));
 }
 
 #[test]
 fn selector_does_not_authorize_an_arbitrary_descriptor() {
     for port in [Port::Missing, Port::Pipe, Port::WrongPeer, Port::Alias] {
         let (worker, _) = Worker::spawn(port);
-        let mut stdio = Transfer::new(&worker.stdio, Instant::now() + EXCHANGE);
-        assert_eq!(stdio.read(&mut [0]).unwrap(), 0); // rejected before Ready
+        expect_eof(Transfer::new(&worker.stdio, Instant::now() + EXCHANGE)); // before Ready
     }
 }
 

@@ -3739,8 +3739,41 @@ impl CommsHub {
         ch.env.take_delta(session_id, &label)
     }
 
-    pub fn take_env_delta_for_session(&self, session_id: &str) -> Option<String> {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub(crate) fn take_janet_suffix(
+        &self,
+        guard: &crate::store::janet::ScopeGuard,
+        jobs: &crate::jobs::JobManager,
+    ) -> [Option<String>; 2] {
+        // Reset commits (and revokes the epoch) under this same room lock.
+        // Never release it between draining an inbox and retiring its wake.
         let mut inner = self.inner.lock().unwrap();
+        if guard.is_revoked() {
+            return [None, None];
+        }
+        let env = Self::take_env_delta_locked(&mut inner, guard.sid());
+        let notices = guard.scope().owner.as_deref().and_then(|owner| {
+            let batch = jobs.drain_janet_inbox(owner, guard);
+            if batch.is_empty() {
+                return None;
+            }
+            if let Err(err) = self.retire_job_wake_locked(&mut inner, owner, jobs) {
+                tracing::warn!(%err, "could not retire consumed job wake");
+            }
+            Some(batch)
+        });
+        drop(inner);
+        [
+            env,
+            notices.map(|batch| crate::jobs::format_completions(&batch)),
+        ]
+    }
+
+    pub fn take_env_delta_for_session(&self, session_id: &str) -> Option<String> {
+        Self::take_env_delta_locked(&mut self.inner.lock().unwrap(), session_id)
+    }
+
+    fn take_env_delta_locked(inner: &mut CommsInner, session_id: &str) -> Option<String> {
         let mut ids: Vec<String> = inner
             .channels
             .values()

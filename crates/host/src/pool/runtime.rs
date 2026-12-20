@@ -640,6 +640,25 @@ impl PoolRuntime {
         ))
     }
 
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub(crate) fn janet_lease(
+        &self,
+        writer: &Writer,
+        sid: &str,
+        cwd: &Path,
+    ) -> Result<Option<(SlotId, SlotVersion, CancellationToken)>> {
+        let path = resolved(cwd);
+        let state = self.state.lock().unwrap();
+        match (state.check(sid, &path, true)?, &writer.0) {
+            (None, None) => Ok(None),
+            (Some(active), Some((lease, _))) if Arc::ptr_eq(active, lease) => {
+                let (id, version) = state.bindings.get(sid).ok_or(PoolError::StaleLease)?;
+                Ok(Some((id.clone(), *version, lease.stop.child_token())))
+            }
+            _ => Err(PoolError::StaleLease),
+        }
+    }
+
     pub(crate) fn is_bound(&self, sid: &str) -> bool {
         self.state.lock().unwrap().bindings.contains_key(sid)
     }

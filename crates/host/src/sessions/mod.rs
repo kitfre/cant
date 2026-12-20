@@ -11,6 +11,8 @@ use crate::comms::coordination::{ChildHandoff, Coordination, InterruptedChild, N
 use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent};
 mod documents;
 mod drain;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+mod janet;
 use cant_protocol::daemon::DrainPhase;
 pub(crate) use drain::REPL_RESPONSE;
 use drain::{Drain, Phase, Ticket};
@@ -194,6 +196,8 @@ struct SessionRuntime {
     // Retain the generation even while detached: late exits must not close a newer writer.
     generation: u64,
     live: Option<LiveSession>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    janet_alias: Option<janet::Alias>,
     turn: TurnState,
     auto_paused: bool,
     /// Queued inputs parked while a rotated driver process shuts down; cleared on reset/stop
@@ -266,6 +270,10 @@ impl SessionRuntime {
         if let Some(command) = retry {
             cmd_tx.try_send(command).expect("empty inbox");
         }
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        {
+            self.janet_alias = None;
+        }
         self.generation = self.generation.saturating_add(1);
         let overflow_ready = Arc::new(tokio::sync::Notify::new());
         self.live = Some(LiveSession {
@@ -284,6 +292,14 @@ impl SessionRuntime {
             cancel_rx,
             stop,
         }
+    }
+
+    fn take_live(&mut self) -> Option<LiveSession> {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        {
+            self.janet_alias = None;
+        }
+        self.live.take()
     }
 
     fn active(&self) -> bool {
@@ -420,12 +436,20 @@ impl SessionEntry {
         }
     }
 
+    fn set_driver_handle(&mut self, handle: Option<String>) {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.driver_handle_json != handle {
+            self.runtime.janet_alias = None;
+        }
+        self.driver_handle_json = handle;
+    }
+
     fn change_model(&mut self, driver: Option<InteractiveDriver>, model: String) {
         if let Some(driver) =
             driver.filter(|d| !d.name().eq_ignore_ascii_case(&self.summary.driver))
         {
             self.summary.driver = driver.name().into();
-            self.driver_handle_json = None;
+            self.set_driver_handle(None);
             self.summary.available_models.clear();
             self.summary.resume_mode = None;
             self.resume_mode = None;
@@ -586,7 +610,7 @@ impl Drop for RuntimeExit {
         };
         // Normal completion has already detached. A panic/aborted task must
         // revoke admission just as atomically, before any re-wake can race it.
-        if let Some(live) = entry.runtime.live.take() {
+        if let Some(live) = entry.runtime.take_live() {
             live.stop.cancel();
             if !entry.restore_parked() {
                 entry.summary.status = SessionStatus::Error;
@@ -618,6 +642,22 @@ pub(crate) struct ReplReceipt {
     language: Option<String>,
 }
 
+struct PinRegistration {
+    pins: std::sync::Weak<crate::capabilities::workspace::Pins>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    scope: Option<crate::store::janet::ScopeGuard>,
+}
+
+impl PinRegistration {
+    fn current(&self) -> bool {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(scope) = &self.scope {
+            return !scope.is_revoked();
+        }
+        true
+    }
+}
+
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
     pub(crate) language: crate::language::Language,
@@ -644,7 +684,7 @@ pub struct SessionManager {
     compaction_ceilings: Mutex<CompactionCeilingState>,
     #[cfg(test)]
     context_config_override: std::sync::RwLock<Option<crate::config::ContextConfig>>,
-    session_pins: Mutex<HashMap<String, std::sync::Weak<crate::capabilities::workspace::Pins>>>,
+    session_pins: Mutex<HashMap<String, PinRegistration>>,
     strict_imports: Mutex<HashSet<String>>,
     inner: Mutex<SessionsInner>,
 }
@@ -966,10 +1006,26 @@ impl SessionManager {
         &self,
         session_id: &str,
         pins: &Arc<crate::capabilities::workspace::Pins>,
+        #[cfg(all(feature = "janet-images", target_os = "linux"))] scope: Option<
+            &crate::store::janet::ScopeGuard,
+        >,
     ) {
+        // Ownerless durable pins belong only to the workspace, not a session.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if scope.is_some_and(|s| s.scope().owner.as_deref() != Some(session_id)) {
+            return;
+        }
+        let registration = PinRegistration {
+            pins: Arc::downgrade(pins),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            scope: scope.cloned(),
+        };
         let mut map = self.session_pins.lock().unwrap();
-        map.retain(|_, w| w.strong_count() > 0);
-        map.insert(session_id.to_owned(), Arc::downgrade(pins));
+        map.retain(|_, r| r.pins.strong_count() > 0);
+        // A replacement may have registered since this request was admitted.
+        if registration.current() {
+            map.insert(session_id.to_owned(), registration);
+        }
     }
 
     pub(crate) fn unregister_pins(&self, session_id: &str) {
@@ -981,9 +1037,13 @@ impl SessionManager {
         session_id: &str,
     ) -> serde_json::Map<String, serde_json::Value> {
         let mut map = self.session_pins.lock().unwrap();
-        if let Some(weak) = map.get(session_id) {
-            if let Some(pins) = weak.upgrade() {
-                return pins.snapshot();
+        if let Some(entry) = map.get(session_id) {
+            if let Some(pins) = entry.pins.upgrade() {
+                let snapshot = pins.snapshot();
+                // Revocation can happen even while the old workspace is alive.
+                if entry.current() {
+                    return snapshot;
+                }
             }
             map.remove(session_id);
         }
@@ -1157,7 +1217,7 @@ impl SessionManager {
                 updated_at: now_ms(),
             })?;
         }
-        entry.driver_handle_json = None;
+        entry.set_driver_handle(None);
         entry.sample_origin = None;
         entry.summary.context_usage = None;
         entry.summary.resume_mode = None;
@@ -1251,9 +1311,9 @@ impl SessionManager {
                     return Err(Box::new((proc, push_guard, err)));
                 }
             }
-            let live = entry.runtime.live.take().unwrap();
+            let live = entry.runtime.take_live().unwrap();
             entry.summary.status = SessionStatus::Hibernated;
-            entry.driver_handle_json = None;
+            entry.set_driver_handle(None);
             entry.summary.context_usage = None;
             entry.summary.resume_mode = None;
             entry.resume_mode = None;
@@ -3139,7 +3199,7 @@ impl SessionManager {
                             );
                         }
                         if handle_json.is_some() {
-                            entry.driver_handle_json = handle_json.clone();
+                            entry.set_driver_handle(handle_json.clone());
                         }
                         if let Some(m) = init_outcome.model {
                             entry.summary.model = Some(m);
@@ -3867,7 +3927,7 @@ impl SessionManager {
                                 let _ = reply.send(Err("Session stopped".into()));
                                 return;
                             }
-                            let Some(live) = entry.runtime.live.take() else {
+                            let Some(live) = entry.runtime.take_live() else {
                                 let _ = reply.send(Err("Session detached".into()));
                                 return;
                             };
@@ -4420,7 +4480,7 @@ impl SessionManager {
             entry.runtime.rotating_handoff = None;
             entry.runtime.incarnation = Arc::new(());
             let pool_waiters = self.pool.close_session_waiters(session_id);
-            let stop = entry.runtime.live.take().map(|live| live.stop);
+            let stop = entry.runtime.take_live().map(|live| live.stop);
             (stop, pool_waiters, resolved, updated)
         };
 
@@ -4501,12 +4561,12 @@ impl SessionManager {
         self.reply_routes.forget(session_id);
         let entry = inner.sessions.get_mut(session_id)?;
         self.jobs.reset_managed(session_id);
-        let stop = entry.runtime.live.take().map(|live| live.stop);
+        let stop = entry.runtime.take_live().map(|live| live.stop);
         self.pool.close_session(session_id);
         entry.runtime.generation = entry.runtime.generation.saturating_add(1);
         entry.imported_through = None;
         self.strict_imports.lock().unwrap().remove(session_id);
-        entry.driver_handle_json = None;
+        entry.set_driver_handle(None);
         entry.sample_origin = None;
         entry.turns.clear();
         entry.next_turn_seq = 0;
@@ -5057,7 +5117,7 @@ impl SessionManager {
                 previews.remove_session(session_id);
             }
             self.pool.close_session(session_id);
-            entry.runtime.live = None;
+            entry.runtime.take_live();
             let shutdown = self.shutting_down.load(Ordering::SeqCst);
             // Clean shutdown leaves the durable in-flight claim for epoch reconciliation.
             let summary = if entry.summary.status == SessionStatus::Stopped

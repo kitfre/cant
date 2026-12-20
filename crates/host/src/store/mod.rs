@@ -10,6 +10,8 @@ pub mod blobs;
 pub mod context;
 mod documents;
 pub mod gc;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub(crate) mod janet;
 mod pool;
 mod restarts;
 pub mod schema;
@@ -321,6 +323,8 @@ enum StoreCmd {
         reset_status: SessionStatus,
         reply: Sender<Result<(), String>>,
     },
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    Janet(janet::Command),
     Document(documents::Command),
     Pool(pool::Command),
     Restarts(restarts::Command),
@@ -359,6 +363,8 @@ enum StoreCmd {
 }
 
 pub struct StateStore {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    janet: std::sync::Arc<janet::Registry>,
     tx: Sender<StoreCmd>,
     worker: Mutex<Option<JoinHandle<()>>>,
     lock_guard: Mutex<Option<DbLockGuard>>,
@@ -438,14 +444,29 @@ impl StateStore {
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let max_blob_bytes = blobs.max_blob_bytes();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let registry = std::sync::Arc::new(janet::Registry::default());
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let janet = registry.clone();
         let handle = std::thread::Builder::new()
             .name("cant-store".into())
             .spawn(move || {
-                run_actor(conn, db_path, blobs, driver_sessions_dir, cfg, rx);
+                run_actor(
+                    conn,
+                    db_path,
+                    blobs,
+                    driver_sessions_dir,
+                    cfg,
+                    rx,
+                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                    registry,
+                );
             })
             .expect("spawn cant-store thread");
         Self {
             tx,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            janet,
             worker: Mutex::new(Some(handle)),
             lock_guard: Mutex::new(lock_guard),
             daemon_epoch_id,
@@ -860,6 +881,9 @@ fn run_actor(
     driver_sessions_dir: Option<PathBuf>,
     cfg: PersistenceConfig,
     rx: Receiver<StoreCmd>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))] janet: std::sync::Arc<
+        janet::Registry,
+    >,
 ) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -884,6 +908,11 @@ fn run_actor(
                     cfg.max_context_frames_per_session,
                 ) {
                     eprintln!("cant-store write error: {e}");
+                } else {
+                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                    for op in &batch {
+                        janet.committed(op);
+                    }
                 }
                 if let Some(next) = deferred {
                     if handle_control(
@@ -893,6 +922,8 @@ fn run_actor(
                         &blobs,
                         driver_sessions_dir.as_deref(),
                         &cfg,
+                        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                        &janet,
                     ) {
                         break;
                     }
@@ -906,6 +937,8 @@ fn run_actor(
                     &blobs,
                     driver_sessions_dir.as_deref(),
                     &cfg,
+                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                    &janet,
                 ) {
                     break;
                 }
@@ -921,21 +954,28 @@ fn handle_control(
     blobs: &BlobStore,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))] janet: &janet::Registry,
 ) -> bool {
     match cmd {
-        StoreCmd::Write(op) => {
-            if let Err(e) = apply_batch(conn, blobs, &[*op], cfg.max_context_frames_per_session) {
-                eprintln!("cant-store write error: {e}");
-            }
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        StoreCmd::Janet(command) => {
+            command.execute(conn, janet, cfg, blobs);
             false
         }
+        // run_actor always handles Write itself, including deferred batches.
+        StoreCmd::Write(_) => unreachable!("batched by run_actor"),
         StoreCmd::Commit { op, reply } => {
-            let _ = reply.send(apply_batch(
+            let result = apply_batch(
                 conn,
                 blobs,
-                &[*op],
+                std::slice::from_ref(&op),
                 cfg.max_context_frames_per_session,
-            ));
+            );
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            if result.is_ok() {
+                janet.committed(&op);
+            }
+            let _ = reply.send(result);
             false
         }
         StoreCmd::Pool(command) => {
@@ -1003,7 +1043,10 @@ fn handle_control(
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 gc::delete_channel_and_fts(&tx, &id)?;
-                tx.commit().map_err(|e| e.to_string())
+                tx.commit().map_err(|e| e.to_string())?;
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                janet.revoke_home(&id);
+                Ok(())
             })();
             let _ = reply.send(result);
             false
@@ -1017,7 +1060,10 @@ fn handle_control(
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 gc::reset_session_tx(&tx, &session_id, status_to_str(status), updated_at)?;
-                tx.commit().map_err(|e| e.to_string())
+                tx.commit().map_err(|e| e.to_string())?;
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                janet.revoke_owner(&session_id);
+                Ok(())
             })();
             let _ = reply.send(result);
             false
@@ -1032,6 +1078,8 @@ fn handle_control(
         } => {
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                let id = channel.id.clone();
                 gc::reset_channel_tx(
                     &tx,
                     &channel,
@@ -1046,13 +1094,16 @@ fn handle_control(
                     &StoreOp::UpsertChannel(*channel),
                     cfg.max_context_frames_per_session,
                 )?;
-                tx.commit().map_err(|e| e.to_string())
+                tx.commit().map_err(|e| e.to_string())?;
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                janet.revoke_home(&id);
+                Ok(())
             })();
             let _ = reply.send(result);
             false
         }
         StoreCmd::Gc { dry_run, reply } => {
-            let _ = reply.send(run_gc(
+            let result = run_gc(
                 conn,
                 db_path,
                 blobs,
@@ -1060,7 +1111,12 @@ fn handle_control(
                 cfg,
                 now_ms(),
                 dry_run,
-            ));
+            );
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            if !dry_run {
+                janet.prune(conn);
+            }
+            let _ = reply.send(result);
             false
         }
         StoreCmd::Search {
@@ -1076,6 +1132,8 @@ fn handle_control(
             false
         }
         StoreCmd::Shutdown(reply) => {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            janet.revoke_all();
             if db_path.is_some() {
                 let _ = conn.execute_batch(
                     "PRAGMA wal_checkpoint(TRUNCATE);
@@ -1416,6 +1474,7 @@ fn apply_op(
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
             require_one(n, "upsert channel")?;
             if row.closed {
+                revoke_all(conn, "janet_checkpoints WHERE home = ?1", params![row.id])?;
                 revoke_all(conn, "room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)", params![row.id])?;
                 revoke_all(
                     conn,
@@ -3433,7 +3492,9 @@ mod tests {
 
             let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
             conn.execute_batch(
-                "ALTER TABLE session_activities DROP COLUMN language;
+                "DROP TABLE janet_checkpoints;
+                 ALTER TABLE session_activities DROP COLUMN display_json;
+                 ALTER TABLE session_activities DROP COLUMN language;
                  DROP TABLE context_compaction_ceilings;
                  PRAGMA user_version = 20;",
             )

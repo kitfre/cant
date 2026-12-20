@@ -188,6 +188,11 @@ pub(super) fn reset_session_tx(
     status: &str,
     updated_at: u64,
 ) -> Result<(), String> {
+    super::revoke_all(
+        conn,
+        "janet_checkpoints WHERE owner = ?1",
+        params![session_id],
+    )?;
     prune_recovery_child(conn, session_id, None)?;
     conn.execute(
         "DELETE FROM coordination WHERE recipient = ?1 OR child_id = ?1",
@@ -255,6 +260,12 @@ pub(super) fn reset_channel_tx(
     reset_status: &str,
 ) -> Result<(), String> {
     let channel_id = &channel.id;
+    // Retaining a Board binding never retains guest state, including cold aliases.
+    super::revoke_all(
+        conn,
+        "janet_checkpoints WHERE home = ?1",
+        params![channel_id],
+    )?;
     conn.execute(
         "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
@@ -350,6 +361,13 @@ fn sweep_unreferenced_blobs(
     }
     let (orphan_files, orphan_bytes) = blobs.sweep_orphans(&live, dry_run);
     Ok((removed + orphan_files, freed.saturating_add(orphan_bytes)))
+}
+
+// Unlike an explicit delete, GC runs outside an enclosing transaction.
+fn evict_channel(conn: &Connection, id: &str) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    delete_channel_and_fts(&tx, id)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 pub fn run_gc(
@@ -453,7 +471,7 @@ pub fn run_gc(
                 remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
             report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
             if !dry_run {
-                delete_channel_and_fts(conn, &cid)?;
+                evict_channel(conn, &cid)?;
             }
         }
     }
@@ -547,7 +565,7 @@ pub fn run_gc(
                     );
                     report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
                     if !dry_run {
-                        delete_channel_and_fts(conn, &cid)?;
+                        evict_channel(conn, &cid)?;
                         let (_n, freed) = sweep_unreferenced_blobs(conn, blobs, false)?;
                         report.freed_bytes = report.freed_bytes.saturating_add(freed);
                     }

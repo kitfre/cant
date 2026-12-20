@@ -102,6 +102,16 @@ struct ManagedInbox {
     passive: Batch,
 }
 
+impl ManagedInbox {
+    fn drain(&mut self, include_passive: bool) -> Vec<CompletionNotice> {
+        let mut drained = std::mem::take(&mut self.active).snapshot();
+        if include_passive {
+            drained.extend(std::mem::take(&mut self.passive).snapshot());
+        }
+        drained
+    }
+}
+
 #[derive(Default)]
 struct Batch {
     items: Vec<CompletionNotice>,
@@ -355,14 +365,31 @@ impl JobManager {
             .is_some_and(|q| !q.active.items.is_empty())
     }
 
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub(crate) fn drain_janet_inbox(
+        &self,
+        sid: &str,
+        guard: &crate::store::janet::ScopeGuard,
+    ) -> Vec<CompletionNotice> {
+        // The room lock is already held. Check *inside* the replacement inbox lock;
+        // the caller retires the wake without dropping the room lock in between.
+        self.managed
+            .lock()
+            .unwrap()
+            .get_mut(sid)
+            .filter(|_| !guard.is_revoked())
+            .map(|q| q.drain(true))
+            .unwrap_or_default()
+    }
+
     pub fn drain_notices(&self, session_id: &str, include_passive: bool) -> Vec<CompletionNotice> {
-        let mut drained = Vec::new();
-        if let Some(q) = self.managed.lock().unwrap().get_mut(session_id) {
-            drained = std::mem::take(&mut q.active).snapshot();
-            if include_passive {
-                drained.extend(std::mem::take(&mut q.passive).snapshot());
-            }
-        }
+        let mut drained = self
+            .managed
+            .lock()
+            .unwrap()
+            .get_mut(session_id)
+            .map(|q| q.drain(include_passive))
+            .unwrap_or_default();
         if !drained.is_empty() {
             self.retire_wake(session_id);
         }

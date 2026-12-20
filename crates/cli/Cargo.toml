@@ -28,7 +28,7 @@ path = "tests/janet_host.rs"
 required-features = ["janet"]
 
 [features]
-janet = ["dep:cant-lang-janet", "dep:cant-janet-vm", "dep:sha2", "cant-protocol/janet-images"]
+janet = ["dep:cant-lang-janet", "dep:cant-janet-vm", "dep:sha2", "cant-protocol/janet-images", "cant-host/janet-images"]
 
 [dependencies]
 cant-host = { path = "../host" }

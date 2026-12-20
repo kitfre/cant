@@ -33,7 +33,7 @@ fn activity(call: &str, output: &str) -> StoreOp {
 }
 
 #[test]
-fn v22_upgrade_rollback_and_reopen_preserve_activity_rows() {
+fn v22_upgrade_and_reopen_preserve_activity_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cant.db");
     let cfg = PersistenceConfig {
@@ -46,13 +46,13 @@ fn v22_upgrade_rollback_and_reopen_preserve_activity_rows() {
         assert!(notice.is_none());
         store
     };
-    // Reproduce the pre-extension v22 schema and the named INSERT/SELECT
-    // used by that reader, both before upgrade and after a rollback.
-    let legacy_insert = |db: &Connection, call: &str| {
+    // Exercise the old named columns before and after migration. A v22
+    // binary itself cannot reopen a database at the newer schema version.
+    let legacy_insert = |db: &Connection, call: &str, version: u32| {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            22
+            version
         );
         db.execute(
             "INSERT INTO session_activities(
@@ -66,10 +66,14 @@ fn v22_upgrade_rollback_and_reopen_preserve_activity_rows() {
     open().shutdown();
     {
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("ALTER TABLE session_activities DROP COLUMN display_json;")
-            .unwrap();
+        db.execute_batch(
+            "DROP TABLE janet_checkpoints;
+             ALTER TABLE session_activities DROP COLUMN display_json;
+             PRAGMA user_version = 22;",
+        )
+        .unwrap();
         db.execute_batch(SESSION).unwrap();
-        legacy_insert(&db, "old");
+        legacy_insert(&db, "old", 22);
     }
     let store = open();
     store.send(activity("new", "café"));
@@ -87,7 +91,7 @@ fn v22_upgrade_rollback_and_reopen_preserve_activity_rows() {
             )
             .unwrap();
         assert_eq!(output, "café");
-        legacy_insert(&db, "rollback");
+        legacy_insert(&db, "named", schema::CURRENT_SCHEMA_VERSION);
     }
     let store = open();
     let rows = store.load_session_activities("demo", 10).unwrap();

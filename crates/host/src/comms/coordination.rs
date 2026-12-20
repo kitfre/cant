@@ -565,7 +565,15 @@ impl CommsHub {
         sid: &str,
         jobs: &crate::jobs::JobManager,
     ) -> Result<(), String> {
-        let mut inner = self.inner.lock().unwrap();
+        self.retire_job_wake_locked(&mut self.inner.lock().unwrap(), sid, jobs)
+    }
+
+    pub(super) fn retire_job_wake_locked(
+        &self,
+        inner: &mut CommsInner,
+        sid: &str,
+        jobs: &crate::jobs::JobManager,
+    ) -> Result<(), String> {
         let Some(home) = inner.managed.get(sid).cloned() else {
             return Ok(());
         };

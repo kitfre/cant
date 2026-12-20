@@ -2,6 +2,8 @@
 
 mod catalog;
 mod display;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+mod janet;
 use crate::adapter::AdapterHub;
 use crate::capability::{
     Arguments, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
@@ -154,6 +156,8 @@ struct ReplWorkspace {
     outputs: Arc<crate::capabilities::output::OutputStore>,
     pins: Arc<crate::capabilities::workspace::Pins>,
     executor: Option<RunnerExecutor>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    durable: Option<janet::Durable>,
     installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
     /// Last runner-reported usage in this generation; it survives the runner's death
@@ -199,6 +203,8 @@ impl ReplWorkspace {
             outputs: Default::default(),
             pins: Default::default(),
             executor: None,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            durable: None,
             installed_catalog: None,
             generation: 1,
             usage: None,
@@ -239,12 +245,27 @@ impl ReplWorkspace {
         }
     }
 
+    fn durable(&self) -> bool {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        {
+            self.durable.is_some()
+        }
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     async fn clear_workspace(&mut self) -> (u64, u64) {
         self.history.clear();
         self.pins = Default::default();
-        self.sessions.unregister_pins(&self.session_id);
-        if let Some(canonical) = self.sessions.resolve_live_codex_session(&self.session_id) {
-            self.sessions.unregister_pins(&canonical);
+        // Durable registrations are weak. A revoked slot must not remove
+        // pins already registered by its replacement.
+        if !self.durable() {
+            self.sessions.unregister_pins(&self.session_id);
+            if let Some(canonical) = self.sessions.resolve_live_codex_session(&self.session_id) {
+                self.sessions.unregister_pins(&canonical);
+            }
         }
         self.retained_bytes = 0;
         self.drop_executor().await
@@ -382,8 +403,25 @@ impl ReplWorkspace {
         reply: crate::sessions::reply_routes::Snapshot,
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
+        // Keep the original admission epoch for every operation, even those
+        // which never acquire a runner or dispatch ticket (notably History).
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.durable.as_ref().is_some_and(|d| d.scope.is_revoked()) {
+            return self.error_reply(None, "WorkspaceExpired", janet::STALE, None);
+        }
         match request {
             ReplRequest::Reset | ReplRequest::Close => {
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                if let Some(d) = &self.durable {
+                    if self.store.forget(&d.scope).await.is_err() {
+                        return self.error_reply(
+                            None,
+                            "CheckpointError",
+                            "Could not confirm workspace removal.",
+                            None,
+                        );
+                    }
+                }
                 let (verb, reason, state) = if matches!(request, ReplRequest::Reset) {
                     ("restarted", "reset", "empty")
                 } else {
@@ -393,6 +431,10 @@ impl ReplWorkspace {
                     self.record_restart(RestartReason::Reset, self.usage);
                 }
                 let (from, to) = self.clear_workspace().await;
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                {
+                    self.durable = None;
+                }
                 let value = json!({"workspace":state});
                 let text = format!(
                     "{}\n\nWorkspace {verb}: g{from} → g{to} ({reason}). Bindings, results, captured output, history and pins were discarded.\n\n{}",
@@ -414,6 +456,10 @@ impl ReplWorkspace {
             }
             _ => {}
         }
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.durable.is_some() && self.open_janet().await.is_none() {
+            return self.janet_loss(WorkspaceLoss::Cancelled);
+        }
         match self.snapshot_catalog(&reply) {
             Ok((catalog, contracts)) => self.execute(request, catalog, contracts, env).await,
             Err(loss) => self.lost(loss).await,
@@ -421,6 +467,10 @@ impl ReplWorkspace {
     }
 
     async fn lost(&mut self, loss: WorkspaceLoss) -> ReplToolResponse {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.durable.is_some() {
+            return self.janet_loss(loss);
+        }
         let reason = loss.reason();
         let usage = match &loss {
             WorkspaceLoss::BudgetExceeded { exceeded, .. } => Some(exceeded.usage),
@@ -542,7 +592,12 @@ impl ReplWorkspace {
             sessions: Arc::clone(&self.sessions),
         };
 
-        Dispatch { ctx, exact_tools }
+        Dispatch {
+            ctx,
+            exact_tools,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            scope: self.durable.as_ref().map(|d| d.scope.clone()),
+        }
     }
 
     async fn execute(
@@ -580,8 +635,16 @@ impl ReplWorkspace {
                     );
                 }
                 source = code;
+                let Some(next) = self.next_submission.checked_add(1) else {
+                    return self.error_reply(
+                        None,
+                        "ReplPreparationError",
+                        "Submission IDs exhausted. Reset the workspace.",
+                        None,
+                    );
+                };
                 RunnerReplOp::Eval {
-                    submission_id: Some(self.next_submission + 1),
+                    submission_id: Some(next),
                 }
             }
             ReplRequest::Inspect {
@@ -656,6 +719,18 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let attempt = if self.durable.is_some() {
+            let Ok(run) = &prepared else {
+                return self.janet_loss(WorkspaceLoss::Cancelled);
+            };
+            let Some(attempt) = self.begin_janet(run, &contracts, submission_id).await else {
+                return self.janet_loss(WorkspaceLoss::Cancelled);
+            };
+            Some(attempt)
+        } else {
+            None
+        };
         let dispatch = self.bind_catalog(catalog, contracts, env);
         let projection = Arc::clone(&dispatch.ctx.bindings);
         // Record only source, never the separate literal inputs. If this future is
@@ -673,6 +748,13 @@ impl ReplWorkspace {
         let started = Instant::now();
         let mut executor = self.executor.take().unwrap();
         let exec_res = match prepared {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Ok(run) if attempt.is_some() => {
+                attempt
+                    .unwrap()
+                    .execute(self, &mut executor, run, dispatch)
+                    .await
+            }
             Ok(run) => executor.execute_prepared(run, dispatch).await,
             Err(error) => Err(error),
         };
@@ -680,6 +762,10 @@ impl ReplWorkspace {
             self.meta.contracts.lock().unwrap().sealed = true;
         }
         self.executor = Some(executor);
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.durable.as_ref().is_some_and(janet::Durable::lost) {
+            self.executor = None;
+        }
         self.sync_meta();
         if let Some(entry) = self
             .history
@@ -737,10 +823,15 @@ impl ReplWorkspace {
         let sub = submission_id
             .map(|id| format!("/#{id}"))
             .unwrap_or_default();
-        format!(
+        let header = format!(
             "repl · {} · g{}{sub} · {status}",
             self.workspace_id, self.generation
-        )
+        );
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(d) = &self.durable {
+            return header + &d.notice();
+        }
+        header
     }
 
     fn error_reply(
@@ -751,7 +842,10 @@ impl ReplWorkspace {
         guest_console: Option<&[ConsoleEntry]>,
     ) -> ReplToolResponse {
         let mut leading = vec![self.header(submission_id, "error")];
-        if guest_console.is_some() && submission_id.is_some() {
+        if guest_console.is_some()
+            && submission_id.is_some()
+            && (!self.durable() || self.executor.is_some())
+        {
             leading.push(
                 "Workspace retained; partial state and external effects may remain. Inspect before retrying.".into(),
             );
@@ -945,7 +1039,10 @@ fn assemble_reply(leading: &[String], parts: &[String]) -> (String, Option<usize
     }
 }
 
+type Slots = Mutex<HashMap<(String, String), WorkspaceSlot>>;
 struct WorkspaceSlot {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    watch: Option<janet::Watch>,
     meta: Arc<WorkspaceMeta>,
     workspace: Arc<Mutex<ReplWorkspace>>,
 }
@@ -960,7 +1057,9 @@ pub struct ReplManager {
     store: Arc<StateStore>,
     comms: Arc<CommsHub>,
     sessions: Arc<SessionManager>,
-    workspaces: Mutex<HashMap<(String, String), WorkspaceSlot>>,
+    workspaces: Arc<Slots>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    checkpoints: bool,
 }
 
 impl ReplManager {
@@ -1019,7 +1118,9 @@ impl ReplManager {
             store,
             comms,
             sessions,
-            workspaces: Mutex::new(HashMap::new()),
+            workspaces: Default::default(),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            checkpoints: false,
         }
     }
 
@@ -1034,17 +1135,22 @@ impl ReplManager {
         if let Some(notice) = notice {
             eprintln!("[cantd] {notice}");
         }
-        Ok(Arc::new(
-            Self::with_launch(
-                self.language.clone(),
-                self.catalog.clone(),
-                self.adapters.clone(),
-                Arc::new(JobManager::new(self.jobs.drivers.clone())),
-                Arc::new(store),
-                self.sessions.launch.clone(),
-            )
-            .with_pool_config(self.pool_config.clone()),
-        ))
+        let manager = Self::with_launch(
+            self.language.clone(),
+            self.catalog.clone(),
+            self.adapters.clone(),
+            Arc::new(JobManager::new(self.jobs.drivers.clone())),
+            Arc::new(store),
+            self.sessions.launch.clone(),
+        )
+        .with_pool_config(self.pool_config.clone());
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let manager = if self.checkpoints {
+            manager.with_janet_checkpoints()?
+        } else {
+            manager
+        };
+        Ok(Arc::new(manager))
     }
 
     pub fn with_pool_config(mut self, cfg: crate::config::CantConfig) -> Self {
@@ -1136,6 +1242,15 @@ impl ReplManager {
             pool_sid.as_deref().unwrap_or(&key.session_id),
             Path::new(&key.cwd),
         )?;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let scope = self
+            .checkpoints
+            .then(|| {
+                self.sessions
+                    .janet_scope(&sid, &key.cwd, pool_sid.as_deref(), &_writer)
+            })
+            .transpose()
+            .map_err(|e| e.to_string())?;
         let map_key = (key.session_id.clone(), key.cwd.clone());
         // Forward only this caller's environment; never retain it in the workspace.
         let incoming_env = std::mem::take(&mut key.env);
@@ -1143,6 +1258,19 @@ impl ReplManager {
         let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            if let Some(owner) = &scope {
+                if owner.is_revoked() {
+                    return Err(janet::STALE.into());
+                }
+                if let Some(old) = guard.get(&map_key).and_then(|s| s.watch.as_ref()) {
+                    if old.scope.is_revoked() {
+                        guard.remove(&map_key);
+                    } else if !old.scope.same_epoch(owner) {
+                        return Err(janet::STALE.into());
+                    }
+                }
+            }
             if let Some(id) = attached {
                 guard
                     .get(&map_key)
@@ -1152,10 +1280,21 @@ impl ReplManager {
                     .clone()
             } else {
                 guard
-                    .entry(map_key)
+                    .entry(map_key.clone())
                     .or_insert_with(|| {
                         let ws = ReplWorkspace::new(key, self);
+                        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                        let mut ws = ws;
                         WorkspaceSlot {
+                            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                            watch: scope.clone().map(|owner| {
+                                janet::Watch::install(
+                                    owner,
+                                    &mut ws,
+                                    &self.workspaces,
+                                    map_key.clone(),
+                                )
+                            }),
                             meta: Arc::clone(&ws.meta),
                             workspace: Arc::new(Mutex::new(ws)),
                         }
@@ -1169,12 +1308,34 @@ impl ReplManager {
             ReplRequest::Eval { code, .. } => Some(code.clone()),
             _ => None,
         };
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let admitted = if let Some(owner) = &scope {
+            Some(
+                janet::admit(
+                    &self.workspaces,
+                    &map_key,
+                    &workspace,
+                    owner,
+                    attached,
+                    &request,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         if !is_close && attached.is_none() {
             let harness = crate::comms::infer_harness_with_driver(&sid, &driver);
             self.comms.touch_peer(&sid, &cwd_path, harness);
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
         let mut ws = workspace.lock().await;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let mut ws = match admitted {
+            Some(ws) => ws,
+            None => workspace.lock().await,
+        };
         if attached.is_some() {
             // Changing policy here would invalidate the live generation even on inspect.
             // Don't grant a namespace disabled by either side, or copy another client's env.
@@ -1188,12 +1349,32 @@ impl ReplManager {
             ws.disabled_namespaces = disabled_namespaces;
             ws.worker_driver = driver;
         }
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if scope.as_ref().is_some_and(|s| s.is_revoked()) {
+            return Err(janet::STALE.into());
+        }
         let receipt = on_admitted(&sid, &request);
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         if !is_close {
-            self.sessions.register_pins(&frame_sid, &ws.pins);
+            self.sessions.register_pins(
+                &frame_sid,
+                &ws.pins,
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                scope.as_ref(),
+            );
         }
         let mut resp = ws.run_scoped(request, reply, incoming_env).await;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(owner) = &scope {
+            if owner.is_revoked() {
+                janet::retire(&self.workspaces, &map_key, owner).await;
+                return Ok((resp, receipt));
+            }
+            // Failed durable Close did not establish removal.
+            if is_close {
+                return Ok((resp, receipt));
+            }
+        }
         if is_close {
             self.sessions.unregister_pins(&frame_sid);
             if frame_sid != sid {
@@ -1221,38 +1402,49 @@ impl ReplManager {
                 resp.text.trim()
             );
             let channel_id = self.sessions.room_channel_for_session(&frame_sid);
-            self.store
-                .send(crate::store::StoreOp::AppendContextFrame(Box::new(
-                    crate::store::context::NewContextFrame {
-                        session_id: frame_sid.clone(),
-                        channel_id,
-                        kind: crate::store::context::FrameKind::ReplEval,
-                        summary: Some(summary),
-                        body,
-                        pinned: false,
-                        refs: Some(json!({
-                            "submissionId": resp.submission_id,
-                            "generation": resp.generation,
-                            "status": resp.status,
-                            "isError": resp.is_error,
-                        })),
-                        created_at_ms: crate::now_ms(),
-                    },
-                )));
-            // Settled jobs ride along with the result, so a busy turn sees them
-            // now and no later wake can replay an already-superseded outcome.
-            // Unmanaged clients own their push/hook path. Managed Pi (even
-            // roomless) and MCP drivers instead share this single consumer.
-            let settled = self
-                .sessions
-                .has_session(&frame_sid)
-                .then(|| self.jobs.drain_notices(&frame_sid, true))
-                .filter(|batch| !batch.is_empty())
-                .map(|batch| crate::jobs::format_completions(&batch));
-            for block in [self.comms.take_env_delta_for_session(&sid), settled]
-                .into_iter()
-                .flatten()
-            {
+            let frame = Box::new(crate::store::context::NewContextFrame {
+                session_id: frame_sid.clone(),
+                channel_id,
+                kind: crate::store::context::FrameKind::ReplEval,
+                summary: Some(summary),
+                body,
+                pinned: false,
+                refs: Some(json!({
+                    "submissionId": resp.submission_id,
+                    "generation": resp.generation,
+                    "status": resp.status,
+                    "isError": resp.is_error,
+                })),
+                created_at_ms: crate::now_ms(),
+            });
+            // Managed clients consume a single stream of settled notices. The
+            // durable path must guard the destructive takes themselves: a check
+            // here alone cannot protect a replacement inbox against reset.
+            let ordinary = |frame| {
+                self.store
+                    .send(crate::store::StoreOp::AppendContextFrame(frame));
+                let settled = self
+                    .sessions
+                    .has_session(&frame_sid)
+                    .then(|| self.jobs.drain_notices(&frame_sid, true))
+                    .filter(|batch| !batch.is_empty())
+                    .map(|batch| crate::jobs::format_completions(&batch));
+                [self.comms.take_env_delta_for_session(&sid), settled]
+            };
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            let suffix = if let Some(owner) = &scope {
+                self.store.send_janet_frame(owner, frame);
+                let suffix = self.sessions.janet_suffix(owner, &sid, &frame_sid);
+                if owner.is_revoked() {
+                    return Ok((resp, receipt));
+                }
+                suffix
+            } else {
+                ordinary(frame)
+            };
+            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+            let suffix = ordinary(frame);
+            for block in suffix.into_iter().flatten() {
                 if !resp.text.is_empty() {
                     resp.text.push_str("\n\n");
                 }
@@ -1305,10 +1497,20 @@ impl ReplManager {
         if contracts.is_empty() {
             contracts.push(Default::default());
         }
+        // Session discovery has no cwd or authenticated checkpoint. Withhold
+        // external candidates rather than guess at cold reservations.
+        let adapters = self.adapters.scoped_registrations(session_id);
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let adapters = if self.checkpoints {
+            reply = Default::default();
+            vec![]
+        } else {
+            adapters
+        };
         let plan = CallCatalog::plan(
             &self.catalog,
             lang,
-            self.adapters.scoped_registrations(session_id),
+            adapters,
             self.sessions.preludes.snapshot(),
             &reply,
             disabled_namespaces,

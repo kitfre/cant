@@ -20,12 +20,17 @@ impl RunnerCommand {
     pub(crate) fn spawn(&self) -> io::Result<RunnerProcess> {
         // Resolve relative overrides before changing the child's working directory.
         let executable = std::path::absolute(&self.executable)?;
+        let mut command = Command::new(executable);
+        command.args(&self.args);
+        Self::launch(command)
+    }
+
+    fn launch(mut command: Command) -> io::Result<RunnerProcess> {
         let scratch = Builder::new()
             .prefix("cant-runner-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
-        let child = Command::new(executable)
-            .args(&self.args)
+        let child = command
             .current_dir(scratch.path())
             .env_clear()
             .env("HOME", scratch.path())
@@ -39,6 +44,44 @@ impl RunnerCommand {
             child,
             _scratch: scratch,
         })
+    }
+}
+
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+impl RunnerCommand {
+    pub(crate) fn spawn_janet(
+        &self,
+    ) -> io::Result<(RunnerProcess, std::fs::File, std::os::unix::net::UnixStream)> {
+        use std::os::{
+            fd::AsRawFd,
+            unix::{fs::OpenOptionsExt, net::UnixStream},
+        };
+        if !self.args.is_empty() || !self.executable.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Pin the configured direct executable across exec and the identity check.
+        let exe = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.executable)?;
+        let (socket, passed) = UnixStream::pair()?;
+        let fd = passed.as_raw_fd();
+        if !exe.metadata()?.is_file() || exe.as_raw_fd() < 3 || fd < 3 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut command = Command::new(format!("/proc/self/fd/{}", exe.as_raw_fd()));
+        command.arg(format!("{}{fd}", cant_protocol::runner::janet::FD_ARG));
+        // SAFETY: only async-signal-safe fcntl in the child. Never clear
+        // CLOEXEC in the parent, which may be launching unrelated processes.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok((Self::launch(command)?, exe, socket))
     }
 }
 

@@ -1829,7 +1829,7 @@ struct LiveSkillCaller {
     bound_repo: Option<PathBuf>,
 }
 
-fn resolve_live_codex_session_locked(
+pub(super) fn resolve_live_codex_session_locked(
     inner: &SessionsInner,
     caller_session_id: &str,
 ) -> Option<String> {

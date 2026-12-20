@@ -1,5 +1,7 @@
 //! A guest procedure retains its path and argument encoder for the whole
 //! generation. Reserve their meaning, never a socket or a capability object.
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+mod janet;
 use super::*;
 use crate::capability::is_path_disabled;
 use crate::sessions::reply_routes::Snapshot;
@@ -10,6 +12,10 @@ const MAX_BINDINGS: usize = 4096;
 const MAX_REPLY_NAMES: usize = 64;
 const MAX_CONTRACT_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg_attr(
+    all(feature = "janet-images", target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Adapter(AdapterScope),
@@ -22,6 +28,8 @@ struct Contract {
     owner: Owner,
     spread: bool,
     shape: blake3::Hash,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    reservation: (String, usize),
 }
 
 #[derive(Clone, Default)]
@@ -89,6 +97,8 @@ impl GenerationContracts {
             owner,
             spread: meta.arguments == Arguments::Spread,
             shape: blake3::hash(&shape),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            reservation: (meta.tool_name.clone(), shape.len()),
         };
         if let Some(previous) = self.paths.get(&names[0]) {
             return *previous == contract;

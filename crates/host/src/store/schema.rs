@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 22;
+pub const CURRENT_SCHEMA_VERSION: u32 = 23;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -577,6 +577,25 @@ DROP TABLE mounted_preludes_v21;
 ALTER TABLE session_activities ADD COLUMN language TEXT;
 "#;
 
+// Always installed: a host without image support must still honor revocations.
+// The table itself names the language. Keep at most one version per original key.
+// Check untrusted checkpoint fields in the actor, not via CHECK/NOT NULL:
+// quick_check would quarantine the whole store for one unusable image.
+const MIGRATION_V23: &str = r#"
+CREATE TABLE janet_checkpoints (
+    sid TEXT NOT NULL, cwd TEXT NOT NULL,
+    owner TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    home TEXT REFERENCES channels(id) ON DELETE CASCADE,
+    slot TEXT, lease INTEGER,
+    epoch BLOB, revision INTEGER, phase TEXT, attempt INTEGER,
+    header BLOB, reservations BLOB, body BLOB, tag BLOB,
+    PRIMARY KEY (sid, cwd)
+);
+CREATE INDEX janet_owner ON janet_checkpoints(owner);
+CREATE INDEX janet_home ON janet_checkpoints(home);
+CREATE INDEX janet_slot ON janet_checkpoints(slot);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -847,9 +866,15 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
         tx.commit()
             .map_err(|e| classify_migration_error("commit v22 migration", e))?;
     }
-    // v22 readers reject any higher user_version but name their activity columns
-    // explicitly. Keep this nullable extension optional on disk for rollback;
-    // probe even on an existing v22 database, not just during the v22 migration.
+    if version < 23 {
+        let migration = |e| classify_migration_error("v23 Janet checkpoints", e);
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(MIGRATION_V23).map_err(migration)?;
+        tx.pragma_update(None, "user_version", 23u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
+    }
+    // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
 }
 
@@ -974,6 +999,80 @@ mod tests {
     use crate::config::PersistenceConfig;
     use crate::store::{StateStore, StoreOp};
     use cant_protocol::daemon::{ChannelMessage, ReplyPosition};
+
+    #[test]
+    fn janet_logical_damage_never_quarantines_other_state_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+        StateStore::open(&cfg).unwrap().0.shutdown();
+        let path = dir.path().join("cant.db");
+        Connection::open(&path).unwrap().execute_batch(
+            "INSERT INTO meta VALUES ('marker','retained');
+             INSERT INTO janet_checkpoints
+                 (sid,cwd,epoch,revision,phase,attempt,header,reservations,body,tag)
+             VALUES ('demo','/workspace/demo',zeroblob(16),1,'clean',1,x'01',x'',zeroblob(1048577),zeroblob(32));"
+        ).unwrap();
+        let (store, notice) = StateStore::open(&cfg).unwrap();
+        assert!(notice.is_none());
+        assert!(!dir.path().join("janet.key").exists());
+        let db = Connection::open(path).unwrap();
+        assert_eq!(
+            db.query_row("SELECT value FROM meta WHERE key='marker'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "retained"
+        );
+        assert_eq!(
+            db.query_row("SELECT length(body) FROM janet_checkpoints", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1048577
+        );
+        store.shutdown();
+    }
+
+    #[test]
+    fn janet_v23_upgrades_v22_even_without_image_support() {
+        let mut db = open_in_memory().unwrap();
+        db.execute_batch(
+            "DROP TABLE janet_checkpoints;
+            INSERT INTO meta VALUES ('demo', 'kept'); PRAGMA user_version=22;",
+        )
+        .unwrap();
+        run_migrations(&mut db, 22).unwrap();
+        // A feature-off host must still clear a cold alias on managed reset.
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO sessions(id,driver,cwd,created_at,updated_at)
+             VALUES ('demo','demo','/workspace/demo',1,1);
+             INSERT INTO janet_checkpoints
+                (sid,cwd,owner,epoch,revision,phase,attempt,header,reservations,body,tag)
+             VALUES ('codex-demo','/workspace/demo','demo',zeroblob(16),1,'flight',1,x'',x'',x'',zeroblob(32));",
+        ).unwrap();
+        crate::store::gc::reset_session_tx(&tx, "demo", "stopped", 2).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            db.query_row("SELECT value FROM meta WHERE key='demo'", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
 
     #[test]
     fn migrates_v10_to_pool_schema_without_replacing_existing_data() {

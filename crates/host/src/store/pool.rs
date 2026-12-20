@@ -221,6 +221,8 @@ impl StateStore {
         slot: &mut SlotRecord,
         binding: Option<BindingChange>,
     ) -> Result<(), PoolError> {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let registry = self.janet.clone();
         let old = slot.version;
         let mut next = slot.clone();
         next.version = SlotVersion(old.0.checked_add(1).ok_or(PoolError::RecoveryRequired)?);
@@ -240,6 +242,10 @@ impl StateStore {
                         params![next.version.0, json, next.id.0, old.0, next.repo.0, next.index])
                 }.map_err(unavailable)?;
                 if changed != 1 { return Err(PoolError::Changed); }
+                // No checkpoint may cross a lease/version transition, even on a
+                // host with the opt-in feature disabled. Historical bindings remain.
+                super::revoke_all(tx, "janet_checkpoints WHERE slot=?1", params![next.id.0])
+                    .map_err(|_| PoolError::PersistenceUnavailable)?;
                 match binding {
                     // Fence a detach that won the race during VCS preflight.
                     Some(BindingChange::RequireMount(channel)) => {
@@ -275,6 +281,9 @@ impl StateStore {
                     None => (),
                 }
                 Ok(next)
+            }).inspect(|_slot| {
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                registry.revoke_slot(&_slot.id.0);
             })
         }).await?;
         Ok(())

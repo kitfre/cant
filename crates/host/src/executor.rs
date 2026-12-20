@@ -15,6 +15,9 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub(crate) mod janet;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const GUEST_TIMEOUT: Duration = Duration::from_secs(120);
 // Leave room for a maximum-duration system/exec, but bound even endless host-call loops.
@@ -56,6 +59,8 @@ pub enum ExecutorError {
 }
 
 struct RunningChild {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    link: Option<janet::Link>,
     process: RunnerProcess,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -66,6 +71,8 @@ struct RunningChild {
 }
 
 pub(crate) struct Dispatch {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub scope: Option<crate::store::janet::ScopeGuard>,
     pub ctx: CallContext,
     // Includes withheld winners. Exact tool lookup must not silently fall
     // through to a different path, even one reserved for a builtin.
@@ -143,7 +150,7 @@ impl RunnerExecutor {
 
     async fn ensure_started(&mut self) -> Result<&mut RunningChild, ExecutorError> {
         if self.child.is_none() {
-            let mut process = self.command.spawn().map_err(|e| ExecutorError::Runtime {
+            let process = self.command.spawn().map_err(|e| ExecutorError::Runtime {
                 name: "RunnerLaunchError".into(),
                 message: format!(
                     "Could not start runner {}: {e}",
@@ -152,122 +159,141 @@ impl RunnerExecutor {
                 console: vec![],
             })?;
 
-            let stdin = process
-                .child
-                .stdin
-                .take()
-                .ok_or_else(|| ExecutorError::Runtime {
-                    name: "RunnerLaunchError".into(),
-                    message: "Runner child stdin unavailable.".into(),
-                    console: vec![],
-                })?;
-            let stdout = process
-                .child
-                .stdout
-                .take()
-                .ok_or_else(|| ExecutorError::Runtime {
-                    name: "RunnerLaunchError".into(),
-                    message: "Runner child stdout unavailable.".into(),
-                    console: vec![],
-                })?;
-            // Drain stderr asynchronously so the child never blocks on stderr pipe buffer.
-            if let Some(stderr) = process.child.stderr.take() {
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(stderr);
-                    let mut buf = String::new();
-                    while let Ok(n) = reader.read_line(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if buf.len() > 64 * 1024 {
-                            break;
-                        }
+            self.child = Some(Self::ready(process, false).await?);
+        }
+        Ok(self.child.as_mut().unwrap())
+    }
+
+    async fn ready(
+        mut process: RunnerProcess,
+        strict: bool,
+    ) -> Result<RunningChild, ExecutorError> {
+        let stdin = process
+            .child
+            .stdin
+            .take()
+            .ok_or_else(|| ExecutorError::Runtime {
+                name: "RunnerLaunchError".into(),
+                message: "Runner child stdin unavailable.".into(),
+                console: vec![],
+            })?;
+        let stdout = process
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| ExecutorError::Runtime {
+                name: "RunnerLaunchError".into(),
+                message: "Runner child stdout unavailable.".into(),
+                console: vec![],
+            })?;
+        // Drain stderr asynchronously so the child never blocks on stderr pipe buffer.
+        if let Some(mut stderr) = process.child.stderr.take() {
+            tokio::spawn(async move {
+                if strict {
+                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                    return;
+                }
+                let mut reader = BufReader::new(stderr);
+                let mut buf = String::new();
+                while let Ok(n) = reader.read_line(&mut buf).await {
+                    if n == 0 {
+                        break;
                     }
+                    if buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read_res = timeout(
+            STARTUP_TIMEOUT,
+            (&mut reader)
+                .take(DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1)
+                .read_line(&mut line),
+        )
+        .await;
+        let bytes = match read_res {
+            Ok(Ok(n)) if n > 0 => n,
+            Ok(Ok(_)) => {
+                process.terminate().await;
+                return Err(ExecutorError::Runtime {
+                    name: "RunnerStartupError".into(),
+                    message: "Runner exited before sending ready handshake.".into(),
+                    console: vec![],
                 });
             }
-
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            let read_res = timeout(STARTUP_TIMEOUT, reader.read_line(&mut line)).await;
-            let bytes = match read_res {
-                Ok(Ok(n)) if n > 0 => n,
-                Ok(Ok(_)) => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: "RunnerStartupError".into(),
-                        message: "Runner exited before sending ready handshake.".into(),
-                        console: vec![],
-                    });
-                }
-                Ok(Err(e)) => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: "RunnerStartupError".into(),
-                        message: format!("Failed reading ready handshake: {e}"),
-                        console: vec![],
-                    });
-                }
-                Err(_) => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: "RunnerStartupError".into(),
-                        message: "Timed out waiting for runner ready handshake.".into(),
-                        console: vec![],
-                    });
-                }
-            };
-            if bytes > DEFAULT_MAX_PROTOCOL_BYTES {
+            Ok(Err(e)) => {
+                process.terminate().await;
+                return Err(ExecutorError::Runtime {
+                    name: "RunnerStartupError".into(),
+                    message: format!("Failed reading ready handshake: {e}"),
+                    console: vec![],
+                });
+            }
+            Err(_) => {
+                process.terminate().await;
+                return Err(ExecutorError::Runtime {
+                    name: "RunnerStartupError".into(),
+                    message: "Timed out waiting for runner ready handshake.".into(),
+                    console: vec![],
+                });
+            }
+        };
+        if bytes > DEFAULT_MAX_PROTOCOL_BYTES || (strict && !line.ends_with('\n')) {
+            process.terminate().await;
+            return Err(ExecutorError::Runtime {
+                name: "ProtocolError".into(),
+                message: "Oversized or incomplete runner ready frame.".into(),
+                console: vec![],
+            });
+        }
+        let ready: ChildMessage = match serde_json::from_str(line.trim_end()) {
+            Ok(ready) => ready,
+            Err(e) => {
                 process.terminate().await;
                 return Err(ExecutorError::Runtime {
                     name: "ProtocolError".into(),
-                    message: "Runner ready frame exceeded size limit.".into(),
+                    message: format!("Malformed runner ready handshake: {e}"),
                     console: vec![],
                 });
             }
-            let ready: ChildMessage = match serde_json::from_str(line.trim_end()) {
-                Ok(ready) => ready,
-                Err(e) => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: "ProtocolError".into(),
-                        message: format!("Malformed runner ready handshake: {e}"),
-                        console: vec![],
-                    });
-                }
-            };
-            let identity = match ready {
-                ChildMessage::Ready {
-                    protocol_version,
-                    runner,
-                } if protocol_version == RUNNER_PROTOCOL_VERSION => runner,
-                ChildMessage::Fatal { error, .. } => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: error.name,
-                        message: error.message,
-                        console: vec![],
-                    });
-                }
-                _ => {
-                    process.terminate().await;
-                    return Err(ExecutorError::Runtime {
-                        name: "ProtocolError".into(),
-                        message: "Unexpected message before ready handshake.".into(),
-                        console: vec![],
-                    });
-                }
-            };
+        };
+        let identity = match ready {
+            ChildMessage::Ready {
+                protocol_version,
+                runner,
+            } if protocol_version == RUNNER_PROTOCOL_VERSION => runner,
+            ChildMessage::Fatal { error, .. } => {
+                process.terminate().await;
+                return Err(ExecutorError::Runtime {
+                    name: error.name,
+                    message: error.message,
+                    console: vec![],
+                });
+            }
+            _ => {
+                process.terminate().await;
+                return Err(ExecutorError::Runtime {
+                    name: "ProtocolError".into(),
+                    message: "Unexpected message before ready handshake.".into(),
+                    console: vec![],
+                });
+            }
+        };
 
-            self.child = Some(RunningChild {
-                identity,
-                process,
-                frozen_mounts: None,
-                stdin,
-                stdout: reader,
-                usage: None,
-            });
-        }
-        Ok(self.child.as_mut().unwrap())
+        Ok(RunningChild {
+            identity,
+            process,
+            frozen_mounts: None,
+            stdin,
+            stdout: reader,
+            usage: None,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            link: None,
+        })
     }
 
     pub async fn execute(
@@ -299,6 +325,8 @@ impl RunnerExecutor {
             prepared,
             Dispatch {
                 ctx,
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                scope: None,
                 exact_tools: Default::default(),
             },
         )
@@ -393,6 +421,8 @@ impl RunnerExecutor {
         // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
         let mut calls = JoinSet::<(ParentMessage, PendingDelivery)>::new();
         let mut line = Vec::new();
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let mut sequence = child.link.as_ref().map(|_| janet::Sequence::default());
         budget
             .write_frame(&mut child.stdin, &frame, &console)
             .await?;
@@ -467,6 +497,14 @@ impl RunnerExecutor {
                             console: console.clone(),
                         }
                     })?;
+                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                    if sequence.as_mut().is_some_and(|seq| !seq.accept(&msg, &line, calls.is_empty())) {
+                        return Err(ExecutorError::Runtime {
+                            name: "ProtocolError".into(),
+                            message: "Invalid Janet runner sequence.".into(),
+                            console,
+                        });
+                    }
                     line.clear();
 
                     match msg {
@@ -704,6 +742,10 @@ async fn dispatch_host_call(
     };
     if crate::capability::is_path_disabled(&capability.meta().api_path, &ctx.disabled_namespaces) {
         return Err(CapabilityError::Disabled(capability.meta().public_name()));
+    }
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    if dispatch.scope.as_ref().is_some_and(|s| s.is_revoked()) {
+        return Err(CapabilityError::Disabled("revoked workspace".into()));
     }
     let result = match name {
         Some(name) => capability.call_named(ctx, args, &name).await?,

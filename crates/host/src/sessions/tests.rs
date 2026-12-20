@@ -8723,6 +8723,321 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_alias_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
+        use crate::store::janet::{Load, Outcome, ResumeMeta, Save};
+        use cant_protocol::runner::janet::{Frontier, Offer};
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new(false, false);
+        fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mgr = w.boot();
+        let store = mgr.store.as_ref().unwrap();
+        store.enable_janet().unwrap();
+        let direct = mgr
+            .janet_scope(CHIEF, "/workspace/demo", None, &Default::default())
+            .unwrap();
+        let _first = attach(&mgr, CHIEF);
+        let identify = |thread: &str| {
+            let mut inner = mgr.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(CHIEF).unwrap();
+            entry.summary.driver = "codex".into();
+            entry.set_driver_handle(Some(
+                serde_json::to_string(&DriverSessionHandle::Codex {
+                    thread_id: thread.into(),
+                })
+                .unwrap(),
+            ));
+        };
+        identify("demo");
+        let capture = || {
+            mgr.janet_scope(
+                "codex-demo",
+                "/workspace/demo",
+                Some(CHIEF),
+                &Default::default(),
+            )
+        };
+        let queued = capture().unwrap();
+        let offer = Offer {
+            version: 1,
+            executable: [1; 32],
+            stamp: [2; 32],
+        };
+        let Load::Empty(c) = store.load(&queued, offer).await.unwrap() else {
+            panic!()
+        };
+        let flight = store.begin(&queued, &c, 1).await.unwrap();
+        let save = Save::Image {
+            offer,
+            frontier: Frontier {
+                attempt: 1,
+                submission: 1,
+                serial: 1,
+            },
+            meta: ResumeMeta {
+                generation: 1,
+                usage: None,
+                reservations: vec![],
+            },
+            body: vec![1],
+        };
+        assert!(matches!(
+            store.finish(&queued, flight, save).await.unwrap(),
+            Outcome::Clean(_)
+        ));
+        let old = Arc::new(crate::capabilities::workspace::Pins::default());
+        old.set_for_test("epoch", json!("old"));
+        mgr.register_pins(CHIEF, &old, Some(&queued));
+        assert_eq!(mgr.snapshot_pins(CHIEF), old.snapshot());
+        assert!(mgr.finish_runtime(CHIEF, 1, RuntimeEnd::Error("synthetic exit".into())));
+        // Detaching an alias does not explicitly unregister its live Pins Arc.
+        assert!(mgr.snapshot_pins(CHIEF).is_empty());
+        assert!(queued.is_revoked() && !direct.is_revoked());
+        timeout(Duration::from_secs(1), queued.revoked())
+            .await
+            .unwrap();
+        assert!(capture().is_err());
+        let second = attach(&mgr, CHIEF);
+        let replacement = capture().unwrap();
+        assert!(!replacement.same_epoch(&queued));
+        let fresh = Arc::new(crate::capabilities::workspace::Pins::default());
+        fresh.set_for_test("epoch", json!("fresh"));
+        mgr.register_pins(CHIEF, &fresh, Some(&replacement));
+        mgr.register_pins(CHIEF, &old, Some(&queued));
+        assert_eq!(mgr.snapshot_pins(CHIEF), fresh.snapshot());
+        assert!(mgr.janet_ticket(&queued).is_err());
+        assert!(store.load(&queued, offer).await.is_err());
+        assert!(store.forget(&queued).await.is_err());
+        assert!(matches!(
+            store.load(&replacement, offer).await.unwrap(),
+            Load::Clean(..)
+        ));
+        identify("other");
+        identify("demo");
+        assert!(replacement.is_revoked());
+        let changed = capture().unwrap();
+        second.stop.cancel();
+        assert!(changed.is_revoked() && !direct.is_revoked());
+        w.close(mgr);
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_stale_tail_cannot_take_new_delta_inbox_or_wake() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new(false, false);
+        fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mgr = w.boot();
+        mgr.store.as_ref().unwrap().enable_janet().unwrap();
+        let capture = || {
+            mgr.janet_scope(CHIEF, "/workspace/demo", None, &Default::default())
+                .unwrap()
+        };
+        let stale = capture();
+        // Suspend the old reply immediately after the caller's last token check.
+        assert!(!stale.is_revoked());
+        mgr.reset_session(CHIEF).unwrap();
+        let current = capture();
+        w.hit(&mgr);
+        mgr.jobs.push_notice(
+            CHIEF.into(),
+            cant_protocol::daemon::CompletionNotice {
+                job_id: "marker".into(),
+                kind: "script".into(),
+                name: "demo".into(),
+                status: "done".into(),
+                notify: "active".into(),
+                summary: "new result".into(),
+                exit_code: Some(0),
+                log_hint: None,
+                revision: None,
+                finished_at_ms: Some(1),
+            },
+        );
+        mgr.comms
+            .stage_jobs(CHIEF, Some(&w.room), &mgr.jobs)
+            .unwrap();
+        assert_eq!(w.pending(&mgr).len(), 1);
+        assert_eq!(mgr.janet_suffix(&stale, CHIEF, CHIEF), [None, None]);
+        assert!(mgr.jobs.drain_janet_inbox(CHIEF, &stale).is_empty());
+        assert!(mgr.jobs.has_active_notice(CHIEF));
+        assert_eq!(w.pending(&mgr).len(), 1);
+        let [env, settled] = mgr.janet_suffix(&current, CHIEF, CHIEF);
+        assert!(env.unwrap().contains("scout/status"));
+        assert!(settled.unwrap().contains("marker"));
+        assert!(w.pending(&mgr).is_empty());
+        assert_eq!(mgr.janet_suffix(&current, CHIEF, CHIEF), [None, None]);
+        w.close(mgr);
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[test]
+    fn janet_pins_ignore_late_registration_after_reset_and_keep_ownerless_pins_local() {
+        use crate::capabilities::workspace::Pins;
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new(false, false);
+        fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let mgr = w.boot();
+        mgr.store.as_ref().unwrap().enable_janet().unwrap();
+        let capture = |sid| {
+            mgr.janet_scope(sid, "/workspace/demo", None, &Default::default())
+                .unwrap()
+        };
+        let old = Arc::new(Pins::default());
+        old.set_for_test("epoch", json!("old"));
+        let queued = capture(CHIEF);
+        mgr.register_pins(CHIEF, &old, Some(&queued));
+        assert_eq!(mgr.snapshot_pins(CHIEF), old.snapshot());
+        mgr.reset_session(CHIEF).unwrap();
+        mgr.register_pins(CHIEF, &old, Some(&queued));
+        assert!(mgr.snapshot_pins(CHIEF).is_empty());
+
+        let fresh = Arc::new(Pins::default());
+        fresh.set_for_test("epoch", json!("fresh"));
+        mgr.register_pins(CHIEF, &fresh, Some(&capture(CHIEF)));
+        mgr.register_pins(CHIEF, &old, Some(&queued));
+        assert_eq!(mgr.snapshot_pins(CHIEF), fresh.snapshot());
+        drop(fresh);
+        assert!(mgr.snapshot_pins(CHIEF).is_empty());
+
+        mgr.register_pins("visitor", &old, Some(&capture("visitor")));
+        assert!(mgr.snapshot_pins("visitor").is_empty());
+        assert_eq!(old.snapshot()["epoch"], json!("old"));
+        w.close(mgr);
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_reset_revokes_queued_live_and_cold_scopes_only_after_commit() {
+        use crate::store::{
+            context::{FrameKind, NewContextFrame},
+            janet::{Load, Save},
+        };
+        use cant_protocol::runner::janet::Offer;
+        use std::os::unix::fs::PermissionsExt;
+        let offer = Offer {
+            version: 1,
+            executable: [2; 32],
+            stamp: [1; 32],
+        };
+        for keep in [None, Some("room/outline")] {
+            let w = World::new(false, false);
+            fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let mgr = w.boot();
+            let store = mgr.store.as_ref().unwrap();
+            store.enable_janet().unwrap();
+            let viewer = previews::local_kea_id();
+            mgr.comms
+                .room_env_set(
+                    CHIEF,
+                    Some(&w.room),
+                    crate::comms::env::RoomSetOpts {
+                        name: "outline".into(),
+                        shared: true,
+                        doc: None,
+                        expectation: CasExpectation::Any,
+                        kind: cant_protocol::daemon::RoomBindingKind::Value {
+                            value: json!(["keep this"]),
+                        },
+                    },
+                )
+                .unwrap();
+            let cwd = "/workspace/demo";
+            let capture = |id, alias| mgr.janet_scope(id, cwd, alias, &Default::default());
+            // Detached direct managed identities work, unresolved aliases never fall back.
+            let direct = capture(CHIEF, None).unwrap();
+            let Load::Empty(queued) = store.load(&direct, offer).await.unwrap() else {
+                panic!()
+            };
+            assert!(capture("codex-demo", None).is_err());
+            let _inbox = attach(&mgr, CHIEF);
+            {
+                let mut inner = mgr.inner.lock().unwrap();
+                let e = inner.sessions.get_mut(CHIEF).unwrap();
+                e.summary.driver = "codex".into();
+                e.driver_handle_json = Some(
+                    serde_json::to_string(&DriverSessionHandle::Codex {
+                        thread_id: "demo".into(),
+                    })
+                    .unwrap(),
+                );
+            }
+            let alias = capture("codex-demo", Some(CHIEF)).unwrap();
+            let Load::Empty(c) = store.load(&alias, offer).await.unwrap() else {
+                panic!()
+            };
+            let late = store.begin(&alias, &c, 1).await.unwrap();
+            for sid in [CHILD, "unrelated"] {
+                let g = capture(sid, None).unwrap();
+                let Load::Empty(c) = store.load(&g, offer).await.unwrap() else {
+                    panic!()
+                };
+                let flight = store.begin(&g, &c, 1).await.unwrap();
+                store.finish(&g, flight, Save::Unavailable).await.unwrap();
+            }
+            let db = w.db();
+            let count = || {
+                db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
+                    r.get::<_, usize>(0)
+                })
+                .unwrap()
+            };
+            db.execute_batch("CREATE TRIGGER reject_reset BEFORE DELETE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+            assert!(mgr.reset_channel(&viewer, &w.room, keep).is_err());
+            assert_eq!(count(), 3);
+            assert!(!alias.is_revoked() && !direct.is_revoked());
+            db.execute_batch("DROP TRIGGER reject_reset").unwrap();
+            mgr.reset_channel(&viewer, &w.room, keep).unwrap();
+            assert_eq!(
+                stored(&mgr, &w.room).bindings.len(),
+                usize::from(keep.is_some())
+            );
+            assert_eq!(count(), 1);
+            assert!(direct.is_revoked() && alias.is_revoked());
+            assert!(store.begin(&direct, &queued, 1).await.is_err());
+            assert!(store.finish(&alias, late, Save::Unavailable).await.is_err());
+            store.send_janet_frame(
+                &direct,
+                Box::new(NewContextFrame {
+                    session_id: CHIEF.into(),
+                    channel_id: Some(w.room.clone()),
+                    kind: FrameKind::ReplEval,
+                    summary: None,
+                    body: "stale".into(),
+                    pinned: false,
+                    refs: None,
+                    created_at_ms: 2,
+                }),
+            );
+            let new = capture(CHIEF, None).unwrap();
+            let Load::Empty(c) = store.load(&new, offer).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM context_frames", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                0
+            );
+            let _flight = store.begin(&new, &c, 1).await.unwrap();
+            mgr.reset_session(CHIEF).unwrap();
+            assert!(new.is_revoked());
+            assert_eq!(count(), 1);
+            let active = capture(CHIEF, None).unwrap();
+            let ticket = mgr.janet_ticket(&active).unwrap();
+            let (status, ack) = mgr.request_shutdown(Some(5000)).unwrap();
+            assert!(matches!(
+                status,
+                cant_protocol::daemon::DaemonResponse::Draining { total: 1, .. }
+            ));
+            assert!(mgr.janet_ticket(&active).is_err());
+            drop((ack, ticket));
+            assert!(!mgr.wait_stopping().await);
+            w.close(mgr);
+        }
+    }
+
     #[test]
     fn resetting_discarded_holds_persists_only_the_read_floor() {
         for whole_room in [false, true] {
@@ -12848,7 +13163,12 @@ done
 
         let pins_a = Arc::new(crate::capabilities::workspace::Pins::default());
         pins_a.set_for_test("k1", json!("v1"));
-        mgr.register_pins("sess_a", &pins_a);
+        mgr.register_pins(
+            "sess_a",
+            &pins_a,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            None,
+        );
         assert_eq!(mgr.snapshot_pins("sess_a").get("k1"), Some(&json!("v1")));
 
         // Explicit unregister clears pins immediately.
@@ -12859,7 +13179,12 @@ done
         {
             let pins_b = Arc::new(crate::capabilities::workspace::Pins::default());
             pins_b.set_for_test("k2", json!("v2"));
-            mgr.register_pins("sess_b", &pins_b);
+            mgr.register_pins(
+                "sess_b",
+                &pins_b,
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                None,
+            );
             assert_eq!(mgr.snapshot_pins("sess_b").get("k2"), Some(&json!("v2")));
         }
         assert!(mgr.snapshot_pins("sess_b").is_empty());

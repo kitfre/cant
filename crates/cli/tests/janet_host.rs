@@ -35,6 +35,9 @@ use tokio::{
 };
 
 #[cfg(target_os = "linux")]
+#[path = "janet_host/durable.rs"]
+mod durable;
+#[cfg(target_os = "linux")]
 #[path = "janet_host/images.rs"]
 mod images;
 
