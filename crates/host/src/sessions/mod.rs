@@ -3182,7 +3182,7 @@ impl SessionManager {
         let has_native_primer = is_resume && init_outcome.resumed_natively && !needs_primer;
         let started_from_checkpoint = mgr.has_pending_checkpoint_seed(&session_id);
         let mut seed_delivered_this_handle = false;
-        let mut replay_pending = is_resume && !init_outcome.resumed_natively;
+        let context_resume = is_resume && !init_outcome.resumed_natively;
         let mut turns_on_handle: u64 = 0;
         let mut skill_context = spawn_env
             .session_skills
@@ -3306,14 +3306,16 @@ impl SessionManager {
 
                     // Atomically fetch + consume durable checkpoint seed ONLY after an eligible
                     // non-recovery turn is claimed; propagate storage/missing-seed failures cleanly.
-                    let pending_seed = if !recovery {
+                    let context = if !recovery {
                         match mgr.consume_pending_checkpoint_seed(&session_id) {
-                            Ok(seed) => {
-                                if seed.is_some() {
-                                    seed_delivered_this_handle = true;
-                                }
-                                seed
+                            Ok(Some(seed)) => {
+                                seed_delivered_this_handle = true;
+                                Some(seed)
                             }
+                            Ok(None) if context_resume && turns_on_handle == 0 => {
+                                mgr.build_resume_replay_preamble(&session_id, turn_seq)
+                            }
+                            Ok(None) => None,
                             Err(err) => {
                                 exit.fail(
                                     proc,
@@ -3329,15 +3331,6 @@ impl SessionManager {
                     } else {
                         None
                     };
-                    let replay = if pending_seed.is_some() {
-                        replay_pending = false;
-                        None
-                    } else if replay_pending && !recovery {
-                        replay_pending = false;
-                        mgr.build_resume_replay_preamble(&session_id, turn_seq)
-                    } else {
-                        None
-                    };
 
                     ticket.set(DrainPhase::Running, Some(turn_seq));
                     let prompt = match channel_id
@@ -3347,10 +3340,12 @@ impl SessionManager {
                         Some(instruction) => format!("{instruction}\n{prompt}"),
                         None => prompt,
                     };
-                    let effective_prompt = if turns_on_handle > 0 {
-                        prompt
-                    } else if !has_native_primer {
-                        let base = if let Some(ref ch_id) = channel_id {
+                    let native_room_resume =
+                        turns_on_handle == 0 && has_native_primer && channel_id.is_some();
+                    let effective_prompt = if native_room_resume {
+                        format!("{}\n\n{prompt}", mgr.room_repl_guidance())
+                    } else if turns_on_handle == 0 && !has_native_primer {
+                        if let Some(ref ch_id) = channel_id {
                             match mgr.build_room_primer(
                                 &session_id,
                                 ch_id,
@@ -3359,32 +3354,35 @@ impl SessionManager {
                                 spawn_env.system_prompt.as_deref(),
                             ) {
                                 Some(primer) => format!("{primer}\n\n{prompt}"),
-                                None => prompt.clone(),
+                                None => prompt,
                             }
                         } else if let Some(ref sp) = spawn_env.system_prompt {
                             format!("[instructions]\n{sp}\n\n{prompt}")
                         } else {
-                            prompt.clone()
-                        };
-                        match replay {
-                            Some(r) => format!("{r}\n\n{base}"),
-                            None => base,
+                            prompt
                         }
-                    } else if channel_id.is_some() {
-                        // Native history can retain a different guest's primer across restarts.
-                        // Refresh only the guest guidance, independent of skill discovery.
-                        format!(
-                            "[workbench-resume]\nCurrent `repl` syntax ({}) supersedes earlier REPL instructions. Do not replay prior calls.\n{}\n\n{prompt}",
-                            mgr.language.program_format,
-                            mgr.room_repl_guidance(),
-                        )
                     } else {
                         prompt
                     };
-                    // Deliver a pending checkpoint seed even with a native primer
-                    // (e.g. branched session initialized, restarted, natively resumed before first prompt).
-                    let effective_prompt = match pending_seed {
-                        Some(seed) => format!("{seed}\n\n{effective_prompt}"),
+                    // Stored projections may include another guest's recovery syntax.
+                    // Correct it after the history, outside the immutable seed and its budget.
+                    let effective_prompt = match context {
+                        Some(seed) => {
+                            let (frame, log) = if mgr.language.id == crate::language::STEEL.id {
+                                ("(ctx/frame id)", "(ctx/log)")
+                            } else {
+                                ("ctx_frame(frame_id)", "ctx_log()")
+                            };
+                            format!(
+                                "{seed}\n\n[context recovery · {}] Current `repl` syntax ({}) supersedes earlier REPL instructions. \
+                                 Do not replay prior calls. If enabled, read a frame by ID with `{frame}` or browse with `{log}`.\n\n{effective_prompt}",
+                                mgr.language.name, mgr.language.program_format,
+                            )
+                        }
+                        None if native_room_resume => format!(
+                            "[workbench-resume]\nCurrent `repl` syntax ({}) supersedes earlier REPL instructions. Do not replay prior calls.\n{effective_prompt}",
+                            mgr.language.program_format,
+                        ),
                         None => effective_prompt,
                     };
 

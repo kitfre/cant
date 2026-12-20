@@ -862,7 +862,7 @@ fn render_stub_line(meta: &ContextFrameMeta) -> String {
         other => format!("{} #{}", other.as_str(), meta.seq),
     };
     format!(
-        "[{label} · {tok} · {} -> (ctx/frame \"{}\")]",
+        "[{label} · {tok} · {} -> read frame {}]",
         meta.summary, meta.id
     )
 }
@@ -900,7 +900,7 @@ fn render_full_block(meta: &ContextFrameMeta, body: &str, max_body_bytes: Option
     let header = render_full_header(meta);
     let rendered_body = match max_body_bytes {
         Some(cap) if body.len() > cap => {
-            let suffix = format!("… [truncated; full body via (ctx/frame \"{}\")]", meta.id);
+            let suffix = format!("… [truncated; read frame {}]", meta.id);
             if cap <= suffix.len() {
                 suffix
             } else {
@@ -954,8 +954,7 @@ fn build_header_text(opts: &SliceOptions, effective_max_bytes: usize) -> Result<
             }
         }
         lines.push(
-            "Retrieve any stubbed or folded frame losslessly via (ctx/frame \"<id>\") or browse with (ctx/log)."
-                .into(),
+            "Read stubbed or folded frames by ID. Browse the context log for frame IDs.".into(),
         );
         lines.join("\n")
     };
@@ -976,9 +975,7 @@ fn build_header_text(opts: &SliceOptions, effective_max_bytes: usize) -> Result<
 }
 
 fn omission_banner(omitted_count: usize) -> String {
-    format!(
-        "[... {omitted_count} earlier frames omitted for token budget; inspect via (ctx/log) and (ctx/frame \"<id>\")]"
-    )
+    format!("[... {omitted_count} earlier frames omitted for token budget; browse the context log]")
 }
 
 /// Exact byte length of the rendered seed given per-frame part byte lengths.
@@ -1253,7 +1250,7 @@ fn project_with_loader(
     total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
 
     // Pass 4 (exact bytes): If non-pinned Full frames (e.g. large protected user turns) still push over
-    // budget, shrink to bounded retrievable excerpts or demote to retrievable Stubs with `(ctx/frame id)`.
+    // budget, shrink to bounded retrievable excerpts or demote to retrievable Stubs with a frame ID.
     if total_bytes > effective_max_bytes {
         for i in 0..metas.len() {
             if total_bytes <= effective_max_bytes {
@@ -1554,7 +1551,7 @@ pub(super) fn create_checkpoint(
 /// into a brand-new child session's own ownership inside one SQLite transaction.
 ///
 /// The child receives self-contained `context_frames` and a child-owned `context_checkpoints`
-/// row with all `(ctx/frame "<old-id>")` and `foldedIds` references remapped to its own IDs.
+/// row with all frame IDs and `foldedIds` references remapped to its own IDs.
 /// Parent reset, removal, or GC can never break the child, and the child never gains access
 /// to any un-cited parent frames.
 pub(super) fn clone_checkpoint_for_branch(
@@ -2255,6 +2252,8 @@ mod tests {
         .unwrap();
         assert!(cp.id.starts_with("cp-"));
         assert!(cp.projected_seed.contains("Midpoint checkpoint"));
+        assert!(cp.projected_seed.contains("context log"));
+        assert!(!cp.projected_seed.contains("(ctx/"));
         assert!(cp.projected_seed.contains("Room digest rev: r42"));
         assert!(cp.projected_seed.contains("Workspace pins (1): goal"));
         let (_, _, folded_count) = cp.counts();
@@ -2382,7 +2381,24 @@ mod tests {
         assert_eq!(proj.frames[0].id, pinned_id);
         assert_eq!(proj.frames[0].mode, FrameMode::Full);
         assert!(proj.stub_count >= 5);
-        assert!(proj.seed_text.contains("-> (ctx/frame \"f-"));
+        assert!(proj.seed_text.contains("-> read frame f-"));
+        assert!(!proj.seed_text.contains("(ctx/"));
+        let tight = slice_frames_lazy(
+            &conn,
+            &blobs,
+            "sess_mask",
+            None,
+            None,
+            None,
+            &SliceOptions {
+                max_seed_tokens: 350,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tight.seed_text.contains("omitted for token budget"));
+        assert!(!tight.seed_text.contains("(ctx/"));
+        assert!(tight.total_approx_tokens <= 350);
         assert!(
             proj.total_approx_tokens <= 1_200,
             "hard max_tokens violated: {}",
@@ -2638,6 +2654,10 @@ mod tests {
         assert_ne!(child_cp.id, cp.id);
         assert!(!child_cp.projected_seed.contains(&f1.id));
         assert!(!child_cp.projected_seed.contains(&fold.id));
+        assert_eq!(child_cp.projected_seed.len(), cp.projected_seed.len());
+        for frame in &child_cp.frame_refs {
+            assert!(child_cp.projected_seed.contains(&frame.id));
+        }
 
         conn.execute("DELETE FROM sessions WHERE id = 'sess_parent'", [])
             .unwrap();
@@ -2714,7 +2734,7 @@ mod tests {
         )
         .unwrap();
 
-        // Tight budget (~95 tokens) keeps a bounded retrievable excerpt with explicit (ctx/frame id).
+        // Tight budget (~95 tokens) keeps a bounded retrievable excerpt with a frame ID.
         let proj = slice_frames_lazy(
             &conn,
             &blobs,
@@ -2732,7 +2752,7 @@ mod tests {
         .unwrap();
         assert!(
             proj.seed_text
-                .contains(&format!("(ctx/frame \"{}\")", big_user.id)),
+                .contains(&format!("truncated; read frame {}", big_user.id)),
             "protected user intent must retain a retrievable frame handle: {}",
             proj.seed_text
         );
@@ -2743,7 +2763,7 @@ mod tests {
         );
 
         // Exact budget that fits header + retrievable stub (too small for truncated full excerpt):
-        // MUST demote to retrievable stub `-> (ctx/frame id)` rather than omitting.
+        // MUST demote to retrievable stub rather than omitting.
         let stub_line = render_stub_line(&big_user);
         let hdr_len = build_header_text(
             &SliceOptions {
@@ -2773,11 +2793,12 @@ mod tests {
         assert!(
             stub_proj
                 .seed_text
-                .contains(&format!("-> (ctx/frame \"{}\")", big_user.id)),
+                .contains(&format!("-> read frame {}", big_user.id)),
             "tight protected user frame must fall back to retrievable stub: {}",
             stub_proj.seed_text
         );
         assert!(!stub_proj.seed_text.contains("omitted for token budget"));
+        assert_eq!(stub_proj.total_approx_tokens, exact_stub_tokens);
 
         // Impossibly tiny budget smaller than header + mandatory user stub: MUST fail loudly!
         let err = slice_frames_lazy(
@@ -2790,7 +2811,7 @@ mod tests {
             &SliceOptions {
                 recent_full_frames: 2,
                 max_seed_tokens: exact_stub_tokens.saturating_sub(1),
-                header_label: "too-small".into(),
+                header_label: "tight".into(),
                 ..Default::default()
             },
         )
@@ -3043,8 +3064,7 @@ mod tests {
         )
         .unwrap();
 
-        // Full rendering is ~164 bytes (41 tokens) whereas stub rendering is ~190 bytes (48 tokens).
-        // A 42-token budget MUST succeed by keeping the smaller Full frame without growing to a Stub.
+        // A 42-token budget must still fit the smaller Full frame without growing to a Stub.
         let proj = slice_frames_lazy(
             &conn,
             &blobs,

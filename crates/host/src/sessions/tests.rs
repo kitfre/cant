@@ -11547,6 +11547,9 @@ done
         );
         // Verify opening prompt on fresh handle received projected_seed and suppressed legacy replay!
         let logged_prompts = std::fs::read_to_string(&prompt_log).unwrap();
+        assert_eq!(logged_prompts.matches("(ctx/log)").count(), 1);
+        assert!(logged_prompts.contains("(ctx/frame "));
+        assert!(!logged_prompts.contains("ctx_frame("));
         assert!(
             logged_prompts.contains(&format!("[context-checkpoint {cp1}]")),
             "rotated handle must receive checkpoint projected_seed: {logged_prompts}"
@@ -11640,6 +11643,13 @@ exec sleep 30
         pi_mgr.shutdown_all();
     }
 
+    fn assert_monty_recovery(prompt: &str) {
+        assert!(prompt.contains("Monty"));
+        assert_eq!(prompt.matches("ctx_frame(frame_id)").count(), 1);
+        assert_eq!(prompt.matches("ctx_log()").count(), 1);
+        assert!(prompt.contains("Do not replay"));
+    }
+
     #[tokio::test]
     async fn pi_rotation_allocates_brand_new_session_file_and_injects_checkpoint_seed() {
         use super::pi_rpc::PiLaunchConfig;
@@ -11709,7 +11719,7 @@ done
         };
         let store = Arc::new(crate::store::StateStore::open(&cfg).unwrap().0);
         let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-        let mgr = Arc::new(SessionManager::with_store(
+        let mgr = Arc::new(SessionManager::build(
             comms,
             InteractiveLaunchConfig {
                 pi: PiLaunchConfig {
@@ -11718,7 +11728,9 @@ done
                 },
                 ..Default::default()
             },
-            Arc::clone(&store),
+            Some(store.clone()),
+            Arc::new(JobManager::new(Default::default())),
+            crate::language::TEST_MONTY,
         ));
         mgr.set_context_config_override(Some(ContextConfig {
             auto_rotate_percent: Some(80),
@@ -11770,6 +11782,8 @@ done
         let prompts = std::fs::read_to_string(&prompts_log).unwrap();
         assert!(prompts.contains(&format!("[context-checkpoint {cp_id}]")));
         assert!(!prompts.contains("[resumed-session-context]"));
+        assert!(!prompts.contains("(ctx/"));
+        assert_monty_recovery(&prompts);
 
         mgr.shutdown_all();
         store.shutdown();
@@ -12259,18 +12273,31 @@ done
             (child.id, child_cp_id)
         };
 
+        // Simulate a persisted pre-switch seed. Its bytes, including old retrieval
+        // syntax, must survive both consumption and the new delivery guidance.
+        let legacy = "Retrieve via (ctx/frame id) or browse with (ctx/log).";
+        rusqlite::Connection::open(dir.path().join("cant.db"))
+            .unwrap()
+            .execute(
+                "UPDATE context_checkpoints SET projected_seed = projected_seed || char(10) || ?1 WHERE id = ?2",
+                rusqlite::params![legacy, &child_cp_id],
+            )
+            .unwrap();
+
         // Boot 2: daemon restarts, child resumes natively, and FIRST real prompt STILL gets the seed!
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
             let store = Arc::new(store);
             let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-            let mgr = Arc::new(SessionManager::with_store(
+            let mgr = Arc::new(SessionManager::build(
                 comms,
                 InteractiveLaunchConfig {
                     agy: agy_fixture.launch_config(),
                     ..Default::default()
                 },
-                Arc::clone(&store),
+                Some(store.clone()),
+                Arc::new(JobManager::new(Default::default())),
+                crate::language::TEST_MONTY,
             ));
             let mut events = mgr.subscribe_events();
             mgr.prompt(&child_id, "first prompt after restart".into())
@@ -12297,6 +12324,12 @@ done
                 lines[0]
             );
             assert!(lines[0].contains("Branch mission seed"));
+            assert_monty_recovery(&lines[0]);
+            assert!(lines[0].find(legacy).unwrap() < lines[0].find("ctx_frame(").unwrap());
+            assert!(!lines[1].contains("ctx_frame("));
+            let saved = store.get_context_checkpoint(&child_cp_id).unwrap().unwrap();
+            assert!(saved.projected_seed.ends_with(legacy));
+            assert_eq!(saved.brief, "Branch mission seed");
             assert!(lines[0].contains("Critical parent constraint before restart"));
             assert!(
                 !lines[1].contains(&format!("[context-checkpoint {child_cp_id}]")),
@@ -13143,13 +13176,15 @@ done
             let (store, _) = StateStore::open(&cfg).unwrap();
             let store = Arc::new(store);
             let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
-            let mgr = Arc::new(SessionManager::with_store(
+            let mgr = Arc::new(SessionManager::build(
                 comms,
                 InteractiveLaunchConfig {
                     agy: agy_fixture.launch_config(),
                     ..Default::default()
                 },
-                Arc::clone(&store),
+                Some(store.clone()),
+                Arc::new(JobManager::new(Default::default())),
+                crate::language::TEST_MONTY,
             ));
             let mut events = mgr.subscribe_events();
             mgr.prompt(&child_id, "child live prompt turn 3".into())
@@ -13159,6 +13194,8 @@ done
             wait_for_status(&mut events, &child_id, SessionStatus::Idle).await;
 
             let delivered = std::fs::read_to_string(&prompt_log).unwrap();
+            assert_monty_recovery(&delivered);
+            assert!(!delivered.contains("(ctx/"));
             assert!(
                 delivered.contains(&pinned_text),
                 "inherited pinned frame (sourceTurnSeq=3) MUST NOT be stripped by child turnSeq=3 exclusion: {delivered}"
