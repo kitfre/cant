@@ -3,7 +3,7 @@
 A managed skill can share prose and name just the places where guest syntax
 matters. Register the **source**, not a rendered copy, as a workbench snapshot
 or a room/workspace `skills` registration. Keep templates outside native skill
-discovery. Here is a complete single-language example:
+discovery. Here is a complete dual-language example:
 
 ```markdown
 ---
@@ -11,7 +11,7 @@ name: demo
 description: Read the example file
 ---
 <!--cant:skill-v1-->
-Inspect it with <!--cant:slot read steel-->`(files/read "example.txt")`<!--cant:end-->.
+Inspect it with <!--cant:slot read steel-->`(files/read "example.txt")`<!--cant:or monty-->`files_read("example.txt")`<!--cant:end-->.
 ```
 
 Use the strict four-line workbench header with a language-neutral, plain
@@ -23,16 +23,16 @@ markers in prose. Inside a template `<!--cant:` is reserved, even in code.
 
 Each slot has a unique name and one or more distinct language IDs. Both use
 lowercase ASCII slugs (start with a letter, digits and single hyphens allowed,
-64 bytes max). For example, a test fixture can use
-`` <!--cant:slot invocation steel-->`(f 1)`<!--cant:or mock-->`f(1)`<!--cant:end--> ``.
-Only the selected bytes replace the slot; put entire fenced examples, including
-their language labels, inside it. There are no includes, nested slots, code
-execution, Markdown parsing, escaping or recursive substitutions. Use only
-Steel variants in shipped sources today. Older readers do not select variants.
+64 bytes max). Only the selected bytes replace the slot; put entire fenced
+examples, including their language labels, inside it. There are no includes,
+nested slots, code execution, Markdown parsing, escaping or recursive
+substitutions. Shipped multi-guest templates need both `steel` and `monty` in
+**every** slot. Older readers do not select variants.
 
 ```sh
 cargo build --locked -p cant --bin cant
 target/debug/cant skills render --language steel < skill-sources/pools.md
+target/debug/cant skills render --language monty < skill-sources/pools.md
 ```
 
 The offline command reads one complete UTF-8 skill (at most 256 KiB) and writes
@@ -45,7 +45,7 @@ the renderer; it does not select or install a runtime.
 
 Cant keeps original bytes across restart. After scope and membership checks it
 resolves duplicates, conflicts and overrides by **source**, then projects for
-the injected REPL guest ID, not the harness. Two different sources conflict
+the active REPL guest ID, not the harness. Two different sources conflict
 even if they render alike. The digest in `skills/list` and `skills/read` still
 identifies reviewed source. A missing or invalid projection is unavailable even
 if explicitly enabled. The bounded launch notice names withheld templates. Live
@@ -59,6 +59,11 @@ templates from its catalog delivery and Pi package replay; suppression for nativ
 Codex and Antigravity skills is advisory, not an access boundary. Don't register
 a plain native copy alongside its same-named managed source.
 
+Each bundled profile exposes one `cant-repl` and one `cant-pools` landing page.
+Both point to plain `references/{steel,monty}/index.md` guides. Only follow the
+one matching the live tool. Reference files are not skills. Do not advertise a
+second guest or bypass disabled, conflicted or unavailable skills via other copies.
+
 ## Regenerating the checked-in files
 
 From the repo root after building `cant`:
@@ -68,19 +73,21 @@ python3 scripts/skills.py
 python3 scripts/skills.py --check  # also runs in CI
 ```
 
-- Edit `skill-sources/pools.md` for shared guidance. The script calls the same
-  offline renderer to produce `skills/pools/SKILL.md` and both plugin copies.
-- `skills/steel/` is the canonical **Steel-only** guide and reference tree,
-  already plain for Pi. The script copies it into the two plugin bundles,
-  excluding the delegate section for both and public web for Antigravity.
-  `skill-sources/{codex,antigravity}-jobs.md` replace the jobs page according
-  to the bundled MCP tool profiles. This is independent of guest selection.
-- Check mode compares file sets and bytes, local Markdown links, reserved
-  markers and profile exclusions. Use `--cant PATH` for another local build.
-  There is no generation step at package install, build or runtime.
+- Edit `skill-sources/{steel,monty}/` for guest-specific REPL guides. Use
+  sibling links. The generator writes `skills/{repl,pools}/` for Pi and
+  `adapters/{codex,antigravity}/skills/cant-{repl,pools}/` for MCP clients.
+- Edit `skill-sources/pools.md` for shared pool guidance. The generator uses
+  the offline renderer to produce both guides from one template. Likewise,
+  `skill-sources/{codex,antigravity}-jobs.md` replace the default jobs page
+  with the corresponding profile's guidance. Only the body goes in a reference.
+  Neither MCP profile offers delegates; Antigravity uses its own background
+  tool and disables web search. These policies are independent of the guest.
+- Check mode compares file sets and bytes, Pi registration, local Markdown
+  links, reserved markers, guest syntax and profile exclusions. Remove obsolete
+  bundles explicitly; the script never deletes unexpected files. Use
+  `--cant PATH` for another local build. No runtime or install-time generation is needed.
 
-A new guest requires its own provider, alternatives for every shared slot,
-and corresponding native guides and references. Before switching guests,
-select matching native bundles and prompts together and refresh stale plain
-snapshots and running processes. Cant cannot infer the language of an old
-unmarked document, and `skills/read` cannot switch a plugin's files.
+When switching guests, refresh cached plugin copies and stale workbench
+registrations, reload clients and restage managed sessions. Cant cannot infer
+the language of an old unmarked document, and `skills/read` cannot switch a
+plugin's files.

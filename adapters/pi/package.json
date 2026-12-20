@@ -1,7 +1,7 @@
 {
   "name": "cant-pi",
   "version": "0.1.0",
-  "description": "Thin Pi harness adapter for the Cant local Steel REPL & jobs daemon",
+  "description": "Thin Pi harness adapter for the Cant local REPL & jobs daemon",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -15,7 +15,7 @@
       "./src/index.ts"
     ],
     "skills": [
-      "../../skills/steel",
+      "../../skills/repl",
       "../../skills/pools"
     ]
   },

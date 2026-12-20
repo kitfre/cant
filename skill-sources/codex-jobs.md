@@ -1,20 +1,30 @@
-# Background jobs
+---
+name: cant-codex-jobs
+description: Run and inspect background commands in the Codex profile.
+---
+<!--cant:skill-v1-->
+# Background jobs in Codex
 
-Use a background job when a process should keep running after a submission returns:
+Start a long command with literal argv. The receipt contains a job ID, not the result:
 
-```scheme
+<!--cant:slot start steel-->```scheme
 (define build (background/start "cargo" '("test" "--workspace")))
-;; After completion, or when you need diagnostics:
-(background/output (get build 'id))
-```
+(get build 'id)
+```<!--cant:or monty-->```python
+build = background_start("cargo", ["test", "--workspace"])
+build["id"]
+```<!--cant:end-->
 
-The bundled Codex configuration disables `agents/*`. Use `jobs/*` to inspect and cancel your session’s jobs:
+Use completion notifications where supported instead of polling. For diagnostics or the final output:
 
-```scheme
-(jobs/list)
+<!--cant:slot inspect steel-->```scheme
 (jobs/list #:active-only #t)
-(jobs/tail (get build 'id))       ;; non-destructive status and output tail
-(jobs/cancel (get build 'id))     ;; if no longer needed
-```
+(jobs/tail (get build 'id))
+(background/output (get build 'id))
+```<!--cant:or monty-->```python
+jobs_list(active_only=True)
+jobs_tail(build["id"])
+background_output(build["id"])
+```<!--cant:end-->
 
-Starting a job returns a receipt, not the result. Use completion notifications where supported instead of polling.
+Only if no longer needed, cancel your job with <!--cant:slot cancel steel-->`(jobs/cancel (get build 'id))`<!--cant:or monty-->`jobs_cancel(build["id"])`<!--cant:end-->.
