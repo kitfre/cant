@@ -24,39 +24,42 @@ fn exact(vm: &mut Vm, name: &str) -> Option<Visible> {
     assert!(items.iter().all(|row| row.name == name));
     items.pop()
 }
-fn eval(vm: &mut Vm, code: &str) -> Value {
-    match vm.eval(code, &BTreeMap::new()).unwrap().event {
-        Event::Complete(v) => v,
-        other => panic!("{code}: {other:?}"),
+fn complete(step: Step) -> Presentation {
+    match step.event {
+        Event::Complete(result) => result,
+        other => panic!("{other:?}"),
     }
 }
+fn submit(vm: &mut Vm, code: &str, id: u64) -> Presentation {
+    complete(
+        vm.eval(code, &BTreeMap::new(), NonZeroU64::new(id))
+            .unwrap(),
+    )
+}
+fn eval(vm: &mut Vm, code: &str) -> String {
+    submit(vm, code, 0).preview
+}
 fn call(vm: &mut Vm, code: &str) -> (u32, Vec<Value>) {
-    match vm.eval(code, &BTreeMap::new()).unwrap().event {
+    match vm.eval(code, &BTreeMap::new(), None).unwrap().event {
         Event::Call { serial, args } => (serial, args),
         other => panic!("{code}: {other:?}"),
     }
 }
-fn reply(vm: &mut Vm, value: &Value) -> Value {
-    match vm.resume(Ok(value)).unwrap().event {
-        Event::Complete(v) => v,
-        other => panic!("{other:?}"),
-    }
+fn reply(vm: &mut Vm, value: &Value) -> String {
+    complete(vm.resume(Ok(value)).unwrap()).preview
 }
 // Exercise the release image on every native target, including Linux ARM64,
 // before installing any host bindings.
 #[test]
 fn native_startup() {
     let mut vm = Vm::new().unwrap();
-    assert_eq!(
-        eval(&mut vm, r#"(get ["ready"] 0)"#),
-        Value::String("ready".into())
-    );
+    assert_eq!(eval(&mut vm, r#"(get ["ready"] 0)"#), r#""ready""#);
 }
 #[test]
 fn lifecycle() {
     let mut first = vm();
     assert!(Vm::new().is_err());
-    assert_eq!(eval(&mut first, "(+ 40 2)"), Value::I64(42));
+    assert_eq!(eval(&mut first, "(+ 40 2)"), "42");
     drop(first);
     let mut next = Vm::new().unwrap();
     assert_eq!(exact(&mut next, "demo/read"), None);
@@ -73,10 +76,10 @@ fn native_help_and_shadow() {
             ..
         })
     ));
-    let doc = vm.eval("(doc demo/read)", &BTreeMap::new()).unwrap();
+    let doc = vm.eval("(doc demo/read)", &BTreeMap::new(), None).unwrap();
     assert!(doc.console.contains("Read a fixture."), "{doc:?}");
     assert!(
-        vm.eval("(doc \"demo/\")", &BTreeMap::new())
+        vm.eval("(doc \"demo/\")", &BTreeMap::new(), None)
             .unwrap()
             .console
             .contains("demo/read")
@@ -92,7 +95,7 @@ fn native_help_and_shadow() {
     assert_eq!(user.doc.unwrap().text, "My own doc.");
     vm.install(&[tool(2)]).unwrap();
     assert!(
-        vm.eval("(doc demo/read)", &BTreeMap::new())
+        vm.eval("(doc demo/read)", &BTreeMap::new(), None)
             .unwrap()
             .console
             .contains("My own doc.")
@@ -103,16 +106,16 @@ fn native_help_and_shadow() {
 fn native_help_after_retirement() {
     let mut vm = vm();
     assert!(
-        vm.eval("(doc demo/read)", &BTreeMap::new())
+        vm.eval("(doc demo/read)", &BTreeMap::new(), None)
             .unwrap()
             .console
             .contains("Read a fixture.")
     );
     vm.install(&[]).unwrap();
     assert_eq!(exact(&mut vm, "demo/read"), None);
-    let miss = vm.eval("(doc demo/read)", &BTreeMap::new()).unwrap();
-    assert_eq!(miss.event, Event::Complete(Value::Nil));
+    let miss = vm.eval("(doc demo/read)", &BTreeMap::new(), None).unwrap();
     assert_eq!(miss.console, "symbol demo/read not found.\n");
+    assert_eq!(complete(miss).preview, "nil");
 }
 #[test]
 fn raw_yield_and_resumption() {
@@ -129,7 +132,7 @@ fn raw_yield_and_resumption() {
             Value::Keyword("tail".into())
         ]
     );
-    assert_eq!(reply(&mut vm, &Value::Null), Value::Null);
+    assert_eq!(reply(&mut vm, &Value::Null), "cant/null");
     eval(&mut vm, "(def alias demo/read)");
     vm.install(&[tool(2)]).unwrap();
     assert_eq!(call(&mut vm, "(demo/read (alias))").0, 1);
@@ -140,7 +143,7 @@ fn raw_yield_and_resumption() {
             args: vec![Value::I64(7)]
         }
     );
-    assert_eq!(reply(&mut vm, &Value::I64(9)), Value::I64(9));
+    assert_eq!(reply(&mut vm, &Value::I64(9)), "9");
     vm.install(&[]).unwrap();
     assert_eq!(exact(&mut vm, "demo/read"), None);
     assert_eq!(call(&mut vm, "(alias)").0, 1);
@@ -154,19 +157,19 @@ fn catchable_error() {
     )]);
     call(&mut vm, "(protect (demo/read))");
     assert_eq!(
-        vm.resume(Err(&error)).unwrap().event,
-        Event::Complete(Value::Tuple(vec![Value::Bool(false), error.clone()]))
+        complete(vm.resume(Err(&error)).unwrap()).preview,
+        r#"(false {:name "ReadError"})"#
     );
     call(&mut vm, "(demo/read)");
     assert_eq!(vm.resume(Err(&error)).unwrap().event, Event::Failed(error));
-    assert_eq!(eval(&mut vm, "1"), Value::I64(1));
+    assert_eq!(eval(&mut vm, "1"), "1");
 }
 
 #[test]
 fn distinct_null_and_exact_keys() {
     let mut vm = vm();
     assert_eq!(
-        vm.eval("(print cant/null)", &BTreeMap::new())
+        vm.eval("(print cant/null)", &BTreeMap::new(), None)
             .unwrap()
             .console,
         "cant/null\n"
@@ -184,15 +187,19 @@ fn distinct_null_and_exact_keys() {
     ]);
     call(&mut vm, "(def result (demo/read))");
     reply(&mut vm, &record);
-    assert_eq!(eval(&mut vm, "(get result \"buildID\")"), nested);
-    assert_eq!(eval(&mut vm, "(get result :buildID)"), Value::Bool(true));
+    assert_eq!(
+        call(&mut vm, r#"(demo/read (get result "buildID"))"#).1,
+        vec![nested]
+    );
+    reply(&mut vm, &Value::Nil);
+    assert_eq!(eval(&mut vm, "(get result :buildID)"), "true");
     assert_eq!(
         eval(&mut vm, "(= cant/null (get result \"present\" false))"),
-        Value::Bool(true)
+        "true"
     );
-    assert_eq!(eval(&mut vm, "(get result \"missing\")"), Value::Nil);
+    assert_eq!(eval(&mut vm, r#"(get result "missing")"#), "nil");
     assert!(matches!(
-        vm.eval("(put result :x 1)", &BTreeMap::new())
+        vm.eval("(put result :x 1)", &BTreeMap::new(), None)
             .unwrap()
             .event,
         Event::Failed(_)
@@ -217,19 +224,26 @@ fn exact_numbers() {
         Value::F64(-0.0),
         Value::F64(1.5),
     ] {
-        call(&mut vm, "(demo/read)");
-        assert_eq!(reply(&mut vm, &x), x);
+        call(&mut vm, "(demo/read (demo/read))");
+        assert_eq!(
+            vm.resume(Ok(&x)).unwrap().event,
+            Event::Call {
+                serial: 1,
+                args: vec![x]
+            }
+        );
+        reply(&mut vm, &Value::Nil);
     }
     assert_eq!(
         eval(&mut vm, "(int/u64 \"18446744073709551615\")"),
-        Value::U64(u64::MAX)
+        r#"(int/u64 "18446744073709551615")"#
     );
     assert_eq!(
         eval(&mut vm, "(int/s64 \"-9007199254740993\")"),
-        Value::I64(-9007199254740993)
+        r#"(int/s64 "-9007199254740993")"#
     );
     assert!(matches!(
-        vm.eval("(demo/read 9007199254740993)", &BTreeMap::new())
+        vm.eval("(demo/read 9007199254740993)", &BTreeMap::new(), None)
             .unwrap()
             .event,
         Event::Failed(_)
@@ -245,7 +259,7 @@ fn definitions_are_data_not_source() {
     vm.install(&[Binding { doc, ..tool(2) }]).unwrap();
     assert_eq!(exact(&mut vm, "injected"), None);
     assert!(
-        vm.eval("(doc demo/read)", &BTreeMap::new())
+        vm.eval("(doc demo/read)", &BTreeMap::new(), None)
             .unwrap()
             .console
             .contains("injected")
@@ -327,18 +341,15 @@ fn restricted_core_and_invalid_forms() {
     ] {
         assert!(
             matches!(
-                vm.eval(source, &BTreeMap::new()).unwrap().event,
+                vm.eval(source, &BTreeMap::new(), None).unwrap().event,
                 Event::Failed(_)
             ),
             "{source}"
         );
     }
     assert_eq!(exact(&mut vm, "never"), None);
-    assert!(matches!(
-        eval(&mut vm, "(defn identity [x] x)"),
-        Value::Opaque(_)
-    ));
-    assert_eq!(eval(&mut vm, "(identity 8)"), Value::I64(8));
+    assert_eq!(eval(&mut vm, "(defn identity [x] x)"), "<function>");
+    assert_eq!(eval(&mut vm, "(identity 8)"), "8");
 }
 #[test]
 fn output_and_pending_lifecycle() {
@@ -347,11 +358,12 @@ fn output_and_pending_lifecycle() {
         .eval(
             "(do (print \"before\") (demo/read) (print \"after\"))",
             &BTreeMap::new(),
+            None,
         )
         .unwrap();
     assert_eq!(step.console, "before\n");
     assert!(matches!(step.event, Event::Call { .. }));
-    assert!(vm.eval("1", &BTreeMap::new()).is_err());
+    assert!(vm.eval("1", &BTreeMap::new(), None).is_err());
     assert!(vm.discover(Some("get")).is_err());
     assert!(vm.discover(None).is_err());
     assert_eq!(
@@ -365,12 +377,15 @@ fn output_and_pending_lifecycle() {
         .eval(
             &format!("(print \"{}\")", "x".repeat(CONSOLE)),
             &BTreeMap::new(),
+            None,
         )
         .unwrap();
     assert!(matches!(step.event, Event::Failed(_)));
     assert!(step.console.is_empty());
     assert_eq!(
-        vm.eval("(print \"ok\")", &BTreeMap::new()).unwrap().console,
+        vm.eval("(print \"ok\")", &BTreeMap::new(), None)
+            .unwrap()
+            .console,
         "ok\n"
     );
 }
@@ -381,19 +396,22 @@ fn limits_and_bad_values() {
     assert!(matches!(
         vm.eval(
             "(do (put cycle 0 cycle) (demo/read cycle))",
-            &BTreeMap::new()
+            &BTreeMap::new(),
+            None
         )
         .unwrap()
         .event,
         Event::Failed(_)
     ));
-    assert_eq!(eval(&mut vm, "2"), Value::I64(2));
-    assert!(vm.eval(&"x".repeat(CAP + 1), &BTreeMap::new()).is_err());
+    assert_eq!(eval(&mut vm, "2"), "2");
+    assert!(
+        vm.eval(&"x".repeat(CAP + 1), &BTreeMap::new(), None)
+            .is_err()
+    );
     let key = Key::String("a".into());
     for v in [
         Value::Struct(vec![(key.clone(), Value::Nil)]),
         Value::Struct(vec![(key.clone(), Value::Null), (key, Value::Null)]),
-        Value::Opaque("function".into()),
         Value::Tuple(vec![Value::Null; NODES]),
     ] {
         assert!(Encoder::default().value(&v, 0).is_err());
@@ -401,6 +419,54 @@ fn limits_and_bad_values() {
     for bytes in [&b"?"[..], b"s\x01\0\0\0\xff", b"[\x01\0\0\0"] {
         assert!(Reader::new(bytes).value(0).is_err());
     }
+}
+
+#[test]
+fn invalid_call_text_fails_before_dispatch_and_releases_the_fiber() {
+    let mut vm = vm();
+    assert_eq!(submit(&mut vm, "42", 1).retention, Retention::Stored);
+    for (id, arg, keyword) in [
+        (2, r#""\xff""#, false),
+        (3, r#"{"\xff" 1}"#, false),
+        (4, "received", true),
+        (5, "{received 1}", true),
+    ] {
+        let code = format!("(let [received (demo/read :ok)] (demo/read {arg}))");
+        let first = vm
+            .eval(&code, &BTreeMap::new(), NonZeroU64::new(id))
+            .unwrap();
+        assert_eq!(
+            first.event,
+            Event::Call {
+                serial: 1,
+                args: vec![Value::Keyword("ok".into())]
+            }
+        );
+        let second = if keyword {
+            // The public Rust reply API cannot construct a non-UTF8 keyword.
+            // Inject one directly through the private copy format.
+            vm.step(Op::Resume, b"k\x01\0\0\0\xff")
+        } else {
+            vm.resume(Ok(&Value::Nil))
+        };
+        assert!(
+            matches!(second.unwrap().event, Event::Failed(Value::String(s)) if s.contains("UTF-8"))
+        );
+        assert_eq!(eval(&mut vm, "(length (results/list))"), "1");
+        assert_eq!(eval(&mut vm, "(results/last)"), "42");
+    }
+    let (_, args) = call(&mut vm, r#"(demo/read {"λ" :雪} {:雪 "🦀"})"#);
+    assert_eq!(
+        args,
+        [
+            Value::Struct(vec![(Key::String("λ".into()), Value::Keyword("雪".into()))]),
+            Value::Struct(vec![(
+                Key::Keyword("雪".into()),
+                Value::String("🦀".into())
+            )]),
+        ]
+    );
+    assert_eq!(reply(&mut vm, &Value::Nil), "nil");
 }
 
 #[test]
@@ -423,8 +489,14 @@ fn malformed_or_oversized_payloads_do_not_silently_truncate() {
     // A cyclic tree is not the only way to exceed the traversal budget.
     eval(&mut vm, "(def grow (fn [x] [x x]))");
     let shared = format!("{}0{}", "(grow ".repeat(17), ")".repeat(17));
+    assert_eq!(
+        submit(&mut vm, &shared, 1).retention,
+        Retention::Unavailable("result limit")
+    );
     assert!(matches!(
-        vm.eval(&shared, &BTreeMap::new()).unwrap().event,
+        vm.eval(&format!("(demo/read {shared})"), &BTreeMap::new(), None)
+            .unwrap()
+            .event,
         Event::Failed(_)
     ));
 }
@@ -436,19 +508,16 @@ fn parse_all_before_effects() {
         let code = format!(
             "(def unseen 1) (print 2) (loop [i :range [2] :when true] (demo/read i)) {tail}"
         );
-        let step = vm.eval(&code, &BTreeMap::new()).unwrap();
+        let step = vm.eval(&code, &BTreeMap::new(), None).unwrap();
         assert!(matches!(step.event, Event::Failed(_)), "{step:?}");
         assert!(step.console.is_empty());
         assert_eq!(exact(&mut vm, "unseen"), None);
     }
-    assert_eq!(
-        eval(&mut vm, &format!("{}nil", "1 ".repeat(4095))),
-        Value::Nil
-    );
+    assert_eq!(eval(&mut vm, &format!("{}nil", "1 ".repeat(4095))), "nil");
     // Intermediate results need not be representable at the boundary.
     assert_eq!(
         eval(&mut vm, "(def a @[0]) (put a 0 a) (def x 3) (+ x 4)"),
-        Value::I64(7)
+        "7"
     );
 }
 
@@ -461,16 +530,20 @@ fn later_errors_stop_without_rollback() {
         let step = vm.resume(Ok(&Value::I64(42))).unwrap();
         assert!(matches!(step.event, Event::Failed(_)), "{step:?}");
         assert_eq!(step.console, "42\n");
-        assert_eq!(eval(&mut vm, "saved"), Value::I64(42));
+        assert_eq!(eval(&mut vm, "saved"), "42");
     }
     // A yielding macro is a compile error, never a host call.
     let step = vm
-        .eval("(def m :macro (fn [] (demo/read))) (m)", &BTreeMap::new())
+        .eval(
+            "(def m :macro (fn [] (demo/read))) (m)",
+            &BTreeMap::new(),
+            None,
+        )
         .unwrap();
     assert!(matches!(step.event, Event::Failed(_)), "{step:?}");
     // Console cap is shared across the forms in one step.
     let code = format!(r#"(print 1) (print "{}")"#, "x".repeat(CONSOLE - 1));
-    let step = vm.eval(&code, &BTreeMap::new()).unwrap();
+    let step = vm.eval(&code, &BTreeMap::new(), None).unwrap();
     assert!(matches!(step.event, Event::Failed(_)));
     assert_eq!(step.console, "1\n");
 }
@@ -488,7 +561,7 @@ fn literal_inputs_are_fresh_but_explicit_copies_persist() {
         (def saved inputs)
         (demo/read (read-x))
         [(get inputs (read-x)) (read-x)]"#;
-    let step = vm.eval(code, &first).unwrap();
+    let step = vm.eval(code, &first, None).unwrap();
     let text = Value::String(literal.into());
     assert_eq!(
         step.event,
@@ -497,18 +570,15 @@ fn literal_inputs_are_fresh_but_explicit_copies_persist() {
             args: vec![text.clone()]
         }
     );
-    assert_eq!(
-        reply(&mut vm, &Value::Nil),
-        Value::Tuple(vec![Value::String(String::new()), text.clone()])
-    );
-    assert_eq!(eval(&mut vm, "(read-x)"), Value::Nil);
-    assert_eq!(eval(&mut vm, r#"(get saved "x")"#), text);
+    assert_eq!(reply(&mut vm, &Value::Nil), format!("(\"\" {literal:?})"));
+    assert_eq!(eval(&mut vm, "(read-x)"), "nil");
+    assert_eq!(eval(&mut vm, r#"(get saved "x")"#), format!("{literal:?}"));
     let second = BTreeMap::from([("x".into(), "two".into())]);
     assert_eq!(
-        vm.eval("(read-x)", &second).unwrap().event,
-        Event::Complete(Value::String("two".into()))
+        complete(vm.eval("(read-x)", &second, None).unwrap()).preview,
+        r#""two""#
     );
-    let doc = vm.eval("(doc inputs)", &first).unwrap();
+    let doc = vm.eval("(doc inputs)", &first, None).unwrap();
     assert!(doc.console.contains("Immutable literal strings"));
     assert!(!doc.console.contains("demo/read"));
     for bad in [
@@ -521,15 +591,12 @@ fn literal_inputs_are_fresh_but_explicit_copies_persist() {
         r#"(put inputs "x" 1)"#,
         "(error inputs)",
     ] {
-        let step = vm.eval(bad, &first).unwrap();
+        let step = vm.eval(bad, &first, None).unwrap();
         assert!(matches!(step.event, Event::Failed(_)), "{bad}: {step:?}");
         assert_eq!(exact(&mut vm, "inputs").unwrap().origin, Origin::Core);
-        assert_eq!(
-            eval(&mut vm, "[(empty? inputs) (read-x)]"),
-            Value::Tuple(vec![Value::Bool(true), Value::Nil])
-        );
+        assert_eq!(eval(&mut vm, "[(empty? inputs) (read-x)]"), "(true nil)");
     }
-    assert_eq!(eval(&mut vm, "(let [inputs 5] inputs)"), Value::I64(5));
+    assert_eq!(eval(&mut vm, "(let [inputs 5] inputs)"), "5");
 }
 
 #[test]
@@ -545,6 +612,7 @@ fn repeated_suspension_keeps_forms_and_inputs_alive() {
         (demo/read (last numbers))
         (reduce + 0 numbers)"#,
             &inputs,
+            None,
         )
         .unwrap();
     for i in 0..32 {
@@ -566,11 +634,11 @@ fn repeated_suspension_keeps_forms_and_inputs_alive() {
             args: vec![Value::I64(32)]
         }
     );
-    assert_eq!(reply(&mut vm, &Value::Nil), Value::I64(528));
+    assert_eq!(reply(&mut vm, &Value::Nil), "528");
     call(&mut vm, "(demo/read) (demo/read)");
     drop(vm);
     let mut next = Vm::new().unwrap();
-    assert_eq!(eval(&mut next, "(empty? inputs)"), Value::Bool(true));
+    assert_eq!(eval(&mut next, "(empty? inputs)"), "true");
     assert_eq!(exact(&mut next, "numbers"), None);
 }
 
@@ -583,29 +651,21 @@ fn loop_modifiers_expand_without_general_eval() {
                :let [n (* i 10)] :repeat 2]
           (array/push seen n))
         seen"#;
-    assert_eq!(
-        eval(&mut vm, code),
-        Value::Tuple(vec![
-            Value::I64(20),
-            Value::I64(20),
-            Value::I64(40),
-            Value::I64(40)
-        ])
-    );
+    assert_eq!(eval(&mut vm, code), "@[20 20 40 40]");
 
     // Even a macro supplying an actual wrapper literal cannot suspend the
     // compiler and cause a host call. Only runtime fibers may do that.
     let code = "(def expand :macro (fn [] ~(as-macro ,demo/read 1))) (expand)";
-    let step = vm.eval(code, &BTreeMap::new()).unwrap();
+    let step = vm.eval(code, &BTreeMap::new(), None).unwrap();
     assert!(
         matches!(step.event, Event::Failed(Value::String(ref msg)) if msg.contains("(macro)")),
         "{step:?}"
     );
     let filtered = "(loop [x :in [1 2] :when (= x 2)] (demo/read x))";
     assert_eq!(call(&mut vm, filtered), (1, vec![Value::I64(2)]));
-    assert_eq!(reply(&mut vm, &Value::Nil), Value::Nil);
+    assert_eq!(reply(&mut vm, &Value::Nil), "nil");
     vm.install(&[]).unwrap();
-    let denied = vm.eval(filtered, &BTreeMap::new()).unwrap();
+    let denied = vm.eval(filtered, &BTreeMap::new(), None).unwrap();
     assert!(
         matches!(denied.event, Event::Failed(Value::String(ref msg)) if msg.contains("unknown symbol demo/read")),
         "{denied:?}"
@@ -632,19 +692,7 @@ fn restricted_library_supports_data_pipelines() {
          (cond (and (has-key? data "labels") (not (nil? names))) (type labels))]"#;
     assert_eq!(
         eval(&mut vm, code),
-        Value::Tuple(vec![
-            Value::String("one/two".into()),
-            Value::Tuple(vec![
-                Value::String("one".into()),
-                Value::String("three".into()),
-                Value::I64(4),
-                Value::I64(0),
-                Value::I64(2),
-                Value::I64(3)
-            ]),
-            Value::I64(6),
-            Value::Keyword("array".into())
-        ])
+        r#"("one/two" @["one" "three" 4 0 2 3] 6 :array)"#
     );
 }
 
@@ -683,7 +731,7 @@ fn documented_workflows() {
                (string/split "\n")
                (filter (partial string/has-prefix? "# "))))
         (first headings)"##;
-    let step = vm.eval(source, &BTreeMap::new()).unwrap();
+    let step = vm.eval(source, &BTreeMap::new(), None).unwrap();
     assert!(step.console.contains("files/read") && step.console.contains("Fixture help."));
     assert!(
         matches!(step.event, Event::Call { serial: 1, .. }),
@@ -691,7 +739,7 @@ fn documented_workflows() {
     );
     assert_eq!(
         reply(&mut vm, &field("text", "# Build\nParagraph")),
-        Value::String("# Build".into())
+        r##""# Build""##
     );
 
     assert_eq!(
@@ -703,7 +751,7 @@ fn documented_workflows() {
         2
     );
     let job = field("id", "task");
-    assert_eq!(reply(&mut vm, &job), job);
+    assert_eq!(reply(&mut vm, &job), r#"{:id "task"}"#);
     assert_eq!(
         call(
             &mut vm,
@@ -712,10 +760,7 @@ fn documented_workflows() {
         .0,
         3
     );
-    assert_eq!(
-        reply(&mut vm, &field("output", "ok")),
-        Value::String("ok".into())
-    );
+    assert_eq!(reply(&mut vm, &field("output", "ok")), r#""ok""#);
 
     let report = r#"
         (def report (room/put "room/report"
@@ -732,19 +777,13 @@ fn documented_workflows() {
             args: vec![Value::String("room/report".into())]
         }
     );
-    assert_eq!(reply(&mut vm, &args[1]), Value::Bool(false));
+    assert_eq!(reply(&mut vm, &args[1]), "false");
     let conflict = r#"(def [ok result] (protect (room/put "room/report" {} :based-on 0)))
         [ok (get result :name)]"#;
     assert_eq!(call(&mut vm, conflict).0, 4);
     let failure = field("name", "RoomEnvError");
     let step = vm.resume(Err(&failure)).unwrap();
-    assert_eq!(
-        step.event,
-        Event::Complete(Value::Tuple(vec![
-            Value::Bool(false),
-            Value::String("RoomEnvError".into())
-        ]))
-    );
+    assert_eq!(complete(step).preview, r#"(false "RoomEnvError")"#);
     assert_eq!(
         call(
             &mut vm,
@@ -757,8 +796,8 @@ fn documented_workflows() {
         vm.resume(Err(&failure)).unwrap().event,
         Event::Call { serial: 5, .. }
     ));
-    assert_eq!(reply(&mut vm, &Value::Null), Value::I64(9));
-    assert_eq!(eval(&mut vm, "later"), Value::I64(9));
+    assert_eq!(reply(&mut vm, &Value::Null), "9");
+    assert_eq!(eval(&mut vm, "later"), "9");
 }
 
 #[test]
@@ -820,8 +859,8 @@ fn discovery_never_calls_shadowed_helpers_or_walks_graphs() {
         (def sym 'word) (def key :word) (def text "word") nil"#;
     let input = BTreeMap::from([("x".into(), "private".into())]);
     assert_eq!(
-        vm.eval(code, &input).unwrap().event,
-        Event::Complete(Value::Nil)
+        complete(vm.eval(code, &input, None).unwrap()).preview,
+        "nil"
     );
     let all = rows(&mut vm, None);
     let sample = |name: &str| &all.iter().find(|r| r.name == name).unwrap().sample;
@@ -839,7 +878,7 @@ fn discovery_never_calls_shadowed_helpers_or_walks_graphs() {
     assert_eq!(sample("text").type_name(), "string");
     assert_eq!(exact(&mut vm, "(touch)"), None);
     assert_eq!(exact(&mut vm, "touch\0suffix"), None);
-    assert_eq!(eval(&mut vm, "count"), Value::I64(0));
+    assert_eq!(eval(&mut vm, "count"), "0");
 }
 
 #[test]
@@ -905,7 +944,7 @@ fn discovery_limits_are_recoverable_and_exact_is_independent() {
             Sample::Number(42.0)
         );
         assert_eq!(exact(&mut vm, "unknown"), None);
-        assert_eq!(eval(&mut vm, "(+ small 1)"), Value::I64(43));
+        assert_eq!(eval(&mut vm, "(+ small 1)"), "43");
     }
 }
 
@@ -950,4 +989,332 @@ fn discovery_never_clips_distinct_names_to_the_same_key() {
         Discovery::Limit
     );
     assert_eq!(exact(&mut vm, &name).unwrap().sample, Sample::Number(1.0));
+}
+
+#[test]
+fn results_native_recall_is_typed_and_uses_real_submission_ids() {
+    let mut vm = vm();
+    for name in ["results/get", "results/last", "results/list"] {
+        assert_eq!(exact(&mut vm, name).unwrap().origin, Origin::Core);
+        let doc = vm
+            .eval(&format!("(doc {name})"), &BTreeMap::new(), None)
+            .unwrap();
+        assert!(doc.console.contains(name));
+    }
+    assert_eq!(eval(&mut vm, "(results/list)"), "[]");
+    assert_eq!(eval(&mut vm, "(first (protect (results/last)))"), "false");
+    let row = submit(&mut vm, r#"[nil cant/null false :x ":x" {:x 1 ":x" 2}]"#, 7);
+    assert_eq!((row.ty, row.retention), ("tuple", Retention::Stored));
+    let selected = submit(&mut vm, r#"(get-in (results/get 7) [5 ":x"])"#, 8);
+    assert_eq!(selected.preview, "2");
+    assert_eq!(selected.retention, Retention::Stored);
+    assert_eq!(eval(&mut vm, "(results/last)"), "2");
+    let (_, args) = call(
+        &mut vm,
+        r#"(let [x (results/get (int/s64 7))]
+        (demo/read (get x 0) (get x 1) (get x 2) (get x 3) (get x 4)
+        (get-in x [5 :x]) (get-in x [5 ":x"]) (get-in (results/list) [0 :id])
+        (get-in (results/list) [1 :type])))"#,
+    );
+    assert_eq!(
+        args,
+        [
+            Value::Nil,
+            Value::Null,
+            Value::Bool(false),
+            Value::Keyword("x".into()),
+            Value::String(":x".into()),
+            Value::I64(1),
+            Value::I64(2),
+            Value::I64(8),
+            Value::Keyword("tuple".into())
+        ]
+    );
+    reply(&mut vm, &Value::Nil);
+    for operand in [
+        "0",
+        "1",
+        "-1",
+        "1.5",
+        "\"7\"",
+        "9007199254740992",
+        "(int/s64 -1)",
+    ] {
+        assert_eq!(
+            eval(
+                &mut vm,
+                &format!("(first (protect (results/get {operand})))")
+            ),
+            "false"
+        );
+    }
+    assert_eq!(submit(&mut vm, "nil", 10).retention, Retention::Stored);
+    assert_eq!(eval(&mut vm, "(first (protect (results/get 10)))"), "true");
+    assert_eq!(eval(&mut vm, "(results/last)"), "nil");
+    assert_eq!(submit(&mut vm, "(length (results/list))", 11).preview, "3");
+    assert_eq!(eval(&mut vm, "(results/last)"), "3");
+    let code = r#"[(int/s64 1) (int/u64 1) (int/s64 "-9223372036854775808") (int/u64 "18446744073709551615") (demo/read)]"#;
+    let step = vm
+        .eval(code, &BTreeMap::new(), NonZeroU64::new(u64::MAX))
+        .unwrap();
+    assert!(matches!(step.event, Event::Call { .. }));
+    let wide = complete(vm.resume(Ok(&Value::F64(-0.0))).unwrap());
+    assert!(wide.preview.contains(" -0"));
+    assert_eq!(wide.retention, Retention::Stored);
+    assert!(wide.preview.contains(r#"(int/s64 "1") (int/u64 "1")"#));
+    let (_, args) = call(
+        &mut vm,
+        r#"(demo/read (get-in (results/list) [0 :id]) (results/get (int/u64 "18446744073709551615")))"#,
+    );
+    assert_eq!(
+        args,
+        [
+            Value::U64(u64::MAX),
+            Value::Tuple(vec![
+                Value::I64(1),
+                Value::U64(1),
+                Value::I64(i64::MIN),
+                Value::U64(u64::MAX),
+                Value::F64(-0.0)
+            ])
+        ]
+    );
+    reply(&mut vm, &Value::Nil);
+    assert_eq!(eval(&mut vm, "(results/last)"), wide.preview);
+}
+
+#[test]
+fn results_commit_only_at_final_success_across_yields_and_gc() {
+    let mut vm = vm();
+    submit(&mut vm, "[41]", 1);
+    let code = "(demo/read (first (results/last))) (demo/read (length (results/list))) (first (results/get 1))";
+    let step = vm.eval(code, &BTreeMap::new(), NonZeroU64::new(3)).unwrap();
+    assert_eq!(
+        step.event,
+        Event::Call {
+            serial: 1,
+            args: vec![Value::I64(41)]
+        }
+    );
+    assert_eq!(
+        vm.resume(Ok(&Value::Null)).unwrap().event,
+        Event::Call {
+            serial: 1,
+            args: vec![Value::I64(1)]
+        }
+    );
+    let done = complete(vm.resume(Ok(&Value::Null)).unwrap());
+    assert_eq!(
+        (done.preview.as_str(), done.retention),
+        ("41", Retention::Stored)
+    );
+    for (id, code) in [
+        (4, "(demo/read)"),
+        (5, "(demo/read) (error :bad)"),
+        (6, "(demo/read) ("),
+    ] {
+        let mut step = vm
+            .eval(code, &BTreeMap::new(), NonZeroU64::new(id))
+            .unwrap();
+        if id != 6 {
+            assert!(matches!(step.event, Event::Call { .. }));
+            step = vm
+                .resume(if id == 4 {
+                    Err(&Value::Null)
+                } else {
+                    Ok(&Value::Nil)
+                })
+                .unwrap();
+        }
+        assert!(matches!(step.event, Event::Failed(_)));
+    }
+    assert_eq!(
+        submit(&mut vm, "12", 0).retention,
+        Retention::Unavailable("no submission ID")
+    );
+    assert_eq!(
+        submit(&mut vm, "@[3]", 7).retention,
+        Retention::Unavailable("mutable value")
+    );
+    assert_eq!(eval(&mut vm, "(length (results/list))"), "2");
+    assert_eq!(eval(&mut vm, "(get-in (results/list) [0 :id])"), "3");
+    assert_eq!(eval(&mut vm, "(results/last)"), "41");
+    call(&mut vm, "(demo/read)");
+    drop(vm);
+    assert_eq!(eval(&mut Vm::new().unwrap(), "(results/list)"), "[]");
+}
+
+#[test]
+fn results_evict_by_count_and_backing_bytes_only_after_validation() {
+    let mut vm = vm();
+    for i in 1..=16 {
+        assert_eq!(
+            submit(&mut vm, &i.to_string(), i).retention,
+            Retention::Stored
+        );
+    }
+    assert_eq!(eval(&mut vm, "(def saved (results/get 1))"), "1");
+    submit(&mut vm, "nil", 17);
+    assert_eq!(eval(&mut vm, "(first (protect (results/get 1)))"), "false");
+    assert_eq!(eval(&mut vm, "(results/get 2)"), "2");
+    assert_eq!(eval(&mut vm, "(length (results/list))"), "16");
+    assert_eq!(eval(&mut vm, "saved"), "1");
+    // Two copies of a shared 1 MiB string plus their backing exceed half
+    // the byte limit. Four copies alone exceed the whole ledger.
+    let source = format!("(def big \"{}\") [big big]", "x".repeat(1 << 20));
+    for (id, code) in [(18, source.as_str()), (19, "[big big]")] {
+        let result = submit(&mut vm, code, id);
+        assert!(result.truncated && result.preview.len() <= 32768);
+        assert_eq!(result.retention, Retention::Stored);
+    }
+    assert_eq!(eval(&mut vm, "(length (results/list))"), "1");
+    assert_eq!(
+        eval(&mut vm, "(> (get-in (results/list) [0 :bytes]) 2097152)"),
+        "true"
+    );
+    assert_eq!(
+        submit(&mut vm, "[big big big big]", 20).retention,
+        Retention::Unavailable("result limit")
+    );
+    assert_eq!(eval(&mut vm, "(length (last (results/get 19)))"), "1048576");
+    assert_eq!(eval(&mut vm, "(first (protect (results/get 18)))"), "false");
+}
+
+#[test]
+fn results_reject_mutable_hidden_state_cycles_and_retired_wrappers() {
+    let mut vm = vm();
+    eval(
+        &mut vm,
+        "(def saved demo/read) (def mutable @[0]) (def wrapped [mutable])",
+    );
+    vm.install(&[tool(2)]).unwrap();
+    for (i, source) in [
+        "[wrapped]",
+        "{:nested wrapped}",
+        "{:nested @{:k 1}}",
+        "[ @\"buffer\" ]",
+        "{1 :not-text}",
+        "(do (put mutable 0 mutable) mutable)",
+        "[saved]",
+        "{:serial 2 :value demo/read}",
+        "(fn [] (saved))",
+        "'symbol",
+        "9007199254740992",
+        "(/ 1 0)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = submit(&mut vm, source, i as u64 + 1);
+        assert!(
+            matches!(p.retention, Retention::Unavailable(_)),
+            "{source}: {p:?}"
+        );
+    }
+    assert_eq!(eval(&mut vm, "(length (results/list))"), "0");
+    assert_eq!(
+        eval(&mut vm, "(put mutable 0 42) (get-in wrapped [0 0])"),
+        "42"
+    );
+    assert_eq!(call(&mut vm, "(saved)").0, 1);
+    reply(&mut vm, &Value::Nil);
+    // Ordinary data with authority-like keys has no special meaning.
+    assert_eq!(
+        submit(&mut vm, "{:serial 2 :value 42}", 30).retention,
+        Retention::Stored
+    );
+    assert_eq!(eval(&mut vm, "(get (results/last) :value)"), "42");
+    let shared = format!(
+        "(defn twice [x] [x x]) {}1{}",
+        "(twice ".repeat(45),
+        ")".repeat(45)
+    );
+    let dag = submit(&mut vm, &shared, 31);
+    assert!(dag.truncated);
+    assert_eq!(dag.retention, Retention::Unavailable("result limit"));
+}
+
+#[test]
+fn results_clip_independently_of_late_invalid_descendants_after_effect() {
+    let mut vm = vm();
+    let code = format!(
+        "(demo/read) (def long \"{}\") [long :done]",
+        "λ".repeat(20_000)
+    );
+    let event = vm
+        .eval(&code, &BTreeMap::new(), NonZeroU64::new(1))
+        .unwrap()
+        .event;
+    assert!(matches!(event, Event::Call { serial: 1, .. }));
+    let p = complete(vm.resume(Ok(&Value::Null)).unwrap());
+    assert!(p.truncated && p.preview.len() <= 32768 && p.preview.ends_with('…'));
+    assert_eq!(p.retention, Retention::Stored);
+    assert_eq!(eval(&mut vm, "(last (results/get 1))"), ":done");
+    for (i, (tail, why)) in [
+        ("@[0]", "mutable value"),
+        ("demo/read", "unsupported value"),
+        (r#""\xed\xa0\x80""#, "invalid text"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = submit(&mut vm, &format!("[long {tail}]"), i as u64 + 2);
+        assert!(p.truncated);
+        assert_eq!(p.retention, Retention::Unavailable(why));
+    }
+    let p = submit(&mut vm, r#"(string long "\xf4\x90\x80\x80")"#, 5);
+    assert_eq!(p.retention, Retention::Unavailable("invalid text"));
+    assert_eq!(eval(&mut vm, "(length (results/list))"), "1");
+    let p = submit(&mut vm, &format!("\"{}\"", "\u{202e}".repeat(6000)), 6);
+    assert!(p.truncated && p.preview.len() <= 32768 && !p.preview.contains('\u{202e}'));
+    assert_eq!(p.retention, Retention::Stored);
+}
+
+#[test]
+fn presentation_and_uncaught_errors_never_use_guest_printers() {
+    let mut vm = vm();
+    let code = r#"(def string demo/read) (def print demo/read) (def type demo/read)
+        (def obj @{:tostring demo/read :name demo/read}) (put obj :message obj) obj"#;
+    let step = vm.eval(code, &BTreeMap::new(), NonZeroU64::new(1)).unwrap();
+    assert!(step.console.is_empty());
+    let p = complete(step);
+    assert_eq!(p.ty, "table");
+    assert!(p.truncated && p.preview.len() <= 32768);
+    for source in [
+        "(error obj)",
+        r#"(error "\xff")"#,
+        r#"(error {":message" "not a keyword"})"#,
+    ] {
+        let step = vm.eval(source, &BTreeMap::new(), None).unwrap();
+        assert_eq!(
+            step.event,
+            Event::Failed(Value::String("Janet evaluation failed".into()))
+        );
+    }
+    let step = vm
+        .eval(
+            r#"(error {:message "safe" ":message" "shadow" :other obj})"#,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        step.event,
+        Event::Failed(Value::Struct(vec![(
+            Key::Keyword("message".into()),
+            Value::String("safe".into())
+        )]))
+    );
+    let p = submit(&mut vm, r#""\x00\e\n\r\t\"\\""#, 2);
+    assert!(!p.preview.chars().any(char::is_control));
+    assert_eq!(p.retention, Retention::Stored);
+    for bad in [
+        r#""\xc1\x80""#,
+        r#""\xe0\x80\x80""#,
+        r#""\x80""#,
+        r#""\xf0""#,
+    ] {
+        let p = submit(&mut vm, bad, 0);
+        assert!(p.truncated && p.preview.contains("invalid UTF-8"));
+    }
 }

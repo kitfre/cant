@@ -1,7 +1,15 @@
 //! Private copy format (not a checkpoint): one-byte tags, LE integers,
 //! u32 byte lengths / element counts. See bridge.c for the other direction.
-use super::{CAP, DEPTH, Discovery, Error, Key, NODES, Origin, Prefix, Sample, Value, Visible};
-use std::collections::{BTreeMap, HashSet};
+use super::{
+    CAP, DEPTH, Discovery, Error, Key, NODES, Origin, Prefix, Presentation, Retention, Sample,
+    Value, Visible,
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write,
+};
+
+const PREVIEW: usize = 32 * 1024;
 
 #[derive(Default)]
 pub(super) struct Encoder {
@@ -76,7 +84,6 @@ impl Encoder {
                 }
                 Ok(())
             }
-            Value::Opaque(_) => Err(Error("cannot resume with an opaque value")),
         }
     }
     pub fn count(&mut self, n: usize) -> Result<(), Error> {
@@ -182,6 +189,109 @@ impl<'a> Reader<'a> {
             _ => return Err(Error("bad Janet sample")),
         })
     }
+    // One bounded prefix, not a serialized value. No recursion, guest
+    // printers or reconstruction from the preview. The native walk may
+    // have continued validating retention long after it stopped emitting.
+    pub fn presentation(&mut self) -> Result<Presentation, Error> {
+        let [reason, cut] = self.fixed()?;
+        let retention = match reason {
+            0 => Retention::Stored,
+            b'N' => Retention::Unavailable("no submission ID"),
+            b'M' => Retention::Unavailable("mutable value"),
+            b'U' => Retention::Unavailable("unsupported value"),
+            b'I' => Retention::Unavailable("invalid text"),
+            b'L' => Retention::Unavailable("result limit"),
+            _ => return Err(Error("bad Janet retention")),
+        };
+        let mut ty = None;
+        let mut preview = String::new();
+        let mut space = false;
+        let mut truncated = false;
+        while let Some(&tag) = self.bytes.first() {
+            if preview.len() > PREVIEW {
+                self.bytes = &[];
+                break;
+            }
+            if matches!(tag, b']' | b')' | b'}') {
+                self.bytes = &self.bytes[1..];
+                preview.push(tag as char);
+                space = true;
+                continue;
+            }
+            if space {
+                preview.push(' ');
+            }
+            space = true;
+            let token = if tag == b'(' {
+                self.bytes = &self.bytes[1..];
+                Sample::Other("tuple")
+            } else {
+                self.sample()?
+            };
+            ty.get_or_insert(token.type_name());
+            match token {
+                Sample::Nil => preview.push_str("nil"),
+                Sample::Null => preview.push_str("cant/null"),
+                Sample::Bool(b) => preview.push_str(if b { "true" } else { "false" }),
+                Sample::Number(n) => write!(preview, "{n}").unwrap(),
+                Sample::I64(i) => write!(preview, "(int/s64 \"{i}\")").unwrap(),
+                Sample::U64(i) => write!(preview, "(int/u64 \"{i}\")").unwrap(),
+                Sample::String(p) | Sample::Keyword(p) | Sample::Symbol(p) => {
+                    if p.invalid {
+                        preview.push_str("<invalid UTF-8>");
+                        truncated = true;
+                        continue;
+                    }
+                    if tag == b's' {
+                        preview.push('"');
+                    }
+                    if tag == b'k' {
+                        preview.push(':');
+                    }
+                    for c in p.text.chars() {
+                        if preview.len() > PREVIEW {
+                            break;
+                        }
+                        if c.is_control()
+                            || matches!(c, '"' | '\\' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                        {
+                            preview.extend(c.escape_debug());
+                        } else {
+                            preview.push(c);
+                        }
+                    }
+                    if tag == b's' && !p.truncated {
+                        preview.push('"');
+                    }
+                }
+                Sample::Other(name) => {
+                    space = false;
+                    match tag {
+                        b'[' | b'(' | b'{' => preview.push(tag as char),
+                        b'a' => preview.push_str("@["),
+                        b'm' => preview.push_str("@{"),
+                        _ => {
+                            write!(preview, "<{name}>").unwrap();
+                            truncated = true;
+                            space = true;
+                        }
+                    }
+                }
+            }
+        }
+        if cut != 0 || preview.len() > PREVIEW {
+            preview.truncate(preview.floor_char_boundary(PREVIEW - '…'.len_utf8()));
+            preview.push('…');
+            truncated = true;
+        }
+        Ok(Presentation {
+            ty: ty.ok_or(Error("missing Janet result"))?,
+            preview,
+            truncated,
+            retention,
+        })
+    }
+
     pub fn discovery(mut self) -> Result<Discovery, Error> {
         // Layers arrive lowest first. Only an actual user slot can shadow
         // a builtin; never use the inspected value to infer provenance.
@@ -246,7 +356,6 @@ impl<'a> Reader<'a> {
             [b'd'] => Value::F64(number(f64::from_le_bytes(self.fixed()?))?),
             [b's'] => Value::String(self.string()?),
             [b'k'] => Value::Keyword(self.string()?),
-            [b'o'] => Value::Opaque(self.string()?),
             [b'['] => Value::Tuple(
                 (0..self.len()?)
                     .map(|_| self.value(depth + 1))

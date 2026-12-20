@@ -1,9 +1,10 @@
 //! Only a trusted result schema can introduce keyword fields. Ordinary JSON,
 //! including objects resembling a result record, keeps exact string keys.
-use cant_janet_vm::{Key, Value};
+use cant_janet_vm::{Key, Presentation, Retention, Value};
 use cant_lang_janet::{field_keyword, Arg, CheckedResult, Type};
 use cant_protocol::runner::SerializedError;
-use serde_json::{Map, Value as Json};
+use serde_json::{json, Map, Value as Json};
+use std::num::NonZeroU64;
 
 fn float(n: f64) -> Result<f64, String> {
     if !n.is_finite() || n.abs() >= (1_u64 << 53) as f64 {
@@ -74,24 +75,12 @@ pub fn argument(v: Value) -> Result<Arg, String> {
     match v {
         Value::Nil => Ok(Arg::Nil),
         Value::Keyword(k) => Ok(Arg::Keyword(k)),
-        other => json(other, Output::Argument).map(Arg::Json),
+        other => json(other).map(Arg::Json),
     }
 }
 
-// A display conversion must never be used for dispatch. In particular neither
-// nil nor a keyword (even a dictionary key) is legal inside open JSON data.
-#[derive(Clone, Copy, PartialEq)]
-enum Output {
-    Argument,
-    Display,
-}
-
-pub fn complete(v: Value) -> Result<Json, String> {
-    json(v, Output::Display)
-}
-
-fn json(v: Value, mode: Output) -> Result<Json, String> {
-    let display = mode == Output::Display;
+// Only open JSON may cross the argument boundary. This never consumes a preview.
+fn json(v: Value) -> Result<Json, String> {
     Ok(match v {
         Value::Null => Json::Null,
         Value::Bool(b) => b.into(),
@@ -99,29 +88,20 @@ fn json(v: Value, mode: Output) -> Result<Json, String> {
         Value::U64(u) => u.into(),
         Value::F64(n) => float(n)?.into(),
         Value::String(s) => s.into(),
-        Value::Tuple(items) => Json::Array(
-            items
-                .into_iter()
-                .map(|v| json(v, mode))
-                .collect::<Result<_, _>>()?,
-        ),
+        Value::Tuple(items) => Json::Array(items.into_iter().map(json).collect::<Result<_, _>>()?),
         Value::Struct(pairs) => {
             let mut obj = Map::new();
             for (key, value) in pairs {
                 let key = match key {
                     Key::String(s) => s,
-                    Key::Keyword(k) if display => format!(":{k}"),
                     _ => return Err("JSON object keys must be strings".into()),
                 };
-                if obj.insert(key, json(value, mode)?).is_some() {
+                if obj.insert(key, json(value)?).is_some() {
                     return Err("Conflicting object keys".into());
                 }
             }
             Json::Object(obj)
         }
-        Value::Nil if display => Json::Null,
-        Value::Keyword(k) if display => format!(":{k}").into(),
-        Value::Opaque(s) if display => s.into(),
         _ => return Err("Expected JSON data (use cant/null for null)".into()),
     })
 }
@@ -139,13 +119,84 @@ pub fn exception(binding: &str, error: SerializedError) -> Value {
     )
 }
 
+// Only trusted completion metadata reaches the host renderer. In particular a
+// guest object is never the envelope, even if it has kind, view or display keys.
+pub fn complete(result: Presentation, id: Option<NonZeroU64>) -> Json {
+    let mut value = json!({
+        "kind": "janet", "type": result.ty, "preview": result.preview,
+        "truncated": result.truncated, "retained": false,
+    });
+    match (result.retention, id) {
+        (Retention::Stored, Some(id)) => {
+            value["retained"] = true.into();
+            if result.truncated {
+                // Either name can be rebound to a tool, even after this reply.
+                let help = if id.get() < 1 << 53 {
+                    "If unshadowed, the built-in results/get accepts this ID."
+                } else {
+                    "If both built-ins are unshadowed, int/u64 converts the decimal string to an exact ID for results/get."
+                };
+                value["resultHint"] =
+                    format!("Preview truncated; full result retained for submission #{id}. {help}")
+                        .into();
+            }
+        }
+        (retention, _) => {
+            let reason = match retention {
+                Retention::Unavailable(reason) => reason,
+                Retention::Stored => "no submission ID",
+            };
+            let prefix = if result.truncated {
+                "Preview truncated. "
+            } else {
+                ""
+            };
+            value["retentionReason"] = reason.into();
+            value["resultHint"] =
+                format!("{prefix}Result not retained: {reason}. Use def to keep live values.")
+                    .into();
+        }
+    }
+    value
+}
+
+// Errors appear in the host's leading text, outside its ordinary body budget.
+fn diagnostic(text: &str, limit: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+        if out.len() > limit {
+            out.truncate(out.floor_char_boundary(limit - '…'.len_utf8()));
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
 pub fn failure(value: Value) -> SerializedError {
-    let json = complete(value).unwrap_or_else(Json::String);
-    let name = json[":name"].as_str().unwrap_or("JanetError");
-    let message = json[":message"]
-        .as_str()
-        .or_else(|| json.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| json.to_string());
-    super::error(name, message)
+    let mut name = "JanetError";
+    let mut message = "Janet evaluation failed";
+    match &value {
+        Value::String(s) => message = s,
+        Value::Struct(fields) => {
+            for (key, val) in fields {
+                if let (Key::Keyword(k), Value::String(s)) = (key, val) {
+                    match k.as_str() {
+                        "name" => name = s,
+                        "message" => message = s,
+                        _ => (),
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    super::error(&diagnostic(name, 128), diagnostic(message, 8192))
 }

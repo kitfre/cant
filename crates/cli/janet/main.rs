@@ -18,6 +18,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
+    num::NonZeroU64,
 };
 
 type Reply = Result<Json, SerializedError>;
@@ -125,8 +126,9 @@ impl Wire {
         run: &str,
         source: &str,
         inputs: &BTreeMap<String, String>,
+        id: Option<NonZeroU64>,
     ) -> io::Result<Reply> {
-        let mut step = vm.eval(source, inputs).map_err(io::Error::other)?;
+        let mut step = vm.eval(source, inputs, id).map_err(io::Error::other)?;
         let mut calls = 0;
         loop {
             if !step.console.is_empty() {
@@ -137,9 +139,7 @@ impl Wire {
                 })?;
             }
             let response = match step.event {
-                Event::Complete(v) => {
-                    return Ok(values::complete(v).map_err(|e| error("JanetError", e)))
-                }
+                Event::Complete(result) => return Ok(Ok(values::complete(result, id))),
                 Event::Failed(v) => return Ok(Err(values::failure(v))),
                 Event::Call { serial, args } => {
                     // Bound suspensions, including locally rejected calls.
@@ -165,6 +165,7 @@ impl Wire {
     fn run(&mut self) -> io::Result<()> {
         let mut vm = Vm::new().map_err(io::Error::other)?;
         let mut registry = Registry::default();
+        let mut last_submission = 0;
         self.send(&Child::Ready {
             protocol_version: RUNNER_PROTOCOL_VERSION,
             runner: RunnerIdentity {
@@ -199,13 +200,25 @@ impl Wire {
             {
                 return Err(io::Error::other("Invalid or unsupported Janet program"));
             }
-            registry.sync(&mut vm, &bindings)?;
-            let reply = match program
+            let op = program
                 .repl
-                .ok_or_else(|| io::Error::other("Missing REPL operation"))?
-            {
+                .ok_or_else(|| io::Error::other("Missing REPL operation"))?;
+            // Track attempts, not successful cache inserts. Reject replay before
+            // touching the VM, including after a failed or unretained submission.
+            let id = match op {
+                RunnerReplOp::Eval { submission_id } => submission_id.and_then(NonZeroU64::new),
+                _ => None,
+            };
+            if let Some(id) = id {
+                if id.get() <= last_submission {
+                    return Err(io::Error::other("Non-increasing Janet submission ID"));
+                }
+                last_submission = id.get();
+            }
+            registry.sync(&mut vm, &bindings)?;
+            let reply = match op {
                 RunnerReplOp::Eval { .. } => {
-                    self.eval(&mut vm, &registry, &run_id, &program.source, &inputs)?
+                    self.eval(&mut vm, &registry, &run_id, &program.source, &inputs, id)?
                 }
                 op => registry.metadata(&mut vm, op)?,
             };

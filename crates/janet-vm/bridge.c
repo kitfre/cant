@@ -16,8 +16,21 @@ enum Op { START, INSTALL, SCAN, EXACT, EVAL, RESUME, DENY };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT };
 typedef struct { size_t len, printed; uint32_t serial; } Report;
 
+#define SAFE_MAX INT64_C(9007199254740991)
+enum { RESULT_COUNT = 16, RESULT_BYTES = 4 << 20, TAPE = 32 << 10 };
+/* Oldest first. Only this private fixed-size array is rooted, never an
+ * arbitrary guest environment. Results are not part of saved user state. */
+typedef struct {
+    JanetArray *values;
+    struct { uint64_t id; size_t bytes; } entries[RESULT_COUNT];
+    size_t used;
+    int count;
+} Results;
+
 typedef struct {
     JanetTryState trap;
+    Results results;
+    uint64_t submission;
     JanetTable *base, *env;
     JanetFunction *factory;
     JanetFiber *pending;
@@ -63,6 +76,59 @@ static int core_is(const char *name, const char *expected) {
     return janet_checktype(v, JANET_STRING) && !janet_cstrcmp(janet_unwrap_string(v), expected);
 }
 
+static Janet result_get(int32_t argc, Janet *argv) {
+    janet_fixarity(argc, 1);
+    Janet x = argv[0];
+    uint64_t id = 0;
+    if (janet_checktype(x, JANET_NUMBER)) {
+        double d = janet_unwrap_number(x);
+        if (d > 0 && d <= SAFE_MAX && d == (uint64_t)d) id = (uint64_t)d;
+    } else if (janet_checktype(x, JANET_ABSTRACT)) {
+        const JanetAbstractType *type = janet_abstract_type(janet_unwrap_abstract(x));
+        if (type == &janet_u64_type) id = janet_unwrap_u64(x);
+        if (type == &janet_s64_type && janet_unwrap_s64(x) > 0) id = (uint64_t)janet_unwrap_s64(x);
+    }
+    if (!id) janet_panic("expected a positive exact submission ID");
+    Results *r = &current->results;
+    for (int i = 0; i < r->count; i++)
+        if (r->entries[i].id == id) return r->values->data[i];
+    janet_panic("result not retained");
+}
+
+static Janet result_last(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    Results *r = &current->results;
+    if (!r->count) janet_panic("no retained results");
+    return r->values->data[r->count - 1];
+}
+
+static Janet result_list(int32_t argc, Janet *argv) {
+    (void)argv;
+    janet_fixarity(argc, 0);
+    Results *r = &current->results;
+    int lock = janet_gclock();
+    Janet *list = janet_tuple_begin(r->count);
+    for (int i = 0; i < r->count; i++) {
+        Janet x = r->values->data[i];
+        const char *name = janet_type_names[janet_type(x)];
+        if (janet_checktype(x, JANET_ABSTRACT)) {
+            const JanetAbstractType *type = janet_abstract_type(janet_unwrap_abstract(x));
+            name = type == &null_type ? "cant/null" : type == &janet_s64_type ? "int/s64" : "int/u64";
+        }
+        uint64_t id = r->entries[i].id;
+        JanetKV *row = janet_struct_begin(3);
+        janet_struct_put(row, janet_ckeywordv("id"), id <= SAFE_MAX ? janet_wrap_number((double)id) : janet_wrap_u64(id));
+        janet_struct_put(row, janet_ckeywordv("type"), janet_ckeywordv(name));
+        janet_struct_put(row, janet_ckeywordv("bytes"), janet_wrap_number((double)r->entries[i].bytes));
+        list[r->count - 1 - i] = janet_wrap_struct(janet_struct_end(row));
+    }
+    JanetTuple tuple = janet_tuple_end(list);
+    janet_tuple_flag(tuple) |= JANET_TUPLE_FLAG_BRACKETCTOR;
+    janet_gcunlock(lock);
+    return janet_wrap_tuple(tuple);
+}
+
 static void start(Bridge *b) {
     janet_sandbox(JANET_SANDBOX_ALL);
     JanetTable *core = janet_core_env(NULL);
@@ -98,6 +164,17 @@ static void start(Bridge *b) {
     }
     b->null = janet_wrap_abstract(janet_abstract(&null_type, 1));
     janet_def(b->base, "cant/null", b->null, "Explicit JSON null, distinct from nil.");
+
+    Results *r = &b->results;
+    r->values = janet_array(RESULT_COUNT);
+    janet_array_setcount(r->values, RESULT_COUNT);
+    janet_gcroot(janet_wrap_array(r->values));
+    janet_def(b->base, "results/get", janet_wrap_cfunction(result_get),
+              "(results/get id) Return a retained result by positive submission ID, or error if missing.");
+    janet_def(b->base, "results/last", janet_wrap_cfunction(result_last),
+              "(results/last) Return the latest retained result, or error if empty.");
+    janet_def(b->base, "results/list", janet_wrap_cfunction(result_list),
+              "(results/list) List retained results newest first, with :id, :type and :bytes.");
 
     /* A def would bake this submission's value into compiled closures. A
      * dynamic def reads the same cell at runtime, but unlike a var cannot
@@ -161,7 +238,6 @@ static Janet stringlike(Reader *r, int tag) {
     const uint8_t *p = take(r, n);
     return janet_keywordv(p, (int32_t)n);
 }
-#define SAFE_MAX INT64_C(9007199254740991)
 static Janet decode(Reader *r, int depth) {
     if (depth > DEPTH || ++r->nodes > NODES) janet_panic("value limit");
     int tag = *take(r, 1);
@@ -244,12 +320,17 @@ static void text(Writer *w, uint8_t tag, JanetString s) {
     number(w, n, 4);
     put(w, s, n);
 }
+static int valid_text(JanetString text);
 static void key(Writer *w, Janet x) {
-    if (janet_checktype(x, JANET_STRING)) text(w, 's', janet_unwrap_string(x));
-    else if (janet_checktype(x, JANET_KEYWORD)) text(w, 'k', janet_unwrap_keyword(x));
-    else janet_panic("expected string or keyword key");
+    int keyword = janet_checktype(x, JANET_KEYWORD);
+    if (!keyword && !janet_checktype(x, JANET_STRING)) janet_panic("expected string or keyword key");
+    JanetString s = keyword ? janet_unwrap_keyword(x) : janet_unwrap_string(x);
+    text(w, keyword ? 'k' : 's', s);
+    /* Validate only after the bounded copy, while the trap can still
+     * release the suspended fiber instead of publishing a malformed CALL. */
+    if (!valid_text(s)) janet_panic("invalid UTF-8 in tool argument");
 }
-static void encode(Writer *w, Janet x, int depth, int display) {
+static void encode(Writer *w, Janet x, int depth) {
     if (depth > DEPTH || ++w->nodes > NODES) janet_panic("Janet value limit");
     switch (janet_type(x)) {
         case JANET_NIL: byte(w, 'n'); return;
@@ -285,7 +366,7 @@ static void encode(Writer *w, Janet x, int depth, int display) {
             int32_t count;
             if (!janet_indexed_view(x, &items, &count)) janet_panic("bad sequence");
             byte(w, '['); number(w, count, 4);
-            for (int32_t i = 0; i < count; i++) encode(w, items[i], depth + 1, display);
+            for (int32_t i = 0; i < count; i++) encode(w, items[i], depth + 1);
             return;
         }
         case JANET_STRUCT: case JANET_TABLE: {
@@ -299,14 +380,13 @@ static void encode(Writer *w, Janet x, int depth, int display) {
             for (int32_t i = 0; i < capacity; i++) {
                 if (janet_checktype(pairs[i].key, JANET_NIL)) continue;
                 key(w, pairs[i].key);
-                encode(w, pairs[i].value, depth + 1, display);
+                encode(w, pairs[i].value, depth + 1);
             }
             return;
         }
         default: break;
     }
-    if (!display) janet_panic("non-data argument");
-    text(w, 'o', janet_formatc("<%t>", x));
+    janet_panic("non-data argument");
 }
 
 /* Discovery has its own shallow wire format (src/codec.rs). Never ask a
@@ -351,6 +431,201 @@ static void sample(Writer *w, Janet v, size_t cap) {
         case JANET_FIBER: byte(w, 'r'); break;
         case JANET_POINTER: byte(w, 'p'); break;
     }
+}
+
+/* Result presentation is not argument conversion. Visit each occurrence
+ * (including shared descendants) once per path, with independent cutoffs
+ * for the prefix tape and the immutable value. Nothing here invokes Janet
+ * code, formats a guest object, or allocates a new guest graph. */
+static int valid_text(JanetString text) {
+    const uint8_t *p = text, *end = p + janet_string_length(text);
+    while (p < end) {
+        uint8_t c = *p++;
+        if (c < 0x80) continue;
+        if (c < 0xc2 || c > 0xf4) return 0;
+        int n = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (end - p < n) return 0;
+        /* No overlong sequences, surrogates or values past U+10FFFF. */
+        if ((c == 0xe0 && *p < 0xa0) || (c == 0xed && *p >= 0xa0) ||
+            (c == 0xf0 && *p < 0x90) || (c == 0xf4 && *p >= 0x90)) return 0;
+        while (n--) if ((*p++ & 0xc0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    Writer *w;
+    size_t bytes, slots;
+    int reason, cut;
+} Walk;
+
+static void reject(Walk *p, int reason) {
+    if (!p->reason) p->reason = reason;
+}
+
+static void charge(Walk *p, size_t bytes) {
+    if (bytes > RESULT_BYTES - p->bytes) reject(p, 'L');
+    else p->bytes += bytes;
+}
+
+static int visiting(Walk *p) {
+    return !p->cut || !p->reason;
+}
+
+static void visit(Walk *p, Janet x, int depth) {
+    Writer *w = p->w;
+    if (depth > DEPTH || ++w->nodes > NODES) {
+        reject(p, 'L');
+        p->cut = 1;
+        return;
+    }
+    /* A sample needs at most 9 fixed bytes, plus its raw text prefix.
+     * Reserve a closing delimiter separately; a cutoff may omit it. */
+    if (TAPE - w->len < 9) p->cut = 1;
+    size_t cap = p->cut ? 0 : TAPE - w->len - 9;
+    if (!p->cut) {
+        if (janet_checktype(x, JANET_TUPLE) &&
+            !(janet_tuple_flag(janet_unwrap_tuple(x)) & JANET_TUPLE_FLAG_BRACKETCTOR)) byte(w, '(');
+        else sample(w, x, cap);
+    }
+    /* Charge backing separately from a per-occurrence floor and alignment
+     * allowance. Reject rather than assuming shared storage is free. */
+    charge(p, sizeof(Janet) + 16);
+    switch (janet_type(x)) {
+        case JANET_NIL: case JANET_BOOLEAN: return;
+        case JANET_NUMBER: {
+            double d = janet_unwrap_number(x);
+            if (!isfinite(d) || fabs(d) > SAFE_MAX) reject(p, 'U');
+            return;
+        }
+        case JANET_ABSTRACT: {
+            JanetAbstract a = janet_unwrap_abstract(x);
+            const JanetAbstractType *type = janet_abstract_type(a);
+            if (type != &null_type && type != &janet_s64_type && type != &janet_u64_type) reject(p, 'U');
+            else charge(p, sizeof(JanetAbstractHead) + janet_abstract_size(a));
+            return;
+        }
+        case JANET_STRING: case JANET_KEYWORD: case JANET_SYMBOL: {
+            if (janet_checktype(x, JANET_SYMBOL)) reject(p, 'U');
+            JanetString s = janet_unwrap_string(x);
+            size_t len = janet_string_length(s);
+            if (len > cap) p->cut = 1;
+            charge(p, sizeof(JanetStringHead) + len + 1);
+            if (!p->reason && !valid_text(s)) reject(p, 'I');
+            return;
+        }
+        case JANET_BUFFER: reject(p, 'M'); return;
+        case JANET_ARRAY: case JANET_TUPLE: {
+            const Janet *items;
+            int32_t n;
+            janet_indexed_view(x, &items, &n);
+            int array = janet_checktype(x, JANET_ARRAY);
+            if (array) reject(p, 'M');
+            else if (n > NODES) reject(p, 'L');
+            else charge(p, sizeof(JanetTupleHead) + n * sizeof(Janet));
+            for (int32_t i = 0; i < n && visiting(p); i++) visit(p, items[i], depth + 1);
+            if (w->len == TAPE) p->cut = 1;
+            if (!p->cut) byte(w, array || (janet_tuple_flag(items) & JANET_TUPLE_FLAG_BRACKETCTOR) ? ']' : ')');
+            return;
+        }
+        case JANET_TABLE: case JANET_STRUCT: {
+            int table = janet_checktype(x, JANET_TABLE);
+            if (table) reject(p, 'M');
+            if (table ? janet_unwrap_table(x)->proto != NULL : janet_struct_proto(janet_unwrap_struct(x)) != NULL) {
+                reject(p, 'U');
+                p->cut = 1;
+                return;
+            }
+            const JanetKV *data;
+            int32_t count, capacity;
+            janet_dictionary_view(x, &data, &count, &capacity);
+            if ((size_t)capacity > p->slots) {
+                reject(p, 'L');
+                p->cut = 1;
+                return;
+            }
+            p->slots -= capacity;
+            if (!table) charge(p, sizeof(JanetStructHead) + capacity * sizeof(JanetKV));
+            for (int32_t i = 0; i < capacity && visiting(p); i++) {
+                Janet k = data[i].key;
+                if (janet_checktype(k, JANET_NIL)) {
+                    if (!janet_checktype(data[i].value, JANET_NIL)) reject(p, 'U');
+                    continue;
+                }
+                if (!janet_checktype(k, JANET_KEYWORD) && !janet_checktype(k, JANET_STRING)) reject(p, 'U');
+                visit(p, k, depth + 1);
+                if (visiting(p)) visit(p, data[i].value, depth + 1);
+            }
+            if (w->len == TAPE) p->cut = 1;
+            if (!p->cut) byte(w, '}');
+            return;
+        }
+        default: reject(p, 'U'); return;
+    }
+}
+
+static void present(Bridge *b, Writer *w, Janet x) {
+    Results *r = &b->results;
+    Walk p = {.w = w, .slots = 131072, .reason = b->submission ? 0 : 'N'};
+    w->len = 2; /* retention and cutoff, followed by the typed prefix */
+    visit(&p, x, 0);
+    size_t budget = RESULT_BYTES - sizeof(Results) - sizeof(JanetArray) - r->values->capacity * sizeof(Janet);
+    if (p.bytes > budget) reject(&p, 'L');
+    w->buf[0] = (uint8_t)p.reason;
+    w->buf[1] = (uint8_t)p.cut;
+    if (p.reason) return;
+
+    /* Commit only after complete validation. No allocation or guest call
+     * between eviction and installing the new value in the rooted array. */
+    while (r->count == RESULT_COUNT || r->used + p.bytes > budget) {
+        r->used -= r->entries[0].bytes;
+        r->count--;
+        memmove(r->entries, r->entries + 1, r->count * sizeof(*r->entries));
+        memmove(r->values->data, r->values->data + 1, r->count * sizeof(Janet));
+        r->values->data[r->count] = janet_wrap_nil();
+    }
+    r->entries[r->count].id = b->submission;
+    r->entries[r->count].bytes = p.bytes;
+    r->values->data[r->count++] = x;
+    r->used += p.bytes;
+}
+
+/* Only bounded string diagnostics and direct keyword fields cross on an
+ * uncaught error. A caught error stays intact inside Janet. */
+static int diagnostic(Janet x, int cap) {
+    return janet_checktype(x, JANET_STRING) && janet_string_length(janet_unwrap_string(x)) <= cap &&
+           valid_text(janet_unwrap_string(x));
+}
+
+static void failure(Writer *w, Janet x) {
+    if (diagnostic(x, 8192)) {
+        text(w, 's', janet_unwrap_string(x));
+        return;
+    }
+    const JanetKV *data;
+    int32_t count, capacity;
+    if (janet_dictionary_view(x, &data, &count, &capacity) && capacity <= 4096) {
+        byte(w, '{');
+        number(w, 0, 4);
+        int fields = 0;
+        for (int32_t i = 0; i < capacity; i++) {
+            if (!janet_checktype(data[i].key, JANET_KEYWORD)) continue;
+            JanetKeyword k = janet_unwrap_keyword(data[i].key);
+            int n = janet_string_length(k);
+            int name = n == 4 && !memcmp(k, "name", 4);
+            if (!name && !(n == 7 && (!memcmp(k, "message", 7) || !memcmp(k, "binding", 7)))) continue;
+            if (!diagnostic(data[i].value, name ? 128 : 8192)) continue;
+            text(w, 'k', k);
+            text(w, 's', janet_unwrap_string(data[i].value));
+            fields++;
+        }
+        if (fields) { w->buf[1] = (uint8_t)fields; return; }
+        w->len = 0;
+    }
+    static const char fallback[] = "Janet evaluation failed";
+    byte(w, 's');
+    number(w, sizeof(fallback) - 1, 4);
+    put(w, fallback, sizeof(fallback) - 1);
 }
 
 typedef struct { Janet doc, ref, macro, redef, value, serial; } Fields;
@@ -455,6 +730,7 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
  * shifts all remaining arguments. The parser is a GC-managed abstract and
  * never crosses an unlock; only the forms and active fiber need roots. */
 static void prepare(Bridge *b, Reader *r) {
+    b->submission = wide(r);
     uint32_t len = word(r);
     const uint8_t *source = take(r, len);
     JanetParser *p = janet_abstract(&janet_parser_type, sizeof(*p));
@@ -504,6 +780,7 @@ static void release_fiber(Bridge *b) {
 
 /* Also called on longjmp: no allocation, including on a failed compile. */
 static void finish(Bridge *b) {
+    b->submission = 0;
     release_fiber(b);
     if (b->forms) janet_gcunroot(janet_wrap_array(b->forms));
     b->forms = NULL;
@@ -534,12 +811,16 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
         JanetTuple pair = janet_unwrap_tuple(value);
         if (janet_tuple_length(pair) != 2 || !janet_checktype(pair[1], JANET_TUPLE)) return FATAL;
         out->serial = janet_getnat(pair, 0);
-        encode(w, pair[1], 0, 0);
+        encode(w, pair[1], 0);
         return CALL;
     }
-    if (sig != JANET_SIGNAL_OK && sig != JANET_SIGNAL_ERROR) return FATAL;
-    encode(w, value, 0, 1);
-    return sig == JANET_SIGNAL_OK ? COMPLETE : FAILED;
+    if (sig == JANET_SIGNAL_ERROR) {
+        failure(w, value);
+        return FAILED;
+    }
+    if (sig != JANET_SIGNAL_OK) return FATAL;
+    present(b, w, value);
+    return COMPLETE;
 }
 
 /* Janet's setjmp target lives entirely inside this call. Only b and out
@@ -553,11 +834,9 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
         janet_restore(&b->trap);
         if (op >= EVAL) finish(b);
         if (op < EVAL || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
-        JanetString message = janet_unwrap_string(b->trap.payload);
-        if (janet_string_length(message) > CAP - 5) return FATAL;
-        Writer failure = {buf, 0, 0};
-        text(&failure, 's', message);
-        out->len = failure.len;
+        Writer error = {buf, 0, 0};
+        failure(&error, b->trap.payload);
+        out->len = error.len;
         out->printed = b->printed;
         memcpy(buf + CAP, b->console, b->printed);
         return FAILED;

@@ -11,6 +11,7 @@ use std::{
     ffi::c_void,
     fmt,
     marker::PhantomData,
+    num::NonZeroU64,
     ptr::NonNull,
     rc::Rc,
 };
@@ -38,8 +39,6 @@ pub enum Value {
     Keyword(String),
     Tuple(Vec<Value>),
     Struct(Vec<(Key, Value)>),
-    /// A display label, never a handle. Cannot be sent back to Janet.
-    Opaque(String),
 }
 
 #[derive(Debug)]
@@ -107,6 +106,19 @@ impl Sample {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct Presentation {
+    pub ty: &'static str,
+    pub preview: String,
+    pub truncated: bool,
+    pub retention: Retention,
+}
+#[derive(Debug, PartialEq)]
+pub enum Retention {
+    Stored,
+    Unavailable(&'static str),
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Step {
     pub console: String,
     pub event: Event,
@@ -114,7 +126,7 @@ pub struct Step {
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Call { serial: u32, args: Vec<Value> },
-    Complete(Value),
+    Complete(Presentation),
     Failed(Value),
 }
 
@@ -237,8 +249,17 @@ impl Vm {
     /// Parse the entire submission, then run forms in order, returning the
     /// last result. Resolve each Call with resume. An error stops evaluation
     /// without rolling back earlier effects or definitions.
-    pub fn eval(&mut self, source: &str, inputs: &BTreeMap<String, String>) -> Result<Step, Error> {
+    /// The worker supplies strictly increasing positive submission IDs (gaps
+    /// allowed). With no ID, presentation still works but nothing is stored.
+    pub fn eval(
+        &mut self,
+        source: &str,
+        inputs: &BTreeMap<String, String>,
+        submission_id: Option<NonZeroU64>,
+    ) -> Result<Step, Error> {
         let mut data = Encoder::default();
+        data.bytes
+            .extend(submission_id.map_or(0, NonZeroU64::get).to_le_bytes());
         data.string(source)?;
         data.count(inputs.len())?;
         for (key, value) in inputs {
@@ -265,20 +286,24 @@ impl Vm {
     fn step(&mut self, op: Op, data: &[u8]) -> Result<Step, Error> {
         let (tag, r) = self.run(op, data)?;
         let console = str::from_utf8(&self.buffer[CAP..CAP + r.printed])
-            .map_err(|_| Error("non-UTF8 console"))?
+            .unwrap_or("<invalid UTF-8 console output>")
             .to_owned();
         let mut input = Reader::new(&self.buffer[..r.len]);
-        let value = input.value(0)?;
-        input.finish()?;
-        let event = match (tag, value) {
-            (1, v) => Event::Complete(v),
-            (2, Value::Tuple(args)) => Event::Call {
-                serial: r.serial,
-                args,
-            },
-            (3, v) => Event::Failed(v),
+        let event = match tag {
+            1 => Event::Complete(input.presentation()?),
+            2 => {
+                let Value::Tuple(args) = input.value(0)? else {
+                    return Err(Error("invalid Janet arguments"));
+                };
+                Event::Call {
+                    serial: r.serial,
+                    args,
+                }
+            }
+            3 => Event::Failed(input.value(0)?),
             _ => return Err(Error("invalid Janet step")),
         };
+        input.finish()?;
         Ok(Step { console, event })
     }
     fn run(&mut self, op: Op, data: &[u8]) -> Result<(i32, Report), Error> {
