@@ -13,10 +13,10 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Processes and output](references/shell-and-output.md) — argv, pipelines, bounded output.
 - [Scripts](references/scripts.md) — executable files and inline interpreters.
 - [REPL](references/repl.md) — retained state, inspection, native redefinition, explicit loss.
-- [Network](references/http.md) — HTTP requests and optional web search/fetch.
-- [Jobs](references/jobs.md) — background processes and delegated work.
-- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms, waiting for replies, and attaching spawned workers.
-- [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), delta envelopes, stale-read tracking, and reactive `room/watch` wakeups.
+- [Network](references/http.md) — HTTP requests and available network tools.
+- [Jobs](references/jobs.md) — long-running tasks and completion notices.
+- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms and waiting for replies.
+- [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), pinning room computations, deltas, stale reads, and `room/watch` wakeups.
 
 ## Browse source first
 
@@ -48,8 +48,9 @@ Prefer a small Steel pipeline over a script for routine analysis. `->>` threads 
 
 ## Quick Rules
 
-- Prefer discovered slash/kebab-case procedures: `(files/read "README.md" #:limit 80)`. Use `(capabilities/describe 'files/read)` when unsure.
+- Prefer discovered slash/kebab-case procedures: `(files/read "README.md" #:limit 80)`. Use `(capabilities/describe 'files/read)` (or `op=describe`) to check exact `resultShape` and schemas.
 - Prefer pure descriptor constructors (`scripts/inline`, `scripts/file`, `system/exec-step`, `system/script-step`, `replace-text`) over manually spelling JSON tags.
+- Use `(get rec 'k default)` for optional fields, `(has? rec 'k)` / `(keys rec)` to inspect hashes, and `(bound? 'sym)` to check whether a symbol or macro is defined.
 - Ordinary calls and `map`/`apply` are sequential; use `(parallel-calls #:limit 4 ...)` for concurrent independent capability calls.
-- Pass long or syntax-sensitive text through `inputs`, accessed with `(input 'key)`.
+- Put multi-line text, edits, prompts, or regexes in `inputs` instead of escaping strings—e.g. `inputs: {"old": "...", "new": "..."}` with `(files/edit "f.rs" (list (replace-text (input 'old) (input 'new))))` or `(sessions/prompt id (input 'prompt))`.
 - Keep intermediates in `let` and return compact summaries; define reusable bindings with `define`.

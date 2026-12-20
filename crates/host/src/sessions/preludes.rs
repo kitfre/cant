@@ -10,7 +10,6 @@ use std::{collections::HashSet, sync::RwLock, time::Duration};
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
-    pub(crate) language: Language,
     active: RwLock<Vec<MountedPrelude>>,
     writer: Mutex<()>,
 }
@@ -36,7 +35,6 @@ impl Registry {
             }
         }
         Self {
-            language,
             active: RwLock::new(active),
             writer: Mutex::default(),
         }
@@ -145,7 +143,7 @@ impl SessionManager {
         catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
-        p.sha256 = validate(&p, self.preludes.language)?;
+        p.sha256 = validate(&p, self.language)?;
         let _guard = self.preludes.writer.lock().await;
         let mut next = self.preludes.snapshot();
         match next.binary_search_by(|old| old.name.cmp(&p.name)) {

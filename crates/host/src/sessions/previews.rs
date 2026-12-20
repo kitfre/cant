@@ -130,7 +130,7 @@ impl SessionManager {
         call_id: &str,
         reply: &ReplToolResponse,
     ) {
-        let Some(view) = encoded_view(reply, self.preludes.language.program_format, |kind| {
+        let Some(view) = encoded_view(reply, self.language.program_format, |kind| {
             self.preludes.accepts(kind)
         }) else {
             return;

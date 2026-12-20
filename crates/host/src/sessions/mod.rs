@@ -600,6 +600,7 @@ struct CompactionCeilingState {
 }
 
 pub struct SessionManager {
+    pub(crate) language: crate::language::Language,
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
     pub(crate) reply_routes: reply_routes::Routes,
@@ -853,6 +854,7 @@ impl SessionManager {
         }
         let (event_tx, _) = broadcast::channel(512);
         Self {
+            language,
             preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
             reply_routes: Default::default(),
@@ -1795,14 +1797,18 @@ impl SessionManager {
         if !ch.members.is_empty() {
             header.push(format!("Room peers: {}", ch.members.join(", ")));
         }
+        let steel = self.language.id == crate::language::STEEL.id;
         header.push(
             "Room mechanics:\n\
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
-             - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).\n\
-             - Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
-             - Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`)."
-                .into(),
+             - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).".into(),
         );
+        header.push(if steel {
+             "- Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
+             - Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`).".into()
+        } else {
+            "- Shared Room Env: use the room capabilities to publish values, read shared state and register watches.".into()
+        });
         if let Some(prompts) = ch.prompts.as_ref() {
             if let Some(common) = prompts.common.as_deref() {
                 header.push(common.to_string());
@@ -1810,6 +1816,12 @@ impl SessionManager {
             if let Some(role_prompt) = prompts.for_role(role) {
                 header.push(role_prompt.to_string());
             }
+        } else if !steel {
+            header.push(if role == AgentRole::Steward {
+                "Role: Steward. Coordinate peers and maintain shared room state.".into()
+            } else {
+                "Role: Peer. Read shared specs and publish status handoffs.".into()
+            });
         } else if role == AgentRole::Steward {
             header.push(
                 "Role: Steward. Spawn peers with `sessions/start`, update shared room state via `(steward/digest! ...)` / `(steward/notes! ...)`, and watch peer handoffs via `(steward/watch-peer! \"<peer>/status\" \"...\")`."
@@ -1845,16 +1857,16 @@ impl SessionManager {
                         b.key, b.rev, b.shape
                     ));
                 }
+                let list = if steel {
+                    "`(room/list)`"
+                } else {
+                    "`room.list`"
+                };
                 if active.len() > 20 {
-                    lines.push(format!(
-                        "  … and {} more via `(room/list)`",
-                        active.len() - 20
-                    ));
+                    lines.push(format!("  … and {} more via {list}", active.len() - 20));
                 }
                 if omitted > 0 {
-                    lines.push(format!(
-                        "  … +{omitted} inactive-peer bindings via `(room/list)`"
-                    ));
+                    lines.push(format!("  … +{omitted} inactive-peer bindings via {list}"));
                 }
                 header.push(lines.join("\n"));
             }
@@ -3159,7 +3171,9 @@ impl SessionManager {
         let mut seed_delivered_this_handle = false;
         let mut replay_pending = is_resume && !init_outcome.resumed_natively;
         let mut turns_on_handle: u64 = 0;
-        let mut skill_context = spawn_env.session_skills.format_prompt_context();
+        let mut skill_context = spawn_env
+            .session_skills
+            .format_prompt_context(mgr.language.id);
 
         loop {
             let Admitted {

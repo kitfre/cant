@@ -261,6 +261,29 @@ fn builtin_discovery_and_runner_encode_the_same_call_layout() {
 }
 
 #[test]
+fn nullable_required_field_distinguishes_presence_from_value() {
+    use cant_host::capability::{Arguments, CapabilityMeta};
+    use cant_host::language::GuestLanguage;
+    use serde_json::json;
+    let plan = cant_lang_steel::SteelLanguage.project(vec![CapabilityMeta {
+        tool_name: "demo_choose".into(), api_path: vec!["demo".into(), "choose".into()],
+        description: String::new(), result_schema: Value::Null,
+        params_schema: json!({"type":"object", "properties":{"choice":{"type":["string","null"]}, "extra":{}}, "required":["choice"]}),
+        arguments: Arguments::positional(&["choice"]),
+    }]);
+    let [binding]: [SteelBinding; 1] = serde_json::from_value(plan.descriptors()).unwrap();
+    let call = |args: &[SteelVal]| arguments(&binding, args, &BTreeMap::new());
+    assert_eq!(call(&[json::null()]).unwrap(), json!({"choice":null}));
+    assert!(call(&[]).is_err());
+    assert!(call(&[
+        json::null(),
+        SteelVal::SymbolV("#:choice".into()),
+        json::null()
+    ])
+    .is_err());
+}
+
+#[test]
 fn only_opted_in_string_enums_accept_matching_symbols() {
     use cant_host::capability::{Arguments, CapabilityMeta};
     use cant_host::language::GuestLanguage;

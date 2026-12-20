@@ -220,6 +220,8 @@ A trusted local client can include `workbench_skills` on a room-bound `session_s
 
 Workbench snapshots use a strict two-field header (`---`, `name: demo-guide`, `description: Explain the example.`, `---` on separate lines) and a nonempty Markdown body. Names are lowercase ASCII slugs starting with a letter (64 bytes max). A snapshot is limited to 32 documents and 256 KiB in total.
 
+[Language-aware skill sources](docs/skill-projection.md) can opt into literal named slots. Cant stores and compares the original documents, then selects snippets for the REPL guest before delivery. Keep native skill directories plain; see the same guide for regenerating and checking the shipped bundles.
+
 Cant also performs bounded, read-only discovery across shared directories (`~/.agents/skills`, `<cwd>/.agents/skills`) and harness-local directories (`~/.gemini/skills`, `~/.pi/agent/skills`, `<cwd>/.pi/skills`, `~/.codex/skills`, `~/.claude/skills`), enforcing canonical root containment so symlinks cannot escape a skill root. Shared, workbench, room, and workspace skills default enabled; harness-local skills default disabled in the cross-harness union unless opted in (while a harness's own local directory continues to load natively on that harness unless explicitly disabled).
 
 The administrative `skills` RPC manages reviewed snapshots and non-destructive SQLite enable/disable overrides (`room > workspace > default`, never mutating files under `~` or workspaces):

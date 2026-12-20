@@ -307,7 +307,7 @@ impl RunnerExecutor {
             }
         }
         let preludes = if child.identity.mounted_preludes
-            && child.identity.program_format == sessions.preludes.language.program_format
+            && child.identity.program_format == sessions.language.program_format
             && child.identity.program_format == execution.program.format
         {
             sessions.preludes.snapshot()

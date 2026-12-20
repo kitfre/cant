@@ -150,6 +150,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn inference_does_not_merge_siblings_or_expand_explicitly_open_maps() {
+        let mut schema = json!({"type":"object", "properties":{"tenant":{}}, "required":["tenant"],
+            "allOf":[{"type":"object", "properties":{"id":{}}}]});
+        let shape = object_shape(&schema, 0).unwrap();
+        assert_eq!(shape.fields, ["id"]);
+        assert!(shape.required.is_empty());
+        schema["oneOf"] = json!([{"type":"object", "properties":{"slug":{}}}]);
+        assert_eq!(object_shape(&schema, 0).unwrap().fields, ["slug"]);
+        schema["additionalProperties"] = json!(true);
+        assert!(object_shape(&schema, 0).is_none());
+    }
+
+    #[test]
     fn alternatives_keep_first_seen_order_and_only_shared_requirements() {
         let branches = json!([
             {"type":"object", "properties":{"source":{}, "targetId":{}}, "required":["source", "targetId"]},

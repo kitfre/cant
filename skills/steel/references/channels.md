@@ -149,7 +149,7 @@ When you are running as a managed session attached to a collaborative room:
 
 ## Pooled workspaces
 
-With a [configured pool](../../../docs/workspace-pool.md), pass the **source repo** to `sessions/start`:
+With a configured pool (see the `cant-pools` skill), pass the **source repo** to `sessions/start`:
 
 ```scheme
 (workspaces/list #:repo "/workspace/demo")

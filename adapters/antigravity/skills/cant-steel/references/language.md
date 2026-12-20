@@ -37,7 +37,7 @@ Use `parallel-calls` for independent registered capability calls:
 
 Calls must be independent registered capabilities; results are returned in source order.
 
-Prefer a purpose-built batch capability such as `files/read-many` when it fits. A background-start capability still returns a launch receipt, not completion of the background job; follow its notification contract.
+Prefer a purpose-built batch capability such as `files/read-many` when it fits. For long-running work follow the [job notification contract](jobs.md).
 
 ## Values, inputs, and transformations
 
@@ -51,9 +51,9 @@ Objects are immutable exact string-keyed hashes; arrays are lists (immutable vec
 (get (obj (maxOutputBytes 4096)) 'maxOutputBytes)
 ```
 
-`get` takes an exact symbol/string key and errors if missing. An optional third argument is an explicit fallback, evaluated eagerly like any ordinary procedure argument. False, missing, empty lists, and JSON null are different. `json-null` is a dedicated value, not Steel `void`.
+`get` takes an exact symbol/string key and errors with a bounded list of available keys if missing. An optional third argument is an explicit fallback, evaluated eagerly like any ordinary procedure argument. Use `(has? rec 'k)` to check key presence (distinguishing absent keys from `#f` and `json-null`), `(keys rec)` for a sorted list of record keys, and `(bound? 'sym)` to check whether a global or macro is bound without throwing. False, missing, empty lists, and JSON null are different. `json-null` is a dedicated value, not Steel `void`.
 
-Use `(input 'source)` or `(input "source")` for long, multiline, or syntax-sensitive strings. Inputs are immutable literal data and are not evaluated. For edit payloads and `replace-text`, see [Files](files.md). Pure descriptor constructors hide fixed wire tags: [scripts/file and scripts/inline](scripts.md), [system/exec-step and system/script-step](shell-and-output.md), and [agent task/node/references](jobs.md). They are ordinary procedures with no host calls; records for arbitrary payloads stay exact.
+Use `(input 'source)` or `(input "source")` for long, multi-line, or syntax-sensitive strings—especially `files/edit` payloads (`(files/edit "f.rs" (list (replace-text (input 'old) (input 'new))))`) and `sessions/prompt` / `channels/send` bodies—to avoid noisy backslash escaping. Inputs are immutable literal data and are not evaluated. For edit payloads and `replace-text`, see [Files](files.md). Pure descriptor constructors hide fixed wire tags: [scripts/file and scripts/inline](scripts.md) and [system/exec-step and system/script-step](shell-and-output.md). They are ordinary procedures with no host calls; records for arbitrary payloads stay exact.
 
 ```scheme
 (let-fields ([text sha256] (files/read "README.md"))

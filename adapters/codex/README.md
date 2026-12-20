@@ -82,9 +82,4 @@ Look for `cant@cant-local` first under `available`, then under `installed` with 
 
 ## Packaging notes
 
-This bundle uses Codex’s `.codex-plugin/plugin.json` + `.mcp.json` + `hooks/hooks.json` + `skills/` layout because Codex CLI 0.171.0 skips plugin-bundled hooks when a root Agent Plugins `plugin.json` is present. The [repo marketplace](../../.agents/plugins/marketplace.json) points to this directory. Codex caches the package without following external skill symlinks, so `skills/cant-steel/` must be a real copy of the canonical [`skills/steel/`](../../skills/steel/). After editing the canonical skill, refresh and check the bundle from the repo root:
-
-```sh
-rsync -a --delete skills/steel/ adapters/codex/skills/cant-steel/
-diff -r skills/steel adapters/codex/skills/cant-steel
-```
+This bundle uses Codex’s `.codex-plugin/plugin.json` + `.mcp.json` + `hooks/hooks.json` + `skills/` layout because Codex CLI 0.171.0 skips plugin-bundled hooks when a root Agent Plugins `plugin.json` is present. The [repo marketplace](../../.agents/plugins/marketplace.json) points to this directory. Codex caches the package without following external skill symlinks, so the bundled skills must be real Markdown files. Follow the [native generation and check instructions](../../docs/skill-projection.md#regenerating-the-checked-in-files) rather than copying Pi's tree directly: the bundled Codex tool profile disables delegates.

@@ -1,6 +1,6 @@
 ---
 name: cant-pools
-description: "Configure and operate Cant workspace pools (`~/.config/cant/config.json`, native Git/jj slots, external Git worktree pool hooks), run `workspaces/*` lifecycle operations, recover dirty/missing slots, and follow pooled-slot hygiene."
+description: Configure and operate Cant workspace pools (`~/.config/cant/config.json`, native Git/jj slots, external Git worktree pool hooks), run workspace lifecycle operations, recover dirty/missing slots, and follow pooled-slot hygiene.
 ---
 
 # Cant workspace pools

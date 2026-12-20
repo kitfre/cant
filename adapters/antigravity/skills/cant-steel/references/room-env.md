@@ -36,8 +36,9 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 
 ;; Read a value (checks <your-handle>/<name> first, then room/<name>)
 (room/get "room/scope")
-(room/get "scope")          ;; resolves room/scope if no personal scope exists
-(room/get "scope" #:meta #t) ;; full metadata envelope including rev & owner
+(room/get "scope")                      ;; resolves room/scope if no personal scope exists
+(room/get "peer/status" #:default #f)   ;; return #f (or json-null / any JSON value) if absent
+(room/get "scope" #:meta #t)            ;; full metadata envelope including rev & owner
 
 ;; Compile and call a shared function (or fetch a value) with read-set tracking
 ((room/use 'room/verify) #:crate "daemon")
@@ -49,6 +50,38 @@ By default, writes go into your own namespace (`<your-handle>/<name>`) so peers 
 ```
 
 All `room/*` calls take an optional `#:channel` (defaulting to `CANT_ROOM_CHANNEL` when set by a workbench, or your single joined room).
+
+## Pinning a room computation
+
+A client can pin a shared function by its exact `room/` key and revision. Use the function's `rev`, not the room or document revision. Only share when authorized. For an existing function, skip the write and review the source in `meta` before pinning:
+
+```scheme
+(room/share (greet state) (obj (message (get state 'label))))
+(define meta (room/get "room/greet" #:meta #t))
+(obj (key (get meta 'key)) (revision (get meta 'rev)))
+```
+
+- A changed or missing pin fails. Each invocation runs in a fresh sandboxed Steel VM process with built-ins and active client-mounted preludes, not your workspace bindings, history or host capabilities. Define private helpers inside the shared function.
+- The client supplies a JSON object. When it also requests a shared data key, Cant adds the current `state.data = {key, revision, value}`. The value is JSON, not code. The complete input is limited to 64 KiB; the result must be JSON-safe and at most 512 KiB.
+- Rendering and control constructors depend on the client. Use `op=search` or `op=describe` for the mounted helpers and consult the client's skill for interaction details.
+
+## Reading published room documents
+
+A private preview is not a room document. After someone explicitly publishes in Kea, **members** of that open, unarchived room can fetch the saved value on demand. A public room or inherited `CANT_ROOM_CHANNEL` hint alone does not grant access.
+
+```scheme
+(room/documents)                       ;; latest metadata per document, sorted by ID
+(define saved (room/document "map"))    ;; latest value, not a metadata envelope
+(room/document "map" #:revision 1)     ;; a specific retained revision
+(room/documents #:channel "#demo")     ;; both reads accept #:channel
+;; For a saved text view, either key spelling works:
+(get saved 'text)
+(get saved "text")
+```
+
+Metadata fields are `id`, `title`, `revision`, `author` (source session ID or null) and `restored_from` (revision or null). Revisions start at 1; only the latest 20 are retained. Pass the listed revision to read exactly that snapshot. A saved record with a currently registered preview kind can be returned directly or reused as data without evaluating source text.
+
+These reads are separate from Room Env: no deltas, watches or stale-read tracking. Steel cannot write or restore a published document; `room/set` and `room/share` only update bindings.
 
 ## Ambient Deltas & Stale-Read Tracking
 
@@ -78,6 +111,14 @@ By default, Room Env updates are silent to idle agents (zero wasted wakeups). Wh
             #:equals 0
             #:once #t
             #:note "all sites migrated; run parity review")
+
+;; Wake on any value in a set (or use the steward/watch-peer! shorthand for peer status handoffs)
+(room/watch "ui/status"
+            #:when-field "status"
+            #:in (list "done" "blocked" "proposal" "question")
+            #:once #t
+            #:note "review peer handoff")
+(steward/watch-peer! "ui/status" "review peer handoff")
 
 ;; Inspect or clear watches
 (room/watches)

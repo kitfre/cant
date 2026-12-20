@@ -12,7 +12,7 @@ Prefer literal argv: `system/exec` for an executable, `system/pipeline` for shel
 
 Arguments are literal: shell syntax in argv is not evaluated.
 
-For an owned pooled cwd (including subdirectories), Cant supervises `system/exec`, `scripts/run`, every pipeline step and `background/start` until group exit. Do not daemonize children. Auto sccache respects forwarded and per-call `RUSTC_WRAPPER` overrides, including `""`. See [pooled workspaces](channels.md#pooled-workspaces).
+For an owned pooled cwd (including subdirectories), Cant supervises `system/exec`, `scripts/run`, every pipeline step and background processes until group exit. Do not daemonize children. Auto sccache respects forwarded and per-call `RUSTC_WRAPPER` overrides, including `""`. See [pooled workspaces](channels.md#pooled-workspaces).
 
 ## Shell-free pipelines
 

@@ -13,9 +13,9 @@ Use native slash/kebab-case procedures in the `cant` `repl` tool. Load targeted 
 - [Processes and output](references/shell-and-output.md) — argv, pipelines, bounded output.
 - [Scripts](references/scripts.md) — executable files and inline interpreters.
 - [REPL](references/repl.md) — retained state, inspection, native redefinition, explicit loss.
-- [Network](references/http.md) — HTTP requests and optional web search/fetch.
-- [Jobs](references/jobs.md) — background processes and delegated work.
-- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms, waiting for replies, and attaching spawned workers.
+- [Network](references/http.md) — HTTP requests and available network tools.
+- [Jobs](references/jobs.md) — long-running tasks and completion notices.
+- [Peers and channels](references/channels.md) — discovering other local agents, opening channels/rooms, workbench rooms and waiting for replies.
 - [Shared room environment](references/room-env.md) — publishing live values/functions (`room/def`, `room/share`, `room/use`), pinning room computations, deltas, stale reads, and `room/watch` wakeups.
 
 ## Browse source first

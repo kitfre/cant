@@ -29,6 +29,8 @@ jobs:
           node-version: '24'
       - name: Build daemon and Steel runner for Pi integration tests
         run: cargo +stable build --locked -p cant --bins
+      - name: Check native skill bundles
+        run: python3 scripts/skills.py --check
       - name: Test Pi adapter
         working-directory: adapters/pi
         env:

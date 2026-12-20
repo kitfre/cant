@@ -14,8 +14,10 @@ parameter/result schemas and `arguments`. Don't write a second guest signature.
 
 `CapabilityMeta::call_shape()` in `capability/arguments.rs` derives an ordered
 view, not another schema or a validator. Alternatives share only common required
-fields; `allOf` combines requirements. Unsupported shapes such as open maps
-stay single-value calls. The original schemas remain available to discovery.
+fields; `allOf` combines requirements. Inference uses the first array-valued
+combinator in `anyOf`, `oneOf`, `allOf` order without merging sibling constraints.
+Named properties work when `additionalProperties` is omitted; an explicitly
+open map falls back to a single value. Discovery keeps the original schemas.
 
 ## Projection and dispatch
 

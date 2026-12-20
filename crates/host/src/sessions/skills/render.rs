@@ -8,8 +8,15 @@ use std::collections::HashSet;
 const PREFIX: &str = "<!--cant:";
 const VERSION: &str = "<!--cant:skill-v1-->";
 
+// Reserve the version declaration at the start of the body, not incidental
+// examples elsewhere. A misplaced leading declaration must fail validation,
+// not silently turn all its alternatives into ordinary text.
+pub(super) fn is_template(source: &str) -> bool {
+    extract_markdown_body(source)
+        .is_some_and(|body| body.trim_start().starts_with("<!--cant:skill-"))
+}
+
 /// Render one complete SKILL.md without interpreting Markdown or performing I/O.
-/// A reserved marker anywhere requires the exact opt-in and strict header.
 pub fn render(source: &str, language: &str) -> Result<String, String> {
     if !is_slug(language) {
         return Err("Invalid skill language ID".into());
@@ -17,7 +24,7 @@ pub fn render(source: &str, language: &str) -> Result<String, String> {
     if source.len() > MAX_BYTES {
         return Err("Skill exceeds 256 KiB".into());
     }
-    if !source.contains(PREFIX) {
+    if !is_template(source) {
         parse_skill_document(source).ok_or("Invalid SKILL.md")?;
         return Ok(source.to_owned());
     }
@@ -91,6 +98,10 @@ mod tests {
         }
         let literal = format!("{HEADER}{{{{name}}}}\r\n{{{{{{{{");
         assert_eq!(render(&literal, "other").unwrap(), literal);
+        let example = format!(
+            "{HEADER}Example: `{VERSION}`\n<!--cant:slot sample steel-->text<!--cant:end-->"
+        );
+        assert_eq!(render(&example, "mock").unwrap(), example);
         let doc = template("α<!--cant:slot fence-1 steel-->```scheme\n  1\n```<!--cant:end-->β<!--cant:slot tail steel--> <!--cant:end-->");
         assert_eq!(
             render(&doc, "steel").unwrap(),
@@ -119,6 +130,7 @@ mod tests {
         }
         for source in [
             format!("{HEADER}\n{VERSION}\nx"),
+            template("x").replace("skill-v1", "skill-v2"),
             template(&"x".repeat(MAX_BYTES)),
             template("x").replace("name: demo", "name: ../bad"),
         ] {
