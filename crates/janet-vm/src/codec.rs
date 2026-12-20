@@ -1,7 +1,7 @@
 //! Private copy format (not a checkpoint): one-byte tags, LE integers,
 //! u32 byte lengths / element counts. See bridge.c for the other direction.
-use super::{CAP, DEPTH, Error, Key, NODES, Value};
-use std::collections::HashSet;
+use super::{CAP, DEPTH, Discovery, Error, Key, NODES, Origin, Prefix, Sample, Value, Visible};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Encoder {
@@ -113,22 +113,123 @@ impl<'a> Reader<'a> {
     fn len(&mut self) -> Result<usize, Error> {
         Ok(u32::from_le_bytes(self.fixed()?) as usize)
     }
-    fn string(&mut self) -> Result<String, Error> {
+    fn bytes(&mut self) -> Result<&'a [u8], Error> {
         let n = self.len()?;
-        let bytes = self
-            .bytes
-            .split_off(..n)
-            .ok_or(Error("short Janet string"))?;
-        Ok(str::from_utf8(bytes)
+        self.bytes.split_off(..n).ok_or(Error("short Janet string"))
+    }
+    fn string(&mut self) -> Result<String, Error> {
+        Ok(str::from_utf8(self.bytes()?)
             .map_err(|_| Error("invalid Janet UTF-8"))?
             .to_owned())
     }
-    pub fn doc(&mut self) -> Result<Option<String>, Error> {
-        match self.value(0)? {
-            Value::Nil => Ok(None),
-            Value::String(s) => Ok(Some(s)),
-            _ => Err(Error("bad Janet doc")),
+    fn prefix(&mut self) -> Result<Prefix, Error> {
+        let truncated = match self.fixed()? {
+            [b'+'] => true,
+            [b'='] => false,
+            [b'?'] => {
+                return Ok(Prefix {
+                    text: String::new(),
+                    truncated: false,
+                    invalid: true,
+                });
+            }
+            _ => return Err(Error("bad Janet prefix")),
+        };
+        let raw = self.bytes()?;
+        let text = match str::from_utf8(raw) {
+            Ok(text) => text,
+            // A byte cap can split the last character of otherwise valid UTF-8.
+            Err(e) if truncated && e.error_len().is_none() => {
+                str::from_utf8(&raw[..e.valid_up_to()]).map_err(|_| Error("bad Janet prefix"))?
+            }
+            Err(_) => {
+                return Ok(Prefix {
+                    text: String::new(),
+                    truncated,
+                    invalid: true,
+                });
+            }
+        };
+        Ok(Prefix {
+            text: text.to_owned(),
+            truncated,
+            invalid: false,
+        })
+    }
+    fn sample(&mut self) -> Result<Sample, Error> {
+        Ok(match self.fixed()? {
+            [b'n'] => Sample::Nil,
+            [b'0'] => Sample::Null,
+            [b't'] => Sample::Bool(true),
+            [b'f'] => Sample::Bool(false),
+            [b'd'] => Sample::Number(f64::from_le_bytes(self.fixed()?)),
+            [b'i'] => Sample::I64(i64::from_le_bytes(self.fixed()?)),
+            [b'u'] => Sample::U64(u64::from_le_bytes(self.fixed()?)),
+            [b's'] => Sample::String(self.prefix()?),
+            [b'k'] => Sample::Keyword(self.prefix()?),
+            [b'y'] => Sample::Symbol(self.prefix()?),
+            [b'a'] => Sample::Other("array"),
+            [b'['] => Sample::Other("tuple"),
+            [b'm'] => Sample::Other("table"),
+            [b'{'] => Sample::Other("struct"),
+            [b'b'] => Sample::Other("buffer"),
+            [b'F'] => Sample::Other("function"),
+            [b'C'] => Sample::Other("cfunction"),
+            [b'r'] => Sample::Other("fiber"),
+            [b'A'] => Sample::Other("abstract"),
+            [b'p'] => Sample::Other("pointer"),
+            [b'?'] => Sample::Other("unknown"),
+            _ => return Err(Error("bad Janet sample")),
+        })
+    }
+    pub fn discovery(mut self) -> Result<Discovery, Error> {
+        // Layers arrive lowest first. Only an actual user slot can shadow
+        // a builtin; never use the inspected value to infer provenance.
+        let mut rows = BTreeMap::new();
+        while !self.bytes.is_empty() {
+            let layer = self.fixed()?;
+            let Ok(name) = str::from_utf8(self.bytes()?) else {
+                return Ok(Discovery::Limit);
+            };
+            if name.chars().count() > 1024 {
+                return Ok(Discovery::Limit);
+            }
+            let shadow = match rows.get(name) {
+                Some(Visible {
+                    origin: Origin::User { .. },
+                    ..
+                }) => return Err(Error("duplicate Janet user binding")),
+                prior => prior.is_some(),
+            };
+            let origin = match layer {
+                [b'U'] => Origin::User {
+                    shadows_builtin: shadow,
+                },
+                [b'C'] if !shadow => Origin::Core,
+                [b'H'] if !shadow => Origin::Host(u32::from_le_bytes(self.fixed()?)),
+                _ => return Err(Error("bad Janet binding layer")),
+            };
+            let (doc, sample) = if matches!(origin, Origin::Host(_)) {
+                (None, Sample::Other("function"))
+            } else {
+                let doc = match self.fixed()? {
+                    [b'n'] => None,
+                    [b's'] => Some(self.prefix()?),
+                    _ => return Err(Error("bad Janet doc")),
+                };
+                (doc, self.sample()?)
+            };
+            rows.insert(
+                name,
+                Visible {
+                    name: name.to_owned(),
+                    origin,
+                    doc,
+                    sample,
+                },
+            );
         }
+        Ok(Discovery::Rows(rows.into_values().collect()))
     }
     pub fn value(&mut self, depth: usize) -> Result<Value, Error> {
         self.nodes += 1;

@@ -12,8 +12,8 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { START, INSTALL, LOOKUP, EVAL, RESUME, DENY };
-enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, MISSING, HOST, USER, CORE };
+enum Op { START, INSTALL, SCAN, EXACT, EVAL, RESUME, DENY };
+enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT };
 typedef struct { size_t len, printed; uint32_t serial; } Report;
 
 typedef struct {
@@ -309,20 +309,145 @@ static void encode(Writer *w, Janet x, int depth, int display) {
     text(w, 'o', janet_formatc("<%t>", x));
 }
 
-static int lookup(Bridge *b, Reader *r, Writer *w, Report *out) {
-    JanetTable *owner = NULL;
-    Janet sym = janet_symbolv(r->p, (int32_t)r->n);
-    Janet entry = janet_table_get_ex(b->env, sym, &owner);
-    if (!owner) return MISSING;
-    if (owner != b->base && owner != b->env) {
-        Janet serial = janet_get(entry, janet_ckeywordv("serial"));
-        if (!janet_checkint(serial)) return FATAL;
-        out->serial = janet_unwrap_integer(serial);
-        return HOST;
+/* Discovery has its own shallow wire format (src/codec.rs). Never ask a
+ * guest value for a property, a description or even its abstract name. */
+enum { DOC_BYTES = 8192, EXACT_BYTES = 512, LIST_BYTES = 128, NAME_BYTES = 4096 };
+static void prefix(Writer *w, JanetString s, size_t cap) {
+    size_t n = janet_string_length(s);
+    byte(w, n > cap ? '+' : '=');
+    if (n > cap) n = cap;
+    number(w, n, 4);
+    put(w, s, n);
+}
+
+static void sample(Writer *w, Janet v, size_t cap) {
+    switch (janet_type(v)) {
+        case JANET_NIL: byte(w, 'n'); break;
+        case JANET_BOOLEAN: byte(w, janet_truthy(v) ? 't' : 'f'); break;
+        case JANET_NUMBER: {
+            double d = janet_unwrap_number(v);
+            uint64_t bits;
+            memcpy(&bits, &d, sizeof(bits));
+            byte(w, 'd'); number(w, bits, 8); break;
+        }
+        case JANET_STRING: byte(w, 's'); prefix(w, janet_unwrap_string(v), cap); break;
+        case JANET_KEYWORD: byte(w, 'k'); prefix(w, janet_unwrap_keyword(v), cap); break;
+        case JANET_SYMBOL: byte(w, 'y'); prefix(w, janet_unwrap_symbol(v), cap); break;
+        case JANET_ABSTRACT: {
+            const JanetAbstractType *type = janet_abstract_type(janet_unwrap_abstract(v));
+            if (type == &null_type) byte(w, '0');
+            else if (type == &janet_s64_type) { byte(w, 'i'); number(w, (uint64_t)janet_unwrap_s64(v), 8); }
+            else if (type == &janet_u64_type) { byte(w, 'u'); number(w, janet_unwrap_u64(v), 8); }
+            else byte(w, 'A');
+            break;
+        }
+        case JANET_ARRAY: byte(w, 'a'); break;
+        case JANET_TUPLE: byte(w, '['); break;
+        case JANET_TABLE: byte(w, 'm'); break;
+        case JANET_STRUCT: byte(w, '{'); break;
+        case JANET_BUFFER: byte(w, 'b'); break;
+        case JANET_FUNCTION: byte(w, 'F'); break;
+        case JANET_CFUNCTION: byte(w, 'C'); break;
+        case JANET_FIBER: byte(w, 'r'); break;
+        case JANET_POINTER: byte(w, 'p'); break;
     }
-    Janet doc = janet_get(entry, janet_ckeywordv("doc"));
-    encode(w, doc, 0, 0);
-    return owner == b->base ? CORE : USER;
+}
+
+typedef struct { Janet doc, ref, macro, redef, value, serial; } Fields;
+static void local_info(Writer *w, JanetTable *entry, const Fields *keys, int inputs, size_t cap) {
+    Janet doc = janet_table_rawget(entry, keys->doc);
+    if (janet_checktype(doc, JANET_NIL)) byte(w, 'n');
+    else {
+        byte(w, 's');
+        if (janet_checktype(doc, JANET_STRING)) prefix(w, janet_unwrap_string(doc), DOC_BYTES);
+        else byte(w, '?');
+    }
+    if (inputs) { byte(w, '{'); return; } /* Never inspect the input cell. */
+    /* Follow only a real one-slot variable/dynamic-definition cell. A plain
+     * macro, like a def, uses :value even if it also carries :ref metadata. */
+    Janet ref = janet_table_rawget(entry, keys->ref);
+    if (janet_checktype(ref, JANET_ARRAY) &&
+        (!janet_truthy(janet_table_rawget(entry, keys->macro)) ||
+          janet_truthy(janet_table_rawget(entry, keys->redef)))) {
+        JanetArray *cell = janet_unwrap_array(ref);
+        if (cell->count == 1) sample(w, cell->data[0], cap);
+        else byte(w, '?');
+    } else sample(w, janet_table_rawget(entry, keys->value), cap);
+}
+
+/* janet_table_rawget cannot limit probes. Mirror the pinned janet_maphash
+ * and janet_dict_find_shallow for interned symbols only, under the GC lock.
+ * A nil/false tombstone continues the chain; only nil/nil ends a miss. */
+static int symbol_slot(const JanetTable *layer, JanetSymbol key, const JanetKV **slot) {
+    *slot = NULL;
+    if (!layer->count) return OK;
+    int32_t i = (uint32_t)janet_string_hash(key) & (layer->capacity - 1);
+    for (int n = 0; n < 1024; n++) {
+        const JanetKV *kv = &layer->data[i];
+        if (janet_checktype(kv->key, JANET_SYMBOL) && janet_unwrap_symbol(kv->key) == key) {
+            *slot = kv;
+            return OK;
+        }
+        if (janet_checktype(kv->key, JANET_NIL) && janet_checktype(kv->value, JANET_NIL)) return OK;
+        if (++i == layer->capacity) i = 0;
+    }
+    return LIMIT;
+}
+
+/* Emit physical layers in precedence order, low to high. The Rust fold
+ * resolves shadows without probing every other table once per name. */
+static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
+    if (r->n > NAME_BYTES) return LIMIT;
+    JanetSymbol key = exact ? janet_symbol(r->p, (int32_t)r->n) : NULL;
+    /* Intern once per request, not once per binding. The GC is locked. */
+    const Fields keys = {
+        janet_ckeywordv("doc"), janet_ckeywordv("ref"), janet_ckeywordv("macro"),
+        janet_ckeywordv("redef"), janet_ckeywordv("value"), janet_ckeywordv("serial")
+    };
+    JanetTable *layers[] = {b->base, b->env->proto, b->env};
+    const char owners[] = {'C', 'H', 'U'};
+    size_t slots = 65536, rows = 16384, probes = 1 << 20;
+    size_t cap = exact ? EXACT_BYTES : LIST_BYTES;
+    for (int i = 0; i < 3; i++) {
+        JanetTable *layer = layers[i];
+        if (i == 1 && layer == b->base) continue; /* No host layer installed. */
+        const JanetKV *data = layer->data;
+        int32_t count = layer->capacity;
+        if (exact) {
+            if (symbol_slot(layer, key, &data) != OK) return LIMIT;
+            if (!data) continue;
+            count = 1;
+        } else {
+            if ((size_t)count > slots) return LIMIT;
+            slots -= count;
+        }
+        for (int32_t j = 0; j < count; j++) {
+            Janet sym = data[j].key;
+            if (!janet_checktype(sym, JANET_SYMBOL)) continue;
+            Janet v = data[j].value;
+            if (janet_checktype(v, JANET_NIL)) continue;
+            if (!janet_checktype(v, JANET_TABLE)) return FATAL;
+            JanetTable *entry = janet_unwrap_table(v);
+            JanetSymbol name = janet_unwrap_symbol(sym);
+            size_t len = janet_string_length(name);
+            /* Reserve one worst-case row, including its tags and lengths. */
+            if (!rows || len > NAME_BYTES || CAP - w->len < len + DOC_BYTES + cap + 32) return LIMIT;
+            rows--;
+            size_t cost = i == 1 ? 1 : 5; /* maximum raw keyword lookups */
+            if ((size_t)entry->capacity > probes / cost) return LIMIT;
+            probes -= cost * entry->capacity;
+            text(w, owners[i], name);
+            if (i == 1) {
+                Janet id = janet_table_rawget(entry, keys.serial);
+                if (!janet_checkint(id) || janet_unwrap_integer(id) <= 0) return FATAL;
+                number(w, janet_unwrap_integer(id), 4);
+            } else {
+                int inputs = i == 0 && name == janet_unwrap_symbol(b->inputs_key);
+                local_info(w, entry, &keys, inputs, cap);
+            }
+        }
+    }
+    return OK;
 }
 
 /* Parse everything before compiling anything: even compilation can change
@@ -445,7 +570,10 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     switch (op) {
         case START: start(b); break;
         case INSTALL: install(b, &r); break;
-        case LOOKUP: event = lookup(b, &r, &w, out); break;
+        case SCAN: case EXACT:
+            event = discover(b, &r, &w, op == EXACT);
+            if (event != OK) w.len = 0;
+            break;
         case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         default: event = FATAL;
     }

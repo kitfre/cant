@@ -89,6 +89,10 @@ struct Gate {
 
 impl Gate {
     fn start() -> (Self, oneshot::Receiver<CallContext>) {
+        Self::with_catalog(CapabilityCatalog::new())
+    }
+
+    fn with_catalog(catalog: CapabilityCatalog) -> (Self, oneshot::Receiver<CallContext>) {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("index.txt"), FILE).unwrap();
         // Copy every frame *before* forwarding it. Neither paths nor guest data
@@ -108,7 +112,7 @@ done
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-        let catalog = Arc::new(CapabilityCatalog::new());
+        let catalog = Arc::new(catalog);
         let reads = Arc::new(AtomicUsize::new(0));
         let (capture, ctx) = oneshot::channel();
         catalog.register(Arc::new(Counted {
@@ -149,20 +153,25 @@ done
         )
     }
 
-    fn calls(&self) -> Vec<(String, Value)> {
+    fn trace(&self) -> Vec<ChildMessage> {
         fs::read_to_string(self.dir.path().join("frames"))
             .unwrap()
             .lines()
-            .filter_map(
-                |line| match serde_json::from_str::<ChildMessage>(line).unwrap() {
-                    ChildMessage::ToolCall {
-                        request: HostCallRequest::Path { path, args },
-                        ..
-                    } => Some((path.join("/"), args)),
-                    ChildMessage::ToolCall { .. } => panic!("unexpected non-path call"),
-                    _ => None,
-                },
-            )
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.trace()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ChildMessage::ToolCall {
+                    request: HostCallRequest::Path { path, args },
+                    ..
+                } => Some((path.join("/"), args)),
+                ChildMessage::ToolCall { .. } => panic!("unexpected non-path call"),
+                _ => None,
+            })
             .collect()
     }
 
@@ -229,24 +238,18 @@ done
             reply.text
         );
     }
-    async fn describe(&mut self) -> Value {
-        self.run(ReplRequest::Describe {
-            name: "files/read".into(),
-        })
-        .await
-        .raw_value
-        .unwrap()
-    }
-    async fn search(&mut self) -> Value {
-        self.run(ReplRequest::Search {
-            query: Some("files/".into()),
-            origin: None,
-            offset: None,
-            limit: None,
-        })
-        .await
-        .raw_value
-        .unwrap()
+    async fn meta(&mut self, request: Value) -> Value {
+        let reply = self.run(serde_json::from_value(request).unwrap()).await;
+        assert!(
+            !reply.is_error && reply.submission_id.is_none(),
+            "{}",
+            reply.text
+        );
+        let value = reply.raw_value.unwrap();
+        let body = value.to_string();
+        // The real host must render the entire page, not append a clipping hint.
+        assert!(body.len() <= 32 * 1024 && reply.text.ends_with(&body));
+        value
     }
 }
 
@@ -257,8 +260,11 @@ fn clean(s: &str) -> String {
 async fn host_gate() {
     let (mut g, capture) = Gate::start();
     let (info, _) = g.mgr.tool_info("janet", &[], Some(SID)).await.unwrap();
-    let desc = g.describe().await;
-    assert_eq!(g.search().await["items"], json!([desc]));
+    let desc = g.meta(json!({"op":"describe","name":"files/read"})).await;
+    assert_eq!(
+        g.meta(json!({"op":"search","query":"files/"})).await["items"],
+        json!([desc])
+    );
     let doc = desc["doc"].as_str().unwrap();
     let signature = desc["signature"].as_str().unwrap();
     assert!(signature.contains("FileRead") && signature.contains(":limit"));
@@ -367,10 +373,13 @@ async fn host_gate() {
         assert_eq!(args, enqueued);
     }
     g.ok("(def files/read 7)").await;
-    let shadow = g.describe().await;
+    let shadow = g.meta(json!({"op":"describe","name":"files/read"})).await;
     assert_eq!(shadow["origin"], "user");
     assert!(shadow.get("apiPath").is_none());
-    assert_eq!(g.search().await["items"], json!([]));
+    assert_eq!(
+        g.meta(json!({"op":"search","query":"files/"})).await["items"],
+        json!([shadow])
+    );
     g.counts(2, 4);
     g.mgr.shutdown().await;
 }
@@ -378,6 +387,242 @@ async fn host_gate() {
 #[tokio::test]
 async fn real_host() {
     timeout(Duration::from_secs(20), host_gate()).await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_follows_shadow_not_wrapper_identity() {
+    let (mut g, _capture) = Gate::start();
+    let name = "tools/demo/read";
+    let prose = json!({"op":"search","query":"EcHo a deMo ObJeCt"});
+    assert_eq!(
+        g.meta(prose.clone()).await["items"][0]["apiPath"],
+        "demo.read"
+    );
+    for origin in ["user", "all"] {
+        let item = g
+            .meta(json!({"op":"inspect","name":name,"origin":origin}))
+            .await;
+        assert_eq!(item["initialized"], origin == "all");
+    }
+    let setup = g
+        .eval(
+            r#"(def alias tools/demo/read)
+(def tools/demo/read {:serial 1} alias)
+(var visits 0)
+(defn trigger [] (set visits 1) (print "called") (alias {}))
+(def describe trigger)
+(def bad :doc 1)
+(def cycle @[])
+(array/push cycle cycle)
+42"#,
+        )
+        .await;
+    assert!(!setup.is_error, "{}", setup.text);
+    let missing = g
+        .run(ReplRequest::Describe {
+            name: "(trigger)".into(),
+        })
+        .await;
+    assert!(
+        missing.is_error
+            && missing.submission_id.is_none()
+            && missing.text.contains("Unknown binding")
+    );
+    assert_eq!(
+        g.meta(json!({"op":"inspect","name":"(trigger)"})).await["kind"],
+        "missing"
+    );
+    assert_eq!(
+        g.meta(json!({"op":"describe","name":"bad"})).await["docInvalid"],
+        true
+    );
+    assert_eq!(
+        g.meta(json!({"op":"inspect","name":"cycle"})).await["preview"],
+        "<array>"
+    );
+    for (i, active) in [true, false, true].into_iter().enumerate() {
+        if i != 0 {
+            assert!(g
+                .session
+                .set_capabilities(if active { vec![spec()] } else { vec![] })
+                .is_empty());
+        }
+        let winner = g.meta(json!({"op":"describe","name":name})).await;
+        assert_eq!(winner["origin"], "user");
+        assert_eq!(winner["shadowsBuiltin"], active);
+        assert!(winner.get("apiPath").is_none() && winner.get("provenance").is_none());
+        assert_eq!(
+            g.meta(json!({"op":"search","query":name})).await["items"],
+            json!([winner])
+        );
+        let unmatched = g.meta(prose.clone()).await;
+        assert_eq!(unmatched["total"], 0);
+        assert_eq!(unmatched["docsTruncated"], true); // invalid user doc
+    }
+    let user = g.meta(json!({"op":"inspect"})).await;
+    assert!(user["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["origin"] == "user"));
+    assert_eq!(g.meta(json!({"op":"history"})).await["total"], 1);
+    let after = g.eval("visits").await;
+    assert_eq!(after.raw_value, Some(json!(0)));
+    assert_eq!(after.submission_id, Some(setup.submission_id.unwrap() + 1));
+    g.denied("(tools/demo/read {})", "retired binding").await;
+    g.denied("(alias {})", "retired binding").await;
+    g.counts(0, 0);
+    assert!(g.trace().iter().all(|frame| matches!(
+        frame,
+        ChildMessage::Ready { .. } | ChildMessage::Complete { .. }
+    )));
+    g.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_sigma_is_context_independent() {
+    let (mut g, _capture) = Gate::start();
+    g.ok(r#"(def ΟΣ 1) (def Ος 2) (def Οσ 3)
+(def a "ΟΣ" nil) (def b "Ος" nil) (def c "Οσ" nil)"#)
+        .await;
+    for query in ["Σ", "σ", "ς", "ΟΣ"] {
+        let page = g
+            .meta(json!({"op":"search","origin":"user","query":query}))
+            .await;
+        let names: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "b", "c", "ΟΣ", "Ος", "Οσ"], "{query}");
+    }
+    for (name, preview) in [("ΟΣ", "1"), ("Ος", "2"), ("Οσ", "3")] {
+        let exact = g.meta(json!({"op":"inspect","name":name})).await;
+        assert_eq!(exact["preview"], preview);
+    }
+    g.counts(0, 0);
+    g.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_prefixes_and_byte_pages() {
+    let (mut g, _capture) = Gate::start();
+    let doc = format!("{}needle{}past-prefix", "a".repeat(3000), "b".repeat(6000));
+    let mut forms = format!("(def giant \"{doc}\" :demo)\n");
+    let names: Vec<_> = (0..53).map(|i| format!("page-{i:02}")).collect();
+    for name in names.iter().rev() {
+        forms.push_str(&format!("(def {name} \"{}\" nil)\n", "\\n".repeat(750)));
+    }
+    g.ok(&forms).await;
+    for (q, count) in [("NeEdLe", 1), ("past-prefix", 0), ("not-present", 0)] {
+        let result = g
+            .meta(json!({"op":"search","origin":"user","query":q}))
+            .await;
+        assert_eq!(result["docsTruncated"], true);
+        assert_eq!(result["total"], count);
+        if count == 1 {
+            let hit = &result["items"][0];
+            assert_eq!(hit["name"], "giant");
+            assert_eq!(hit["docTruncated"], true);
+            assert_eq!(hit["doc"].as_str().unwrap().len(), 2048);
+        }
+    }
+    let mut seen = Vec::new();
+    loop {
+        let result = g.meta(json!({"op":"search","query":"page-","origin":"user","offset":seen.len(),"limit":50})).await;
+        assert_eq!(result["total"], names.len());
+        let items = result["items"].as_array().unwrap();
+        assert!(!items.is_empty() && items.len() < 50);
+        seen.extend(
+            items
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_owned()),
+        );
+        if result["hasMore"] == false {
+            assert!(result["nextOffset"].is_null());
+            break;
+        }
+        assert_eq!(result["nextOffset"], seen.len());
+    }
+    assert_eq!(seen, names);
+    let end = g.meta(json!({"op":"inspect","offset":usize::MAX})).await;
+    assert_eq!(end["total"], 54);
+    assert_eq!(end["hasMore"], false);
+    assert_eq!(end["items"], json!([]));
+
+    // An unrepresentable symbol must not silently disappear from totals.
+    g.ok(&format!("(def {} 1)", "x".repeat(1025))).await;
+    let limited = g
+        .run(ReplRequest::Search {
+            query: None,
+            origin: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(
+        limited.is_error
+            && limited.text.contains("Discovery limit")
+            && limited.submission_id.is_none()
+    );
+    assert_eq!(
+        g.meta(json!({"op":"inspect","name":"giant"})).await["preview"],
+        ":demo"
+    );
+    assert_eq!(g.ok("7").await, 7);
+    g.counts(0, 0);
+    g.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_catalog_search_is_complete_without_host_clipping() {
+    let catalog = CapabilityCatalog::new();
+    capabilities::register_builtin_capabilities(&catalog);
+    let expected = catalog.metas().len() + 1; // plus the synthetic adapter
+    let (mut g, _capture) = Gate::with_catalog(catalog);
+    // The search index includes checked prose beyond the displayed prefix.
+    let mut long = spec();
+    long.description = format!("{}catalog-tail", "雪".repeat(900));
+    assert!(g.session.set_capabilities(vec![long]).is_empty());
+    let matched = g.meta(json!({"op":"search","query":"catalog-tail"})).await;
+    assert_eq!(matched["items"][0]["docTruncated"], true);
+    assert_ne!(matched["docsTruncated"], true);
+    let mut offset = 0;
+    let mut paths = std::collections::BTreeSet::new();
+    loop {
+        let result = g
+            .meta(json!({"op":"search","query":"","offset":offset,"limit":50}))
+            .await;
+        let items = result["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        for row in items {
+            if let Some(path) = row["apiPath"].as_str() {
+                assert!(paths.insert(path.to_owned()));
+            }
+        }
+        offset += items.len();
+        if result["hasMore"] == false {
+            assert_eq!(result["total"], offset);
+            break;
+        }
+        assert_eq!(result["nextOffset"], offset);
+    }
+    assert_eq!(paths.len(), expected);
+    println!("{offset} visible bindings; {expected} distinct catalog paths, no clipped host pages");
+    assert!(paths.contains("files.read"));
+    assert_eq!(
+        g.meta(json!({"op":"inspect","name":"inputs"}))
+            .await
+            .get("preview"),
+        None
+    );
+    assert_eq!(
+        g.meta(json!({"op":"inspect","origin":"all"})).await["total"],
+        offset
+    );
+    g.counts(0, 0);
+    g.mgr.shutdown().await;
 }
 
 #[tokio::test]
@@ -394,7 +639,7 @@ async fn multi_form_files_and_literal_inputs() {
     let guide = g.eval(code).await;
     assert_eq!(guide.raw_value, Some(json!("# Build")), "{}", guide.text);
     let text = clean(&guide.text);
-    let desc = g.describe().await;
+    let desc = g.meta(json!({"op":"describe","name":"files/read"})).await;
     let doc = clean(desc["doc"].as_str().unwrap());
     assert!(
         text.split_once(&doc).unwrap().0.contains("files/read"),

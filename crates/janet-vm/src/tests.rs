@@ -12,6 +12,18 @@ fn vm() -> Vm {
     vm.install(&[tool(1)]).unwrap();
     vm
 }
+fn rows(vm: &mut Vm, name: Option<&str>) -> Vec<Visible> {
+    let Discovery::Rows(items) = vm.discover(name).unwrap() else {
+        panic!("discovery limit")
+    };
+    items
+}
+fn exact(vm: &mut Vm, name: &str) -> Option<Visible> {
+    let mut items = rows(vm, Some(name));
+    assert!(items.len() <= 1);
+    assert!(items.iter().all(|row| row.name == name));
+    items.pop()
+}
 fn eval(vm: &mut Vm, code: &str) -> Value {
     match vm.eval(code, &BTreeMap::new()).unwrap().event {
         Event::Complete(v) => v,
@@ -47,15 +59,19 @@ fn lifecycle() {
     assert_eq!(eval(&mut first, "(+ 40 2)"), Value::I64(42));
     drop(first);
     let mut next = Vm::new().unwrap();
-    assert_eq!(next.lookup("demo/read").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut next, "demo/read"), None);
 }
 #[test]
 fn native_help_and_shadow() {
     let mut vm = vm();
-    assert_eq!(vm.lookup("demo/read").unwrap(), Lookup::Host(1));
+    assert_eq!(exact(&mut vm, "demo/read").unwrap().origin, Origin::Host(1));
     assert!(matches!(
-        vm.lookup("print").unwrap(),
-        Lookup::Core { doc: Some(_) }
+        exact(&mut vm, "print"),
+        Some(Visible {
+            origin: Origin::Core,
+            doc: Some(_),
+            ..
+        })
     ));
     let doc = vm.eval("(doc demo/read)", &BTreeMap::new()).unwrap();
     assert!(doc.console.contains("Read a fixture."), "{doc:?}");
@@ -66,12 +82,14 @@ fn native_help_and_shadow() {
             .contains("demo/read")
     );
     eval(&mut vm, "(def demo/read \"My own doc.\" demo/read)");
+    let user = exact(&mut vm, "demo/read").unwrap();
     assert_eq!(
-        vm.lookup("demo/read").unwrap(),
-        Lookup::User {
-            doc: Some("My own doc.".into())
+        user.origin,
+        Origin::User {
+            shadows_builtin: true
         }
     );
+    assert_eq!(user.doc.unwrap().text, "My own doc.");
     vm.install(&[tool(2)]).unwrap();
     assert!(
         vm.eval("(doc demo/read)", &BTreeMap::new())
@@ -91,7 +109,7 @@ fn native_help_after_retirement() {
             .contains("Read a fixture.")
     );
     vm.install(&[]).unwrap();
-    assert_eq!(vm.lookup("demo/read").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut vm, "demo/read"), None);
     let miss = vm.eval("(doc demo/read)", &BTreeMap::new()).unwrap();
     assert_eq!(miss.event, Event::Complete(Value::Nil));
     assert_eq!(miss.console, "symbol demo/read not found.\n");
@@ -124,7 +142,7 @@ fn raw_yield_and_resumption() {
     );
     assert_eq!(reply(&mut vm, &Value::I64(9)), Value::I64(9));
     vm.install(&[]).unwrap();
-    assert_eq!(vm.lookup("demo/read").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut vm, "demo/read"), None);
     assert_eq!(call(&mut vm, "(alias)").0, 1);
 }
 #[test]
@@ -225,7 +243,7 @@ fn definitions_are_data_not_source() {
     let mut vm = vm();
     let doc = "\") (def injected 42) #";
     vm.install(&[Binding { doc, ..tool(2) }]).unwrap();
-    assert_eq!(vm.lookup("injected").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut vm, "injected"), None);
     assert!(
         vm.eval("(doc demo/read)", &BTreeMap::new())
             .unwrap()
@@ -261,7 +279,7 @@ fn definitions_are_data_not_source() {
         }],
     ] {
         assert!(vm.install(&invalid).is_err());
-        assert_eq!(vm.lookup("demo/read").unwrap(), Lookup::Host(2));
+        assert_eq!(exact(&mut vm, "demo/read").unwrap().origin, Origin::Host(2));
     }
 }
 #[test]
@@ -298,7 +316,7 @@ fn restricted_core_and_invalid_forms() {
         "module/find",
         "--",
     ] {
-        assert_eq!(vm.lookup(name).unwrap(), Lookup::Missing);
+        assert_eq!(exact(&mut vm, name), None);
     }
     for source in [
         "",
@@ -315,7 +333,7 @@ fn restricted_core_and_invalid_forms() {
             "{source}"
         );
     }
-    assert_eq!(vm.lookup("never").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut vm, "never"), None);
     assert!(matches!(
         eval(&mut vm, "(defn identity [x] x)"),
         Value::Opaque(_)
@@ -334,7 +352,12 @@ fn output_and_pending_lifecycle() {
     assert_eq!(step.console, "before\n");
     assert!(matches!(step.event, Event::Call { .. }));
     assert!(vm.eval("1", &BTreeMap::new()).is_err());
-    assert!(vm.lookup("get").is_err());
+    assert!(vm.discover(Some("get")).is_err());
+    assert!(vm.discover(None).is_err());
+    assert_eq!(
+        vm.discover(Some(&"x".repeat(1025))).unwrap(),
+        Discovery::Limit
+    );
     assert!(vm.install(&[]).is_err());
     assert_eq!(vm.resume(Ok(&Value::Nil)).unwrap().console, "after\n");
     assert!(vm.resume(Ok(&Value::Nil)).is_err());
@@ -416,7 +439,7 @@ fn parse_all_before_effects() {
         let step = vm.eval(&code, &BTreeMap::new()).unwrap();
         assert!(matches!(step.event, Event::Failed(_)), "{step:?}");
         assert!(step.console.is_empty());
-        assert_eq!(vm.lookup("unseen").unwrap(), Lookup::Missing);
+        assert_eq!(exact(&mut vm, "unseen"), None);
     }
     assert_eq!(
         eval(&mut vm, &format!("{}nil", "1 ".repeat(4095))),
@@ -500,7 +523,7 @@ fn literal_inputs_are_fresh_but_explicit_copies_persist() {
     ] {
         let step = vm.eval(bad, &first).unwrap();
         assert!(matches!(step.event, Event::Failed(_)), "{bad}: {step:?}");
-        assert!(matches!(vm.lookup("inputs").unwrap(), Lookup::Core { .. }));
+        assert_eq!(exact(&mut vm, "inputs").unwrap().origin, Origin::Core);
         assert_eq!(
             eval(&mut vm, "[(empty? inputs) (read-x)]"),
             Value::Tuple(vec![Value::Bool(true), Value::Nil])
@@ -548,7 +571,7 @@ fn repeated_suspension_keeps_forms_and_inputs_alive() {
     drop(vm);
     let mut next = Vm::new().unwrap();
     assert_eq!(eval(&mut next, "(empty? inputs)"), Value::Bool(true));
-    assert_eq!(next.lookup("numbers").unwrap(), Lookup::Missing);
+    assert_eq!(exact(&mut next, "numbers"), None);
 }
 
 #[test]
@@ -736,4 +759,195 @@ fn documented_workflows() {
     ));
     assert_eq!(reply(&mut vm, &Value::Null), Value::I64(9));
     assert_eq!(eval(&mut vm, "later"), Value::I64(9));
+}
+
+#[test]
+fn discovery_resolves_owners_before_filtering() {
+    let mut vm = vm();
+    let host = exact(&mut vm, "demo/read").unwrap();
+    assert_eq!(host.origin, Origin::Host(1));
+    assert!(host.doc.is_none());
+    eval(
+        &mut vm,
+        r#"
+        (def alias demo/read)
+        (def demo/read {:serial 2} alias)
+        (def print nil)
+        (def λ false)"#,
+    );
+    for (id, shadow) in [(1, true), (0, false), (2, true)] {
+        if id == 0 {
+            vm.install(&[]).unwrap();
+        } else {
+            vm.install(&[tool(id)]).unwrap();
+        }
+        let all = rows(&mut vm, None);
+        assert!(all.windows(2).all(|w| w[0].name < w[1].name));
+        assert!(
+            !all.iter()
+                .any(|r| matches!(r.name.as_str(), "out" | "err" | "module-paths"))
+        );
+        for (name, shadows_builtin) in [
+            ("demo/read", shadow),
+            ("alias", false),
+            ("print", true),
+            ("λ", false),
+        ] {
+            let row = all.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(exact(&mut vm, name).as_ref(), Some(row));
+            assert_eq!(row.origin, Origin::User { shadows_builtin });
+            assert_eq!(row.doc, None);
+        }
+    }
+    assert_eq!(call(&mut vm, "(demo/read)").0, 1);
+    reply(&mut vm, &Value::Nil);
+}
+
+#[test]
+fn discovery_never_calls_shadowed_helpers_or_walks_graphs() {
+    let mut vm = vm();
+    let code = r#"
+        (var count 0)
+        (defn touch [] (set count (+ count 1)) (print 1) (demo/read))
+        (def bad :macro touch)
+        (def doc touch) (def type touch) (def string touch) (def get touch)
+        (def cycle @[0]) (put cycle 0 cycle)
+        (def big (range 100000))
+        (var flag true) (set flag false)
+        (def absent nil) (def present cant/null)
+        (def hi (int/u64 "18446744073709551615"))
+        (def lo (int/s64 "-9223372036854775808"))
+        (def sym 'word) (def key :word) (def text "word") nil"#;
+    let input = BTreeMap::from([("x".into(), "private".into())]);
+    assert_eq!(
+        vm.eval(code, &input).unwrap().event,
+        Event::Complete(Value::Nil)
+    );
+    let all = rows(&mut vm, None);
+    let sample = |name: &str| &all.iter().find(|r| r.name == name).unwrap().sample;
+    assert_eq!(sample("inputs"), &Sample::Other("struct"));
+    assert_eq!(sample("bad"), &Sample::Other("function"));
+    assert_eq!(sample("cycle"), &Sample::Other("array"));
+    assert_eq!(sample("big"), &Sample::Other("array"));
+    assert_eq!(sample("flag"), &Sample::Bool(false));
+    assert_eq!(sample("absent"), &Sample::Nil);
+    assert_eq!(sample("present"), &Sample::Null);
+    assert_eq!(sample("lo"), &Sample::I64(i64::MIN));
+    assert_eq!(sample("hi"), &Sample::U64(u64::MAX));
+    assert_eq!(sample("sym").type_name(), "symbol");
+    assert_eq!(sample("key").type_name(), "keyword");
+    assert_eq!(sample("text").type_name(), "string");
+    assert_eq!(exact(&mut vm, "(touch)"), None);
+    assert_eq!(exact(&mut vm, "touch\0suffix"), None);
+    assert_eq!(eval(&mut vm, "count"), Value::I64(0));
+}
+
+#[test]
+fn discovery_marks_invalid_and_clipped_prefixes() {
+    let mut vm = vm();
+    let code = format!(
+        r#"
+        (def bad :doc "\xff")
+        (def malformed "\xff" 1)
+        (def embedded "text\0body" "a\0b")
+        (def odd-ref {{:ref @[1 2]}} 1)
+        (def clipped "{}λ" "{}λ{}λ") nil"#,
+        "d".repeat(8191),
+        "x".repeat(127),
+        "y".repeat(382)
+    );
+    eval(&mut vm, &code);
+    let all = rows(&mut vm, None);
+    let find = |name: &str| all.iter().find(|row| row.name == name).unwrap();
+    for name in ["bad", "malformed"] {
+        let doc = find(name).doc.as_ref().unwrap();
+        assert!(doc.invalid && doc.text.is_empty());
+    }
+    assert!(matches!(&find("bad").sample, Sample::String(p) if p.invalid && p.text.is_empty()));
+    let clipped = find("clipped");
+    let doc = clipped.doc.as_ref().unwrap();
+    assert!(doc.truncated && !doc.invalid && doc.text.len() == 8191);
+    assert!(
+        matches!(&clipped.sample, Sample::String(p) if p.truncated && !p.invalid && p.text.len() == 127)
+    );
+    assert_eq!(
+        exact(&mut vm, "odd-ref").unwrap().sample,
+        Sample::Other("unknown")
+    );
+    let embedded = exact(&mut vm, "embedded").unwrap();
+    assert_eq!(embedded.doc.unwrap().text, "text\0body");
+    assert!(matches!(embedded.sample, Sample::String(p) if p.text == "a\0b"));
+    let row = exact(&mut vm, "clipped").unwrap();
+    assert!(
+        matches!(row.sample, Sample::String(p) if p.truncated && !p.invalid && p.text.len() == 511)
+    );
+}
+
+#[test]
+fn discovery_limits_are_recoverable_and_exact_is_independent() {
+    // Clone the same metadata over many bindings. One case exceeds the
+    // copied-byte cap, the other exceeds the metadata table probe budget.
+    let names = (0..270)
+        .map(|i| format!("x{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let attrs = (0..1024)
+        .map(|i| format!(":k{i} 1"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for metadata in [format!("\"{}\"", "x".repeat(8192)), format!("{{{attrs}}}")] {
+        let mut vm = vm();
+        let code = format!("(def [{names}] {metadata} (range 270)) (def small 42)");
+        eval(&mut vm, &code);
+        assert_eq!(vm.discover(None).unwrap(), Discovery::Limit);
+        assert_eq!(
+            exact(&mut vm, "small").unwrap().sample,
+            Sample::Number(42.0)
+        );
+        assert_eq!(exact(&mut vm, "unknown"), None);
+        assert_eq!(eval(&mut vm, "(+ small 1)"), Value::I64(43));
+    }
+}
+
+#[test]
+fn discovery_bounds_exact_probes_not_layer_size() {
+    // In pinned Janet's base-33 hash, aZ and b9 contribute equally. All
+    // these symbols start 17 slots from the end, forcing wraparound.
+    let name = |i: u32| {
+        let mut s = String::from("q");
+        for bit in 0..11 {
+            s.push_str(if i & (1 << bit) == 0 { "aZ" } else { "b9" });
+        }
+        s
+    };
+    let mut vm = vm();
+    let code = (0..1024)
+        .map(|i| format!("(def {} {i})\n", name(i)))
+        .collect::<String>();
+    eval(&mut vm, &code);
+    assert_eq!(
+        exact(&mut vm, &name(1023)).unwrap().sample,
+        Sample::Number(1023.0)
+    );
+    eval(&mut vm, &format!("(def {} 1024)", name(1024)));
+    // Neither an existing name just beyond the cap nor an inconclusive
+    // miss may be reported as absent. Unrelated lookups still work.
+    for i in [1024, 1025] {
+        assert_eq!(vm.discover(Some(&name(i))).unwrap(), Discovery::Limit);
+    }
+    assert_eq!(exact(&mut vm, "+").unwrap().origin, Origin::Core);
+    assert_eq!(exact(&mut vm, "missing"), None);
+}
+
+#[test]
+fn discovery_never_clips_distinct_names_to_the_same_key() {
+    let mut vm = vm();
+    let name = "λ".repeat(1024);
+    eval(&mut vm, &format!("(def {name} 1) (def {name}x 2)"));
+    assert_eq!(vm.discover(None).unwrap(), Discovery::Limit);
+    assert_eq!(
+        vm.discover(Some(&format!("{name}x"))).unwrap(),
+        Discovery::Limit
+    );
+    assert_eq!(exact(&mut vm, &name).unwrap().sample, Sample::Number(1.0));
 }

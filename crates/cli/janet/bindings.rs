@@ -1,10 +1,10 @@
 //! Authority lives here, not in Janet globals or the public spelling of a
 //! function. Captured functions may outlive the registration that created them.
 use crate::{error, Reply};
-use cant_janet_vm::{Binding, Lookup, Vm};
+use cant_janet_vm::{Binding, Discovery, Origin, Sample, Visible, Vm};
 use cant_lang_janet::{validate_snapshot, CheckedBinding};
 use cant_protocol::runner::{Bindings, ReplOrigin, RunnerReplOp};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, io};
 
 #[derive(Default)]
@@ -58,59 +58,219 @@ impl Registry {
     }
 
     pub fn metadata(&self, vm: &mut Vm, op: RunnerReplOp) -> io::Result<Reply> {
-        let (query, offset, limit) = match op {
-            RunnerReplOp::Describe { name } => {
-                return Ok(match vm.lookup(&name).map_err(io::Error::other)? {
-                    Lookup::Host(id) => self
-                        .get(id)
-                        .filter(|b| b.name() == name)
-                        .map(CheckedBinding::describe)
-                        .ok_or_else(|| error("JanetError", "Unknown binding")),
-                    Lookup::User { doc } => {
-                        Ok(json!({"name":name, "origin":"user", "kind":"binding", "doc":doc}))
-                    }
-                    Lookup::Core { doc } => {
-                        Ok(json!({"name":name, "origin":"builtin", "kind":"binding", "doc":doc}))
-                    }
-                    Lookup::Missing => Err(error("JanetError", "Unknown binding")),
-                });
-            }
-            RunnerReplOp::Search {
-                query,
-                origin: None | Some(ReplOrigin::All),
+        let inspect = matches!(op, RunnerReplOp::Inspect { .. });
+        let (name, query, origin, offset, limit) = match op {
+            RunnerReplOp::Describe { name } => (Some(name), None, None, None, None),
+            RunnerReplOp::Inspect {
+                name,
+                origin,
                 offset,
                 limit,
-            } => (
-                query.unwrap_or_default().to_lowercase(),
-                offset.unwrap_or(0),
-                limit.unwrap_or(20).clamp(1, 50),
-            ),
-            _ => {
+            } => (name, None, origin, offset, limit),
+            RunnerReplOp::Search {
+                query,
+                origin,
+                offset,
+                limit,
+            } => (None, query, origin, offset, limit),
+            RunnerReplOp::Eval { .. } => unreachable!(),
+        };
+        if name
+            .as_deref()
+            .is_some_and(|n| n.is_empty() || n.chars().count() > 1024)
+            || query.as_deref().is_some_and(|q| q.chars().count() > 4096)
+        {
+            return Ok(Err(error("JanetError", "Invalid binding name or query")));
+        }
+        let user_only = origin.map_or(inspect && name.is_none(), |o| o == ReplOrigin::User);
+        let query = search_key(query.as_deref().unwrap_or_default());
+        let Discovery::Rows(rows) = vm.discover(name.as_deref()).map_err(io::Error::other)? else {
+            return Ok(Err(error(
+                "JanetError",
+                "Discovery limit exceeded; try an exact name",
+            )));
+        };
+        // The VM supplies sorted visible winners, never separate rows for a
+        // shadow and its hidden prototype. Check ownership before filtering.
+        if rows.windows(2).any(|w| w[0].name >= w[1].name) {
+            return Err(io::Error::other("Inconsistent Janet discovery order"));
+        }
+        let mut matches = Vec::new();
+        let mut docs_truncated = false;
+        for item in &rows {
+            if name.as_ref().is_some_and(|n| n != &item.name) {
+                return Err(io::Error::other("Unexpected Janet discovery name"));
+            }
+            if item.name.chars().count() > 1024 {
                 return Ok(Err(error(
                     "JanetError",
-                    "Only catalog search and exact describe are supported",
-                )))
+                    "Binding name exceeds discovery limit",
+                )));
             }
-        };
-        let mut matches = Vec::new();
-        for (&id, b) in &self.live {
-            if (b.name().to_lowercase().contains(&query) || b.doc().to_lowercase().contains(&query))
-                && matches!(vm.lookup(b.name()).map_err(io::Error::other)?, Lookup::Host(serial) if serial == id)
+            let host = match item.origin {
+                Origin::Host(id) => Some(
+                    self.get(id)
+                        .filter(|b| b.name() == item.name)
+                        .ok_or_else(|| io::Error::other("Inconsistent Janet binding serial"))?,
+                ),
+                _ => None,
+            };
+            if user_only && !matches!(item.origin, Origin::User { .. }) {
+                continue;
+            }
+            // This flag covers the entire eligible search space, including
+            // nonmatches. Display clipping below never affects matching.
+            let doc = if let Some(b) = host {
+                b.doc()
+            } else if let Some(d) = &item.doc {
+                docs_truncated |= d.truncated || d.invalid;
+                if d.invalid {
+                    ""
+                } else {
+                    &d.text
+                }
+            } else {
+                ""
+            };
+            if query.is_empty()
+                || search_key(&item.name).contains(&query)
+                || host.is_some_and(|b| search_key(b.signature()).contains(&query))
+                || search_key(doc).contains(&query)
             {
-                matches.push(b);
+                matches.push((item, host));
             }
         }
-        matches.sort_unstable_by_key(|b| b.name());
-        let total = matches.len();
-        let items: Vec<_> = matches
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(CheckedBinding::describe)
-            .collect();
-        let next = offset + items.len();
-        Ok(Ok(
-            json!({"items":items,"total":total,"hasMore":next<total,"nextOffset":(next<total).then_some(next)}),
-        ))
+        if let Some(name) = name {
+            return Ok(match matches.pop() {
+                Some((item, host)) => Ok(row(item, host, inspect)),
+                None if inspect => {
+                    Ok(json!({"name":name,"kind":"missing","type":"unknown","initialized":false}))
+                }
+                None => Err(error("JanetError", "Unknown binding")),
+            });
+        }
+        page(
+            matches,
+            inspect,
+            docs_truncated,
+            offset.unwrap_or(0),
+            limit.unwrap_or(20).clamp(1, 50),
+        )
     }
+}
+
+// Substrings must match independently of surrounding word boundaries. Unlike
+// str::to_lowercase, scalar lowercase never turns Σ into a contextual final ς.
+fn search_key(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
+fn page(
+    matches: Vec<(&Visible, Option<&CheckedBinding>)>,
+    inspect: bool,
+    docs_truncated: bool,
+    offset: usize,
+    limit: usize,
+) -> io::Result<Reply> {
+    let total = matches.len();
+    // Reserve the envelope including two usize counts. Charge each escaped
+    // JSON row plus its separator; never advance past an omitted row.
+    let mut remaining = 32 * 1024 - 128;
+    let mut items = Vec::new();
+    for (item, host) in matches.into_iter().skip(offset).take(limit) {
+        let value = row(item, host, inspect);
+        let size = serde_json::to_vec(&value)?.len() + 1;
+        if size > remaining {
+            if items.is_empty() {
+                return Ok(Err(error("JanetError", "Binding exceeds page limit")));
+            }
+            break;
+        }
+        remaining -= size;
+        items.push(value);
+    }
+    let next = offset.saturating_add(items.len());
+    let mut page = json!({
+        "items": items, "total": total, "hasMore": next < total,
+        "nextOffset": (next < total).then_some(next),
+    });
+    if !inspect && docs_truncated {
+        page["docsTruncated"] = true.into();
+    }
+    Ok(Ok(page))
+}
+
+fn row(item: &Visible, host: Option<&CheckedBinding>, inspect: bool) -> Value {
+    let mut row = if let Some(binding) = host {
+        let mut row = binding.describe();
+        row["type"] = item.sample.type_name().into();
+        row["shadowsBuiltin"] = false.into();
+        clip(&mut row, "signature", 2048);
+        row
+    } else {
+        let user = matches!(item.origin, Origin::User { .. });
+        let mut row = json!({
+            "name":item.name,"kind":"binding","type":item.sample.type_name(),"initialized":true,
+            "origin": if user { "user" } else { "builtin" },
+            "shadowsBuiltin":matches!(item.origin,Origin::User{shadows_builtin:true}),
+        });
+        if let Some(doc) = &item.doc {
+            if doc.invalid {
+                row["docInvalid"] = true.into();
+            } else {
+                row["doc"] = json!(doc.text);
+            }
+            if doc.truncated {
+                row["docTruncated"] = true.into();
+            }
+        }
+        if user && inspect {
+            preview(&mut row, &item.sample);
+        }
+        row
+    };
+    clip(&mut row, "doc", 2048);
+    row
+}
+
+fn clip(row: &mut Value, field: &str, limit: usize) {
+    if let Some(Value::String(text)) = row.get_mut(field) {
+        if text.len() > limit {
+            text.truncate(text.floor_char_boundary(limit));
+            row[format!("{field}Truncated")] = true.into();
+        }
+    }
+}
+
+// Only copied scalars and VM-provided type labels, never arbitrary graphs or
+// user-defined printers. This is a preview, not a value for host dispatch.
+fn preview(row: &mut Value, sample: &Sample) {
+    let text = match sample {
+        Sample::Nil => "nil".into(),
+        Sample::Null => "cant/null".into(),
+        Sample::Bool(x) => x.to_string(),
+        Sample::Number(x) => x.to_string(),
+        Sample::I64(x) => x.to_string(),
+        Sample::U64(x) => x.to_string(),
+        Sample::String(p) | Sample::Keyword(p) | Sample::Symbol(p) => {
+            if p.truncated {
+                row["previewTruncated"] = true.into();
+            }
+            if p.invalid {
+                row["previewInvalid"] = true.into();
+                return;
+            }
+            match sample {
+                Sample::String(_) => format!("{:?}", p.text),
+                Sample::Keyword(_) => format!(":{}", p.text.escape_debug()),
+                _ => p.text.escape_debug().to_string(),
+            }
+        }
+        Sample::Other(ty) => format!("<{ty}>"),
+    };
+    row["preview"] = text.into();
+    clip(row, "preview", 256);
 }

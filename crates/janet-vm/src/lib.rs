@@ -48,13 +48,64 @@ pub struct Binding<'a> {
     pub name: &'a str,
     pub doc: &'a str,
 }
+
+/// A limit is recoverable. Never infer missing names or totals from a partial scan.
 #[derive(Debug, PartialEq)]
-pub enum Lookup {
-    Host(u32),
-    User { doc: Option<String> },
-    Core { doc: Option<String> },
-    Missing,
+pub enum Discovery {
+    Rows(Vec<Visible>),
+    Limit,
 }
+#[derive(Debug, PartialEq)]
+pub struct Visible {
+    pub name: String,
+    pub origin: Origin,
+    pub doc: Option<Prefix>,
+    pub sample: Sample,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    User { shadows_builtin: bool },
+    Host(u32),
+    Core,
+}
+#[derive(Debug, PartialEq)]
+pub struct Prefix {
+    pub text: String,
+    pub truncated: bool,
+    /// Malformed metadata or bytes. Text is empty, never lossily converted.
+    pub invalid: bool,
+}
+/// Shallow inspection only. Unlike `Value`, a sample is never a tool argument.
+#[derive(Debug, PartialEq)]
+pub enum Sample {
+    Nil,
+    Null,
+    Bool(bool),
+    Number(f64),
+    I64(i64),
+    U64(u64),
+    String(Prefix),
+    Keyword(Prefix),
+    Symbol(Prefix),
+    Other(&'static str),
+}
+impl Sample {
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Self::Nil => "nil",
+            Self::Null => "cant/null",
+            Self::Bool(_) => "boolean",
+            Self::Number(_) => "number",
+            Self::I64(_) => "int/s64",
+            Self::U64(_) => "int/u64",
+            Self::String(_) => "string",
+            Self::Keyword(_) => "keyword",
+            Self::Symbol(_) => "symbol",
+            Self::Other(name) => name,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Step {
     pub console: String,
@@ -82,7 +133,8 @@ impl std::error::Error for Error {}
 enum Op {
     Start,
     Install,
-    Lookup,
+    Scan,
+    Exact,
     Eval,
     Resume,
     Deny,
@@ -161,20 +213,25 @@ impl Vm {
         self.control(Op::Install, &data.bytes)
     }
 
-    /// Read the actual defining layer. Matching a value or its name alone
-    /// would give user shadows the provenance of a catalog procedure.
-    pub fn lookup(&mut self, name: &str) -> Result<Lookup, Error> {
-        let (tag, r) = self.run(Op::Lookup, name.as_bytes())?;
-        let mut input = Reader::new(&self.buffer[..r.len]);
-        let result = match tag {
-            4 => Lookup::Missing,
-            5 => Lookup::Host(r.serial),
-            6 => Lookup::User { doc: input.doc()? },
-            7 => Lookup::Core { doc: input.doc()? },
-            _ => return Err(Error("Janet lookup failed")),
+    /// Inspect idle bindings without running a guest form. Exact requests
+    /// bypass scan limits but can hit probe or selected-entry limits.
+    /// Oversized names return `Discovery::Limit` before checking VM state,
+    /// even while a call is suspended.
+    pub fn discover(&mut self, name: Option<&str>) -> Result<Discovery, Error> {
+        let (op, data) = match name {
+            Some(s) if s.len() > 4096 || s.chars().count() > 1024 => return Ok(Discovery::Limit),
+            Some(s) => (Op::Exact, s.as_bytes()),
+            None => (Op::Scan, &[][..]),
         };
-        input.finish()?;
-        Ok(result)
+        let (tag, r) = self.run(op, data)?;
+        if r.printed != 0 {
+            return Err(Error("unexpected Janet discovery output"));
+        }
+        match tag {
+            0 => Reader::new(&self.buffer[..r.len]).discovery(),
+            4 => Ok(Discovery::Limit),
+            _ => Err(Error("Janet discovery failed")),
+        }
     }
 
     /// Parse the entire submission, then run forms in order, returning the
