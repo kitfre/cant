@@ -1,0 +1,320 @@
+//! Real isolated interpreter, scripted parent. Never invoke a provider or daemon.
+use cant_host::{
+    capability::{Arguments, CapabilityMeta},
+    language::GuestLanguage,
+};
+use cant_lang_monty::MontyLanguage;
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    process::{Command, Output, Stdio},
+};
+
+fn run(flags: &[&str], bytes: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cant-monty-runner"))
+        .args(flags)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+fn stream(frames: Vec<Value>, success: bool) -> Vec<Value> {
+    let mut bytes = Vec::new();
+    for frame in frames {
+        writeln!(bytes, "{frame}").unwrap();
+    }
+    writeln!(bytes, "{}", json!({"type":"shutdown"})).unwrap();
+    let output = run(&[], &bytes);
+    let mut replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(output.status.success(), success, "{replies:?}");
+    assert_eq!(
+        replies.remove(0),
+        json!({"type":"ready","protocolVersion":1,"runner":{"id":"monty-repl","programFormat":"python","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
+    );
+    replies
+}
+fn eval(id: u64, source: &str) -> Value {
+    json!({"type":"execute", "runId":"demo", "program":{"format":"python","source":source,"repl":{"op":"eval","submissionId":id}},"inputs":{},"bindings":{"apiPaths":[]}})
+}
+fn metadata(request: Value) -> Value {
+    let mut frame = eval(0, "");
+    frame["program"]["repl"] = request;
+    frame
+}
+fn native(mut frame: Value) -> Value {
+    let meta = CapabilityMeta {
+        tool_name: "demo.save".into(),
+        api_path: vec!["demo".into(), "save".into()],
+        description: "Save a fictional record.".into(),
+        params_schema: json!({"type":"object","required":["record"],"properties":{"record":{},"someFlag":{"type":"boolean"}}}),
+        result_schema: Value::Null,
+        arguments: Arguments::positional(&["record"]),
+    };
+    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage.project(vec![meta]).descriptors()});
+    frame
+}
+fn answer(value: Value) -> Value {
+    json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":true,"value":value})
+}
+
+#[test]
+fn host_calls_are_typed_once_and_partial_state_survives_errors() {
+    let frames = stream(vec![
+        native(eval(1,"x = demo_save({'count': 2}, some_flag=True)\nprint(x['savedId'])\nraise ValueError('stop')")),
+        answer(json!({"savedId":42})),
+        native(eval(2,"x['savedId']")),
+        native(eval(3,"demo_save(2, some_flag='yes')")),
+        native(eval(4,"demo_save(2)")),
+        json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":false,"error":{"name":"DemoError","message":"not saved"}}),
+        native(eval(5,"demo_save(3) is None")), answer(Value::Null),
+    ], true);
+    assert_eq!(frames.len(), 9);
+    assert_eq!(
+        frames[0]["request"],
+        json!({"kind":"path","path":["demo","save"],"args":{"record":{"count":2},"someFlag":true}})
+    );
+    assert_eq!(frames[1]["values"], json!(["42\n"]));
+    assert_eq!(frames[2]["error"]["name"], "ValueError");
+    assert_eq!(frames[3]["value"]["preview"], "42");
+    assert_eq!(frames[4]["ok"], false);
+    assert!(frames[6]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("DemoError: not saved"));
+    assert_eq!(frames[8]["value"]["preview"], "True");
+}
+
+#[test]
+fn aliases_cannot_route_to_revoked_replaced_or_guessed_capabilities() {
+    let frames = stream(
+        vec![
+            native(eval(1, "saved = demo_save; demo_save = 17")),
+            native(eval(2, "saved(1)")),
+            answer(json!(7)),
+            native(eval(3, "demo_save")),
+            eval(4, "saved(2)"),
+            native(eval(5, "saved(3)")),
+            native(eval(6, "demo_save")),
+            native(eval(7, "demo_delete(2)")),
+            native(eval(8, "tools.demo.save(2)")),
+            native(eval(9, "demo.save(2)")),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 10);
+    assert_eq!(frames[2]["value"]["preview"], "7");
+    for i in [3, 6] {
+        assert_eq!(frames[i]["value"]["preview"], "17");
+    }
+    for i in [4, 5, 7, 8, 9] {
+        assert_eq!(frames[i]["error"]["name"], "NameError");
+    }
+    let frames = stream(
+        vec![eval(1, "demo_save=23"), native(eval(2, "demo_save"))],
+        true,
+    );
+    assert_eq!(frames[1]["value"]["preview"], "23");
+}
+
+#[test]
+fn readding_a_name_never_reactivates_an_old_route() {
+    let frames = stream(
+        vec![
+            native(eval(1, "saved = demo_save")),
+            eval(2, "saved(2)"),
+            native(eval(3, "saved(3)")),
+            native(eval(4, "demo_save(4)")),
+            answer(json!(4)),
+            native(metadata(json!({"op":"describe","name":"demo_save"}))),
+            native(eval(5, "def demo_save(): return 0")),
+            native(metadata(json!({"op":"describe","name":"demo_save"}))),
+        ],
+        true,
+    );
+    for i in [1, 2] {
+        assert_eq!(frames[i]["error"]["name"], "NameError");
+    }
+    assert_eq!(frames[3]["request"]["args"], json!({"record":4}));
+    assert_eq!(frames[5]["value"]["origin"], "builtin");
+    assert_eq!(frames[7]["value"]["origin"], "user");
+    assert_eq!(frames[7]["value"]["type"], "function");
+}
+
+#[test]
+fn mounted_helpers_can_use_hosts_only_in_interactive_eval() {
+    let mut prelude = prelude();
+    prelude["source"] = json!("def card(text): return demo_save(text)");
+    let mut request = native(eval(1, "card('hello')"));
+    request["preludes"] = json!([prelude]);
+    let frames = stream(vec![request, answer(json!(123))], true);
+    assert_eq!(frames[0]["request"]["args"], json!({"record":"hello"}));
+    assert_eq!(frames[1]["value"]["preview"], "123");
+    let input = json!({"source":"lambda state: card('hello')", "state":{}, "preludes":[prelude]});
+    let out = run(&["--room-compute"], input.to_string().as_bytes());
+    assert!(!out.status.success() && out.stdout.is_empty());
+}
+
+#[test]
+fn bad_reply_or_snapshot_terminates_instead_of_retrying() {
+    for response in [
+        json!({"type":"cancel","runId":"demo"}),
+        json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":true}),
+        json!({"type":"tool_result","runId":"other","callId":"call_0","ok":true,"value":2}),
+    ] {
+        let frames = stream(vec![native(eval(1, "demo_save(1)")), response], false);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["type"], "tool_call");
+        assert_eq!(frames[1]["type"], "fatal");
+    }
+    let mut bad = native(eval(1, "demo_save(1)"));
+    bad["bindings"]["apiPaths"] = json!([["demo", "different"]]);
+    let mut wrong = eval(1, "42");
+    wrong["program"]["format"] = json!("scheme");
+    for frame in [bad, wrong] {
+        assert_eq!(stream(vec![frame], false)[0]["type"], "fatal");
+    }
+}
+
+#[test]
+fn inputs_are_per_submission_and_results_are_bounded_snapshots() {
+    let mut first = eval(11, "read = input_text; s=[read('key')]; s");
+    first["inputs"] = json!({"key":"literal"});
+    let frames = stream(
+        vec![
+            first,
+            eval(12, "s.append(1); read('key')"),
+            eval(13, "result(11).append('x'); last_result()"),
+            eval(14, "[v['id'] for v in results()]"),
+            eval(15, "x="),
+            eval(16, "s"),
+        ],
+        true,
+    );
+    assert_eq!(frames[1]["ok"], false);
+    assert_eq!(frames[2]["value"]["preview"], "['literal']");
+    assert_eq!(frames[3]["value"]["preview"], "[13, 11]");
+    assert_eq!(frames[4]["error"]["name"], "SyntaxError");
+    assert_eq!(frames[5]["value"]["preview"], "['literal', 1]");
+    assert_eq!(frames[5]["usage"]["evaluations"], 6);
+    let mut requests: Vec<_> = (1..=17).map(|id| eval(id, "42")).collect();
+    requests.push(eval(18, "result(1)"));
+    assert_eq!(stream(requests, true)[17]["ok"], false);
+}
+
+fn prelude() -> Value {
+    json!({"name":"demo", "language":"monty","preview_kinds":["sample/card"],"source":"def card(text, *, title=None):\n    return {'kind':'sample/card', 'text':text, 'title':title}\n", "exports":[{"name":"card","signature":"card(text, *, title=None)","doc":"Display a greeting"}],"sha256":"demo"})
+}
+fn mounted(mut frame: Value) -> Value {
+    frame["preludes"] = json!([prelude()]);
+    frame
+}
+
+#[test]
+fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries() {
+    let frames = stream(
+        vec![
+            mounted(eval(1, "id = 2; locals = 3; card('hello')")),
+            mounted(metadata(json!({"op":"search","query":"greeting"}))),
+            mounted(metadata(json!({"op":"inspect","limit":1}))),
+            mounted(metadata(json!({"op":"describe","name":"len"}))),
+            mounted(metadata(json!({"op":"describe","name":"no_such_name()"}))),
+            mounted(eval(2, "card=9; {'kind':'other','text':'hello'}")),
+            mounted(metadata(json!({"op":"describe","name":"card"}))),
+            eval(3, "42"),
+        ],
+        false,
+    );
+    assert_eq!(
+        frames[0]["value"]["view"],
+        json!({"kind":"sample/card","text":"hello","title":null})
+    );
+    assert_eq!(frames[1]["value"]["items"][0]["name"], "card");
+    assert_eq!(frames[2]["value"]["total"], 2);
+    assert_eq!(frames[2]["value"]["nextOffset"], 1);
+    assert_eq!(frames[3]["value"]["origin"], "builtin");
+    assert_eq!(frames[4]["value"]["kind"], "missing");
+    assert!(frames[5]["value"].get("view").is_none());
+    assert_eq!(frames[6]["value"]["preview"], "9");
+    assert_eq!(frames[6]["value"]["shadowsBuiltin"], true);
+    assert_eq!(frames[7]["type"], "fatal");
+}
+
+#[test]
+fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
+    let check = |p: Value| run(&["--check-prelude"], p.to_string().as_bytes());
+    assert_eq!(check(prelude()).stdout, b"true");
+    for source in [
+        "demo_save(1)",
+        "def card(a=demo_save(1)): return a",
+        "def wrong(): return 3",
+    ] {
+        let mut mount = prelude();
+        mount["source"] = json!(source);
+        let out = check(mount);
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    let mut duplicate = prelude();
+    duplicate["siblings"] = json!([prelude()]);
+    assert!(!check(duplicate).status.success());
+    let mut reserved = prelude();
+    reserved["reserved"] = json!(["card"]);
+    assert!(!check(reserved).status.success());
+    let compute = |source: &str| {
+        run(
+            &["--room-compute"],
+            json!({"source":source,"state":{"message":"demo_save(1)"},"preludes":[prelude()]})
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    let ok = compute("lambda state: card(state['message'])");
+    assert!(ok.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok.stdout).unwrap()["text"],
+        "demo_save(1)"
+    );
+    for source in [
+        "card",
+        "lambda state: demo_save(state)",
+        "lambda state: input_text('key')",
+        "lambda state: open('example')",
+        "lambda state: 'x'*524289",
+        "lambda state: {1:2}",
+        "lambda state: float('nan')",
+    ] {
+        let out = compute(source);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn os_and_resource_limits_do_not_poison_later_feeds() {
+    let frames = stream(
+        vec![
+            eval(1, "open('example')"),
+            eval(2, "import time; time.sleep(10)"),
+            eval(3, "'é'*40000"),
+            eval(4, "x=[]; x.append(x); x"),
+            eval(5, "print('x'*70000)"),
+            eval(6, "[1]*(10**10)"),
+            eval(7, "while True: pass"),
+            eval(8, "40+2"),
+        ],
+        true,
+    );
+    for i in [0, 1] {
+        assert_eq!(frames[i]["error"]["name"], "PermissionError");
+    }
+    assert_eq!(frames[2]["value"]["truncated"], true);
+    assert_eq!(frames[3]["value"]["retained"], false);
+    for i in [4, 5, 6] {
+        assert_eq!(frames[i]["ok"], false);
+    }
+    assert_eq!(frames[7]["value"]["preview"], "42");
+}

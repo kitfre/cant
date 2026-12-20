@@ -13,13 +13,23 @@ path = "src/main.rs"
 name = "cant-steel-runner"
 path = "steel/main.rs"
 
+[[bin]]
+name = "cant-monty-runner"
+path = "monty/main.rs"
+
 [dependencies]
 cant-host = { path = "../host" }
+cant-lang-monty = { path = "../lang-monty" }
 cant-lang-steel = { path = "../lang-steel" }
 cant-protocol = { path = "../protocol" }
 clap = { workspace = true }
 csv = "1"
 libc = { workspace = true }
+monty = "=1.7.0"
+monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
+monty-types = "=1.7.0"
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = "=0.0.21"
 serde = { workspace = true }
 serde_json = { workspace = true }
 steel-core = { version = "=0.8.3", default-features = false, features = ["std", "sandbox"] }
