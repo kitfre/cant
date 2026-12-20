@@ -1,10 +1,11 @@
-//! One interpreter per process. No filesystem or import resolver is installed.
+//! One interpreter per process. Only the trusted SDK can supply module source.
 use crate::{bridge::Bridge, values::bounded};
 use cant_protocol::runner::SerializedError;
 use monty::{MontyRepl, ReplProgress};
 use monty_types::{
     CompileOptions, DateTimeSource, ExcType, MontyException, MontyObject, NameLookupResult,
-    NamedValues, OsPolicy, PrintWriter, RandomStart, ResourceLimits, ResourceTracker, SleepMode,
+    NamedValues, OsFunctionCall, OsPolicy, PrintWriter, RandomStart, ResourceLimits,
+    ResourceTracker, SleepMode,
 };
 use std::{io, time::Duration};
 
@@ -57,8 +58,17 @@ impl Vm {
     /// Only fixed metadata probes, mounted definitions and one-shot compute.
     /// Never resume a suspension here, even if guest code would catch it.
     pub fn isolated(&mut self, source: &str, names: NamedValues) -> io::Result<MontyObject> {
+        self.definitions(source, names, None)
+    }
+
+    pub fn definitions(
+        &mut self,
+        source: &str,
+        names: NamedValues,
+        module: Option<monty_types::ModuleFile>,
+    ) -> io::Result<MontyObject> {
         let mut output = String::new();
-        let result = self.feed(source, names, &mut output, None)?;
+        let result = self.feed(source, names, &mut output, None, module)?;
         if !output.is_empty() {
             return Err(io::Error::other("Console output outside evaluation"));
         }
@@ -71,7 +81,13 @@ impl Vm {
         mut bridge: Bridge<'_>,
     ) -> io::Result<Result<MontyObject, SerializedError>> {
         let mut output = String::new();
-        let result = self.feed(source, NamedValues::new(), &mut output, Some(&mut bridge))?;
+        let result = self.feed(
+            source,
+            NamedValues::new(),
+            &mut output,
+            Some(&mut bridge),
+            None,
+        )?;
         bridge.console(output)?;
         Ok(result)
     }
@@ -82,6 +98,7 @@ impl Vm {
         names: NamedValues,
         output: &mut String,
         mut bridge: Option<&mut Bridge<'_>>,
+        mut module: Option<monty_types::ModuleFile>,
     ) -> io::Result<Result<MontyObject, SerializedError>> {
         let mut print = PrintWriter::CollectString(output, Some(64 * 1024));
         let mut step = self
@@ -98,6 +115,18 @@ impl Vm {
                 Err(e) => {
                     self.0 = Some(e.repl);
                     return Ok(Err(exception(e.error)));
+                }
+                // Only the bootstrap snippet can serve this single in-memory module.
+                // Later imports use Monty's cache, never a path lookup.
+                Ok(ReplProgress::OsCall(call))
+                    if module.is_some()
+                        && matches!(&call.function_call, OsFunctionCall::Import(i) if i.module == "cant") =>
+                {
+                    step = call.resume(
+                        monty_types::ExtFunctionResult::ModuleFile(module.take().unwrap()),
+                        print.reborrow(),
+                    );
+                    continue;
                 }
                 Ok(p) => p,
             };
@@ -131,5 +160,42 @@ impl Vm {
             };
         }
         unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdk;
+    use monty::{dump, Dump, Session, SessionRef};
+
+    #[test]
+    fn idle_vm_snapshot_restores_sdk_identity_without_replay() {
+        let mut vm = Vm::new();
+        sdk::install(&mut vm).unwrap();
+        sdk::bind(&mut vm, "cant:1:files_read", true).unwrap();
+        let before = vm.isolated(
+            "from cant import FileRead\np = FileRead('abc', True, True, 1, 1, 1, 3, 'sample', None)\nalias = p\np",
+            NamedValues::new(),
+        ).unwrap();
+        let bytes = dump(
+            "cant.py",
+            None,
+            &[],
+            SessionRef::Idle(vm.0.as_ref().unwrap()),
+        )
+        .unwrap();
+        drop(vm);
+        let Session::Idle(repl) = Dump::load(&bytes).unwrap().state else {
+            panic!("expected idle VM")
+        };
+        let mut restored = Vm(Some(*repl));
+        let mut inputs = NamedValues::new();
+        inputs.push("old", before);
+        let answer = restored.isolated(
+            "import cant\nassert cant.files is files and type(p) is cant.FileRead\nassert p is alias and alias is old\np.text",
+            inputs,
+        ).unwrap();
+        assert_eq!(answer.as_ref().as_str(), Some("abc"));
     }
 }

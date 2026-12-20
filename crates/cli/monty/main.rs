@@ -5,6 +5,7 @@ mod metadata;
 mod mounts;
 #[path = "../steel/process_setup.rs"]
 mod process_setup;
+mod sdk;
 mod values;
 mod vm;
 

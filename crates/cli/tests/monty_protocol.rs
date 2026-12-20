@@ -1,6 +1,7 @@
 //! Real isolated interpreter, scripted parent. Never invoke a provider or daemon.
 use cant_host::{
-    capability::{Arguments, CapabilityMeta},
+    capabilities::register_builtin_capabilities,
+    capability::{Arguments, CapabilityCatalog, CapabilityMeta},
     language::GuestLanguage,
 };
 use cant_lang_monty::MontyLanguage;
@@ -61,6 +62,159 @@ fn native(mut frame: Value) -> Value {
 }
 fn answer(value: Value) -> Value {
     json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":true,"value":value})
+}
+
+fn sdk(mut frame: Value) -> Value {
+    let catalog = CapabilityCatalog::new();
+    register_builtin_capabilities(&catalog);
+    let meta = catalog.get_by_tool_name("read").unwrap().meta().clone();
+    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage.project(vec![meta]).descriptors()});
+    frame
+}
+
+fn page() -> Value {
+    json!({"text":"one\ntwo", "complete":false, "coverageComplete":false, "startLine":1, "endLine":2,
+           "totalLines":3, "totalBytes":13, "sha256":"sample", "nextOffset":3})
+}
+
+#[test]
+fn sdk_import_and_prebound_method_share_a_live_route_and_preserve_records() {
+    let mut last = page();
+    last.as_object_mut().unwrap().remove("nextOffset");
+    last["text"] = json!("three");
+    last["coverageComplete"] = json!(true);
+    last["startLine"] = json!(3);
+    last["endLine"] = json!(3);
+    let frames = stream(
+        vec![
+            sdk(eval(
+                1,
+                r#"import cant
+assert cant.files is files
+from cant import FileRead, files
+assert files.read.__annotations__['return'] is FileRead
+assert FileRead.__annotations__['next_offset'] == (int | None)
+p = files.read('sample.txt', limit=2)
+assert type(p) is FileRead and p.text == 'one\ntwo'
+assert not p.complete and not p.coverage_complete
+assert (p.start_line, p.end_line, p.total_lines, p.total_bytes, p.sha256, p.next_offset) == (1, 2, 3, 13, 'sample', 3)
+(p, {'pages':[p], 'user':{'next_offset':3}})"#,
+            )),
+            answer(page()),
+            sdk(eval(
+                2,
+                "files.read(path='sample.txt', offset=p.next_offset)",
+            )),
+            answer(last),
+            sdk(eval(
+                3,
+                r#"def unexpected(*args): return files.read('unexpected')
+FileRead.__init__ = unexpected
+FileRead.__repr__ = unexpected
+a, b = result(1)
+assert a is b['pages'][0] and a is not p and type(a) is FileRead
+assert result(2).coverage_complete and result(2).next_offset is None
+assert type(b['user']) is dict
+p.text = 'changed'"#,
+            )),
+            sdk(metadata(json!({"op":"describe","name":"p"}))),
+            sdk(eval(4, "files_read('sample.txt', limit=2)['nextOffset']")),
+            answer(page()),
+            native(eval(5, "demo_save(b)")),
+            answer(Value::Null),
+        ],
+        true,
+    );
+    assert_eq!(frames.len(), 10);
+    assert_eq!(
+        frames[0]["request"],
+        json!({"kind":"path","path":["files","read"],"args":{"path":"sample.txt","limit":2}})
+    );
+    assert_eq!(frames[1]["value"]["retained"], true);
+    assert_eq!(
+        frames[2]["request"]["args"],
+        json!({"path":"sample.txt", "offset":3})
+    );
+    assert_eq!(frames[3]["value"]["type"], "FileRead");
+    assert_eq!(
+        frames[4]["error"]["name"], "FrozenInstanceError",
+        "{}",
+        frames[4]
+    );
+    assert_eq!(frames[5]["value"]["type"], "FileRead");
+    assert_eq!(frames[6]["request"], frames[0]["request"]);
+    assert_eq!(frames[7]["value"]["preview"], "3");
+    assert_eq!(
+        frames[8]["request"]["args"]["record"],
+        json!({"pages":[page()],"user":{"next_offset":3}})
+    );
+}
+
+#[test]
+fn sdk_rejects_bad_options_before_dispatch_and_reports_file_errors() {
+    let frames = stream(
+        vec![
+            sdk(eval(1, "files.read('demo', 2)")),
+            sdk(eval(2, "files.read('demo', unknown=True)")),
+            sdk(eval(3, "files.read('demo', limit=False)")),
+            sdk(eval(4, "files.read('demo', limit=-1)")),
+            sdk(eval(5, "files.read('demo', offset=0)")),
+            sdk(eval(6, "files.read('demo', limit=2001)")),
+            sdk(eval(7, "import unknown_package")),
+            sdk(eval(8, "files.read('missing.txt')")),
+            json!({"type":"tool_result","runId":"demo","callId":"call_0","ok":false,"error":{"name":"FileReadError","message":"missing.txt: no such file"}}),
+        ],
+        true,
+    );
+    for (i, frame) in frames[..6].iter().enumerate() {
+        assert_eq!(
+            frame["error"]["name"],
+            if i < 3 { "TypeError" } else { "ValueError" }
+        );
+    }
+    assert_eq!(frames[6]["error"]["name"], "PermissionError");
+    assert_eq!(frames[7]["request"]["args"], json!({"path":"missing.txt"}));
+    assert_eq!(frames[8]["error"]["name"], "OSError");
+    assert!(frames[8]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("FileReadError: missing.txt"));
+}
+
+#[test]
+fn sdk_stale_methods_never_retarget_or_clobber_user_names() {
+    let replaced = |frame| {
+        let mut frame = sdk(frame);
+        frame["bindings"]["languageBindings"][0]["call"]["fields"][0]["types"] = json!([]);
+        frame
+    };
+    let frames = stream(vec![
+        sdk(eval(1, "saved = files.read; files_read = 17; keep = 23")),
+        replaced(eval(2, "saved('demo')")),
+        replaced(eval(3, "new = files.read; new('demo').text")),
+        answer(page()),
+        eval(4, "files = 42; new('demo')"),
+        replaced(eval(5, "new('demo')")),
+        replaced(eval(6, "from cant import files as live\n(files, files_read, keep, live.read('demo').next_offset)")),
+        answer(page()),
+    ], true);
+    for i in [1, 4, 5] {
+        assert_eq!(frames[i]["error"]["name"], "NameError", "{:?}", frames[i]);
+    }
+    assert_eq!(frames[3]["value"]["preview"], "one\ntwo");
+    assert_eq!(frames[7]["value"]["preview"], "(42, 17, 23, 3)");
+    let frames = stream(
+        vec![
+            eval(1, "files = 42; files_read = 17"),
+            sdk(eval(
+                2,
+                "import cant; (files, files_read, cant.files.read('demo').next_offset)",
+            )),
+            answer(page()),
+        ],
+        true,
+    );
+    assert_eq!(frames[2]["value"]["preview"], "(42, 17, 3)");
 }
 
 #[test]

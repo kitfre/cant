@@ -1,6 +1,6 @@
 //! Never dispatch by a bare Python name: Monty also suspends for calls to
 //! unknown globals. Only injected callables carry a non-identifier route.
-use crate::{bridge::HELPERS, mounts, vm::Vm};
+use crate::{bridge::HELPERS, mounts, sdk, values, vm::Vm};
 use cant_lang_monty::{MontyBinding, BUILTINS};
 use cant_protocol::runner::{Bindings, MountedPrelude};
 use monty_types::{BuiltinsFunctions, MontyObject, NamedValues};
@@ -9,7 +9,16 @@ use std::{
     io,
 };
 
-const PRIVATE: [&str; 4] = ["__cant_id", "__cant_locals", "__cant_names", "__cant_state"];
+const PRIVATE: [&str; 8] = [
+    "__cant_id",
+    "__cant_locals",
+    "__cant_names",
+    "__cant_state",
+    "_cant_sdk",
+    "_cant_read",
+    "_cant_dataclass",
+    "_cant_Files",
+];
 
 pub fn reserved() -> BTreeSet<String> {
     BUILTINS
@@ -101,13 +110,15 @@ impl Registry {
         let mut next = descriptors(bindings)?;
         let mut inject = NamedValues::new();
         if self.baseline.is_empty() {
+            values::register_file_read(&sdk::install(vm)?)?;
             // Mounts win even if an older parent sends a colliding adapter.
             mounts::install(vm, &mounts, BTreeSet::new())?;
             self.mounts = mounts;
             for (name, _) in HELPERS {
                 inject.push(name, MontyObject::function(format!("local:{name}"), None));
             }
-            self.baseline = globals(vm, inject)?;
+            vm.isolated(values::RESULT_HELPERS, inject)?;
+            self.baseline = globals(vm, NamedValues::new())?;
             inject = NamedValues::new();
         } else if self.mounts != mounts {
             return Err(io::Error::other("Monty mounts changed; reset workspace"));
@@ -124,20 +135,33 @@ impl Registry {
             return Ok(());
         }
         let current = globals(vm, NamedValues::new())?;
+        let can_bind = |name: &str| {
+            !current.contains_key(name)
+                || (self.installed.contains(name) && current.get(name) == self.baseline.get(name))
+        };
+        let prebind = can_bind("files")
+            && !next.contains_key("files")
+            && !self.routes.values().any(|b| b.name == "files");
         let mut added = Vec::new();
         for (name, binding) in next {
-            if current.contains_key(&name)
-                && (!self.installed.contains(&name)
-                    || current.get(&name) != self.baseline.get(&name))
-            {
+            let read = binding.path == ["files", "read"];
+            if !read && !can_bind(&name) {
                 // Additions must never overwrite an existing user binding.
                 continue;
             }
             self.serial += 1;
             let route = format!("cant:{}:{name}", self.serial);
-            inject.push(&name, MontyObject::function(&route, None));
+            if read {
+                sdk::bind(vm, &route, prebind)?;
+                if prebind {
+                    added.push("files".to_owned());
+                }
+            }
+            if can_bind(&name) {
+                inject.push(&name, MontyObject::function(&route, None));
+                added.push(name);
+            }
             self.routes.insert(route, binding);
-            added.push(name);
         }
         // A removed external object can remain in aliases; its route is dead.
         let current = globals(vm, inject)?;

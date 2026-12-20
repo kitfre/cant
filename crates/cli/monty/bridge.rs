@@ -7,7 +7,7 @@ use cant_protocol::runner::{
     DEFAULT_MAX_PROTOCOL_BYTES,
 };
 use monty::ReplFunctionCall;
-use monty_types::{CallArgs, ExtFunctionResult, MontyException, MontyObject};
+use monty_types::{CallArgs, ExcType, ExtFunctionResult, MontyException, MontyObject};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -126,10 +126,19 @@ impl Bridge<'_> {
         let Some(binding) = self.routes.get(name) else {
             return Ok(ExtFunctionResult::NotFound(name.clone()));
         };
+        let read = binding.path == ["files", "read"];
         let args = match encode(binding, &call.args) {
             Ok(args) => args,
+            Err(message) if read => {
+                return Ok(MontyException::new(ExcType::TypeError, Some(message)).into())
+            }
             Err(message) => return Ok(MontyException::runtime_error(message).into()),
         };
+        if read {
+            if let Err(message) = crate::sdk::check_read(&args) {
+                return Ok(MontyException::new(ExcType::ValueError, Some(message.into())).into());
+            }
+        }
         let call_id = format!("call_{index}");
         let request = HostCallRequest::Path {
             path: binding.path.clone(),
@@ -155,7 +164,14 @@ impl Bridge<'_> {
             } if run_id == self.run && id == call_id => match (ok, error) {
                 (true, None) => Ok(python(value.unwrap_or_default()).into()),
                 (false, Some(e)) => {
-                    Ok(MontyException::runtime_error(format!("{}: {}", e.name, e.message)).into())
+                    let kind = match e.name.as_str() {
+                        "FileReadError" | "FileTooLargeError" if read => ExcType::OSError,
+                        _ => ExcType::RuntimeError,
+                    };
+                    Ok(
+                        MontyException::new(kind, Some(format!("{}: {}", e.name, e.message)))
+                            .into(),
+                    )
                 }
                 _ => Err(io::Error::other("Invalid tool result")),
             },
