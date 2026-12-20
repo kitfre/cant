@@ -12,7 +12,7 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, EVAL, RESUME, DENY };
+enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, MOUNTS, EVAL, RESUME, DENY };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed; uint32_t serial; } Report;
 
@@ -31,11 +31,13 @@ typedef struct {
     JanetTryState trap;
     Results results;
     uint64_t submission;
-    JanetTable *base, *env;
+    JanetTable *base, *frozen, *env;
+    JanetArray *declarations;
     JanetFunction *factory;
     JanetFiber *pending;
     JanetArray *forms, *input_cell;
-    int pristine;
+    enum { FRESH, MOUNTED, SEALED, BROKEN } phase;
+    int pure;
     int32_t next_form;
     Janet null, inputs_key;
     size_t printed;
@@ -131,12 +133,14 @@ static Janet result_list(int32_t argc, Janet *argv) {
 }
 
 static const char *const allow[] = {
-    "doc", "print", "error", "protect", "defn", "let", "->", "->>", "when", "unless",
+    "doc", "print", "protect", "defn", "let", "->", "->>", "when", "unless",
     "cond", "case", "and", "or", "each", "eachp", "for", "loop",
     /* loop emits as-macro with literal transformers for :let, :when,
      * :unless and :repeat. It applies that literal, not an evaluator. */
-    "as-macro",
-    "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
+    "as-macro", NULL
+};
+static const char *const data_allow[] = {
+    "error", "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
     "nil?", "empty?", "type", "length", "get", "get-in", "has-key?", "put", "keys",
     "values", "pairs", "first", "last", "slice", "range", "map", "filter", "reduce",
     "partial", "identity", "apply", "array/push", "freeze", "thaw-keep-keys",
@@ -157,11 +161,14 @@ static void start(Bridge *b) {
     /* Native doc falls back to module/find on a miss. Give it no paths to
      * probe, so an unknown or retired symbol prints normal missing help. */
     janet_table_put(b->base, janet_ckeywordv("module-paths"), janet_wrap_tuple(janet_tuple_n(NULL, 0)));
-    for (int i = 0; allow[i]; i++) {
-        Janet key = janet_csymbolv(allow[i]);
-        Janet entry = janet_table_rawget(core, key);
-        if (janet_checktype(entry, JANET_NIL)) janet_panic("missing Janet core entry");
-        janet_table_put(b->base, key, entry);
+    const char *const *groups[] = {allow, data_allow};
+    for (int i = 0; i < 2; i++) {
+        for (const char *const *s = groups[i]; *s; s++) {
+            Janet key = janet_csymbolv(*s);
+            Janet entry = janet_table_rawget(core, key);
+            if (janet_checktype(entry, JANET_NIL)) janet_panic("missing Janet core entry");
+            janet_table_put(b->base, key, entry);
+        }
     }
     b->null = janet_wrap_abstract(janet_abstract(&null_type, 1));
     janet_def(b->base, "cant/null", b->null, "Explicit JSON null, distinct from nil.");
@@ -205,7 +212,7 @@ static void start(Bridge *b) {
     janet_table_put(b->base, janet_ckeywordv("out"), functions[1]);
     janet_table_put(b->base, janet_ckeywordv("err"), functions[1]);
     b->env = janet_table(8);
-    b->env->proto = b->base;
+    b->env->proto = b->frozen = b->base;
     janet_gcroot(janet_wrap_table(b->env));
 }
 
@@ -282,17 +289,22 @@ static Janet decode(Reader *r, int depth) {
     }
 }
 
+static int mount_reserved(JanetString name) {
+    return !janet_cstrcmp(name, "cant/attempt") || !janet_cstrcmp(name, "cant/resolve");
+}
+
 /* Replace just the catalog layer. On any failure keep the old prototype;
  * the runner must never retain its authority or reuse a retired serial. */
 static void install(Bridge *b, Reader *r) {
     JanetTable *bindings = janet_table(8);
-    bindings->proto = b->base;
+    bindings->proto = b->frozen;
     while (r->n) {
         Janet id = janet_wrap_integer((int32_t)word(r)), fn;
         JanetString name = string(r);
         JanetString doc = string(r);
         Janet key = janet_csymbolv((const char *)name);
-        if (!janet_checktype(janet_table_get(bindings, key), JANET_NIL)) janet_panic("reserved name");
+        if ((b->declarations && mount_reserved(name)) ||
+            !janet_checktype(janet_table_get(bindings, key), JANET_NIL)) janet_panic("reserved name");
         if (janet_pcall(b->factory, 1, &id, &fn, NULL) != JANET_SIGNAL_OK) janet_panic("binding failed");
         janet_def(bindings, (const char *)name, fn, (const char *)doc);
         Janet entry = janet_table_rawget(bindings, key);
@@ -680,13 +692,13 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
         janet_ckeywordv("doc"), janet_ckeywordv("ref"), janet_ckeywordv("macro"),
         janet_ckeywordv("redef"), janet_ckeywordv("value"), janet_ckeywordv("serial")
     };
-    JanetTable *layers[] = {b->base, b->env->proto, b->env};
-    const char owners[] = {'C', 'H', 'U'};
+    JanetTable *layers[] = {b->base, b->frozen, b->env->proto, b->env};
+    const char owners[] = {'C', 'M', 'H', 'U'};
     size_t slots = 65536, rows = 16384, probes = 1 << 20;
     size_t cap = exact ? EXACT_BYTES : LIST_BYTES;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         JanetTable *layer = layers[i];
-        if (i == 1 && layer == b->base) continue; /* No host layer installed. */
+        if (i && layer == layers[i - 1]) continue; /* Absent mount or host layer. */
         const JanetKV *data = layer->data;
         int32_t count = layer->capacity;
         if (exact) {
@@ -709,11 +721,11 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
             /* Reserve one worst-case row, including its tags and lengths. */
             if (!rows || len > NAME_BYTES || CAP - w->len < len + DOC_BYTES + cap + 32) return LIMIT;
             rows--;
-            size_t cost = i == 1 ? 1 : 5; /* maximum raw keyword lookups */
+            size_t cost = owners[i] == 'H' ? 1 : 5; /* maximum raw keyword lookups */
             if ((size_t)entry->capacity > probes / cost) return LIMIT;
             probes -= cost * entry->capacity;
             text(w, owners[i], name);
-            if (i == 1) {
+            if (owners[i] == 'H') {
                 Janet id = janet_table_rawget(entry, keys.serial);
                 if (!janet_checkint(id) || janet_unwrap_integer(id) <= 0) return FATAL;
                 number(w, janet_unwrap_integer(id), 4);
@@ -730,25 +742,29 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
  * the environment. Drain completed forms promptly since parser_produce
  * shifts all remaining arguments. The parser is a GC-managed abstract and
  * never crosses an unlock; only the forms and active fiber need roots. */
-static void prepare(Bridge *b, Reader *r) {
-    b->submission = wide(r);
-    uint32_t len = word(r);
-    const uint8_t *source = take(r, len);
+static JanetArray *parse_forms(const uint8_t *source, uint32_t len) {
     JanetParser *p = janet_abstract(&janet_parser_type, sizeof(*p));
     janet_parser_init(p);
-    b->forms = janet_array(8);
-    janet_gcroot(janet_wrap_array(b->forms));
-    b->next_form = 0;
+    JanetArray *forms = janet_array(8);
     for (size_t i = 0; i <= len; i++) {
         if (i == len) janet_parser_eof(p);
         else janet_parser_consume(p, source[i]);
         if (janet_parser_status(p) == JANET_PARSE_ERROR) janet_panic(janet_parser_error(p));
         while (janet_parser_has_more(p)) {
-            if (b->forms->count == FORMS) janet_panic("too many Janet forms");
-            janet_array_push(b->forms, janet_parser_produce(p));
+            if (forms->count == FORMS) janet_panic("too many Janet forms");
+            janet_array_push(forms, janet_parser_produce(p));
         }
     }
-    if (!b->forms->count) janet_panic("expected a Janet form");
+    if (!forms->count) janet_panic("expected a Janet form");
+    return forms;
+}
+
+static void prepare(Bridge *b, Reader *r) {
+    b->submission = wide(r);
+    uint32_t len = word(r);
+    b->forms = parse_forms(take(r, len), len);
+    janet_gcroot(janet_wrap_array(b->forms));
+    b->next_form = 0;
 
     uint32_t count = word(r);
     if (count > NODES) janet_panic("too many inputs");
@@ -824,6 +840,7 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
     return COMPLETE;
 }
 
+#include "mounts.inc"
 #include "image.inc"
 
 /* Janet's setjmp target lives entirely inside this call. Only b and out
@@ -832,8 +849,12 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
                     uint8_t *buf, size_t cap, Report *out) {
     if (b != current || n > CAP || cap != CAP + CONSOLE) return FATAL;
     if ((op == START) != !b->base || !!b->pending != (op == RESUME || op == DENY)) return FATAL;
-    if (op == RESTORE && !b->pristine) return FATAL;
-    b->pristine = op == START;
+    if (b->phase == BROKEN || (op == MOUNTS && b->phase != FRESH)) return FATAL;
+    if (op == RESTORE && b->phase == SEALED) return FATAL;
+    if (b->pure && (op == RESTORE || op == SNAPSHOT || (op == INSTALL && n))) return FATAL;
+    /* Fail closed even on a longjmp during setup. Only successful mount
+     * installation leaves this VM eligible for a single trusted restore. */
+    b->phase = op == START ? FRESH : op == MOUNTS ? BROKEN : SEALED;
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
@@ -857,6 +878,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     switch (op) {
         case START: start(b); break;
         case INSTALL: install(b, &r); break;
+        case MOUNTS: install_mounts(b, &r); b->phase = MOUNTED; break;
         case SCAN: case EXACT:
             event = discover(b, &r, &w, op == EXACT);
             if (event != OK) w.len = 0;

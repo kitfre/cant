@@ -1,5 +1,7 @@
 use super::*;
 
+mod mounts;
+
 fn tool(serial: u32) -> Binding<'static> {
     Binding {
         serial,

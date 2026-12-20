@@ -2,6 +2,8 @@
 //! A VM and all of its roots belong to one thread. No Rust callbacks run
 //! inside the interpreter, including while waiting for a capability reply.
 mod codec;
+mod mounts;
+pub use mounts::{Export, Mode, Mount};
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +83,7 @@ pub struct Visible {
 pub enum Origin {
     User { shadows_builtin: bool },
     Host(u32),
+    Mounted,
     Core,
 }
 #[derive(Debug, PartialEq)]
@@ -164,6 +167,7 @@ enum Op {
     Scan,
     Exact,
     Snapshot,
+    Mounts,
     Eval,
     Resume,
     Deny,
@@ -250,6 +254,9 @@ impl Vm {
     /// Janet's native decoder is not safe for untrusted data. The trusted
     /// parent must establish that these are exactly the complete, unmodified
     /// bytes from a successful snapshot of the same executable and image ABI.
+    /// The parent must also verify the exact ordered mount set (including
+    /// empty) and install it in Live mode before decoding. A fresh VM without
+    /// an explicit installation is equivalent to the empty Live set.
     /// A length check or digest supplied alongside arbitrary bytes is not proof.
     pub unsafe fn restore_verified(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if !(1..=MAX_IMAGE_BYTES).contains(&bytes.len()) {

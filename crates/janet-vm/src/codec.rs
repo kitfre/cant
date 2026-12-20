@@ -316,6 +316,7 @@ impl<'a> Reader<'a> {
                     shadows_builtin: shadow,
                 },
                 [b'C'] if !shadow => Origin::Core,
+                [b'M'] if !shadow => Origin::Mounted,
                 [b'H'] if !shadow => Origin::Host(u32::from_le_bytes(self.fixed()?)),
                 _ => return Err(Error("bad Janet binding layer")),
             };

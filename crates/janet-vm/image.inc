@@ -52,14 +52,26 @@ static int image_registry(Graph *g) {
     static const char *const literals[] = {
         "yield", "doc*", "fiber/new", "resume", "fiber/status", "next", "in", NULL
     };
-    const char *const *groups[] = {allow, helpers, literals};
-    for (int i = 0; i < 3; i++) {
+    const char *const *groups[] = {allow, data_allow, helpers, literals};
+    for (int i = 0; i < 4; i++) {
         JanetTable *env = groups[i] == literals ? janet_core_env(NULL) : b->base;
         for (const char *const *s = groups[i]; *s; s++) {
             Janet key = janet_csymbolv(*s), fn;
             if (janet_resolve(env, janet_unwrap_symbol(key), &fn) == JANET_BINDING_NONE ||
                 !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION) ||
                 !register_identity(g, key, fn)) return 0;
+        }
+    }
+    /* The parent establishes the exact ordered set before decode. Use a
+     * private ordinal namespace, not export names: even unexported helpers,
+     * cant/attempt (slot zero) and the resolver can escape as values. */
+    if (b->declarations) {
+        if (!register_identity(g, janet_csymbolv("#mount/resolve"), janet_wrap_cfunction(mount_resolve)))
+            return 0;
+        for (int32_t i = 0; i < b->declarations->count; i++) {
+            JanetString token = janet_formatc("#mount/%d", i);
+            Janet key = janet_symbolv(token, janet_string_length(token));
+            if (!register_identity(g, key, b->declarations->data[i])) return 0;
         }
     }
     /* Dynamic references in compiled functions point to the cell, whereas
@@ -326,7 +338,11 @@ static int image_graph(Graph *g, Janet root) {
     IMAGE_CHECK(image_block(g, b->factory));
     IMAGE_CHECK(image_block(g, b->results.values));
     IMAGE_CHECK(image_block_layer(g, b->base));
-    if (b->env->proto != b->base) IMAGE_CHECK(image_block_layer(g, b->env->proto));
+    if (b->declarations) {
+        IMAGE_CHECK(image_block(g, b->declarations));
+        IMAGE_CHECK(image_block_layer(g, b->frozen));
+    }
+    if (b->env->proto != b->frozen) IMAGE_CHECK(image_block_layer(g, b->env->proto));
     IMAGE_CHECK(image_value(g, root, 0));
     for (size_t i = 0; i < g->queued; i++) IMAGE_CHECK(image_expand(g, g->queue[i]));
     return OK;
@@ -363,7 +379,7 @@ static int transfer_image(Bridge *b, int op, Reader *r, Writer *w) {
     if (next != r->p + r->n || !janet_checktype(value, JANET_TABLE) || image_graph(&g, value) != OK)
         return FATAL;
     JanetTable *root = janet_unwrap_table(value);
-    root->proto = b->base;
+    root->proto = b->frozen;
     janet_gcroot(value);
     if (!janet_gcunroot(janet_wrap_table(b->env))) return FATAL;
     b->env = root;

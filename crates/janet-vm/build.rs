@@ -27,7 +27,7 @@ fn main() {
         );
         image.update(digest);
     }
-    for path in ["bridge.c", "image.inc"] {
+    for path in ["bridge.c", "mounts.inc", "image.inc"] {
         println!("cargo:rerun-if-changed={path}");
         image.update(Sha256::digest(fs::read(path).expect("read Janet bridge")));
     }
