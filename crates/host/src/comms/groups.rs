@@ -179,6 +179,8 @@ impl CommsHub {
                         && row.visibility == ChannelVisibility::Private
                     {
                         StoreOp::PrivatizeChannel(row.clone())
+                    } else if old.visibility != row.visibility {
+                        StoreOp::ChangeChannelRoute(row.clone())
                     } else {
                         StoreOp::UpsertChannel(row.clone())
                     }
@@ -202,6 +204,12 @@ impl CommsHub {
             if ch.visibility != row.visibility && row.visibility == ChannelVisibility::Private {
                 ch.env.retain_member_watches(&ch.members);
                 ch.pending.retain(|k, _| ch.members.contains(&k.recipient));
+            }
+            if ch.visibility != row.visibility
+                || ch.archived_at != row.archived_at
+                || ch.closed != row.closed
+            {
+                ch.rotate_repl_route();
             }
             ch.topic = row.topic;
             ch.visibility = row.visibility;

@@ -1,4 +1,4 @@
-//! Opt-in integration only. No trace wrapper, daemon or real session.
+//! Opt-in integration only. No trace wrapper, production socket or real session.
 use super::*;
 use cant_host::config::PersistenceConfig;
 use std::path::Path;
@@ -7,6 +7,8 @@ use std::path::Path;
 mod finish;
 #[path = "durable/restart.rs"]
 mod restart;
+#[path = "durable/rooms.rs"]
+mod rooms;
 
 struct Disk {
     mgr: ReplManager,
@@ -30,6 +32,10 @@ impl Disk {
     }
 
     fn with_spec(root: &Path, adapter: ExternalCapabilitySpec) -> Self {
+        Self::with_spec_for(root, adapter, SID)
+    }
+
+    fn with_spec_for(root: &Path, adapter: ExternalCapabilitySpec, sid: &str) -> Self {
         let dir = root.join("state");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -47,7 +53,7 @@ impl Disk {
         let (tx, rx) = mpsc::channel(4);
         let (session, rejected) = hub.attach(
             "demo-adapter".into(),
-            SID.into(),
+            sid.into(),
             AdapterScope::Session,
             false,
             None,
@@ -65,7 +71,7 @@ impl Disk {
         .with_janet_checkpoints()
         .unwrap();
         let key = WorkspaceKey {
-            session_id: SID.into(),
+            session_id: sid.into(),
             cwd: root.to_str().unwrap().into(),
             language: "janet".into(),
             disabled_namespaces: vec![],

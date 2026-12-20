@@ -199,6 +199,8 @@ pub enum StoreOp {
     DeleteNotice(NoticeKey, u64),
     SetNextChannelNum(u64),
     UpsertChannel(ChannelRow),
+    /// Visibility change to public or protected membership loss, not a routine post.
+    ChangeChannelRoute(ChannelRow),
     /// Upsert and revoke non-member watches in the same transaction.
     PrivatizeChannel(ChannelRow),
     SetWorkbenchSkills {
@@ -911,7 +913,7 @@ fn run_actor(
                 } else {
                     #[cfg(all(feature = "janet-images", target_os = "linux"))]
                     for op in &batch {
-                        janet.committed(op);
+                        janet.committed(&conn, op);
                     }
                 }
                 if let Some(next) = deferred {
@@ -973,7 +975,7 @@ fn handle_control(
             );
             #[cfg(all(feature = "janet-images", target_os = "linux"))]
             if result.is_ok() {
-                janet.committed(&op);
+                janet.committed(conn, &op);
             }
             let _ = reply.send(result);
             false
@@ -1173,6 +1175,12 @@ fn apply_batch(
     Ok(())
 }
 
+impl ChannelRow {
+    fn protected(&self) -> bool {
+        self.kind == ChannelKind::Direct || self.visibility == ChannelVisibility::Private
+    }
+}
+
 fn kind_to_str(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Direct => "direct",
@@ -1308,7 +1316,11 @@ fn apply_op(
             apply_op(
                 conn,
                 blobs,
-                &StoreOp::UpsertChannel(row.clone()),
+                &if row.protected() {
+                    StoreOp::ChangeChannelRoute(row.clone())
+                } else {
+                    StoreOp::UpsertChannel(row.clone())
+                },
                 max_context_frames,
             )?;
             conn.execute(
@@ -1323,6 +1335,13 @@ fn apply_op(
                     |r| r.get(0),
                 )
                 .map_err(|e| e.to_string())?;
+            if home {
+                revoke_all(
+                    conn,
+                    "janet_checkpoints WHERE home=?1 AND owner=?2",
+                    params![row.id, sid],
+                )?;
+            }
             let room = (!home).then_some(row.id.as_str());
             revoke_all(
                 conn,
@@ -1336,6 +1355,13 @@ fn apply_op(
             public_only,
         } => {
             gc::prune_recovery_child(conn, session_id, None)?;
+            // A managed home requires membership even in a public room.
+            revoke_all(
+                conn,
+                "janet_checkpoints WHERE owner=?1 AND home IS NOT NULL AND
+                 (NOT ?2 OR home IN (SELECT id FROM channels WHERE private=0))",
+                params![session_id, public_only],
+            )?;
             revoke_all(
                 conn,
                 "room_env_watches WHERE watcher_session_id=?1 AND
@@ -1416,7 +1442,9 @@ fn apply_op(
                 .map_err(|e| format!("set next_channel_num: {e}"))?;
             require_one(n, "set next_channel_num")?;
         }
-        StoreOp::UpsertChannel(row) | StoreOp::PrivatizeChannel(row) => {
+        StoreOp::UpsertChannel(row)
+        | StoreOp::ChangeChannelRoute(row)
+        | StoreOp::PrivatizeChannel(row) => {
             let ws_json = serde_json::to_string(&row.workspaces).unwrap_or_else(|_| "[]".into());
             let prompts_json = row
                 .prompts
@@ -1481,6 +1509,21 @@ fn apply_op(
                     "coordination WHERE channel_id=?1
                      OR recipient IN (SELECT id FROM sessions WHERE channel_id=?1)",
                     params![row.id],
+                )?;
+            }
+            if matches!(
+                op,
+                StoreOp::ChangeChannelRoute(_) | StoreOp::PrivatizeChannel(_)
+            ) && row.protected()
+            {
+                // The original viewer and (for aliases) the managed home owner
+                // must both still be admitted. Never revive an image on rejoin.
+                revoke_all(
+                    conn,
+                    "janet_checkpoints WHERE home=?1 AND
+                     (sid NOT IN (SELECT value FROM json_each(?2)) OR
+                     (owner IS NOT NULL AND owner NOT IN (SELECT value FROM json_each(?2))))",
+                    params![row.id, members_json],
                 )?;
             }
             if matches!(op, StoreOp::PrivatizeChannel(_)) {
@@ -2829,6 +2872,80 @@ fn search_fts(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Search
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn janet_cold_access_loss_is_atomic_even_without_image_support() {
+        let mut db = open_in_memory().unwrap();
+        let blobs = BlobStore::new(None, 1024, 4096);
+        db.execute_batch(
+            "INSERT INTO channels(id,kind,created_at,updated_at,members_json)
+             VALUES ('orchard','room',1,1,json_array('chief','guest'));
+             INSERT INTO sessions(id,driver,cwd,channel_id,created_at,updated_at)
+             VALUES ('chief','demo','/workspace/demo','orchard',1,1);
+             INSERT INTO janet_checkpoints(sid,cwd,home,owner) VALUES
+             ('guest','/workspace/demo',NULL,NULL),
+             ('guest','/workspace/demo','orchard',NULL),
+             ('codex-demo','/workspace/demo','orchard','chief'),
+             ('chief','/workspace/demo','orchard','chief');",
+        )
+        .unwrap();
+        for home in [None, Some("orchard")] {
+            assert!(db.execute("INSERT INTO janet_checkpoints(sid,cwd,home) VALUES ('guest','/workspace/demo',?1)", [home]).is_err());
+        }
+        let count = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        let mut row = load_comms(&db, &blobs).unwrap().channels.remove(0).row;
+        row.visibility = ChannelVisibility::Private;
+        db.execute_batch("CREATE TRIGGER reject BEFORE DELETE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        assert!(apply_batch(
+            &mut db,
+            &blobs,
+            &[StoreOp::PrivatizeChannel(row.clone())],
+            0
+        )
+        .is_err());
+        assert_eq!(count(&db), 4);
+        assert_eq!(
+            load_comms(&db, &blobs).unwrap().channels[0].row.visibility,
+            ChannelVisibility::Public
+        );
+        db.execute_batch("DROP TRIGGER reject").unwrap();
+        apply_batch(
+            &mut db,
+            &blobs,
+            &[StoreOp::PrivatizeChannel(row.clone())],
+            0,
+        )
+        .unwrap();
+        assert_eq!(count(&db), 3); // no borrowed alias access
+        row.members.remove("guest");
+        apply_batch(
+            &mut db,
+            &blobs,
+            &[StoreOp::ChangeChannelRoute(row.clone())],
+            0,
+        )
+        .unwrap();
+        assert_eq!(count(&db), 2);
+        row.visibility = ChannelVisibility::Public;
+        row.members.clear();
+        apply_batch(
+            &mut db,
+            &blobs,
+            &[StoreOp::LeaveRoom(row, "chief".into())],
+            0,
+        )
+        .unwrap();
+        assert_eq!(count(&db), 1);
+        assert!(db
+            .query_row("SELECT home IS NULL FROM janet_checkpoints", [], |r| r
+                .get::<_, bool>(0))
+            .unwrap());
+    }
 
     #[test]
     fn disk_roundtrip_with_blobs_missing_blob_fallback_and_gc() {

@@ -30,13 +30,16 @@ impl Disk {
     }
 }
 fn scope(store: &StateStore, sid: &str) -> ScopeGuard {
+    partition(store, sid, None)
+}
+fn partition(store: &StateStore, sid: &str, channel: Option<&str>) -> ScopeGuard {
     store
         .janet_guard(
             Scope {
                 sid: sid.into(),
                 cwd: CWD.into(),
                 owner: None,
-                home: None,
+                partition: channel.map_or(Partition::Unbound, |id| Partition::Channel(id.into())),
                 lease: None,
             },
             Default::default(),
@@ -72,6 +75,126 @@ async fn saved(store: &StateStore, g: &ScopeGuard) -> Cursor {
         panic!("not saved")
     };
     cursor
+}
+
+#[tokio::test]
+async fn same_locator_partitions_reopen_retire_and_authenticate_independently() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    disk.db()
+        .execute_batch(
+            "INSERT INTO channels(id,kind,private,members_json,created_at,updated_at) VALUES
+        ('a','room',0,'[]',1,1), ('b','room',1,json_array('guest'),1,1),
+        ('d','direct',0,json_array('guest'),1,1);",
+        )
+        .unwrap();
+    let guards = |store: &StateStore| {
+        [None, Some("a"), Some("b"), Some("d")].map(|home| partition(store, "guest", home))
+    };
+    let live = guards(&store);
+    for (i, g) in live.iter().enumerate() {
+        let flight = first(&store, g).await;
+        store.finish(g, flight, image(1, i + 1)).await.unwrap();
+    }
+    store.shutdown();
+    assert!(live.iter().all(ScopeGuard::is_revoked));
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    let current = guards(&store);
+    for (i, g) in current.iter().enumerate() {
+        let Load::Clean(_, verified) = store.load(g, OFFER).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(verified.into_parts().2.len(), i + 1);
+    }
+    let [unbound, a, b, direct] = current;
+    store.forget(&b).await.unwrap();
+    assert!(b.is_revoked());
+    for g in [&unbound, &a, &direct] {
+        assert!(matches!(
+            store.load(g, OFFER).await.unwrap(),
+            Load::Clean(..)
+        ));
+    }
+    disk.db()
+        .execute("UPDATE janet_checkpoints SET home='b' WHERE home='a'", [])
+        .unwrap();
+    let replacement = partition(&store, "guest", Some("b"));
+    assert!(matches!(
+        store.load(&replacement, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+}
+
+#[tokio::test]
+async fn route_changes_retire_empty_and_live_but_only_access_loss_purges_cold() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_janet().unwrap();
+    disk.db()
+        .execute_batch(
+            "INSERT INTO channels(id,kind,members_json,created_at,updated_at)
+        VALUES ('d','direct',json_array('guest'),1,1)",
+        )
+        .unwrap();
+    let capture = || partition(&store, "guest", Some("d"));
+    let g = capture();
+    let mut row = store.load_comms_snapshot().unwrap().channels.remove(0).row;
+    let archive = |archived_at| StoreOp::SetChannelArchived {
+        channel_id: "d".into(),
+        archived_at,
+        updated_at: 2,
+        hub: false,
+    };
+    let mount = || StoreOp::SetChannelWorkspaces {
+        channel_id: "d".into(),
+        workspaces: vec![],
+        detached: vec![],
+        rev: 1,
+        updated_at: 3,
+    };
+    store.commit(StoreOp::UpsertChannel(row.clone())).unwrap();
+    assert!(!g.is_revoked());
+    saved(&store, &g).await;
+    store.commit(archive(Some(2))).unwrap();
+    assert!(g.is_revoked());
+    let archived = capture();
+    assert!(matches!(
+        store.load(&archived, OFFER).await,
+        Err(Fault::Stale)
+    ));
+    store.commit(archive(None)).unwrap();
+    assert!(archived.is_revoked());
+    let resumed = capture();
+    assert!(matches!(
+        store.load(&resumed, OFFER).await.unwrap(),
+        Load::Clean(..)
+    ));
+    store.commit(mount()).unwrap();
+    assert!(resumed.is_revoked());
+    let mounted = capture();
+    assert!(store.commit(mount()).is_err());
+    assert!(matches!(
+        store.load(&mounted, OFFER).await.unwrap(),
+        Load::Clean(..)
+    ));
+    row.members.clear();
+    row.workspaces_rev = 1;
+    store
+        .commit(StoreOp::LeaveRoom(row.clone(), "guest".into()))
+        .unwrap();
+    assert!(mounted.is_revoked());
+    assert!(matches!(
+        store.load(&capture(), OFFER).await,
+        Err(Fault::Stale)
+    ));
+    row.members.insert("guest".into());
+    store.commit(StoreOp::UpsertChannel(row)).unwrap();
+    assert!(matches!(
+        store.load(&capture(), OFFER).await.unwrap(),
+        Load::Empty(_)
+    ));
 }
 
 #[tokio::test]
@@ -316,7 +439,7 @@ async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
     let mut live = Vec::new();
     for id in ["remove", "close", "archive", "expire", "unrelated"] {
         db.execute(
-            "INSERT INTO channels(id,kind,created_at,updated_at) VALUES (?1,'room',1,1)",
+            "INSERT INTO channels(id,kind,members_json,created_at,updated_at) VALUES (?1,'room',json_array(?1),1,1)",
             [id],
         )
         .unwrap();
@@ -327,7 +450,7 @@ async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
                     sid: id.into(),
                     cwd: CWD.into(),
                     owner: Some(id.into()),
-                    home: Some(id.into()),
+                    partition: Partition::Channel(id.into()),
                     lease: None,
                 },
                 Default::default(),
@@ -393,7 +516,7 @@ async fn same_cwd_new_lease_revokes_old_scope_and_cold_image_in_slot_cas() {
                     sid: "demo".into(),
                     cwd: CWD.into(),
                     owner: Some("demo".into()),
-                    home: None,
+                    partition: Partition::Unbound,
                     lease: Some(("orchard".into(), v)),
                 },
                 Default::default(),

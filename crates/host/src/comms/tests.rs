@@ -174,6 +174,272 @@ fn stale_peers_are_hidden_by_default_unless_push_or_include_stale() {
     assert!(agy.stale);
 }
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+#[test]
+fn repl_route_access_is_exact_and_managed_owners_cannot_lend_membership() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let public = hub
+        .open_channel(
+            "owner",
+            cwd,
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(public.repl_route_epoch.is_none());
+    hub.enable_repl_routes();
+    let id = &public.id;
+    let epoch = hub
+        .channel_summary(Some("visitor"), id)
+        .unwrap()
+        .repl_route_epoch
+        .unwrap();
+    let permit = hub.check_repl_route("visitor", id, &epoch).unwrap();
+    assert!(hub.inner.try_lock().is_err());
+    drop(permit);
+    assert!(hub.check_repl_route("visitor", "#garden", &epoch).is_err());
+    assert!(hub.check_managed_repl_home("alias", "owner", id).is_ok());
+    assert!(hub.check_managed_repl_home("alias", "visitor", id).is_err());
+    hub.leave_channel("owner", id).unwrap();
+    assert!(hub.check_managed_repl_home("alias", "owner", id).is_err());
+    assert!(hub.check_repl_route("visitor", id, &epoch).is_ok());
+
+    let private = hub
+        .open_private_room("owner", "editor", cwd, None, RoomPrompts::default())
+        .unwrap();
+    let private_epoch = private.repl_route_epoch.unwrap();
+    assert!(hub.check_repl_route("owner", &private.id, &epoch).is_err());
+    assert!(hub
+        .check_repl_route("owner", &private.id, &private_epoch)
+        .is_ok());
+    assert!(hub
+        .check_repl_route("visitor", &private.id, &private_epoch)
+        .is_err());
+    assert!(hub
+        .check_managed_repl_home("alias", "owner", &private.id)
+        .is_err());
+    assert!(hub
+        .check_managed_repl_home("owner", "owner", &private.id)
+        .is_ok());
+
+    hub.announce("peer", cwd, Some("peer"), None, None).unwrap();
+    let direct = hub
+        .open_channel(
+            "owner",
+            cwd,
+            OpenChannelOpts {
+                to: Some("peer".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let direct_epoch = direct.repl_route_epoch.unwrap();
+    assert_eq!(direct.kind, ChannelKind::Direct);
+    assert_eq!(direct.visibility, ChannelVisibility::Public);
+    assert!(hub
+        .check_repl_route("visitor", &direct.id, &direct_epoch)
+        .is_err());
+    assert!(hub
+        .check_repl_route("owner", &direct.id, &direct_epoch)
+        .is_ok());
+    hub.leave_channel("peer", &direct.id).unwrap();
+    assert!(hub
+        .check_repl_route("owner", &direct.id, &direct_epoch)
+        .is_err());
+    hub.remove_peer("owner");
+    assert_ne!(
+        hub.channel_summary(None, &private.id)
+            .unwrap()
+            .repl_route_epoch
+            .unwrap(),
+        private_epoch
+    );
+    assert!(hub
+        .check_repl_route("owner", &private.id, &private_epoch)
+        .is_err());
+    assert!(hub.check_repl_route("visitor", id, &epoch).is_ok());
+}
+
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+#[test]
+fn repl_route_changes_only_after_successful_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    // CANT_DATA_DIR takes precedence over the fixture path. Check before any open.
+    assert!(cfg.resolved_data_dir().as_deref() == Some(dir.path()));
+    let (store, notice) = StateStore::open(&cfg).unwrap();
+    assert!(notice.is_none() && store.is_persistent());
+    assert_eq!(store.data_dir(), Some(dir.path()));
+    let store = Arc::new(store);
+    let hub = CommsHub::with_store(store.clone());
+    hub.enable_repl_routes();
+    let cwd = Path::new("/workspace/demo");
+    let room = hub
+        .open_channel(
+            "owner",
+            cwd,
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let id = &room.id;
+    let current = || {
+        hub.channel_summary(Some("owner"), id)
+            .unwrap()
+            .repl_route_epoch
+            .unwrap()
+    };
+    let mut epoch = room.repl_route_epoch.unwrap();
+    hub.send_message("owner", cwd, id, "hello".into()).unwrap();
+    let update = |patch| {
+        hub.update_channel(None, None, serde_json::from_value(patch).unwrap(), |_| 0)
+            .unwrap()
+    };
+    update(json!({"channel": id, "name": "grove"}));
+    assert_eq!(current(), epoch);
+    hub.room_env_set(
+        "owner",
+        Some(id),
+        env::RoomSetOpts {
+            name: "notes".into(),
+            shared: true,
+            doc: None,
+            kind: cant_protocol::daemon::RoomBindingKind::Value {
+                value: json!("saved"),
+            },
+            expectation: env::CasExpectation::Any,
+        },
+    )
+    .unwrap();
+    store.flush();
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_retain BEFORE UPDATE ON room_env_bindings
+        BEGIN SELECT RAISE(ABORT, 'retain rejected'); END;",
+    )
+    .unwrap();
+    let reset = |keep| hub.reset_channel("owner", id, keep, &[], &[], SessionStatus::Hibernated);
+    assert!(reset(Some("room/notes"))
+        .unwrap_err()
+        .contains("retain rejected"));
+    assert_eq!(current(), epoch);
+    db.execute_batch("DROP TRIGGER fail_retain").unwrap();
+    for keep in [Some("room/notes"), None] {
+        let reset = reset(keep).unwrap();
+        assert!(hub.check_repl_route("owner", id, &epoch).is_err());
+        epoch = reset.repl_route_epoch.unwrap();
+        assert!(hub.check_repl_route("owner", id, &epoch).is_ok());
+    }
+    for visibility in ["private", "public"] {
+        update(json!({"channel": id, "visibility": visibility}));
+        assert_ne!(current(), epoch);
+        epoch = current();
+    }
+    hub.set_workspaces(None, id, vec![], None).unwrap();
+    assert_ne!(current(), epoch);
+    epoch = current();
+    hub.archive_channel(None, id, true).unwrap();
+    assert!(hub.check_repl_route("owner", id, &current()).is_err());
+    hub.archive_channel(None, id, false).unwrap();
+    assert_ne!(current(), epoch);
+    hub.close_channel("owner", id, None).unwrap();
+    assert!(hub.check_repl_route("owner", id, &current()).is_err());
+    store.shutdown();
+}
+
+fn queued_post(update: Option<DaemonEvent>) -> (ChannelSummary, ChannelMessage) {
+    match update {
+        Some(DaemonEvent::ChannelUpdated {
+            channel,
+            last_message: Some(post),
+        }) => (channel, post),
+        _ => panic!("expected a channel update with a post"),
+    }
+}
+
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+#[test]
+fn queued_channel_update_drops_cleared_posts_not_newer_summaries() {
+    let hub = CommsHub::new();
+    hub.enable_repl_routes();
+    let cwd = Path::new("/workspace/demo");
+    let room = hub
+        .open_private_room("owner", "editor", cwd, None, RoomPrompts::default())
+        .unwrap();
+    let id = &room.id;
+    let post = |text: &str| hub.send_message("owner", cwd, id, text.into()).unwrap();
+    for keep in [None, Some("room/notes")] {
+        let mut updates = hub.subscribe_channel_updates();
+        let mut next = || hub.project_channel_update(Some("owner"), updates.try_recv().unwrap());
+        post("cleared");
+        let reset = hub
+            .reset_channel("owner", id, keep, &[], &[], SessionStatus::Hibernated)
+            .unwrap();
+        post("first");
+        post("second");
+        assert!(next().is_none());
+        let (channel, first) = queued_post(next());
+        assert_eq!(first.body, "first");
+        assert_eq!(channel.message_count, 2);
+        assert_eq!(channel.repl_route_epoch, reset.repl_route_epoch);
+
+        // A mount edit rotates the epoch without clearing the queued post.
+        let edited = hub.set_workspaces(None, id, vec![], None).unwrap();
+        assert_ne!(edited.repl_route_epoch, reset.repl_route_epoch);
+        let (channel, second) = queued_post(next());
+        assert_eq!(second.body, "second");
+        assert_eq!(channel.repl_route_epoch, edited.repl_route_epoch);
+        assert!(matches!(
+            next(),
+            Some(DaemonEvent::ChannelUpdated {
+                last_message: None,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn queued_channel_update_preserves_legacy_coalescing_and_rechecks_access() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    let room = hub
+        .open_private_room("owner", "editor", cwd, None, RoomPrompts::default())
+        .unwrap();
+    let id = &room.id;
+    let mut updates = hub.subscribe_channel_updates();
+    hub.send_message("owner", cwd, id, "previous".into())
+        .unwrap();
+    hub.reset_channel("owner", id, None, &[], &[], SessionStatus::Hibernated)
+        .unwrap();
+    let (channel, post) =
+        queued_post(hub.project_channel_update(Some("owner"), updates.try_recv().unwrap()));
+    assert_eq!(post.body, "previous");
+    assert_eq!(channel.message_count, 0);
+    assert!(channel.repl_route_epoch.is_none());
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    hub.enable_repl_routes();
+    hub.send_message("owner", cwd, id, "private".into())
+        .unwrap();
+    hub.remove_peer("owner");
+    assert!(hub
+        .project_channel_update(Some("owner"), updates.try_recv().unwrap())
+        .is_none());
+}
+
 #[test]
 fn direct_channel_and_named_room_with_dual_watermarks() {
     let hub = Arc::new(CommsHub::new());

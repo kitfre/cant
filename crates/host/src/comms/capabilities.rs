@@ -546,6 +546,7 @@ fn channel_summary_schema() -> Value {
                 }
             },
             "workspacesRev": { "type": "integer" },
+            "replRouteEpoch": { "type": "string" },
             "group": { "type": "string" },
             "hub": { "type": "boolean" },
             "prompts": {

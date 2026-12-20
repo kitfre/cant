@@ -628,6 +628,25 @@ struct CompactionCeilingState {
     pending_lower: HashMap<CompactionCeilingKey, u64>,
 }
 
+/// Only a legacy admission can look up a managed session by caller ID alone.
+pub(crate) enum ReplAdmission<'a> {
+    Plain(&'a str),
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    Janet(&'a crate::store::janet::ScopeGuard),
+}
+
+impl<'a> ReplAdmission<'a> {
+    fn managed_sid(self) -> Option<&'a str> {
+        match self {
+            Self::Plain(sid) => Some(sid),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Self::Janet(guard) => (!guard.is_revoked()
+                && guard.scope().owner.as_deref() == Some(guard.sid()))
+            .then_some(guard.sid()),
+        }
+    }
+}
+
 /// Single-use authority for a managed activity, not a turn or guest VM stamp.
 pub(crate) struct ReplReceipt {
     session_id: String,
@@ -4856,7 +4875,7 @@ impl SessionManager {
     /// Restored, detached sessions can still accept explicit REPL requests.
     pub(crate) fn begin_managed_repl(
         &self,
-        session_id: &str,
+        admission: ReplAdmission<'_>,
         call_id: String,
         tool_name: String,
         summary: String,
@@ -4868,6 +4887,9 @@ impl SessionManager {
         let language = language.and_then(activity_language);
         let _gate = self.gate();
         let inner = self.inner.lock().unwrap();
+        // Reset can retain the SID but revoke the caller's scope. Check under
+        // the same fence as the start event and runtime generation capture.
+        let session_id = admission.managed_sid()?;
         let entry = inner.sessions.get(session_id)?;
         self.emit(
             session_id,

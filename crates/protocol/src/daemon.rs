@@ -459,10 +459,24 @@ impl RoomPrompts {
     }
 }
 
+/// Observed channel incarnation for REPL dispatch, not a credential or a durable key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReplRouteEpoch(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplRoomRoute {
+    pub channel_id: String,
+    pub epoch: ReplRouteEpoch,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repl_route_epoch: Option<ReplRouteEpoch>,
     pub kind: ChannelKind,
     #[serde(default)]
     pub visibility: ChannelVisibility,
@@ -1136,6 +1150,12 @@ pub enum DaemonRequest {
     Repl {
         key: WorkspaceKey,
         request: ReplRequest,
+    },
+    /// A distinct request so older daemons cannot silently execute it unscoped.
+    ReplRoomV1 {
+        key: WorkspaceKey,
+        request: ReplRequest,
+        route: ReplRoomRoute,
     },
     /// Use the selected live workspace's policy without creating a new workspace.
     ReplAttached {
@@ -2091,6 +2111,36 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn repl_room_v1_requires_a_route_but_old_summaries_still_decode() {
+        use super::{ChannelSummary, DaemonRequest};
+        use serde_json::json;
+
+        let legacy = json!({
+            "id": "ch-1", "kind": "room", "closed": false, "members": [],
+            "memberIds": [], "messageCount": 0, "unread": 0
+        });
+        let channel: ChannelSummary = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(channel.repl_route_epoch.is_none());
+        assert!(serde_json::to_value(channel)
+            .unwrap()
+            .get("replRouteEpoch")
+            .is_none());
+        let mut wire = json!({
+            "type": "repl_room_v1", "request": {"op": "reset"},
+            "key": {"sessionId": "visitor", "cwd": "/workspace/demo", "language": "janet", "workerDriver": "pi"}
+        });
+        assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        wire["route"] = json!({"channelId":"ch-1"});
+        assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        let mut published = legacy;
+        published["replRouteEpoch"] = json!("generation");
+        let channel: ChannelSummary = serde_json::from_value(published).unwrap();
+        wire["route"]["epoch"] = json!(channel.repl_route_epoch.unwrap());
+        let req: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(req).unwrap(), wire);
+    }
 
     #[test]
     fn channel_reset_keeping_is_a_distinct_request_with_a_required_key() {

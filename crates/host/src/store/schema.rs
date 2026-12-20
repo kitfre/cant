@@ -578,7 +578,7 @@ ALTER TABLE session_activities ADD COLUMN language TEXT;
 "#;
 
 // Always installed: a host without image support must still honor revocations.
-// The table itself names the language. Keep at most one version per original key.
+// The table names the language. NULL is the unbound partition, not a wildcard.
 // Check untrusted checkpoint fields in the actor, not via CHECK/NOT NULL:
 // quick_check would quarantine the whole store for one unusable image.
 const MIGRATION_V23: &str = r#"
@@ -589,8 +589,9 @@ CREATE TABLE janet_checkpoints (
     slot TEXT, lease INTEGER,
     epoch BLOB, revision INTEGER, phase TEXT, attempt INTEGER,
     header BLOB, reservations BLOB, body BLOB, tag BLOB,
-    PRIMARY KEY (sid, cwd)
+    UNIQUE (sid, cwd, home)
 );
+CREATE UNIQUE INDEX janet_unbound ON janet_checkpoints(sid, cwd) WHERE home IS NULL;
 CREATE INDEX janet_owner ON janet_checkpoints(owner);
 CREATE INDEX janet_home ON janet_checkpoints(home);
 CREATE INDEX janet_slot ON janet_checkpoints(slot);

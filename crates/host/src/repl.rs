@@ -15,10 +15,10 @@ use crate::executor::{
 use crate::jobs::JobManager;
 use crate::language::{BindingPlan, GuestLanguage};
 use crate::sessions::driver::InteractiveLaunchConfig;
-use crate::sessions::SessionManager;
+use crate::sessions::{ReplAdmission, SessionManager};
 use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
-    ReplRequest, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary,
+    ReplRequest, ReplRoomRoute, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary,
 };
 use cant_protocol::display::Display;
 use cant_protocol::runner::{
@@ -1039,7 +1039,23 @@ fn assemble_reply(leading: &[String], parts: &[String]) -> (String, Option<usize
     }
 }
 
-type Slots = Mutex<HashMap<(String, String), WorkspaceSlot>>;
+#[derive(Clone, Copy)]
+pub(crate) enum ReplTarget<'a> {
+    Plain,
+    Attached(&'a str),
+    Room(&'a ReplRoomRoute),
+}
+
+// Language is fixed by the manager. A route epoch proves freshness at
+// admission; only the stable partition belongs in the workspace key.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SlotKey {
+    sid: String,
+    cwd: String,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    partition: crate::store::janet::Partition,
+}
+type Slots = Mutex<HashMap<SlotKey, WorkspaceSlot>>;
 struct WorkspaceSlot {
     #[cfg(all(feature = "janet-images", target_os = "linux"))]
     watch: Option<janet::Watch>,
@@ -1047,7 +1063,7 @@ struct WorkspaceSlot {
     workspace: Arc<Mutex<ReplWorkspace>>,
 }
 
-/// Manages isolated `ReplWorkspace` instances keyed by `(session_id, cwd)`.
+/// Manages isolated workspaces by original session, cwd and optional room.
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
     language: Arc<dyn GuestLanguage>,
@@ -1161,7 +1177,7 @@ impl ReplManager {
     pub(crate) async fn drain_session(&self, sid: &str) {
         let workspaces = {
             let mut all = self.workspaces.lock().await;
-            let keys: Vec<_> = all.keys().filter(|(id, _)| id == sid).cloned().collect();
+            let keys: Vec<_> = all.keys().filter(|k| k.sid == sid).cloned().collect();
             keys.into_iter()
                 .filter_map(|k| all.remove(&k))
                 .collect::<Vec<_>>()
@@ -1215,7 +1231,7 @@ impl ReplManager {
         key: WorkspaceKey,
         request: ReplRequest,
     ) -> Result<ReplToolResponse, String> {
-        self.run_target(key, request, None, |_, _| ())
+        self.run_target(key, request, ReplTarget::Plain, |_, _| ())
             .await
             .map(|(reply, ())| reply)
     }
@@ -1226,10 +1242,24 @@ impl ReplManager {
         &self,
         mut key: WorkspaceKey,
         request: ReplRequest,
-        attached: Option<&str>,
-        on_admitted: impl FnOnce(&str, &ReplRequest) -> T,
+        target: ReplTarget<'_>,
+        on_admitted: impl FnOnce(ReplAdmission<'_>, &ReplRequest) -> T,
     ) -> Result<(ReplToolResponse, T), String> {
         self.require_language(&key.language)?;
+        let (attached, room) = match target {
+            ReplTarget::Plain => (None, None),
+            ReplTarget::Attached(id) => (Some(id), None),
+            ReplTarget::Room(route) => (None, Some(route)),
+        };
+        if room.is_some() {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            let supported = self.checkpoints;
+            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+            let supported = false;
+            if !supported {
+                return Err("Room REPL routing is unavailable.".into());
+            }
+        }
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
         let reply = self.sessions.reply_routes.snapshot(&sid);
@@ -1243,15 +1273,24 @@ impl ReplManager {
             Path::new(&key.cwd),
         )?;
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        let scope = self
-            .checkpoints
-            .then(|| {
-                self.sessions
-                    .janet_scope(&sid, &key.cwd, pool_sid.as_deref(), &_writer)
-            })
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        let map_key = (key.session_id.clone(), key.cwd.clone());
+        let selection = if self.checkpoints {
+            Some(
+                self.select_janet(&mut key, pool_sid.as_deref(), &_writer, attached, room)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let scope = selection.as_ref().map(|s| &s.scope);
+        let map_key = SlotKey {
+            sid: sid.clone(),
+            cwd: key.cwd.clone(),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            partition: scope.map_or(crate::store::janet::Partition::Unbound, |s| {
+                s.partition().clone()
+            }),
+        };
         // Forward only this caller's environment; never retain it in the workspace.
         let incoming_env = std::mem::take(&mut key.env);
         let disabled_namespaces = key.disabled_namespaces.clone();
@@ -1259,7 +1298,7 @@ impl ReplManager {
         let workspace = {
             let mut guard = self.workspaces.lock().await;
             #[cfg(all(feature = "janet-images", target_os = "linux"))]
-            if let Some(owner) = &scope {
+            if let Some(owner) = scope {
                 if owner.is_revoked() {
                     return Err(janet::STALE.into());
                 }
@@ -1287,9 +1326,9 @@ impl ReplManager {
                         let mut ws = ws;
                         WorkspaceSlot {
                             #[cfg(all(feature = "janet-images", target_os = "linux"))]
-                            watch: scope.clone().map(|owner| {
+                            watch: selection.as_ref().map(|selected| {
                                 janet::Watch::install(
-                                    owner,
+                                    selected,
                                     &mut ws,
                                     &self.workspaces,
                                     map_key.clone(),
@@ -1303,13 +1342,19 @@ impl ReplManager {
                     .clone()
             }
         };
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(previous) = selection.as_ref().and_then(|s| s.original.as_ref()) {
+            if !Arc::ptr_eq(previous, &workspace) {
+                return Err(janet::STALE.into());
+            }
+        }
         let is_close = matches!(request, ReplRequest::Close);
         let eval_code = match &request {
             ReplRequest::Eval { code, .. } => Some(code.clone()),
             _ => None,
         };
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        let admitted = if let Some(owner) = &scope {
+        let admitted = if let Some(owner) = scope {
             Some(
                 janet::admit(
                     &self.workspaces,
@@ -1350,28 +1395,36 @@ impl ReplManager {
             ws.worker_driver = driver;
         }
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        if scope.as_ref().is_some_and(|s| s.is_revoked()) {
+        if scope.is_some_and(|s| s.is_revoked()) {
             return Err(janet::STALE.into());
         }
-        let receipt = on_admitted(&sid, &request);
+        let admission = ReplAdmission::Plain(&sid);
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let admission = scope.map_or(admission, ReplAdmission::Janet);
+        let receipt = on_admitted(admission, &request);
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
-        if !is_close {
+        let register = !is_close;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let register = register
+            && scope.is_none_or(|s| s.is_managed() && !matches!(request, ReplRequest::Reset));
+        if register {
             self.sessions.register_pins(
                 &frame_sid,
                 &ws.pins,
                 #[cfg(all(feature = "janet-images", target_os = "linux"))]
-                scope.as_ref(),
+                scope,
             );
         }
         let mut resp = ws.run_scoped(request, reply, incoming_env).await;
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        if let Some(owner) = &scope {
+        if let Some(owner) = scope {
             if owner.is_revoked() {
                 janet::retire(&self.workspaces, &map_key, owner).await;
                 return Ok((resp, receipt));
             }
-            // Failed durable Close did not establish removal.
-            if is_close {
+            // Ownerless context and inboxes are SID-wide, not partitioned.
+            // Never publish a passive frame or consume a sibling's suffix.
+            if is_close || !owner.is_managed() {
                 return Ok((resp, receipt));
             }
         }
@@ -1432,7 +1485,7 @@ impl ReplManager {
                 [self.comms.take_env_delta_for_session(&sid), settled]
             };
             #[cfg(all(feature = "janet-images", target_os = "linux"))]
-            let suffix = if let Some(owner) = &scope {
+            let suffix = if let Some(owner) = scope {
                 self.store.send_janet_frame(owner, frame);
                 let suffix = self.sessions.janet_suffix(owner, &sid, &frame_sid);
                 if owner.is_revoked() {
@@ -1460,7 +1513,12 @@ impl ReplManager {
         &self,
         key: &WorkspaceKey,
     ) -> Option<Arc<Mutex<ReplWorkspace>>> {
-        let map_key = (key.session_id.clone(), key.cwd.clone());
+        let map_key = SlotKey {
+            sid: key.session_id.clone(),
+            cwd: key.cwd.clone(),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            partition: crate::store::janet::Partition::Unbound,
+        };
         self.workspaces
             .lock()
             .await

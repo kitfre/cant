@@ -226,6 +226,7 @@ impl CommsHub {
                 updated_at,
             })?;
         }
+        ch.rotate_repl_route();
         ch.workspaces = next;
         ch.workspaces_rev = rev;
         ch.updated_at = updated_at;

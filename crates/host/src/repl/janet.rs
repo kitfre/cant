@@ -62,7 +62,67 @@ impl Durable {
     }
 }
 
+pub(super) struct Selection {
+    pub scope: ScopeGuard,
+    pub original: Option<Arc<Mutex<ReplWorkspace>>>,
+    route: Option<ReplRoomRoute>,
+}
+
 impl ReplManager {
+    pub(super) async fn select_janet(
+        &self,
+        key: &mut WorkspaceKey,
+        alias: Option<&str>,
+        writer: &crate::pool::runtime::Writer,
+        attached: Option<&str>,
+        room: Option<&ReplRoomRoute>,
+    ) -> Result<Selection, String> {
+        // An attachment names exactly one existing slot. Recover the original
+        // observation, not a freshly listed epoch or the attaching client's env.
+        let (route, prior, original) = if let Some(id) = attached {
+            let slots = self.workspaces.lock().await;
+            let mut matches = slots.iter().filter(|(k, s)| {
+                k.sid == key.session_id && k.cwd == key.cwd && s.meta.workspace_id == id
+            });
+            let (_, slot) = matches.next().ok_or(STALE)?;
+            let watch = slot.watch.as_ref().ok_or(STALE)?;
+            if matches.next().is_some() || watch.scope.is_revoked() {
+                return Err(STALE.into());
+            }
+            (
+                watch.route.clone(),
+                Some(watch.scope.clone()),
+                Some(slot.workspace.clone()),
+            )
+        } else {
+            (room.cloned(), None, None)
+        };
+        let scope = self
+            .sessions
+            .janet_scope(&key.session_id, &key.cwd, alias, writer, route.as_ref())
+            .map_err(|e| e.to_string())?;
+        if prior.is_some_and(|old| !old.same_epoch(&scope)) {
+            return Err(STALE.into());
+        }
+        const HINT: &str = "CANT_ROOM_CHANNEL";
+        let channel = scope.partition().channel();
+        if key
+            .env
+            .get(HINT)
+            .is_some_and(|hint| hint.is_empty() || Some(hint.as_str()) != channel)
+        {
+            return Err(STALE.into());
+        }
+        if let Some(id) = channel {
+            key.env.insert(HINT.into(), id.into());
+        }
+        Ok(Selection {
+            scope,
+            route,
+            original,
+        })
+    }
+
     /// Explicit, private integration opt-in. The caller must supply a trusted
     /// direct Janet executable, not a wrapper, and a private persistent store.
     #[doc(hidden)]
@@ -80,6 +140,7 @@ impl ReplManager {
             return Err("Expected a fresh direct Janet manager without mounted preludes.".into());
         }
         self.store.enable_janet().map_err(|e| e.to_string())?;
+        self.comms.enable_repl_routes();
         self.checkpoints = true;
         Ok(self)
     }
@@ -89,15 +150,17 @@ impl ReplManager {
 // by key alone: a new workspace may have reused the same session and cwd.
 pub(super) struct Watch {
     pub scope: ScopeGuard,
+    route: Option<ReplRoomRoute>,
     _task: AbortOnDropHandle<()>,
 }
 impl Watch {
     pub fn install(
-        scope: ScopeGuard,
+        selected: &Selection,
         ws: &mut ReplWorkspace,
         slots: &Arc<Slots>,
-        key: (String, String),
+        key: SlotKey,
     ) -> Self {
+        let scope = selected.scope.clone();
         ws.durable = Some(Durable {
             scope: scope.clone(),
             phase: Phase::Cold(None),
@@ -115,12 +178,13 @@ impl Watch {
         });
         Self {
             scope,
+            route: selected.route.clone(),
             _task: AbortOnDropHandle::new(task),
         }
     }
 }
 
-pub(super) async fn retire(slots: &Slots, key: &(String, String), old: &ScopeGuard) {
+pub(super) async fn retire(slots: &Slots, key: &SlotKey, old: &ScopeGuard) {
     let mut map = slots.lock().await;
     if map
         .get(key)
@@ -135,7 +199,7 @@ pub(super) async fn retire(slots: &Slots, key: &(String, String), old: &ScopeGua
 // caller must still name this very slot and epoch after taking its lock.
 pub(super) async fn admit<'a>(
     slots: &Slots,
-    map_key: &(String, String),
+    map_key: &SlotKey,
     workspace: &'a Arc<Mutex<ReplWorkspace>>,
     owner: &ScopeGuard,
     attached: Option<&str>,
@@ -159,15 +223,19 @@ pub(super) async fn admit<'a>(
     {
         return Err(STALE.into());
     }
-    if !matches!(
-        request,
-        ReplRequest::Reset | ReplRequest::Close | ReplRequest::History { .. }
-    ) {
-        ws.rotate_idle();
+    if attached.is_some()
+        || !matches!(
+            request,
+            ReplRequest::Reset | ReplRequest::Close | ReplRequest::History { .. }
+        )
+    {
+        let live = ws.rotate_idle();
         slot.meta = ws.meta.clone();
-    }
-    if attached.is_some_and(|id| id != ws.workspace_id) {
-        return Err(STALE.into());
+        // Only a plain/routed request may open a cold graph. LiveOnly loss
+        // retains its UUID, so UUID equality alone is not an attachment proof.
+        if attached.is_some_and(|id| id != ws.workspace_id || !live) {
+            return Err(STALE.into());
+        }
     }
     Ok(ws)
 }
@@ -175,9 +243,9 @@ pub(super) async fn admit<'a>(
 impl ReplWorkspace {
     // Called under the slot lock, before admission. A dead idle child is
     // replaceable only from the exact committed frontier, never from LiveOnly.
-    pub fn rotate_idle(&mut self) {
+    fn rotate_idle(&mut self) -> bool {
         let Some(d) = &mut self.durable else {
-            return;
+            return false;
         };
         d.restored = false;
         let Phase::Idle {
@@ -186,20 +254,20 @@ impl ReplWorkspace {
             ..
         } = d.phase
         else {
-            return;
+            return false;
         };
         if self
             .executor
             .as_mut()
             .is_some_and(RunnerExecutor::janet_idle)
         {
-            return;
+            return true;
         }
         self.executor = None;
         if live_only {
             d.phase = Phase::Lost;
             self.sync_meta();
-            return;
+            return false;
         }
         d.phase = Phase::Cold(Some(frontier));
         self.installed_catalog = None;
@@ -215,6 +283,7 @@ impl ReplWorkspace {
         self.file_coverage = Default::default();
         self.history.clear();
         self.retained_bytes = 0;
+        false
     }
 
     pub async fn open_janet(&mut self) -> Option<()> {

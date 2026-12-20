@@ -493,7 +493,7 @@ async fn room_authority_and_aliases_do_not_cross_session_or_lease_kind() {
         .is_err());
     let receipt = sessions
         .begin_managed_repl(
-            &ctx.session_id,
+            crate::sessions::ReplAdmission::Plain(&ctx.session_id),
             "demo".into(),
             "repl".into(),
             "done".into(),

@@ -98,7 +98,7 @@ impl Seal {
         stored: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
         let encoded = serde_json::to_vec(&fields).map_err(|_| Fault::Invalid)?;
-        let mut msg = b"cant/janet/checkpoint/v1\0".to_vec();
+        let mut msg = b"cant/janet/checkpoint/v2\0".to_vec();
         msg.extend_from_slice(&self.host);
         for part in [encoded.as_slice()].into_iter().chain(parts) {
             msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
@@ -115,12 +115,28 @@ impl Seal {
     }
 }
 
+// Route epochs authorize admission, but never identify an image across restart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub(crate) enum Partition {
+    Unbound,
+    Channel(String),
+}
+
+impl Partition {
+    pub(crate) fn channel(&self) -> Option<&str> {
+        match self {
+            Self::Unbound => None,
+            Self::Channel(id) => Some(id),
+        }
+    }
+}
+
 #[derive(PartialEq, Serialize)]
 pub(crate) struct Scope {
     pub(crate) sid: String,
     pub(crate) cwd: String,
     pub(crate) owner: Option<String>,
-    pub(crate) home: Option<String>,
+    pub(crate) partition: Partition,
     pub(crate) lease: Option<(String, u64)>,
 }
 
@@ -135,15 +151,19 @@ impl Scope {
     // pool_bindings is historical provenance: it alone does not establish a live grant.
     pub(super) fn current(&self, db: &Connection) -> Result<bool> {
         Ok(db.query_row(
-            "SELECT (?1 IS NULL OR EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND channel_id IS ?2))
-             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM channels WHERE id=?2 AND closed=0 AND archived_at IS NULL))
+            "SELECT CASE WHEN ?1 IS NULL THEN NOT EXISTS(SELECT 1 FROM sessions WHERE id=?6)
+              ELSE EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND channel_id IS ?2 AND left_room=0
+                          AND (?2 IS NOT NULL OR parent_session_id IS NULL)) END
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM channels WHERE id=?2 AND closed=0 AND archived_at IS NULL
+                  AND (?1 IS NULL OR ?1 IN (SELECT value FROM json_each(members_json)))
+                  AND ((kind='room' AND private=0) OR ?6 IN (SELECT value FROM json_each(members_json)))))
              AND CASE WHEN ?3 IS NULL THEN NOT EXISTS(SELECT 1 FROM pool_bindings WHERE session_id=?5)
               ELSE EXISTS(SELECT 1 FROM pool_bindings b JOIN pool_slots s ON b.slot_id=s.slot_id
                           WHERE b.session_id=?1 AND b.slot_id=?3 AND b.generation=?4 AND s.version=?4
                             AND json_extract(s.record_json,'$.state.kind')='leased'
                             AND json_extract(s.record_json,'$.state.owner.kind')='session'
                             AND json_extract(s.record_json,'$.state.owner.session_id')=?1) END",
-            params![self.owner, self.home, self.slot(), self.version(), self.owner.as_ref().unwrap_or(&self.sid)], |r| r.get(0))?)
+            params![self.owner, self.partition.channel(), self.slot(), self.version(), self.owner.as_ref().unwrap_or(&self.sid), self.sid], |r| r.get(0))?)
     }
 }
 
@@ -186,6 +206,12 @@ impl ScopeGuard {
     pub(crate) fn sid(&self) -> &str {
         &self.0.scope.sid
     }
+    pub(crate) fn partition(&self) -> &Partition {
+        &self.0.scope.partition
+    }
+    pub(crate) fn is_managed(&self) -> bool {
+        self.0.scope.owner.is_some()
+    }
     pub(crate) fn scope(&self) -> &Scope {
         &self.0.scope
     }
@@ -225,10 +251,14 @@ impl Registry {
         revoked: CancellationToken,
         alias: Option<CancellationToken>,
     ) -> Result<ScopeGuard> {
-        if [scope.owner.as_deref(), scope.home.as_deref(), scope.slot()]
-            .into_iter()
-            .flatten()
-            .any(|id| id.is_empty() || id.len() > 512)
+        if [
+            scope.owner.as_deref(),
+            scope.partition.channel(),
+            scope.slot(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|id| id.is_empty() || id.len() > 512)
         {
             return Err(Fault::Invalid);
         }
@@ -241,7 +271,11 @@ impl Registry {
         let mut entries = self.scopes.lock().unwrap();
         entries.retain(|w| w.strong_count() != 0);
         for old in entries.iter().filter_map(Weak::upgrade) {
-            if !old.expired() && old.scope.sid == scope.sid && old.scope.cwd == scope.cwd {
+            if !old.expired()
+                && old.scope.sid == scope.sid
+                && old.scope.cwd == scope.cwd
+                && old.scope.partition == scope.partition
+            {
                 return if old.scope == scope {
                     Ok(ScopeGuard(old))
                 } else {
@@ -281,7 +315,7 @@ impl Registry {
         self.revoke(|s| s.owner.as_deref() == Some(id));
     }
     pub(in crate::store) fn revoke_home(&self, id: &str) {
-        self.revoke(|s| s.home.as_deref() == Some(id));
+        self.revoke(|s| s.partition.channel() == Some(id));
     }
     pub(in crate::store) fn revoke_all(&self) {
         self.revoke(|_| true);
@@ -289,22 +323,27 @@ impl Registry {
     pub(in crate::store) fn prune(&self, db: &Connection) {
         self.revoke(|s| !s.current(db).unwrap_or(false));
     }
-    pub(in crate::store) fn committed(&self, op: &StoreOp) {
+    pub(in crate::store) fn committed(&self, db: &Connection, op: &StoreOp) {
         match op {
             StoreOp::Atomic(ops) => {
                 for op in ops {
-                    self.committed(op);
+                    self.committed(db, op);
                 }
             }
             StoreOp::DeleteSession(id) | StoreOp::StopSession(id) => self.revoke_owner(id),
-            StoreOp::UpsertChannel(row) | StoreOp::PrivatizeChannel(row) if row.closed => {
+            StoreOp::RevokePeer { session_id, .. } => self.revoke(|s| {
+                s.owner.as_ref() == Some(session_id) && !s.current(db).unwrap_or(false)
+            }),
+            StoreOp::UpsertChannel(row) if row.closed => self.revoke_home(&row.id),
+            StoreOp::ChangeChannelRoute(row) | StoreOp::PrivatizeChannel(row) => {
                 self.revoke_home(&row.id)
             }
-            StoreOp::SetChannelArchived {
-                channel_id,
-                archived_at: Some(_),
-                ..
-            } => self.revoke_home(channel_id),
+            StoreOp::LeaveRoom(row, sid) => self.revoke(|s| {
+                s.partition.channel() == Some(&row.id)
+                    && (row.protected() || s.owner.as_ref() == Some(sid))
+            }),
+            StoreOp::SetChannelWorkspaces { channel_id, .. }
+            | StoreOp::SetChannelArchived { channel_id, .. } => self.revoke_home(channel_id),
             _ => (),
         }
     }

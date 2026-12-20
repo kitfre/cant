@@ -3,7 +3,7 @@
 
 use crate::comms::env::CasExpectation;
 use crate::jobs::NotifyMode;
-use crate::repl::ReplManager;
+use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
 use cant_protocol::daemon::{
     DaemonEvent, DaemonRequest, DaemonResponse, ReplToolResponse, RoomBindingRevision,
@@ -512,11 +512,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             }
             _ => CasExpectation::Any,
         };
-        let attached = match req {
+        let target = match req {
             DaemonRequest::ReplAttached {
                 ref workspace_id, ..
-            } => Some(workspace_id.as_str()),
-            _ => None,
+            } => ReplTarget::Attached(workspace_id),
+            DaemonRequest::ReplRoomV1 { ref route, .. } => ReplTarget::Room(route),
+            _ => ReplTarget::Plain,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
         let _response_guard = matches!(&req, DaemonRequest::RequestDaemonRestart { .. })
@@ -553,6 +554,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
             }
             DaemonRequest::Repl { key, request }
+            | DaemonRequest::ReplRoomV1 { key, request, .. }
             | DaemonRequest::ReplAttached { key, request, .. } => 'repl: {
                 // A stale client can still name a restored session. Reject it
                 // before emitting or persisting activity for that session.
@@ -562,10 +564,10 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
                 let language = manager.language().identity();
-                let run = manager.run_target(key, request, attached, |sid, request| {
+                let run = manager.run_target(key, request, target, |admission, request| {
                     let (tool_name, summary, code, lang) = describe_repl_request(request, language);
                     manager.sessions().begin_managed_repl(
-                        sid,
+                        admission,
                         format!("repl-{}", uuid::Uuid::new_v4().simple()),
                         tool_name,
                         summary,
@@ -1771,15 +1773,11 @@ async fn run_subscription(
             }
             ev = async { channel_updates_rx.as_mut().unwrap().recv().await }, if channel_updates_rx.is_some() => {
                 match ev {
-                    Ok((channel_id, last_message)) => {
-                        if let Some(channel) = manager
+                    Ok(update) => {
+                        if let Some(ev) = manager
                             .comms()
-                            .channel_summary(session_filter.as_deref(), &channel_id)
+                            .project_channel_update(session_filter.as_deref(), update)
                         {
-                            let ev = cant_protocol::daemon::DaemonEvent::ChannelUpdated {
-                                channel,
-                                last_message,
-                            };
                             if write_response(&mut write_half, &mut DaemonResponse::Event(ev))
                                 .await
                                 .is_err()
@@ -3344,6 +3342,42 @@ pub(crate) mod tests {
                 added_by: Some("guide".into()),
             });
         }
+    }
+
+    #[tokio::test]
+    async fn repl_room_v1_fails_closed_without_opt_in() {
+        use cant_protocol::daemon::{ReplRequest, ReplRoomRoute, ReplRouteEpoch, WorkspaceKey};
+        let manager = test_manager();
+        let key = WorkspaceKey {
+            session_id: "visitor".into(),
+            cwd: "/workspace/demo".into(),
+            language: "steel".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "pi".into(),
+            env: Default::default(),
+        };
+        let request = ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
+        };
+        let scoped = DaemonRequest::ReplRoomV1 {
+            key: key.clone(),
+            request: request.clone(),
+            route: ReplRoomRoute {
+                channel_id: "ch-1".into(),
+                epoch: ReplRouteEpoch("old".into()),
+            },
+        };
+        assert!(matches!(
+            rpc(&manager, &scoped).await,
+            DaemonResponse::Error { .. }
+        ));
+        assert!(manager.list_workspaces().await.is_empty());
+        assert!(matches!(
+            rpc(&manager, &DaemonRequest::Repl { key, request }).await,
+            DaemonResponse::Repl(_)
+        ));
     }
 
     #[tokio::test]

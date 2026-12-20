@@ -12,6 +12,7 @@ enum Case {
     InFlight,
     Volatile,
     Repaired,
+    Rooms,
 }
 
 #[test]
@@ -29,6 +30,11 @@ fn volatile() {
 #[test]
 fn repaired() {
     pair(Case::Repaired);
+}
+
+#[test]
+fn rooms() {
+    pair(Case::Rooms);
 }
 
 const ROLE: &str = "JANET_RESTART_TEST_ROLE";
@@ -58,7 +64,7 @@ fn pair(case: Case) {
             let mut expected = String::from("{\"once\":1}\n");
             assert_eq!(fs::read_to_string("effects").unwrap(), expected);
             spawn(case, &root, "recover");
-            if case == Case::Orderly {
+            if matches!(case, Case::Orderly | Case::Rooms) {
                 expected.push_str("{\"fresh\":2}\n");
             }
             assert_eq!(fs::read_to_string("effects").unwrap(), expected);
@@ -69,6 +75,9 @@ fn pair(case: Case) {
                 .build()
                 .unwrap()
                 .block_on(async {
+                    if case == Case::Rooms {
+                        return super::rooms::run(&root, role == "seed").await;
+                    }
                     let mut d = Disk::open(&root);
                     capabilities::workspace::register(d.mgr.catalog());
                     d.on_call = record;
@@ -91,6 +100,15 @@ fn spawn(case: Case, root: &Path, role: &str) {
     if supervisor {
         command.process_group(0);
     }
+    command.env_clear();
+    if case == Case::Rooms {
+        command
+            .env("USER", "demo")
+            .env("CANT_CONFIG", root.join("cfg/config.json"))
+            .env("CANT_DATA_DIR", root.join("state"))
+            .env("CANT_POOL_DIR", root.join("pool"))
+            .env("CANT_SOCKET", root.join("s"));
+    }
     let mut child = command
         .args([
             "--exact",
@@ -98,7 +116,6 @@ fn spawn(case: Case, root: &Path, role: &str) {
             "--nocapture",
         ])
         .current_dir(root)
-        .env_clear()
         .env("HOME", root)
         .env("TMPDIR", root)
         .env(ROLE, role)
@@ -106,7 +123,9 @@ fn spawn(case: Case, root: &Path, role: &str) {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let timed_out = !observe(&child, supervisor);
+    // The room case starts up to six workers sequentially per epoch.
+    let budget = if case == Case::Rooms { 180 } else { 60 };
+    let timed_out = !observe(&child, if supervisor { 2 * budget + 30 } else { budget });
     if supervisor {
         // process_group(0) made our direct child the private leader. WNOWAIT
         // pins its PID even if it died leaving a hung host or worker behind.
@@ -132,7 +151,7 @@ fn spawn(case: Case, root: &Path, role: &str) {
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    let crash = role == "seed" && case != Case::Orderly;
+    let crash = role == "seed" && matches!(case, Case::InFlight | Case::Volatile | Case::Repaired);
     let adopted = if supervisor { 0 } else { reap_workers() };
     assert!(!timed_out, "{role} deadline");
     if crash {
@@ -150,8 +169,8 @@ fn spawn(case: Case, root: &Path, role: &str) {
 }
 
 // Observe only our direct child. No wait/try_wait before the group is cleaned up.
-fn observe(child: &std::process::Child, supervisor: bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(if supervisor { 150 } else { 60 });
+fn observe(child: &std::process::Child, seconds: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
     loop {
         // SAFETY: valid zeroed siginfo_t, with si_pid left zero for a live child.
@@ -204,7 +223,7 @@ fn crash() -> ! {
     unreachable!()
 }
 
-fn record(args: &Value) {
+pub(super) fn record(args: &Value) {
     let mut journal = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -312,6 +331,7 @@ async fn recover(d: &mut Disk, case: Case) {
             assert_eq!(check.submission_id, Some(4));
             assert_ne!(check.workspace_id, old);
         }
+        Case::Rooms => unreachable!("separate socket fixture"),
         Case::InFlight | Case::Volatile => {
             for code in ["(tools/demo/read {})", "42"] {
                 let lost = d.run(eval(code)).await;

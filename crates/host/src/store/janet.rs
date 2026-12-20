@@ -9,7 +9,7 @@ use cant_protocol::runner::{
     RunnerUsage,
 };
 use identity::Seal;
-pub(crate) use identity::{Registry, Scope, ScopeGuard};
+pub(crate) use identity::{Partition, Registry, Scope, ScopeGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -124,8 +124,8 @@ fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
             WHEN octet_length(owner)>512 OR octet_length(home)>512 OR octet_length(slot)>512
               OR octet_length(phase)>11 OR octet_length(epoch)!=16 OR octet_length(tag)!=32
               OR octet_length(header)>?3 OR octet_length(reservations)>?4 OR octet_length(body)>?5 THEN 0
-            ELSE 1 END FROM janet_checkpoints WHERE sid=?1 AND cwd=?2",
-        params![s.sid, s.cwd, MAX_HEADER, MAX_RESERVATIONS, MAX_BODY], |r| r.get(0),
+            ELSE 1 END FROM janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?6",
+        params![s.sid, s.cwd, MAX_HEADER, MAX_RESERVATIONS, MAX_BODY, s.partition.channel()], |r| r.get(0),
     ).optional()?)
 }
 
@@ -174,7 +174,7 @@ impl Cursor {
             tx.execute("INSERT INTO janet_checkpoints
                 (sid,cwd,owner,home,slot,lease,epoch,revision,phase,attempt,header,reservations,body,tag)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,1,'flight',?8,x'',x'',x'',?9) ON CONFLICT DO NOTHING",
-                params![s.sid, s.cwd, s.owner, s.home, s.slot(), s.version(), self.epoch, self.attempt, self.tag])?
+                params![s.sid, s.cwd, s.owner, s.partition.channel(), s.slot(), s.version(), self.epoch, self.attempt, self.tag])?
         } else {
             if !matches!(shape(tx, s)?, Some(true)) {
                 return Err(Fault::Stale);
@@ -184,7 +184,7 @@ impl Cursor {
                   AND owner IS ?14 AND home IS ?15 AND slot IS ?16 AND lease IS ?17 AND attempt=?18",
                 params![self.revision, phase, self.attempt, header, names, body, self.tag,
                     s.sid, s.cwd, self.epoch, revision, previous, tag,
-                    s.owner, s.home, s.slot(), s.version(), attempt])?
+                    s.owner, s.partition.channel(), s.slot(), s.version(), attempt])?
         };
         if count != 1 {
             return Err(Fault::Stale);
@@ -332,15 +332,15 @@ impl StateStore {
                 Some(true) => (),
             }
             let mut stmt = tx.prepare(
-                "SELECT owner IS ?3 AND home IS ?4 AND slot IS ?5 AND lease IS ?6,
+                "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
                     phase, epoch, revision, attempt, header, reservations, body, tag
-                 FROM janet_checkpoints WHERE sid=?1 AND cwd=?2",
+                 FROM janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?4",
             )?;
             let mut rows = stmt.query(params![
                 s.sid,
                 s.cwd,
                 s.owner,
-                s.home,
+                s.partition.channel(),
                 s.slot(),
                 s.version()
             ])?;
@@ -433,8 +433,8 @@ impl StateStore {
                 let s = guard.scope();
                 super::revoke_all(
                     tx,
-                    "janet_checkpoints WHERE sid=?1 AND cwd=?2",
-                    params![s.sid, s.cwd],
+                    "janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?3",
+                    params![s.sid, s.cwd, s.partition.channel()],
                 )
                 .map_err(|_| Fault::Store)
             });
@@ -452,6 +452,9 @@ impl StateStore {
         guard: &ScopeGuard,
         frame: Box<super::context::NewContextFrame>,
     ) {
+        if !guard.is_managed() {
+            return;
+        }
         let guard = guard.clone();
         let _ = self.janet_command(move |db, _, cfg, blobs| {
             let _ = guard.transaction(db, |tx| {

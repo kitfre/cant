@@ -19,8 +19,8 @@ use crate::store::{ChannelRow, PersistedWatch, StateStore, StoreOp};
 use cant_protocol::daemon::{
     ChannelKind, ChannelMessage, ChannelNotice, ChannelSummary, ChannelVisibility,
     ChannelWorkspace, ChannelWorkspaceInput, DaemonEvent, HarnessKind, MessageOrigin,
-    PeerReachability, PeerSummary, ReplyPosition, RoomBinding, RoomEnvChange, RoomEnvSnapshot,
-    RoomPrompts, SessionStatus, SessionSummary,
+    PeerReachability, PeerSummary, ReplRouteEpoch, ReplyPosition, RoomBinding, RoomEnvChange,
+    RoomEnvSnapshot, RoomPrompts, SessionStatus, SessionSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -306,6 +306,7 @@ impl PeerRecord {
 
 struct ChannelRecord {
     id: String,
+    repl_route_epoch: Option<ReplRouteEpoch>,
     kind: ChannelKind,
     visibility: ChannelVisibility,
     name: Option<String>,
@@ -335,7 +336,21 @@ struct ChannelRecord {
     claimed_watches: HashMap<(String, String), u64>,
 }
 
+fn fresh_repl_epoch() -> ReplRouteEpoch {
+    ReplRouteEpoch(uuid::Uuid::new_v4().to_string())
+}
+
 impl ChannelRecord {
+    fn rotate_repl_route(&mut self) {
+        if let Some(epoch) = &mut self.repl_route_epoch {
+            *epoch = fresh_repl_epoch();
+        }
+    }
+
+    fn member_only(&self) -> bool {
+        self.kind == ChannelKind::Direct || self.visibility == ChannelVisibility::Private
+    }
+
     fn to_row(&self) -> ChannelRow {
         ChannelRow {
             id: self.id.clone(),
@@ -546,6 +561,7 @@ impl ChannelRecord {
             .unwrap_or(0);
         ChannelSummary {
             id: self.id.clone(),
+            repl_route_epoch: self.repl_route_epoch.clone(),
             kind: self.kind,
             visibility: self.visibility,
             name: self.name.clone(),
@@ -576,6 +592,7 @@ impl ChannelRecord {
 
 #[derive(Default)]
 struct CommsInner {
+    repl_routes: bool,
     managed: HashMap<String, Option<String>>,
     headless: HashMap<NoticeKey, Pending>,
     last_order: u64,
@@ -757,6 +774,60 @@ pub struct CommsHub {
     wait_tx: broadcast::Sender<(String, String)>,
 }
 
+/// Keep the channel stable until the store registry has captured the workspace guard.
+/// Otherwise reset could finish between validation and registration, missing the new guard.
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+#[must_use]
+pub(crate) struct ReplRouteRead<'a> {
+    _lock: std::sync::MutexGuard<'a, CommsInner>,
+}
+
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+impl CommsHub {
+    pub(crate) fn enable_repl_routes(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.repl_routes = true;
+        for ch in inner.channels.values_mut() {
+            ch.repl_route_epoch.get_or_insert_with(fresh_repl_epoch);
+        }
+    }
+
+    pub(crate) fn check_repl_route(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+        observed: &ReplRouteEpoch,
+    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+        self.read_repl_channel(viewer, channel_id, |ch| {
+            ch.repl_route_epoch.as_ref() == Some(observed)
+        })
+    }
+
+    pub(crate) fn check_managed_repl_home(
+        &self,
+        viewer: &str,
+        owner: &str,
+        channel_id: &str,
+    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+        self.read_repl_channel(viewer, channel_id, |ch| ch.members.contains(owner))
+    }
+
+    fn read_repl_channel(
+        &self,
+        viewer: &str,
+        channel_id: &str,
+        matches: impl FnOnce(&ChannelRecord) -> bool,
+    ) -> Result<ReplRouteRead<'_>, crate::store::janet::Fault> {
+        let inner = self.inner.lock().unwrap();
+        if !inner.channels.get(channel_id).is_some_and(|ch| {
+            !ch.closed && ch.archived_at.is_none() && ch.can_access(Some(viewer)) && matches(ch)
+        }) {
+            return Err(crate::store::janet::Fault::Stale);
+        }
+        Ok(ReplRouteRead { _lock: inner })
+    }
+}
+
 impl Default for CommsHub {
     fn default() -> Self {
         Self::new()
@@ -837,6 +908,7 @@ impl CommsHub {
                             cid,
                             ChannelRecord {
                                 id: pc.row.id,
+                                repl_route_epoch: None,
                                 kind: pc.row.kind,
                                 visibility: pc.row.visibility,
                                 name: pc.row.name,
@@ -931,6 +1003,31 @@ impl CommsHub {
             return None;
         }
         Some(ch.summary(viewer_id, &inner.peers))
+    }
+
+    pub(crate) fn project_channel_update(
+        &self,
+        viewer_id: Option<&str>,
+        (id, last_message): (String, Option<ChannelMessage>),
+    ) -> Option<DaemonEvent> {
+        let inner = self.inner.lock().unwrap();
+        let ch = inner
+            .channels
+            .get(&id)
+            .filter(|ch| ch.can_access(viewer_id))?;
+        // Coalesce to the latest summary, but never give a cleared post a fresh
+        // route. Reset preserves the sequence counter; other rotations keep posts.
+        if ch.repl_route_epoch.is_some() {
+            if let Some(post) = &last_message {
+                ch.messages
+                    .binary_search_by_key(&post.seq, |m| m.seq)
+                    .ok()?;
+            }
+        }
+        Some(DaemonEvent::ChannelUpdated {
+            channel: ch.summary(viewer_id, &inner.peers),
+            last_message,
+        })
     }
 
     /// An inherited room hint for a headless worker isn't membership, even
@@ -1112,6 +1209,7 @@ impl CommsHub {
             )?;
         }
         let room = inner.channels.get_mut(id).unwrap();
+        room.rotate_repl_route();
         room.messages.clear();
         room.last_reply_ordinal = 0;
         room.env = next_env;
@@ -1313,11 +1411,15 @@ impl CommsHub {
                     || ch.notified_cursors.contains_key(session_id)
                 {
                     let mut row = ch.to_row();
-                    row.members.remove(session_id);
+                    let member = row.members.remove(session_id);
                     row.read_cursors.remove(session_id);
                     row.notified_cursors.remove(session_id);
                     row.updated_at = now;
-                    ops.push(StoreOp::UpsertChannel(row));
+                    ops.push(if member && ch.member_only() {
+                        StoreOp::ChangeChannelRoute(row)
+                    } else {
+                        StoreOp::UpsertChannel(row)
+                    });
                 }
             }
             if let PeerExit::Managed(ref action) = exit {
@@ -1341,6 +1443,9 @@ impl CommsHub {
             ch.forget_notices(session_id);
             let _ = ch.env.remove_watch(session_id, "*");
             let member = ch.members.remove(session_id);
+            if member && ch.member_only() {
+                ch.rotate_repl_route();
+            }
             let read = ch.read_cursors.remove(session_id);
             let notified = ch.notified_cursors.remove(session_id);
             if member || read.is_some() || notified.is_some() {
@@ -1805,6 +1910,9 @@ impl CommsHub {
         }
         let ch = inner.channels.get_mut(&id).unwrap();
         ch.members.remove(caller_id);
+        if ch.member_only() {
+            ch.rotate_repl_route();
+        }
         ch.updated_at = now;
         let summary = inner.channels[&id].summary(Some(caller_id), &inner.peers);
         let _ = self.channel_updates_tx.send((id, None));
@@ -2599,6 +2707,7 @@ fn stage_channel(
     let ts = now_ms();
     ChannelRecord {
         id: format!("ch-{}", inner.next_channel_num + 1),
+        repl_route_epoch: inner.repl_routes.then(fresh_repl_epoch),
         kind,
         visibility,
         name,
