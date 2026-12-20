@@ -4803,6 +4803,112 @@ fn boot_with_local_operator(
 }
 
 #[tokio::test]
+async fn activity_language_survives_reopen_under_a_different_guest() {
+    use cant_protocol::daemon::DaemonResponse;
+
+    let fixture = MockAcpFixture::new(&format!(
+        r#"{HANDSHAKE}
+read -r prompt
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","title":"repl","status":"completed","rawInput":{{"language":"steel","code":"(+ 1 2)"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
+exec sleep 30
+"#
+    ));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ..Default::default()
+    };
+    let (mgr, _) = boot_with_local_operator(&fixture, &cfg);
+    let mut events = mgr.subscribe_events();
+    let id = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: fixture.dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id;
+    wait_for_status(&mut events, &id, SessionStatus::Idle).await;
+    let mut live = mgr.subscribe_events();
+    mgr.prompt(&id, "sum".into()).await.unwrap();
+    wait_for_status(&mut events, &id, SessionStatus::Idle).await;
+    for (call, tag) in [
+        ("tool-2", Some("python")),
+        ("tool-3", None),
+        ("limit", Some("é".repeat(32).as_str())),
+        ("too-long", Some("x".repeat(65).as_str())),
+        ("control", Some("multi\nline")),
+        ("tool-4", Some("cant_handle_example")),
+    ] {
+        mgr.emit_repl_activity(
+            &id,
+            call.into(),
+            "repl eval".into(),
+            "done".into(),
+            false,
+            Some(format!("1 + 2 # {}", "é".repeat(5000))),
+            tag.map(str::to_owned),
+            Some("cant_handle_example".into()),
+        );
+    }
+    let mut tags = Vec::new();
+    while let Ok((_, event)) = live.try_recv() {
+        if let DaemonEvent::SessionActivity {
+            call_id: Some(_),
+            language,
+            active: false,
+            ..
+        } = event
+        {
+            tags.push(language);
+        }
+    }
+    assert_eq!(
+        tags,
+        [
+            Some("scheme".into()),
+            Some("python".into()),
+            None,
+            Some("é".repeat(32)),
+            None,
+            None,
+            Some("[redacted]".into())
+        ]
+    );
+    mgr.shutdown_all();
+    mgr.store.as_ref().unwrap().shutdown();
+
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let restored = SessionManager::build(
+        Arc::new(CommsHub::with_store(store.clone())),
+        Default::default(),
+        Some(store.clone()),
+        Arc::new(JobManager::new(Default::default())),
+        crate::language::TEST_MONTY,
+    );
+    let rows = restored.session_activities(&id, 10).unwrap();
+    assert_eq!(
+        rows.iter().map(|a| a.language.clone()).collect::<Vec<_>>(),
+        tags
+    );
+    assert_eq!(rows[0].turn_seq, 1);
+    assert_eq!(rows[1].output.as_deref(), Some("[redacted]"));
+    let preview = rows[1].code.as_deref().unwrap();
+    assert!(preview.len() <= 8192 && preview.contains("truncated"));
+    let reply = DaemonResponse::SessionActivities {
+        session_id: id,
+        activities: rows,
+    };
+    let wire = serde_json::to_value(reply).unwrap();
+    assert_eq!(wire["activities"][1]["language"], "python");
+    assert!(wire["activities"][2].get("language").is_none());
+    serde_json::from_value::<DaemonResponse>(wire).unwrap();
+    store.shutdown();
+}
+
+#[tokio::test]
 async fn delete_archived_channel_checks_identity_and_survives_reopen() {
     let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
     let db = tempfile::tempdir().unwrap();

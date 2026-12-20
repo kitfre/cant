@@ -572,6 +572,9 @@ CREATE TABLE mounted_preludes (
 );
 INSERT INTO mounted_preludes SELECT * FROM mounted_preludes_v21;
 DROP TABLE mounted_preludes_v21;
+
+-- The active guest at read time cannot identify the language of past activity.
+ALTER TABLE session_activities ADD COLUMN language TEXT;
 "#;
 
 fn now_secs() -> u64 {
@@ -1616,6 +1619,8 @@ mod tests {
                 "INSERT INTO sessions(id, driver, cwd, role, status, next_turn_seq, created_at, updated_at, context_usage_json)
                  VALUES ('sess_legacy', 'agy', '/workspace/demo', 'peer', 'hibernated', 2, 100, 200,
                          '{\"usedTokens\":1000,\"contextWindow\":10000,\"source\":\"exact\",\"updatedAtMs\":200}');
+                 INSERT INTO session_activities(session_id, turn_seq, kind, summary, code_preview, timestamp_ms)
+                 VALUES ('sess_legacy', 1, 'repl eval', 'done', '(+ 1 2)', 150);
                  PRAGMA user_version = 19;",
             )
             .unwrap();
@@ -1633,6 +1638,10 @@ mod tests {
         assert_eq!(snap.sessions[0].row.summary.id, "sess_legacy");
         assert_eq!(snap.sessions[0].row.summary.active_checkpoint_id, None);
         assert!(snap.sessions[0].row.summary.context_usage.is_some());
+        let legacy = &snap.sessions[0].activities[0];
+        assert_eq!(legacy.turn_seq, 1);
+        assert_eq!(legacy.code.as_deref(), Some("(+ 1 2)"));
+        assert_eq!(legacy.language, None);
         store.shutdown();
 
         let upgraded = Connection::open(&path).unwrap();

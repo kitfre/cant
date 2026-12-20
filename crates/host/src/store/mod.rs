@@ -241,6 +241,7 @@ pub enum StoreOp {
         kind: String,
         summary: String,
         code: Option<String>,
+        language: Option<String>,
         output: Option<String>,
         is_error: bool,
         timestamp_ms: u64,
@@ -1741,6 +1742,7 @@ fn apply_op(
             kind,
             summary,
             code,
+            language,
             output,
             is_error,
             timestamp_ms,
@@ -1760,8 +1762,8 @@ fn apply_op(
             conn.execute(
                 "INSERT INTO session_activities(
                     session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     session_id,
                     *turn_seq as i64,
@@ -1774,6 +1776,7 @@ fn apply_op(
                     output_raw_bytes as i64,
                     *is_error as i64,
                     *timestamp_ms as i64,
+                    language,
                 ],
             )
             .map_err(|e| format!("insert activity {session_id}: {e}"))?;
@@ -2576,7 +2579,7 @@ fn load_activities(
     let mut stmt = conn
         .prepare(
             "SELECT id, session_id, turn_seq, call_id, kind, summary, code_preview,
-                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms
+                    output_preview, output_blob_hash, output_raw_bytes, is_error, timestamp_ms, language
              FROM session_activities
              WHERE session_id = ?1
              ORDER BY id DESC LIMIT ?2",
@@ -2598,6 +2601,7 @@ fn load_activities(
                 kind: r.get(4)?,
                 summary: r.get(5)?,
                 code: r.get(6)?,
+                language: r.get(12)?,
                 output,
                 is_error: r.get::<_, i64>(10)? != 0,
                 timestamp_ms: r.get::<_, i64>(11)?.max(0) as u64,
@@ -2825,6 +2829,7 @@ mod tests {
                 kind: "tool".into(),
                 summary: "cargo test".into(),
                 code: Some("cargo test".into()),
+                language: None,
                 output: Some(big_output.clone()),
                 is_error: false,
                 timestamp_ms: old_ts,
@@ -3359,8 +3364,12 @@ mod tests {
             store0.shutdown();
 
             let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
-            conn.execute_batch("DROP TABLE context_compaction_ceilings; PRAGMA user_version = 20;")
-                .expect("downgrade to v20");
+            conn.execute_batch(
+                "ALTER TABLE session_activities DROP COLUMN language;
+                 DROP TABLE context_compaction_ceilings;
+                 PRAGMA user_version = 20;",
+            )
+            .expect("downgrade to v20");
             let uv: u32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .unwrap();

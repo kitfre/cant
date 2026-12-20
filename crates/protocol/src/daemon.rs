@@ -909,6 +909,9 @@ pub struct SessionActivityRecord {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// Live syntax tag (at most 64 UTF-8 bytes, no controls). Absent for legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default)]

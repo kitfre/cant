@@ -3469,19 +3469,6 @@ impl SessionManager {
                                     } else {
                                         !active || output.is_some()
                                     };
-                                    if should_persist {
-                                        mgr.persist_activity(
-                                            &session_id,
-                                            turn_seq,
-                                            Some(stamp),
-                                            call_id.clone(),
-                                            tool_name.clone().unwrap_or_else(|| "tool".into()),
-                                            summary.clone(),
-                                            code.clone(),
-                                            output.clone(),
-                                            false,
-                                        );
-                                    }
                                     let language = if code.is_some()
                                         && tool_name.as_deref().is_some_and(|name| {
                                             matches!(name, "repl" | "cant_repl" | "cant/repl")
@@ -3493,8 +3480,22 @@ impl SessionManager {
                                     {
                                         Some(mgr.language.program_format.into())
                                     } else {
-                                        language
+                                        language.and_then(activity_language)
                                     };
+                                    if should_persist {
+                                        mgr.persist_activity(
+                                            &session_id,
+                                            turn_seq,
+                                            Some(stamp),
+                                            call_id.clone(),
+                                            tool_name.clone().unwrap_or_else(|| "tool".into()),
+                                            summary.clone(),
+                                            code.clone(),
+                                            language.clone(),
+                                            output.clone(),
+                                            false,
+                                        );
+                                    }
                                     mgr.emit(
                                         &session_id,
                                         DaemonEvent::SessionActivity {
@@ -4785,6 +4786,7 @@ impl SessionManager {
         output: Option<String>,
     ) {
         let (summary, code, output) = (redact(summary), code.map(redact), output.map(redact));
+        let language = language.and_then(activity_language);
         if !active || output.is_some() {
             let turn_seq = self
                 .inner
@@ -4802,6 +4804,7 @@ impl SessionManager {
                 tool_name.clone(),
                 summary.clone(),
                 code.clone(),
+                language.clone(),
                 output.clone(),
                 false,
             );
@@ -5088,6 +5091,7 @@ impl SessionManager {
         kind: String,
         summary: String,
         code: Option<String>,
+        language: Option<String>,
         output: Option<String>,
         is_error: bool,
     ) {
@@ -5107,12 +5111,20 @@ impl SessionManager {
                 kind,
                 summary,
                 code,
+                language,
                 output,
                 is_error,
                 timestamp_ms: now_ms(),
             });
         }
     }
+}
+
+// A syntax tag is an identifier, not a preview. Omit invalid driver input
+// rather than clipping it into a different tag. Apply before emit and save.
+fn activity_language(tag: String) -> Option<String> {
+    (tag.len() <= 64 && !tag.trim().is_empty() && !tag.chars().any(char::is_control))
+        .then(|| redact(tag))
 }
 
 fn control_reason(reason: Option<&str>) -> Option<String> {
