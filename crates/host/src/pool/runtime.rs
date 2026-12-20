@@ -331,7 +331,7 @@ impl PoolRuntime {
     pub(crate) fn reject_bare(&self, path: &Path) -> std::result::Result<(), String> {
         let path = resolved(path);
         if self.state.lock().unwrap().pooled(&path) {
-            Err("Pooled working directory: use pooled sessions/start instead".into())
+            Err("Pooled working directory: start a session with a pooled workspace".into())
         } else {
             Ok(())
         }
@@ -362,7 +362,7 @@ impl PoolRuntime {
             return Err(PoolError::Busy.to_string());
         }
         let Some((slot_id, _)) = state.bindings.get(sid).cloned() else {
-            return Err("Pooled working directory: use pooled sessions/start instead".into());
+            return Err("Pooled working directory: start a session with a pooled workspace".into());
         };
         state.draining.retain(|_, writers| !writers.is_empty());
         if state.active.contains_key(&slot_id)

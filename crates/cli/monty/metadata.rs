@@ -272,10 +272,13 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
 
     let catalog = CapabilityCatalog::new();
     register_builtin_capabilities(&catalog);
-    let meta = catalog.get_by_tool_name("read").unwrap().meta().clone();
-    let plan = MontyLanguage.project(vec![meta.clone()]);
+    let plan = MontyLanguage.project(
+        ["read", "llm_ask"]
+            .map(|tool| catalog.get_by_tool_name(tool).unwrap().meta().clone())
+            .into(),
+    );
     let bindings = Bindings {
-        api_paths: vec![meta.api_path],
+        api_paths: plan.metas().iter().map(|m| m.api_path.clone()).collect(),
         spread_api_paths: vec![],
         language_bindings: plan.descriptors(),
     };
@@ -297,6 +300,22 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
     let describe = |vm: &mut Vm, name: &str| {
         inspect(vm, &registry, RunnerReplOp::Describe { name: name.into() }).unwrap()
     };
+    // A wire tool ID is not a guest alias. Retired globals must be absent
+    // both in the search index and in exact-name lookups.
+    let index = registry.items(&mut vm, None).unwrap();
+    for old in [
+        "files_read",
+        "llm_ask",
+        "input_text",
+        "result",
+        "last_result",
+        "to_wire",
+    ] {
+        assert!(!index.contains_key(old));
+        assert_eq!(describe(&mut vm, old)["kind"], "missing");
+    }
+    assert_eq!(describe(&mut vm, "llm.ask")["type"], "function");
+    assert_eq!(describe(&mut vm, "results")["type"], "namespace");
     assert_eq!(describe(&mut vm, "files")["type"], "namespace");
     assert_eq!(
         describe(&mut vm, "files.read")["provenance"],

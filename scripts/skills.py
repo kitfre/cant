@@ -51,7 +51,7 @@ def disabled_calls(profile):
     disabled = {"agents": r"\bagents[/_.][\w*]"}
     if profile == "antigravity":
         config = Path("adapters/antigravity/mcp_config.json")
-        disabled.update({"web": r"\bweb[/_.][\w*]", "background.start": r"\bbackground[/_.]start\b"})
+        disabled.update({"web": r"\bweb[/_.][\w*]", "background.start": r"\b(?:background[/_.]|jobs\.)start\b"})
     else:
         config = Path("adapters/codex/.mcp.json")
     args = json.loads(config.read_bytes())["mcpServers"]["cant"]["args"]
@@ -87,14 +87,18 @@ def guide(cant, guest, profile):
 
 def check_content(root, docs, disabled):
     wrong_guest = {
-        "steel": r"```python|\bMonty\b|\b\w+_\w+\s*\(|\bresults?\(",
-        "monty": r"```scheme|\bSteel\b|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b)",
+        "steel": r"```python|\bMonty\b|\b\w+_\w+\s*\(|\bresults?\(|\b\w+\.\w+\(|\binputs\[",
+        "monty": r"```scheme|\bSteel\b|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",
     }
     for name, text in docs.items():
         forbidden = ["<!--cant:", *disabled]
         if name != Path("SKILL.md"):
             guest = name.parent.name
             forbidden.extend([wrong_guest[guest], r"\A---\n"])
+            if guest == "monty":
+                # Also check inline examples and code embedded in JSON requests.
+                # Allow dotted methods like files.read_many and keyword options.
+                forbidden.append(r"(?<![.\w])(?:[a-z]\w*_\w+|results?)\s*\(")
             if name.name == "SKILL.md":
                 raise SystemExit(f"{root / name}: nested native skill")
             for code in re.findall(r"^```python\n(.*?)^```", text, re.M | re.S):

@@ -3389,7 +3389,7 @@ impl SessionManager {
                             let (frame, log) = if mgr.language.id == crate::language::STEEL.id {
                                 ("(ctx/frame id)", "(ctx/log)")
                             } else {
-                                ("ctx_frame(frame_id)", "ctx_log()")
+                                ("ctx.frame(frame_id)", "ctx.log()")
                             };
                             format!(
                                 "{seed}\n\n[context recovery · {}] Current `repl` syntax ({}) supersedes earlier REPL instructions. \

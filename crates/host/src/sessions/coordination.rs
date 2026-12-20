@@ -170,6 +170,7 @@ impl SessionsInner {
         children: &[InterruptedChild],
         members: &std::collections::BTreeSet<String>,
         parked: bool,
+        language: crate::language::Language,
     ) -> Option<String> {
         let mut count = 0;
         let mut list = Vec::new();
@@ -211,11 +212,16 @@ impl SessionsInner {
         } else {
             ""
         };
+        let (sessions, workspaces, prompt) = if language.id == crate::language::STEEL.id {
+            ("sessions/list", "workspaces/list", "sessions/prompt")
+        } else {
+            ("sessions.list", "workspaces.list", "sessions.prompt")
+        };
         Some(format!(
             "[daemon-recovered {}] Interrupted peers: {}.{parked} \
-             Inspect sessions/list, relevant <peer>/status, room/digest and workspaces/list. \
+             Inspect {sessions}, relevant <peer>/status, room/digest and {workspaces}. \
              Check completed side effects and slot state first. Only send a fresh scoped \
-             sessions/prompt to your own peer where safe and authorized; restore a missing \
+             {prompt} to your own peer where safe and authorized; restore a missing \
              watch before delegation. Other owners' peers and pooled workspaces are review-only. \
              Do not replay, approve, land or discard by default. Surface uncertainty or a \
              promised result deliberately; no routine chat.",
@@ -971,7 +977,7 @@ impl SessionManager {
                         format!("{delta}{report}")
                     }),
                     Coordination::Recovered { children } => {
-                        inner.recovery_prompt(key, label, children, members, parked)
+                        inner.recovery_prompt(key, label, children, members, parked, self.language)
                     }
                     Coordination::Jobs | Coordination::LostJobs => {
                         // A new live batch can share a still-unclaimed loss receipt.

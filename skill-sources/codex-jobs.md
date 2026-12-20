@@ -11,8 +11,8 @@ Start a long command with literal argv. The receipt contains a job ID, not the r
 (define build (background/start "cargo" '("test" "--workspace")))
 (get build 'id)
 ```<!--cant:or monty-->```python
-build = background_start("cargo", ["test", "--workspace"])
-build["id"]
+build = jobs.start(["cargo", "test", "--workspace"])
+build.id
 ```<!--cant:end-->
 
 Use completion notifications where supported instead of polling. For diagnostics or the final output:
@@ -22,9 +22,9 @@ Use completion notifications where supported instead of polling. For diagnostics
 (jobs/tail (get build 'id))
 (background/output (get build 'id))
 ```<!--cant:or monty-->```python
-jobs_list(active_only=True)
-jobs_tail(build["id"])
-background_output(build["id"])
+jobs.list(active_only=True)
+jobs.tail(build.id)
+jobs.output(build.id)
 ```<!--cant:end-->
 
-Only if no longer needed, cancel your job with <!--cant:slot cancel steel-->`(jobs/cancel (get build 'id))`<!--cant:or monty-->`jobs_cancel(build["id"])`<!--cant:end-->.
+Only if no longer needed, cancel your job with <!--cant:slot cancel steel-->`(jobs/cancel (get build 'id))`<!--cant:or monty-->`jobs.cancel(build.id)`<!--cant:end-->.

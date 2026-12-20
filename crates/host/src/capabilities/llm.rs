@@ -1317,7 +1317,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_map".into(),
         api_path: vec!["llm".into(), "map".into()],
         description: format!(
-            "Run one pure sub-LM turn per item (same `driver`, `model` and `schema` rules as llm/ask), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `maxItems` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate runner request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
+            "Run one pure sub-LM turn per item (same `driver`, `model` and `schema` rules as a single turn), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `maxItems` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate runner request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
             MAX_REPLY_BYTES / 1024
         ),
         params_schema: json!({

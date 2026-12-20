@@ -5770,15 +5770,20 @@ done
             Self { fixture, cfg, room }
         }
         fn boot(&self) -> Arc<SessionManager> {
+            self.boot_with_language(crate::language::STEEL)
+        }
+        fn boot_with_language(&self, language: crate::language::Language) -> Arc<SessionManager> {
             let store = Arc::new(StateStore::open(&self.cfg).unwrap().0);
             let hub = Arc::new(CommsHub::with_store(store.clone()));
-            Arc::new(SessionManager::with_store(
+            Arc::new(SessionManager::build(
                 hub,
                 InteractiveLaunchConfig {
                     agy: self.fixture.launch_config(),
                     ..Default::default()
                 },
-                store,
+                Some(store),
+                Arc::new(JobManager::new(Default::default())),
+                language,
             ))
         }
         fn db(&self) -> rusqlite::Connection {
@@ -6202,9 +6207,15 @@ done
 
     #[tokio::test]
     async fn boot_groups_peers_once_and_preserves_parked_retry_and_audience() {
-        for parked in [true, false] {
+        use crate::language::{STEEL, TEST_MONTY};
+        for (language, parked) in [
+            (STEEL, true),
+            (STEEL, false),
+            (TEST_MONTY, true),
+            (TEST_MONTY, false),
+        ] {
             let w = World::new(parked, true);
-            let mgr = w.boot();
+            let mgr = w.boot_with_language(language);
             let mut rx = mgr.subscribe_events();
             mgr.start_channel_router();
             mgr.start_boot_recovery(CancellationToken::new());
@@ -6226,8 +6237,16 @@ done
                 prompt.contains("[daemon-recovered #orchard]")
                     && prompt.contains("@scout")
                     && prompt.contains("@fern")
-                    && prompt.contains("workspaces/list")
+                    && prompt.contains("<peer>/status, room/digest")
             );
+            for (steel, monty) in [
+                ("sessions/list", "sessions.list"),
+                ("workspaces/list", "workspaces.list"),
+                ("sessions/prompt", "sessions.prompt"),
+            ] {
+                assert_eq!(prompt.contains(steel), language.id == STEEL.id);
+                assert_eq!(prompt.contains(monty), language.id == TEST_MONTY.id);
+            }
             assert!(!fs::read_to_string(w.fixture.dir.path().join("received"))
                 .unwrap()
                 .contains("original task"));
@@ -6239,7 +6258,7 @@ done
             }
             w.no_chat(&mgr);
             w.close(mgr);
-            let mgr = w.boot();
+            let mgr = w.boot_with_language(language);
             assert!(mgr.boot_candidates.lock().unwrap().is_empty());
             assert!(w.pending(&mgr).is_empty());
             if parked {
@@ -11720,7 +11739,7 @@ done
         let logged_prompts = std::fs::read_to_string(&prompt_log).unwrap();
         assert_eq!(logged_prompts.matches("(ctx/log)").count(), 1);
         assert!(logged_prompts.contains("(ctx/frame "));
-        assert!(!logged_prompts.contains("ctx_frame("));
+        assert!(!logged_prompts.contains("ctx.frame(") && !logged_prompts.contains("ctx.log("));
         assert!(
             logged_prompts.contains(&format!("[context-checkpoint {cp1}]")),
             "rotated handle must receive checkpoint projected_seed: {logged_prompts}"
@@ -11815,10 +11834,15 @@ exec sleep 30
     }
 
     fn assert_monty_recovery(prompt: &str) {
-        assert!(prompt.contains("Monty"));
-        assert_eq!(prompt.matches("ctx_frame(frame_id)").count(), 1);
-        assert_eq!(prompt.matches("ctx_log()").count(), 1);
-        assert!(prompt.contains("Do not replay"));
+        let (_, advice) = prompt.split_once("[context recovery · Monty]").unwrap();
+        assert_eq!(advice.matches("ctx.frame(frame_id)").count(), 1);
+        assert_eq!(advice.matches("ctx.log()").count(), 1);
+        assert!(advice.contains("Do not replay"));
+        assert!(
+            !advice.contains("(ctx/")
+                && !advice.contains("ctx_frame(")
+                && !advice.contains("ctx_log(")
+        );
     }
 
     #[tokio::test]
@@ -12446,7 +12470,7 @@ done
 
         // Simulate a persisted pre-switch seed. Its bytes, including old retrieval
         // syntax, must survive both consumption and the new delivery guidance.
-        let legacy = "Retrieve via (ctx/frame id) or browse with (ctx/log).";
+        let legacy = "Retrieve via (ctx/frame id) or browse with (ctx/log). Previously: ctx_log().";
         rusqlite::Connection::open(dir.path().join("cant.db"))
             .unwrap()
             .execute(
@@ -12496,8 +12520,8 @@ done
             );
             assert!(lines[0].contains("Branch mission seed"));
             assert_monty_recovery(&lines[0]);
-            assert!(lines[0].find(legacy).unwrap() < lines[0].find("ctx_frame(").unwrap());
-            assert!(!lines[1].contains("ctx_frame("));
+            assert!(lines[0].find(legacy).unwrap() < lines[0].find("[context recovery").unwrap());
+            assert!(!lines[1].contains("[context recovery"));
             let saved = store.get_context_checkpoint(&child_cp_id).unwrap().unwrap();
             assert!(saved.projected_seed.ends_with(legacy));
             assert_eq!(saved.brief, "Branch mission seed");

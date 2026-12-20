@@ -1,6 +1,6 @@
 # Pooled workspaces
 
-Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**. This is not a sandbox: the history, build cache, and explicitly linked paths are shared. Do not use it for untrusted changes. `workspaces/*` leases are separate from room mounts and REPL data pins (`workspace/pin` in Steel, `workspace_pin` in Monty).
+Cant can reuse local Git worktrees or jj workspaces for **trusted repositories**. This is not a sandbox: the history, build cache, and explicitly linked paths are shared. Do not use it for untrusted changes. `workspaces/*` leases are separate from room mounts and REPL data pins (`workspace/pin` in Steel, `workspace.pin` in Monty).
 
 ## Configure the daemon
 
@@ -103,7 +103,7 @@ Review the latest slot version before **either** land or discard. Use `--session
 
 ## Lease lifecycle
 
-Prefer a bound session: `sessions/start` with `#:workspace` in [Steel](../skills/pools/references/steel/index.md) or `sessions_start` with `workspace=` in [Monty](../skills/pools/references/monty/index.md). A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. After a clean daemon restart, resuming the session re-leases its own non-quarantined slot (`Dirty(Edits/Conflict)`, `ReadyToLand`, or `Idle`) without resetting edits on disk. A released session cannot wake against a foreign, reused, or quarantined cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.
+Prefer a bound session: `sessions/start` with `#:workspace` in [Steel](../skills/pools/references/steel/index.md) or `sessions.start` with `workspace=` in [Monty](../skills/pools/references/monty/index.md). A bound session owns its cwd until stop, error, reset, removal or shutdown. Switching models transfers ownership; a completed turn does not release it. After a clean daemon restart, resuming the session re-leases its own non-quarantined slot (`Dirty(Edits/Conflict)`, `ReadyToLand`, or `Idle`) without resetting edits on disk. A released session cannot wake against a foreign, reused, or quarantined cwd. Start a new session instead. Never attach another session directly to a slot path or detach child processes from supervision. Commands are trusted: Cant does not inspect arbitrary argv for writes into other slots.
 
 Closing blocks new writers, stops process groups, drains the runner, then inspects the slot. Clean work with no pending commits becomes `idle`; committed work can become `ready_to_land`; edits, unsafe state and unverifiable writers stay `dirty`. No reset on exit. In jj, finish commits with a clean scratch change. Review the exact slot version before land or confirmed discard. If it changed, inspect again; never retry blindly. `refresh` can recheck manual cleanup, not clear `writer_unverified` or replay an interrupted mutation. Preserve quarantined trees for operator recovery.
 
@@ -113,7 +113,7 @@ In jj, you can rewrite your own private linear stack (including `squash`, `split
 
 For `dirty (incomplete)` or `dirty (writer_unverified)`, `refresh` returns `RecoveryRequired`. Go straight to operator review. An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.
 
-For other released slots, preserve any work you need, then run `cant pool refresh "$slot"` (Steel: `(workspaces/refresh slot)`; Monty: `workspaces_refresh(slot)`). Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
+For other released slots, preserve any work you need, then run `cant pool refresh "$slot"` (Steel: `(workspaces/refresh slot)`; Monty: `workspaces.refresh(slot)`). Refresh reports the updated state and version without resetting the checkout. If Cant can verify the history again, the slot can return to `idle`, `ready_to_land`, or ordinary edits/conflict. Otherwise it stays `dirty`, for example `unsafe` after an in-slot jj rebase or `missing` if the lease's branch or bookmark was deleted.
 
 Confirmed discard accepts ready work, edits and conflicts. It can also return a registered `unsafe` or `missing` slot to `idle` when Cant can independently verify the checkout and its contents. Built-in recovery resets to the repository’s current reviewed base; an external `discardCmd` handles the return itself. This does not authorize landing unverified history. A missing ref is **not** a missing or replaced checkout directory; Cant refuses to reset an unverified directory.
 

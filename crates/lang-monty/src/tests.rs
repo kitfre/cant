@@ -39,6 +39,9 @@ fn one_projection_for_real_calls_help_and_lookup() {
         assert!(names.insert(&b.name));
         assert_eq!(b.name, MontyLanguage.binding_key(&b.path));
         assert_eq!(b.name, entry.name);
+        // Only the binding is callable; a wire tool ID can itself contain underscores.
+        assert!(entry.name.contains('.'), "flat binding: {}", entry.name);
+        assert_eq!(entry.signature.split_once('(').unwrap().0, entry.name);
         assert_eq!(b.signature, entry.signature);
         assert_eq!(entry.language, "Python");
         assert!(help.contains(&b.signature));

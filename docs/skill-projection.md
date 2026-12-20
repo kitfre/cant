@@ -11,7 +11,7 @@ name: demo
 description: Read the example file
 ---
 <!--cant:skill-v1-->
-Inspect it with <!--cant:slot read steel-->`(files/read "example.txt")`<!--cant:or monty-->`files_read("example.txt")`<!--cant:end-->.
+Inspect it with <!--cant:slot read steel-->`(files/read "example.txt")`<!--cant:or monty-->`files.read("example.txt").text`<!--cant:end-->.
 ```
 
 Use the strict four-line workbench header with a language-neutral, plain
@@ -83,9 +83,21 @@ python3 scripts/skills.py --check  # also runs in CI
   Neither MCP profile offers delegates; Antigravity uses its own background
   tool and disables web search. These policies are independent of the guest.
 - Check mode compares file sets and bytes, Pi registration, local Markdown
-  links, reserved markers, guest syntax and profile exclusions. Remove obsolete
-  bundles explicitly; the script never deletes unexpected files. Use
+  links, reserved markers, guest syntax, retired call forms and profile exclusions.
+  Remove obsolete bundles explicitly; the script never deletes unexpected files. Use
   `--cant PATH` for another local build. No runtime or install-time generation is needed.
+
+For an opt-in runtime check, use a matched release build of `cant` and both
+sibling runners, from a trusted checkout:
+
+```sh
+python3 scripts/test-skill-examples.py --cant target/release/cant
+```
+
+This checks the generated bundles, then runs selected read-only examples in
+separate temporary workspaces and daemons for each guest. It also tests the
+README’s preview mounts and one-shot computations with invented data. It does
+not execute job, network, pool or delegation recipes.
 
 When switching guests, refresh cached plugin copies and stale workbench
 registrations, reload clients and restage managed sessions. Cant cannot infer

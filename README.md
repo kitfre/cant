@@ -75,9 +75,10 @@ cant repl --language steel '(get (files/read "README.md" #:offset (get (car hits
 **Monty**
 
 ```sh
-cant repl --language monty 'hits = files_grep("^## Install$", path="README.md")["matches"]
-len(hits)'
-cant repl --language monty 'files_read("README.md", offset=hits[0]["line"], limit=1)["text"]'
+cant repl --language monty 'from cant import files
+scan = files.grep("^## Install$", path="README.md")
+len(scan.matches)'
+cant repl --language monty 'files.read("README.md", offset=scan.matches[0].line, limit=1).text'
 ```
 
 Expect `1`, then the line `## Install`. For a `repl` **tool** call, pass literal strings in `inputs` instead of interpolating them into source. Use the first request in Steel or the second in Monty; both return `5`:
@@ -87,26 +88,30 @@ Expect `1`, then the line `## Install`. For a `repl` **tool** call, pass literal
 ```
 
 ```json
-{"op":"eval","code":"len(input_text('label'))","inputs":{"label":"north"}}
+{"op":"eval","code":"len(inputs['label'])","inputs":{"label":"north"}}
 ```
 
-Inputs last one submission. `cant repl --op search --query files` finds operations; describe a name with `cant repl --op describe --name files/read` (Steel) or `cant repl --op describe --name files_read` (Monty). Use `cant repl --op inspect --origin user` for your own bindings. Examples of the live tool's signatures:
+Inputs last one submission. `cant repl --op search --query files` finds operations; describe a name with `cant repl --op describe --name files/read` (Steel) or `cant repl --op describe --name files.read` (Monty). Use `cant repl --op inspect --origin user` for your own bindings. Examples of the live tool's signatures:
 
 | Task | Steel | Monty |
 | --- | --- | --- |
-| Inspect a command result | `(get (system/exec "git" '("status" "--short")) 'exitCode)` | `system_exec("git", ["status", "--short"])["exitCode"]` |
-| List active jobs | `(jobs/list #:active-only #t)` | `jobs_list(active_only=True)` |
-| Find local peers | `(peers/list)` | `peers_list()` |
-| List recent results | `(results)` | `results()` |
-| Revisit submission 3 | `(result 3)` | `result(3)` |
-| Recall the last result | `(last-result)` | `last_result()` |
+| Inspect a command result | `(get (system/exec "git" '("status" "--short")) 'exitCode)` | `system.run(["git", "status", "--short"]).exit_code` |
+| List active jobs | `(jobs/list #:active-only #t)` | `jobs.list(active_only=True)` |
+| Find local peers | `(peers/list)` | `peers.list()` |
+| List recent results | `(results)` | `results.list()` |
+| Revisit submission 3 | `(result 3)` | `results.get(3)` |
+| Recall the last result | `(last-result)` | `results.last()` |
 
-[Steel](skills/repl/references/steel/index.md) uses slash/kebab-case names and includes [data helpers](skills/repl/references/steel/data.md) and [source views](skills/repl/references/steel/files.md). [Monty](skills/repl/references/monty/index.md) uses flat snake_case names and keyword arguments (`as_` for Python's `as`). Returned JSON keys keep their spelling, including `exitCode` and `totalLines`. Monty is not CPython: don't assume the full standard library, installed packages, local imports or direct OS access. Use host operations for files, processes and HTTP. Running an external Python script is a separate host process, not part of the REPL.
+[Steel](skills/repl/references/steel/index.md) uses slash/kebab-case names and includes [data helpers](skills/repl/references/steel/data.md) and [source views](skills/repl/references/steel/files.md).
+
+[Monty](skills/repl/references/monty/index.md) prebinds enabled namespaces like `files` and supports explicit imports from `cant`. Use dotted names and keyword options (`in_` for Python's `in`). Known results are frozen records: after `page = files.read("README.md", limit=1)`, read `page.total_lines` and check `page.next_offset` for `None`. Open dictionaries keep their exact keys. Use `cant.to_wire(page)` for the original JSON shape, including `totalLines`. Attribute reads never invoke an operation. See [capability bindings](docs/capability-bindings.md) for errors, discovery and `cant sdk stubs`.
+
+Monty is not CPython: don't assume the full standard library, installed packages, local imports or direct OS access. Use host operations for files, processes and HTTP. Running an external Python script is a separate host process, not part of the REPL.
 
 ### What survives?
 
 - **Next submission:** define or assign values in the same session and directory. Recent results are bounded. A truncated display need not mean a truncated value; process output limits are separate. Request capture on supported commands for large logs and use the output operations to search them.
-- **Runner loss:** bindings, recent results and captured output can disappear. Inspect `cant repl --op history` and explicit data pins (`workspace/pins` or `workspace_pins`). A failed evaluation may already have changed state or run commands. Cant doesn't undo or replay those effects.
+- **Runner loss:** bindings, recent results and captured output can disappear. Inspect `cant repl --op history` and explicit data pins (`workspace/pins` or `workspace.pins`). A failed evaluation may already have changed state or run commands. Cant doesn't undo or replay those effects.
 - **Reset, close or daemon restart:** even the live history and pins go away. `cant shutdown` stops the daemon without starting one. Save important data explicitly, for example as a JSON file. With persistence enabled, room data, published documents and context records are stored separately under retention limits. They don't restore a live interpreter or running jobs.
 
 ## Connect an agent
@@ -148,7 +153,7 @@ See the [Codex plugin](adapters/codex/) for installation, hook approval, statusl
 
 ## Background work and rooms
 
-Use `cant jobs` to inspect ongoing work. Where enabled, start a build with `(background/start "cargo" '("check"))` or `background_start("cargo", ["check"])`. For delegates the `driver` and `model` options apply to that worker only. Use completion notifications instead of polling.
+Use `cant jobs` to inspect ongoing work. Where enabled, start a build with `(background/start "cargo" '("check"))` or `build = jobs.start(["cargo", "check"])` (Monty). The receipt is a snapshot; use `jobs.output(build.id)` after completion. For delegates the `driver` and `model` options apply to that worker only. Use completion notifications instead of polling.
 
 Sessions on the same daemon can discover peers, open channels and coordinate in rooms. Named public rooms are discoverable by other local peers. See the [Steel](skills/repl/references/steel/channels.md) or [Monty](skills/repl/references/monty/channels.md) channel guide and the [workspace pool guide](docs/workspace-pool.md) for separate checkouts.
 
@@ -165,23 +170,24 @@ A trusted local client can install helpers over the daemon socket. Send only the
 ```
 
 ```json
-{"type":"mount_prelude","name":"demo.card","language":"monty","preview_kinds":["demo.card/v1"],"source":"def demo_card(label):\n    return {'kind': 'demo.card/v1', 'text': label}\n","exports":[{"name":"demo_card","signature":"demo_card(label)","doc":"Build a labeled card."}]}
+{"type":"mount_prelude","name":"demo.card","language":"monty","preview_kinds":["demo.card/v1"],"source":"def _demo__card(label) -> 'preview:Card':\n    return Card({'kind': 'demo.card/v1', 'text': label})\n","exports":[{"name":"demo.card","signature":"demo.card(label)","doc":"Build a labeled card."}]}
 ```
 
 The host hashes the language, preview kinds, source and exports, and checks changed source in a fresh runner without host capabilities before saving. This check isn't proof of purity. `prelude_mounted` includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` lists the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes the active guest's mount, not the other guest's copy.
 
-- Use distinct names for definitions, including private helpers. Use plain top-level `def` statements with literal defaults for Monty, without decorators or annotations. List every public function in `exports`; start private names with `_` (not the reserved `_cap_` prefix). A mounted export takes precedence over a same-named adapter. Treat a changed Monty mount set as a workspace generation change; don't rely on existing bindings surviving it. Steel can update helpers on the next request, but existing closures may retain older definitions. Switching a name between a mounted export and an adapter requires a fresh generation. Cant reports `catalog_changed` before executing the request; nothing is replayed.
-- Mount names match `[a-z][a-z0-9._-]{0,63}`. Limits: 64 KiB of source, 8 preview kinds and 128 documented exports per mount; 32 mounts and 512 KiB of encoded JSON per active set. Use `search` and `describe` to discover exports. For instance, Kea supplies view constructors and client helpers such as `kea_view_context` in Monty. Don't assume those exist on a standalone daemon.
+- Keep definition names distinct. Monty exports use a single root per mount and two or three dotted components. Define `demo.card` as `_demo__card` or `demo.panel.draw` as `_demo__panel__draw`, with the public path in both export name and signature. Use plain top-level functions with literal defaults, no decorators or parameter annotations. Private helpers start with `_`, without `__`; `_host`, `_cap_…` and `_cant_…` are reserved. The optional return tag declares a `data:Name` or `preview:Name` wrapper for a dictionary.
+- Republish older unqualified Monty mounts with qualified exports; existing rows stay inert. A changed Monty mount set requires a fresh workspace generation. Steel can update helpers on the next request, but existing closures may retain older definitions. Switching a name between a mounted export and an adapter requires a fresh generation. Cant reports `catalog_changed` before executing the request; nothing is replayed.
+- Mount names match `[a-z][a-z0-9._-]{0,63}`. Limits: 64 KiB of source, 8 preview kinds and 128 documented exports per mount; 32 mounts and 512 KiB of encoded JSON per active set. Use `search` and `describe` to discover exports. Don't assume client helpers exist on a standalone daemon.
 
-A successful top-level record (Steel) or dictionary (Monty) with a registered string `kind` can carry a structured JSON preview independent of display truncation. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created. To try the examples, return `(demo/card "North")` or `demo_card("North")` directly after mounting. The client should receive a `demo.card/v1` view in the matching `scheme` or `python` result.
+A successful top-level Steel record or Monty preview role can carry a structured JSON preview independent of display truncation. The `kind` must be registered; for Monty it must belong to that role’s mount. A plain Python dictionary does not qualify. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created. To try the examples, return `(demo/card "North")` or `demo.card("North")` directly after mounting. The client should receive a `demo.card/v1` view in the matching `scheme` or `python` result.
 
 The trusted local viewer can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. The same-user management socket is the trust boundary, not authentication by session ID.
 
 ## Published room documents
 
-A preview stays private until someone explicitly publishes it in Kea. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can list metadata and read a saved value (`room/documents` and `room/document` in Steel; `room_documents` and `room_document` in Monty). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
+A preview stays private until someone explicitly publishes it through a client. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can list metadata and read a saved value (`room/documents` and `room/document` in Steel; `room.documents` and `room.document` in Monty). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
 
-The trusted local Kea client uses the same identity and exact room ID checks as previews. For example:
+The trusted local client uses the same identity and exact room ID checks as previews. For example:
 
 ```json
 {"type":"room_document","session_id":"kea-demo","channel_id":"ch-1","request":{"action":"create","id":"map","title":"Map","author":null,"value":{"kind":"demo.card/v1","type":"text","text":"North"}}}
@@ -199,15 +205,15 @@ A room client can advertise up to 16 `reply_capabilities` on `channel_send` and 
 
 ## Live capability changes
 
-Matching runners can add adapter and reply functions without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A saved name isn't proof of availability. Check `capabilities/describe` or `capabilities_describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
+Matching runners can add adapter and reply functions without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A saved name isn't proof of availability. Check `capabilities/describe` or `capabilities.describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
 
-Within one generation, each path reserves its tool and normalized guest name, owner (session adapter, global adapter or reply), input schema and argument hints. A compatible return can revive a saved procedure. If two new adapter paths normalize to the same guest name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. Disabled namespaces still apply on every request.
+Within one generation, each path reserves its tool and normalized guest name, owner (session adapter, global adapter or reply), input schema and argument hints. In Steel a compatible return can revive a saved procedure. In Monty a saved method stays invalid after an observed removal or adapter replacement, even if the same signature returns. Check discovery and fetch the current method. If two new adapter paths normalize to the same guest name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. Disabled namespaces still apply on every request.
 
 Exact tool names take precedence over dotted or slash path fallbacks, independent of registration order. If an exact target is disabled or incompatible, its competing external path is withheld too. External paths beginning with the literal `tools.` namespace are withheld because that prefix already addresses dotted bindings.
 
 The entire runner request (including projected bindings, preludes, source and inputs) must fit in 2 MiB. Oversize requests fail before submission without consuming an ID, reserving names or resetting the workspace. If even an empty evaluation would exceed the limit, `tool_info` returns an error instead of advertising that projection.
 
-The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). A change to built-ins or which built-ins are visible still restarts the workspace before submission. Nothing is replayed.
+The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Changing the built-in catalog restarts the workspace before submission. Changing only its visibility restarts Steel, but Monty refreshes its namespaces in place. Nothing is replayed.
 
 ## Skills catalog & cross-harness delivery
 
@@ -234,11 +240,11 @@ The administrative `skills` RPC manages reviewed snapshots and non-destructive S
 Cross-harness delivery is honest about driver capabilities:
 - **Pi**: stages validated, normalized `SKILL.md` snapshots into a private `0700` `--skill` directory for the process lifetime, passing `--no-skills` when at least one Pi-native or package skill is disabled or conflicted, or as a fail-closed fallback if skill discovery errors or hits its scan limit (reserving slots for trusted local Pi package skills unless disabled/conflicted).
 - **Antigravity (`agy`) & Codex**: bridges non-native active skills via a bounded `[room skills]` launch index and marks disabled native skills via `[disabled room skills]`, reporting delivery modes from the final bounded launch plan.
-- **REPL**: live managed sessions can inspect enabled skills via read-only `(skills/list)` and `(skills/read "demo-guide")` or `skills_list()` and `skills_read("demo-guide")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
+- **REPL**: live managed sessions can inspect enabled skills via read-only `(skills/list)` and `(skills/read "demo-guide")` or `skills.list()` and `skills.read("demo-guide")` (bridging managed Codex MCP `codex-<thread>` callers from their live thread binding before pool admission; liveness gates room scope). With persistence enabled, skill documents and overrides live in Cant's local SQLite store and never appear in channel summaries. This mechanism distributes trusted instructions; it does not grant capabilities or isolate same-user processes.
 
 ## Pure sub-LM calls (`llm/ask` & `llm/map`)
 
-Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks outside its main chat window. These calls send data to the selected model provider. Signatures below are Steel; in Monty use `llm_ask(prompt, input=data)` and `llm_map(prompt, items, concurrency=4)`.
+Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks outside its main chat window. These calls send data to the selected model provider. Signatures below are Steel; in Monty use `llm.ask(prompt, input=data)` and `llm.map(prompt, items, concurrency=4)`.
 
 - `(llm/ask prompt [#:input data] [#:driver driver] [#:model model] [#:schema json-schema] [#:timeout-seconds secs])` — single pure turn returning `{ok, value, text, structured, model, durationMs, usage, error?}` (`value` holds the structured result when `#:schema` is passed, else `text`).
 - `(llm/map prompt items [#:driver driver] [#:model model] [#:schema json-schema] [#:concurrency n] [#:max-items n] [#:timeout-seconds secs])` — bounded concurrent map (default concurrency `4`, hard max `8`; default `max-items` `64`, hard max `128`; `128 KiB` per serialized item; `32 KiB` prompt; `5..=300s` timeout) preserving input order with per-item error isolation.
@@ -263,7 +269,7 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 Cant records an append-only durable frame log in SQLite (`context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
 
 - **Passive capture:** `user` and `assistant` turns plus session-scoped `repl_eval` executions (with bounded 256 KiB bodies and per-session retention GC that preserves pinned frames and checkpoint-cited frames) are recorded automatically.
-- **Context operations** (Steel signatures below; Monty examples: `ctx_log(limit=10)`, `ctx_frame(id)`, `ctx_checkpoint(brief="Review tests", rotate=False)`):
+- **Context operations** (Steel signatures below; Monty examples: `ctx.log(limit=10)`, `ctx.frame(frame_id)`, `ctx.checkpoint(brief="Review tests", rotate=False)`):
   - `(ctx/log [#:since cp] [#:kind kind] [#:limit n] [#:pinned #t/#f])` — cheap metadata inventory (never dumps raw bodies).
   - `(ctx/frame id [#:offset n] [#:limit n])` — lossless full-body fetch with UTF-8 byte paging (`nextOffset`).
   - `(ctx/pin id)` / `(ctx/unpin id)` — protect owned frames from observation masking and retention GC.
@@ -276,7 +282,7 @@ Cant records an append-only durable frame log in SQLite (`context_frames` and `c
 
 ## Security & notes
 
-**Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with `channels/update` or `channels_update` exposes its existing chat history and Room Env to other local peers.
+**Private rooms limit what other agents see through Cant.** Session-scoped APIs require membership. Newly created private rooms start with the creating client; converting a public room keeps its current members. A handle, room name, parent session or worker assignment grants no access. The owner can invite a managed agent by starting it with the room ID. Making a room public with `channels/update` or `channels.update` exposes its existing chat history and Room Env to other local peers.
 
 The local Unix socket (mode `0600`) is an administrative interface. Unscoped requests, including search and event subscriptions, are trusted, and clients supply their own session IDs. Private rooms are not encrypted or a sandbox against processes running as the same OS user: such processes can use the socket directly or read local files. A workbench exposing `ui/*` to agents must check the daemon-supplied caller ID against its displayed and cached rooms; legacy UI adapters are denied these capabilities.
 

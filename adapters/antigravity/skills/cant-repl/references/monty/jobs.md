@@ -6,6 +6,6 @@ To run a long command, call the `background` MCP tool (`mcp_cant_cant_background
 {"op": "run", "script": "cargo", "args": ["test", "--workspace"]}
 ```
 
-Antigravity runs the call in the background and wakes the conversation with the final status and output tail. There is no need to poll. To inspect or stop a running command, use `jobs_list(active_only=True)` in the REPL, then pass its job ID to `jobs_tail` or `jobs_cancel`.
+Antigravity runs the call in the background and wakes the conversation with the final status and output tail. There is no need to poll. To inspect or stop a running command, use `jobs.list(active_only=True)` in the REPL, then pass its job ID to `jobs.tail` or `jobs.cancel`.
 
 For work that needs another agent rather than a shell command, use Antigravity’s native `invoke_subagent` tool.

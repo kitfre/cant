@@ -705,7 +705,7 @@ pub(super) fn fold_frames(
     }
     let summary = make_summary(&redact(as_text.to_owned()));
     if summary.is_empty() {
-        return Err("ctx/fold requires a non-empty #:as summary.".into());
+        return Err("A context fold requires a non-empty summary.".into());
     }
     append_frame(
         conn,

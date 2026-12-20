@@ -1577,7 +1577,7 @@ impl CommsHub {
                 return Err("Room name is unavailable.".into());
             }
             if group.is_some() || !mounts.is_empty() {
-                return Err("Room already exists. Use channels/update or channels/set-workspaces to edit it.".into());
+                return Err("Room already exists. Update its settings or replace its mounted workspaces separately.".into());
             }
             // Joining can also disambiguate handles. These tentative edits are
             // private to the mutation lock and must not escape a failed post.

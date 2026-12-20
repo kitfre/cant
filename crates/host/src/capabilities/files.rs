@@ -1184,7 +1184,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesWrite(CapabilityMeta {
         tool_name: "write".into(),
         api_path: vec!["files".into(), "write".into()],
-        description: "Create a new UTF-8 text file. Fails if the file already exists; use files/edit or files/replace for existing files.".into(),
+        description: "Create a new UTF-8 text file. Fails if the file already exists; edit or replace it instead.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,

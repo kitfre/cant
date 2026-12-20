@@ -925,7 +925,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             CapabilityMeta {
                 tool_name: "ctx/fold".into(),
                 api_path: vec!["ctx".into(), "fold".into()],
-                description: "Append a lossless fold frame summarizing owned source frame IDs; original frames stay readable via ctx/frame.".into(),
+                description: "Append a lossless fold frame summarizing owned source frame IDs; you can still read the original frames by ID.".into(),
                 params_schema: json!({
                     "type": "object",
                     "additionalProperties": false,

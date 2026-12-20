@@ -1,6 +1,6 @@
 # Cant workspace pools
 
-Use `workspaces_*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace_pin` pins are not leases.
+Use `workspaces.*` for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and `workspace.pin` pins are not leases.
 
 ## Configure the pool
 
@@ -46,32 +46,32 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 ## Choose one owner
 
-**Bound session (preferred).** Pass the mounted source repo, not a slot path, to `sessions_start` in an authorized room:
+**Bound session (preferred).** Pass the mounted source repo, not a slot path, to `sessions.start` in an authorized room:
 
 ```python
-workspaces_list(repo="/workspace/demo")
-sessions_start(driver, "/workspace/demo", channel=room_id, handle="review",
-               workspace={"task": "review", "baseRef": "main"})
+workspaces.list(repo="/workspace/demo")
+session = sessions.start(driver, "/workspace/demo", channel=channel_id, handle="review",
+                         workspace={"task": "review", "baseRef": "main"})
 ```
 
-Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound `sessionId` for review actions, even after stop. Never start another session directly in the slot or detach writers.
+Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound session ID (`session.id`) for review actions, even after stop. Never start another session directly in the slot or detach writers.
 
-**Standalone.** `grant = workspaces_acquire("/workspace/demo", task="review")` does not change cwd. Work in the granted path. Keep `leaseId` private: **never log, paste or share it or the grant**. In a managed session `leaseId` is a session-local handle; finish cleanup before the session ends.
+**Standalone.** `grant = workspaces.acquire("/workspace/demo", task="review")` does not change cwd. Work in the granted path. Keep `grant.lease_id` private: **never log, paste or share it or the grant**. In a managed session the lease ID is a session-local handle; finish cleanup before the session ends.
 
-Only external operators can set `ttl_ms` or renew with `workspaces_renew(slot, lease_id=lease, ttl_ms=300000)` before expiry. Stop all writers before expiry or release. Call `workspaces_release(slot, lease_id=lease)` with the granted `slotId` and `leaseId`. Keep the handle for review actions.
+Only external operators can set `ttl_ms` or renew with `workspaces.renew(slot, lease_id=lease, ttl_ms=300000)` before expiry. Stop all writers before expiry or release. Call `workspaces.release(slot, lease_id=lease)` with the granted `grant.slot_id` and `grant.lease_id`. Keep the handle for review actions.
 
 ## Finish and review
 
 - Never rebase a pooled slot off `baseRev`. In Git, make follow-up commits instead of `git commit --amend`. In jj, keep a private linear stack with a clean empty `@` on top.
-- After release, inspect `workspaces_list()` and review the changes and exact slot version. Clean slots without pending commits return to `idle`; edits stay `dirty`. For `ready_to_land`, use `workspaces_land(slot, session_id=sid, expected_version=version)`. For standalone work replace `session_id=sid` with `lease_id=lease`; never pass both.
-- To abandon reviewed work, use `workspaces_discard(slot, session_id=sid, expected_version=version, confirm=True)` with the same owner rules. If the version changes, review again.
+- After release, inspect `workspaces.list()` and review the changes and exact slot version. Clean slots without pending commits return to `idle`; edits stay `dirty`. For `ready_to_land`, use `workspaces.land(slot, session_id=sid, expected_version=version)`. For standalone work replace `session_id=sid` with `lease_id=lease`; never pass both.
+- To abandon reviewed work, use `workspaces.discard(slot, session_id=sid, expected_version=version, confirm=True)` with the same owner rules. If the version changes, review again.
 - For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release, review and discard.
 
 ## Recover a slot
 
 Preserve needed work and check the slot state:
 
-- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Run `workspaces_refresh(slot)` or `cant pool refresh "$slot"` to inspect without resetting, then review the new state and version. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced native checkout directory needs manual recovery.
+- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Run `workspaces.refresh(slot)` or `cant pool refresh "$slot"` to inspect without resetting, then review the new state and version. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced native checkout directory needs manual recovery.
 - `dirty (incomplete)` or `dirty (writer_unverified)`: `refresh` returns `RecoveryRequired`. Go straight to operator review for confirmed `reset`. Check the destination of an interrupted land and verify all writers have stopped, including external processes. Expiry alone is not proof.
 
 An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.

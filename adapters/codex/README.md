@@ -62,7 +62,7 @@ Use `cant jobs tail "$id"` to inspect output after setting `id` to a listed job 
 The plugin disables Cant delegates. To run a real worker separately, sign in with `codex login` and use the terminal CLI for your active language (this sends a model request):
 
 - Steel: `cant repl --language steel --driver codex '(agents/run "Reply with the word pong.")'`
-- Monty: `cant repl --language monty --driver codex 'agents_run("Reply with the word pong.")'`
+- Monty: `cant repl --language monty --driver codex 'agents.run("Reply with the word pong.")'`
 
 Workers run ephemeral turns without the outer Cant plugin. They use read-only sandboxing, disable shell tools and subagents, and reject explicit Cant capability lists (including `[]`) rather than treating them as prompt instructions. If the effective config contains another enabled MCP registration, the worker refuses to start a thread; use a worker configuration without external MCP servers. This policy is for the worker, not the outer Codex session.
 

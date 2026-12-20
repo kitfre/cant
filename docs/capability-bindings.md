@@ -22,7 +22,7 @@ open map falls back to a single value. Discovery keeps the original schemas.
 ## Projection and dispatch
 
 `repl/catalog.rs` admits operations under namespace policy, exact tool precedence
-and the generation's ownership and call contracts. `GuestLanguage::project`
+and the generation's ownership and call contracts. `GuestLanguage::project_live`
 receives the whole admitted catalog so it can resolve name collisions. Its
 `BindingPlan` is shared by the execution frame, capability discovery and REPL
 help for that submission. Tool info builds its own plan using the same rules,
@@ -32,18 +32,42 @@ The adapter edge retains `steelPositional` and the contract byte encoding;
 omission and an explicit empty array are distinct.
 
 Steel and Monty project the same `api_path` (`["files", "read"]`). For example,
-`(files/read "README.md" #:limit 1)` and `files_read("README.md", limit=1)` both send
-`{"path":"README.md","limit":1}`. The reply field `totalLines` keeps that exact
-spelling. A display name is not a wire path, and an operation need not have the
-same name as its exact tool. Consult the live `describe` output instead of
-transliterating an arbitrary tool name.
-
+`(files/read "README.md" #:limit 1)` and `files.read("README.md", limit=1)` both send
+`{"path":"README.md","limit":1}`. On the wire, `totalLines` keeps its spelling.
+A display name is not a wire path, and an operation need not have the same
+name as its exact tool.
 Steel's slash/kebab spelling, dotted `tools.*` fallback, `x-steel-symbols`
-and macros are guest-specific. Monty projects flat snake_case functions
-and keyword arguments. Its `MontyBinding::encode` translates arguments back
-to wire keys before a `HostCallRequest::Path`. An opaque object may take
-one dictionary rather than a series of keywords. Neither guest's convenient
-syntax changes the operation's schema or grants access.
+and macros are guest-specific.
+
+## Monty SDK
+
+`from cant import files, FileRead` gives the namespace and its read result type.
+Namespaces are also prebound. Use the live `binding` and `signature` from
+`capabilities.search("read").items` or `op=describe` to write code. Names,
+argument types and record attributes can differ from the raw schemas:
+
+- `system.run(["git", "status"])` and `jobs.start(["cargo", "check"])` take
+  nonempty string lists, not shell text. The wire paths are `system.exec` and
+  `background.start`. Policy settings still use the wire paths.
+- `MontyBinding::encode` maps arguments to wire keys. Omit an optional argument
+  to request the default; pass `None` only for a nullable value. An opaque
+  object may take a single dictionary rather than a series of keywords.
+- For `page = files.read("README.md", limit=1)`, use `page.total_lines`.
+  `cant.to_wire(page)` recovers the JSON structure, preserving absent fields
+  and explicit nulls. Freezing record fields doesn't freeze nested containers.
+  Open JSON data keeps its original keys; it doesn't become a record by shape.
+- Bad call shapes or values can raise `TypeError` or `ValueError` before
+  dispatch. Unavailable routes can raise `PermissionError`, file failures
+  `OSError`, and execution or invalid result failures `RuntimeError`. An error
+  after dispatch does not undo an effect. Check state before trying again.
+
+For editors, `cant sdk stubs > cant.pyi` writes declarations for all built-ins
+without connecting to a daemon. This is not an importable implementation,
+a list of current permissions or a catalog of client extensions. To check the
+stubs from a release build with an installed mypy (tested with 1.18.2), run
+`MYPY="$(command -v mypy)" sh scripts/test-sdk-types.sh "$PWD/target/release/cant"`
+from the repo root. The [example gate](skill-projection.md) separately checks
+the actual guest runners.
 
 ## Adding a language
 

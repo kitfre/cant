@@ -6,7 +6,7 @@ description: Configure and operate Cant workspace pools (`~/.config/cant/config.
 
 # Cant workspace pools
 
-Use <!--cant:slot namespace steel-->`workspaces/*`<!--cant:or monty-->`workspaces_*`<!--cant:end--> for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and <!--cant:slot pins steel-->Steel `workspace/*`<!--cant:or monty-->`workspace_pin`<!--cant:end--> pins are not leases.
+Use <!--cant:slot namespace steel-->`workspaces/*`<!--cant:or monty-->`workspaces.*`<!--cant:end--> for exclusive checkouts of trusted repositories. A slot shares history and caches; it is **not a sandbox**. Room mounts and <!--cant:slot pins steel-->Steel `workspace/*`<!--cant:or monty-->`workspace.pin`<!--cant:end--> pins are not leases.
 
 ## Configure the pool
 
@@ -52,36 +52,36 @@ For both return hooks, `{branch}` and `CANT_POOL_BRANCH` name the actual checked
 
 ## Choose one owner
 
-**Bound session (preferred).** Pass the mounted source repo, not a slot path, to <!--cant:slot start steel-->`sessions/start`<!--cant:or monty-->`sessions_start`<!--cant:end--> in an authorized room:
+**Bound session (preferred).** Pass the mounted source repo, not a slot path, to <!--cant:slot start steel-->`sessions/start`<!--cant:or monty-->`sessions.start`<!--cant:end--> in an authorized room:
 
 <!--cant:slot bound steel-->```scheme
 (workspaces/list #:repo "/workspace/demo")
 (sessions/start driver "/workspace/demo" #:channel room-id #:handle "review"
   #:workspace (obj (task "review") (baseRef "main")))
 ```<!--cant:or monty-->```python
-workspaces_list(repo="/workspace/demo")
-sessions_start(driver, "/workspace/demo", channel=room_id, handle="review",
-               workspace={"task": "review", "baseRef": "main"})
+workspaces.list(repo="/workspace/demo")
+session = sessions.start(driver, "/workspace/demo", channel=channel_id, handle="review",
+                         workspace={"task": "review", "baseRef": "main"})
 ```<!--cant:end-->
 
-Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound `sessionId` for review actions, even after stop. Never start another session directly in the slot or detach writers.
+Stop the session to release its cwd; finishing a turn does not release it. The local operator or authorized room steward uses the last bound <!--cant:slot sid steel-->`sessionId`<!--cant:or monty-->session ID (`session.id`)<!--cant:end--> for review actions, even after stop. Never start another session directly in the slot or detach writers.
 
-**Standalone.** <!--cant:slot acquire steel-->`(define grant (workspaces/acquire "/workspace/demo" #:task "review"))`<!--cant:or monty-->`grant = workspaces_acquire("/workspace/demo", task="review")`<!--cant:end--> does not change cwd. Work in the granted path. Keep `leaseId` private: **never log, paste or share it or the grant**. In a managed session `leaseId` is a session-local handle; finish cleanup before the session ends.
+**Standalone.** <!--cant:slot acquire steel-->`(define grant (workspaces/acquire "/workspace/demo" #:task "review"))`<!--cant:or monty-->`grant = workspaces.acquire("/workspace/demo", task="review")`<!--cant:end--> does not change cwd. Work in the granted path. Keep <!--cant:slot secret steel-->`leaseId`<!--cant:or monty-->`grant.lease_id`<!--cant:end--> private: **never log, paste or share it or the grant**. In a managed session <!--cant:slot handle steel-->`leaseId`<!--cant:or monty-->the lease ID<!--cant:end--> is a session-local handle; finish cleanup before the session ends.
 
-Only external operators can set <!--cant:slot ttl steel-->`#:ttl-ms`<!--cant:or monty-->`ttl_ms`<!--cant:end--> or renew with <!--cant:slot renew steel-->`(workspaces/renew slot #:lease-id lease #:ttl-ms 300000)`<!--cant:or monty-->`workspaces_renew(slot, lease_id=lease, ttl_ms=300000)`<!--cant:end--> before expiry. Stop all writers before expiry or release. Call <!--cant:slot release steel-->`(workspaces/release slot #:lease-id lease)`<!--cant:or monty-->`workspaces_release(slot, lease_id=lease)`<!--cant:end--> with the granted `slotId` and `leaseId`. Keep the handle for review actions.
+Only external operators can set <!--cant:slot ttl steel-->`#:ttl-ms`<!--cant:or monty-->`ttl_ms`<!--cant:end--> or renew with <!--cant:slot renew steel-->`(workspaces/renew slot #:lease-id lease #:ttl-ms 300000)`<!--cant:or monty-->`workspaces.renew(slot, lease_id=lease, ttl_ms=300000)`<!--cant:end--> before expiry. Stop all writers before expiry or release. Call <!--cant:slot release steel-->`(workspaces/release slot #:lease-id lease)`<!--cant:or monty-->`workspaces.release(slot, lease_id=lease)`<!--cant:end--> with the granted <!--cant:slot grant steel-->`slotId` and `leaseId`<!--cant:or monty-->`grant.slot_id` and `grant.lease_id`<!--cant:end-->. Keep the handle for review actions.
 
 ## Finish and review
 
 - Never rebase a pooled slot off `baseRev`. In Git, make follow-up commits instead of `git commit --amend`. In jj, keep a private linear stack with a clean empty `@` on top.
-- After release, inspect <!--cant:slot list steel-->`(workspaces/list)`<!--cant:or monty-->`workspaces_list()`<!--cant:end--> and review the changes and exact slot version. Clean slots without pending commits return to `idle`; edits stay `dirty`. For `ready_to_land`, use <!--cant:slot land steel-->`(workspaces/land slot #:session-id sid #:expected-version version)`<!--cant:or monty-->`workspaces_land(slot, session_id=sid, expected_version=version)`<!--cant:end-->. For standalone work replace <!--cant:slot session steel-->`#:session-id sid`<!--cant:or monty-->`session_id=sid`<!--cant:end--> with <!--cant:slot lease steel-->`#:lease-id lease`<!--cant:or monty-->`lease_id=lease`<!--cant:end-->; never pass both.
-- To abandon reviewed work, use <!--cant:slot discard steel-->`(workspaces/discard slot #:session-id sid #:expected-version version #:confirm #t)`<!--cant:or monty-->`workspaces_discard(slot, session_id=sid, expected_version=version, confirm=True)`<!--cant:end--> with the same owner rules. If the version changes, review again.
+- After release, inspect <!--cant:slot list steel-->`(workspaces/list)`<!--cant:or monty-->`workspaces.list()`<!--cant:end--> and review the changes and exact slot version. Clean slots without pending commits return to `idle`; edits stay `dirty`. For `ready_to_land`, use <!--cant:slot land steel-->`(workspaces/land slot #:session-id sid #:expected-version version)`<!--cant:or monty-->`workspaces.land(slot, session_id=sid, expected_version=version)`<!--cant:end-->. For standalone work replace <!--cant:slot session steel-->`#:session-id sid`<!--cant:or monty-->`session_id=sid`<!--cant:end--> with <!--cant:slot lease steel-->`#:lease-id lease`<!--cant:or monty-->`lease_id=lease`<!--cant:end-->; never pass both.
+- To abandon reviewed work, use <!--cant:slot discard steel-->`(workspaces/discard slot #:session-id sid #:expected-version version #:confirm #t)`<!--cant:or monty-->`workspaces.discard(slot, session_id=sid, expected_version=version, confirm=True)`<!--cant:end--> with the same owner rules. If the version changes, review again.
 - For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release, review and discard.
 
 ## Recover a slot
 
 Preserve needed work and check the slot state:
 
-- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Run <!--cant:slot refresh steel-->`(workspaces/refresh slot)`<!--cant:or monty-->`workspaces_refresh(slot)`<!--cant:end--> or `cant pool refresh "$slot"` to inspect without resetting, then review the new state and version. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced native checkout directory needs manual recovery.
+- `dirty (unsafe)` or `missing`: check history and the lease branch/bookmark. Run <!--cant:slot refresh steel-->`(workspaces/refresh slot)`<!--cant:or monty-->`workspaces.refresh(slot)`<!--cant:end--> or `cant pool refresh "$slot"` to inspect without resetting, then review the new state and version. Confirmed discard can recover a verified checkout even with a missing ref. A missing or replaced native checkout directory needs manual recovery.
 - `dirty (incomplete)` or `dirty (writer_unverified)`: `refresh` returns `RecoveryRequired`. Go straight to operator review for confirmed `reset`. Check the destination of an interrupted land and verify all writers have stopped, including external processes. Expiry alone is not proof.
 
 An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.

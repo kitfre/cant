@@ -500,7 +500,7 @@ impl Capability for AgentsResult {
 
 pub fn register(catalog: &CapabilityCatalog) {
     for (mode, method, description) in [
-        (Mode::Start, "start", "Launch one background worker. Returns a receipt; use agents/result with its id even when notify is off."),
+        (Mode::Start, "start", "Launch one background worker. Use the ID in the receipt to fetch the result even when notifications are off."),
         (Mode::Run, "run", "Run one foreground worker (40s default, 45s max), returning text, data and usage."),
     ] {
         let mut schema = json!({
