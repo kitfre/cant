@@ -498,6 +498,10 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
         }
 
         // Borrow the variant-specific field before moving the common fields in the shared arm.
+        let keep_key = match &req {
+            DaemonRequest::ChannelResetKeeping { keep_key, .. } => Some(keep_key.clone()),
+            _ => None,
+        };
         let compute_data = match req {
             DaemonRequest::RoomComputeData { ref data, .. } => Some(data.as_str()),
             _ => None,
@@ -1295,10 +1299,15 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             DaemonRequest::ChannelReset {
                 session_id,
                 channel_id,
+            }
+            | DaemonRequest::ChannelResetKeeping {
+                session_id,
+                channel_id,
+                ..
             } => {
                 let sessions = Arc::clone(manager.sessions());
                 match tokio::task::spawn_blocking(move || {
-                    sessions.reset_channel(&session_id, &channel_id)
+                    sessions.reset_channel(&session_id, &channel_id, keep_key.as_deref())
                 })
                 .await
                 {

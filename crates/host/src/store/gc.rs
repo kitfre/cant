@@ -248,12 +248,13 @@ pub(super) fn reset_session_tx(
 
 pub(super) fn reset_channel_tx(
     conn: &Connection,
-    channel_id: &str,
+    channel: &super::ChannelRow,
+    retained: Option<&super::RoomBindingRevision>,
     pruned_session_ids: &[String],
     reset_session_ids: &[String],
     reset_status: &str,
-    updated_at: u64,
 ) -> Result<(), String> {
+    let channel_id = &channel.id;
     conn.execute(
         "DELETE FROM search_fts WHERE rowid IN (SELECT rowid FROM channel_messages WHERE channel_id = ?1)",
         params![channel_id],
@@ -264,11 +265,22 @@ pub(super) fn reset_channel_tx(
         params![channel_id],
     )
     .map_err(|e| format!("delete channel messages: {e}"))?;
-    conn.execute(
-        "DELETE FROM room_env_bindings WHERE channel_id = ?1",
-        params![channel_id],
-    )
-    .map_err(|e| format!("delete room env bindings: {e}"))?;
+    // IS NOT also matches every non-null key on a full reset (NULL parameter).
+    super::revoke_all(
+        conn,
+        "room_env_bindings WHERE channel_id = ?1 AND key IS NOT ?2",
+        params![channel_id, retained.map(|pin| pin.key.as_str())],
+    )?;
+    if let Some(pin) = retained {
+        let rows = conn
+            .execute(
+                "UPDATE room_env_bindings SET rev = ?1
+                 WHERE channel_id = ?2 AND key = ?3 AND rev = ?4",
+                params![channel.env_rev, channel_id, pin.key, pin.revision],
+            )
+            .map_err(|e| format!("retain room env binding: {e}"))?;
+        super::require_one(rows, "retain room env binding")?;
+    }
     conn.execute(
         "DELETE FROM room_env_changes WHERE channel_id = ?1",
         params![channel_id],
@@ -299,7 +311,7 @@ pub(super) fn reset_channel_tx(
             .map_err(|e| format!("delete pruned session {sid}: {e}"))?;
     }
     for sid in reset_session_ids {
-        reset_session_tx(conn, sid, reset_status, updated_at)?;
+        reset_session_tx(conn, sid, reset_status, channel.updated_at)?;
     }
     Ok(())
 }

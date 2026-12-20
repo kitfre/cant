@@ -1066,6 +1066,7 @@ impl CommsHub {
         &self,
         viewer: &str,
         id: &str,
+        keep_key: Option<&str>,
         pruned_session_ids: &[String],
         reset_session_ids: &[String],
         reset_status: SessionStatus,
@@ -1098,11 +1099,13 @@ impl CommsHub {
         row.members = next_members.clone();
         row.read_cursors = next_read.clone();
         row.notified_cursors = next_notified.clone();
-        row.env_rev = room.env.rev().saturating_add(1);
+        let (next_env, retained) = room.env.after_reset(keep_key)?;
+        row.env_rev = next_env.rev();
         row.updated_at = ts;
         if let Some(store) = &self.store {
             store.reset_channel(
                 row,
+                retained,
                 pruned_session_ids.to_vec(),
                 reset_session_ids.to_vec(),
                 reset_status,
@@ -1111,7 +1114,7 @@ impl CommsHub {
         let room = inner.channels.get_mut(id).unwrap();
         room.messages.clear();
         room.last_reply_ordinal = 0;
-        room.env.clear_all();
+        room.env = next_env;
         room.pending.clear();
         room.claimed_watches.clear();
         room.members = next_members;

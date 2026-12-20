@@ -4595,12 +4595,13 @@ impl SessionManager {
         Ok(summary)
     }
 
-    /// Local workbench only: wipe messages, Room Env (including Living Brief), documents and imports,
-    /// prune extra peers, and reset remaining steward context while preserving room identity & mounts.
+    /// Local workbench only: wipe messages, Room Env (except an optional shared value),
+    /// documents and imports, prune peers and reset context, preserving room identity & mounts.
     pub(crate) fn reset_channel(
         &self,
         viewer: &str,
         channel_id: &str,
+        keep_key: Option<&str>,
     ) -> Result<(ChannelSummary, Vec<String>, Vec<SessionSummary>), String> {
         let _wake = self.gate();
         let (channel, pruned_entries, pruned_ids, reset_stops, reset_perms, reset_summaries) = {
@@ -4653,6 +4654,7 @@ impl SessionManager {
             let channel = self.comms.reset_channel(
                 viewer,
                 channel_id,
+                keep_key,
                 &pruned_ids,
                 &retained_ids,
                 SessionStatus::Hibernated,

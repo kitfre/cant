@@ -5352,12 +5352,14 @@ async fn reset_channel_wipes_messages_fts_env_prunes_peers_and_resets_steward() 
         .unwrap();
     wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
 
-    // Non-local-kea caller is rejected.
-    assert!(mgr.reset_channel(&peer.id, &room).is_err());
-    // Alias resolution is rejected (exact channel_id required).
-    assert!(mgr.reset_channel(&viewer, "#wipe-me").is_err());
+    for keep in [None, Some("room/outline")] {
+        // Non-local-kea caller is rejected.
+        assert!(mgr.reset_channel(&peer.id, &room, keep).is_err());
+        // Alias resolution is rejected (exact channel_id required).
+        assert!(mgr.reset_channel(&viewer, "#wipe-me", keep).is_err());
+    }
 
-    let (summary, pruned, reset) = mgr.reset_channel(&viewer, &room).unwrap();
+    let (summary, pruned, reset) = mgr.reset_channel(&viewer, &room, None).unwrap();
     assert_eq!(summary.id, room);
     assert!(summary.pinned, "pin must survive room reset");
     assert_eq!(summary.message_count, 0);
@@ -5629,7 +5631,7 @@ done
     );
 
     // Room reset prunes the peer and resets the preserved steward's next_turn_seq to 0.
-    let (_, pruned, reset) = mgr.reset_channel(&viewer, &room).unwrap();
+    let (_, pruned, reset) = mgr.reset_channel(&viewer, &room, None).unwrap();
     assert_eq!(pruned, vec![peer.id.clone()]);
     assert_eq!(reset.len(), 1);
     assert_eq!(reset[0].id, steward.id);
@@ -6576,7 +6578,7 @@ done
         // The inverse ordering queues the completion before the durable reset.
         let stale = begin();
         assert!(done(begin()));
-        mgr.reset_channel(&viewer, &w.room).unwrap();
+        mgr.reset_channel(&viewer, &w.room, None).unwrap();
         assert!(!done(stale));
         assert!(views().is_empty() && rows().is_empty());
         let _third = attach(&mgr, CHIEF);
@@ -8567,6 +8569,161 @@ exec sleep 10"#;
     }
 
     #[test]
+    fn reset_channel_keeps_only_latest_shared_value_without_replay_across_reopen() {
+        use crate::comms::env::RoomSetOpts;
+        use cant_protocol::daemon::RoomBindingKind::Value;
+
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let viewer = previews::local_kea_id();
+        let key = "room/outline";
+        let write = |name: &str, shared, value, expectation| RoomSetOpts {
+            name: name.into(),
+            kind: Value { value },
+            shared,
+            expectation,
+            doc: None,
+        };
+        let set = |name, shared, value| {
+            mgr.comms
+                .room_env_set(
+                    CHILD,
+                    Some(&w.room),
+                    write(name, shared, value, CasExpectation::Any),
+                )
+                .unwrap()
+                .1
+        };
+        set("outline", true, json!("draft"));
+        mgr.comms
+            .room_env_watch(
+                CHIEF,
+                Some(&w.room),
+                key,
+                RoomWatchFilter::AnyChange,
+                false,
+                None,
+            )
+            .unwrap();
+        let mut latest = set("outline", true, json!([{"body": "x".repeat(20_000)}, null]));
+        let old_rev = latest.rev;
+        set("outline", false, json!("private"));
+        let last = set("outline-copy", true, json!("other"));
+        assert_eq!(w.pending(&mgr).len(), 1);
+        let mut events = mgr.comms.subscribe_env_updates();
+        let (_, pruned, reset) = mgr.reset_channel(&viewer, &w.room, Some(key)).unwrap();
+        assert!(pruned.iter().any(|id| id == CHILD));
+        assert_eq!(reset[0].status, SessionStatus::Hibernated);
+        assert!(
+            matches!(events.try_recv().unwrap(), (id, DaemonEvent::ChannelReset { .. }) if id == w.room)
+        );
+        assert!(events.is_empty());
+
+        latest.rev = last.rev + 1;
+        let check = |mgr: &SessionManager| {
+            let hub = &mgr.comms;
+            let snapshot = hub.room_env_snapshot(Some(&viewer), &w.room).unwrap();
+            assert_eq!(snapshot.rev, latest.rev);
+            assert_eq!(snapshot.bindings, std::slice::from_ref(&latest));
+            assert!(snapshot.recent_changes.is_empty());
+            assert!(hub.take_env_delta_for_channel(CHIEF, &w.room).is_none());
+            assert!(hub
+                .room_env_watches(CHIEF, Some(&w.room))
+                .unwrap()
+                .1
+                .is_empty());
+            assert!(w.pending(mgr).is_empty());
+            let stale = write(key, true, json!([]), CasExpectation::Rev(old_rev));
+            assert!(hub
+                .room_env_set(&viewer, Some(&w.room), stale)
+                .unwrap_err()
+                .contains("Conflict"));
+        };
+        check(&mgr);
+        w.close(mgr);
+        let mgr = w.boot();
+        check(&mgr);
+        w.close(mgr);
+    }
+
+    #[test]
+    fn reset_channel_invalid_retention_and_failed_update_are_atomic_but_absence_is_ok() {
+        use crate::comms::env::RoomSetOpts;
+        use cant_protocol::daemon::RoomBindingKind;
+
+        let w = World::new(false, false);
+        let mgr = w.boot();
+        let viewer = previews::local_kea_id();
+        let hub = &mgr.comms;
+        post(&mgr, &w.room, "a draft").unwrap();
+        w.hit(&mgr);
+        for (name, kind) in [
+            ("outline", RoomBindingKind::Value { value: json!([1]) }),
+            (
+                "render",
+                RoomBindingKind::Fn {
+                    language: "steel".into(),
+                    source: "(lambda (state) state)".into(),
+                    params: vec![],
+                },
+            ),
+        ] {
+            hub.room_env_set(
+                CHILD,
+                Some(&w.room),
+                RoomSetOpts {
+                    name: name.into(),
+                    kind,
+                    doc: None,
+                    shared: true,
+                    expectation: CasExpectation::Any,
+                },
+            )
+            .unwrap();
+        }
+        let before = hub.room_env_snapshot(Some(&viewer), &w.room).unwrap();
+        let events = hub.subscribe_env_updates();
+        let reset = |key| mgr.reset_channel(&viewer, &w.room, Some(key));
+        for invalid in [
+            "outline",
+            "scout/status",
+            "room/",
+            " room/outline",
+            "room/*",
+            "room/a/b",
+            "room/render",
+        ] {
+            assert!(reset(invalid).is_err(), "{invalid}");
+        }
+        w.db()
+            .execute_batch(
+                "CREATE TRIGGER reject_retention BEFORE UPDATE ON room_env_bindings
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        assert!(reset("room/outline")
+            .unwrap_err()
+            .contains("retain room env binding"));
+        assert_eq!(
+            hub.room_env_snapshot(Some(&viewer), &w.room).unwrap(),
+            before
+        );
+        let saved = stored(&mgr, &w.room);
+        assert_eq!(saved.bindings, before.bindings);
+        assert_eq!(saved.messages.len(), 1);
+        assert!(mgr.has_session(CHILD));
+        assert!(events.is_empty());
+
+        // No fallback to the peer-local scout/status binding.
+        reset("room/status").unwrap();
+        let after = hub.room_env_snapshot(Some(&viewer), &w.room).unwrap();
+        assert_eq!(after.rev, before.rev + 1);
+        assert!(after.bindings.is_empty());
+        assert!(stored(&mgr, &w.room).bindings.is_empty());
+        w.close(mgr);
+    }
+
+    #[test]
     fn resetting_discarded_holds_persists_only_the_read_floor() {
         for whole_room in [false, true] {
             let w = World::new(true, false);
@@ -8578,6 +8735,7 @@ exec sleep 10"#;
                     .reset_channel(
                         "cli",
                         &w.room,
+                        None,
                         &[],
                         &[CHIEF.into()],
                         SessionStatus::Hibernated,
@@ -8682,10 +8840,12 @@ exec sleep 10"#;
         let key = queued_key(&mgr, &mut inbox);
         let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
         assert!(mgr.reset_session(CHIEF).unwrap_err().contains("running"));
-        assert!(mgr
-            .reset_channel(&previews::local_kea_id(), &w.room)
-            .unwrap_err()
-            .contains("busy"));
+        for keep in [None, Some("room/outline")] {
+            assert!(mgr
+                .reset_channel(&previews::local_kea_id(), &w.room, keep)
+                .unwrap_err()
+                .contains("busy"));
+        }
         for stale in [stamp(0, claim.seq), stamp(1, claim.seq + 1)] {
             assert!(mgr
                 .finalize_turn(CHIEF, stale, completed("stale"), |_, _| panic!(

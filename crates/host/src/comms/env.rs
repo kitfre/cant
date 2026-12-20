@@ -468,14 +468,38 @@ impl RoomEnv {
         self.next_watch_seq
     }
 
-    /// Wipe all bindings, changelog entries, watches and viewer watermarks, bumping rev.
-    pub fn clear_all(&mut self) {
-        self.bindings.clear();
-        self.changelog.clear();
-        self.seen_rev.clear();
-        self.read_sets.clear();
-        self.watches.clear();
-        self.rev = self.rev.saturating_add(1);
+    /// Stage a fresh environment and pin the retained row for the reset transaction.
+    /// Retention is not a write: no changelog entry, watch evaluation or replay.
+    pub(super) fn after_reset(
+        &self,
+        keep_key: Option<&str>,
+    ) -> Result<(Self, Option<RoomBindingRevision>), String> {
+        let mut next = Self {
+            rev: self.rev.checked_add(1).ok_or("Room revision exhausted.")?,
+            next_watch_seq: self.next_watch_seq,
+            ..Self::default()
+        };
+        let Some(raw) = keep_key else {
+            return Ok((next, None));
+        };
+        let key = RoomBindingKey::parse_qualified(raw)?;
+        if key.namespace != "room" || key.as_str() != raw || key.name.contains('*') {
+            return Err("Expected an exact shared room/<name> key to retain.".into());
+        }
+        let Some(binding) = self.bindings.get(raw) else {
+            return Ok((next, None));
+        };
+        if !matches!(binding.kind, RoomBindingKind::Value { .. }) {
+            return Err("Only shared data values can be retained on reset.".into());
+        }
+        let pin = RoomBindingRevision {
+            key: binding.key.clone(),
+            revision: binding.rev,
+        };
+        let mut kept = binding.as_ref().clone();
+        kept.rev = next.rev;
+        next.bindings.insert(kept.key.clone(), Arc::new(kept));
+        Ok((next, Some(pin)))
     }
 
     pub fn set(

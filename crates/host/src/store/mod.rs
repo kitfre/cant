@@ -27,7 +27,8 @@ use crate::sessions::TurnAudience;
 use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace,
     CompactionCeilingSource, ContextUsage, ModelOption, ResumeMode, RoomBinding, RoomBindingKind,
-    RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary, SessionTurn,
+    RoomBindingRevision, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
+    SessionTurn,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -314,6 +315,7 @@ enum StoreCmd {
     },
     ResetChannel {
         channel: Box<ChannelRow>,
+        retained: Option<RoomBindingRevision>,
         pruned_session_ids: Vec<String>,
         reset_session_ids: Vec<String>,
         reset_status: SessionStatus,
@@ -626,12 +628,14 @@ impl StateStore {
     pub(crate) fn reset_channel(
         &self,
         channel: ChannelRow,
+        retained: Option<RoomBindingRevision>,
         pruned_session_ids: Vec<String>,
         reset_session_ids: Vec<String>,
         reset_status: SessionStatus,
     ) -> Result<(), String> {
         self.ask(|reply| StoreCmd::ResetChannel {
             channel: Box::new(channel),
+            retained,
             pruned_session_ids,
             reset_session_ids,
             reset_status,
@@ -1020,6 +1024,7 @@ fn handle_control(
         }
         StoreCmd::ResetChannel {
             channel,
+            retained,
             pruned_session_ids,
             reset_session_ids,
             reset_status,
@@ -1027,14 +1032,13 @@ fn handle_control(
         } => {
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
-                let updated_at = channel.updated_at;
                 gc::reset_channel_tx(
                     &tx,
-                    &channel.id,
+                    &channel,
+                    retained.as_ref(),
                     &pruned_session_ids,
                     &reset_session_ids,
                     status_to_str(reset_status),
-                    updated_at,
                 )?;
                 apply_op(
                     &tx,

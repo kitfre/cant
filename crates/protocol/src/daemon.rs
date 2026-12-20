@@ -1338,6 +1338,13 @@ pub enum DaemonRequest {
         session_id: String,
         channel_id: String,
     },
+    /// Like ChannelReset, but retain one exact shared `room/<name>` value if present.
+    /// A distinct request so older daemons cannot silently discard the value.
+    ChannelResetKeeping {
+        session_id: String,
+        channel_id: String,
+        keep_key: String,
+    },
     ChannelArchive {
         channel: String,
         archived: bool,
@@ -2084,6 +2091,21 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn channel_reset_keeping_is_a_distinct_request_with_a_required_key() {
+        use super::DaemonRequest;
+        use serde_json::json;
+
+        let mut wire = json!({"type":"channel_reset", "session_id":"local", "channel_id":"ch-1"});
+        let reset: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reset).unwrap(), wire);
+        wire["type"] = json!("channel_reset_keeping");
+        assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        wire["keep_key"] = json!("room/outline");
+        let keeping: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(keeping).unwrap(), wire);
+    }
 
     #[test]
     fn steward_controls_round_trip_with_and_without_optional_fields() {
