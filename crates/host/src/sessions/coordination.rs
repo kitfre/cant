@@ -986,7 +986,7 @@ impl SessionManager {
                             }
                             prompt.push_str(concat!(
                                 "\nYour reply stays in session history. Escalate genuine questions or blockers ",
-                                "explicitly via a watched status update (room/set) or a direct channel (channels/send)."
+                                "explicitly via a watched status update or a direct message using channels/send."
                             ));
                             commit(Some(prompt))
                         });

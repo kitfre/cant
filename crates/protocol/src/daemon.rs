@@ -502,6 +502,9 @@ pub enum RoomBindingKind {
         value: Value,
     },
     Fn {
+        /// Stamped by the publishing host. Untagged persisted functions predate other guests.
+        #[serde(default = "default_language")]
+        language: String,
         source: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         params: Vec<String>,

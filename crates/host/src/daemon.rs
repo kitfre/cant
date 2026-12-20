@@ -2426,6 +2426,7 @@ fn daemon_command(
     }
     cmd.env("CANT_SOCKET", &abs_socket);
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
+    absolutize_env_path(&mut cmd, "CANT_MONTY_RUNNER");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

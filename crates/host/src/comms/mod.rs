@@ -1626,7 +1626,7 @@ impl CommsHub {
             } else if opts.to.is_none() && opts.members.is_empty() {
                 let has_topic = opts.topic.as_deref().is_some_and(|t| !t.trim().is_empty());
                 if mounts.is_empty() && !has_topic && group.is_none() {
-                    return Err("channels/open requires #:name (for a room) or #:to / #:members (for a direct channel).".into());
+                    return Err("channels/open requires `name` (for a room) or `to` / `members` (for a direct channel).".into());
                 }
                 ChannelKind::Room
             } else {
@@ -2298,7 +2298,7 @@ impl CommsHub {
         }
         let primary_channel_id = channel_ids.first().cloned().unwrap_or_default();
         lines.push(format!(
-            "Use `(room/list)`, `(room/get key #:channel \"{primary_channel_id}\")`, and `(room/def name val)` to share structured state via Room Env; use `(channels/send \"{primary_channel_id}\" \"...\")` only for intentional room updates."
+            "Use Room Env to share structured state in {primary_channel_id}. Use the channels/send capability only for intentional room updates."
         ));
         if let Some(ch) = inner.channels.get(&primary_channel_id) {
             let items = ch.env.list(None);
@@ -3179,7 +3179,7 @@ impl CommsHub {
         if rooms.len() > 1 {
             let labels: Vec<String> = rooms.iter().map(|c| c.display_label()).collect();
             return Err(format!(
-                "You belong to multiple open rooms ({}); pass #:channel to choose one.",
+                "You belong to multiple open rooms ({}); pass `channel` to choose one.",
                 labels.join(", ")
             ));
         }
@@ -3194,7 +3194,7 @@ impl CommsHub {
         if directs.len() == 1 {
             return Ok(directs[0].id.clone());
         }
-        Err("Not a member of any open room; join a room or pass #:channel.".into())
+        Err("Not a member of any open room; join a room or pass `channel`.".into())
     }
 
     pub fn room_env_set(

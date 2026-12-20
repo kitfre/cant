@@ -330,6 +330,15 @@ pub struct RoomEnv {
     next_watch_seq: u64,
 }
 
+pub(super) fn check_function_language(language: &str, active: &str) -> Result<(), String> {
+    if language != active {
+        return Err(format!(
+            "This room function requires {language}; the active REPL is {active}. Switch guests or publish a new {active} function."
+        ));
+    }
+    Ok(())
+}
+
 fn computation_key(key: &str) -> bool {
     key.strip_prefix("room/").is_some_and(|name| {
         (1..=MAX_KEY_SEGMENT_LEN).contains(&name.len())
@@ -365,6 +374,7 @@ impl super::CommsHub {
         channel_id: &str,
         pin: &RoomBindingRevision,
         data: Option<&str>,
+        active: &str,
     ) -> Result<(String, Option<Arc<RoomBinding>>), String> {
         const REVISIONS: std::ops::RangeInclusive<u64> = 1..=9_007_199_254_740_991;
         if !computation_key(&pin.key) || !REVISIONS.contains(&pin.revision) {
@@ -388,11 +398,15 @@ impl super::CommsHub {
         let source = match bindings.get(&pin.key).map(Arc::as_ref) {
             Some(RoomBinding {
                 rev,
-                kind: RoomBindingKind::Fn { source, .. },
+                kind:
+                    RoomBindingKind::Fn {
+                        language, source, ..
+                    },
                 ..
             }) if *rev == pin.revision
                 && source.len() <= cant_protocol::runner::MAX_SOURCE_BYTES =>
             {
+                check_function_language(language, active)?;
                 source
             }
             _ => return Err("Shared function unavailable or revision changed.".into()),
@@ -955,11 +969,13 @@ impl RoomEnv {
 pub fn describe_shape(kind: &RoomBindingKind) -> String {
     match kind {
         RoomBindingKind::Value { value } => describe_json_shape(value),
-        RoomBindingKind::Fn { params, .. } => {
+        RoomBindingKind::Fn {
+            language, params, ..
+        } => {
             if params.is_empty() {
-                "fn/0".to_string()
+                format!("{language} fn/0")
             } else {
-                format!("fn({})", truncate_str(&params.join(" "), 32))
+                format!("{language} fn({})", truncate_str(&params.join(" "), 32))
             }
         }
     }
@@ -1003,15 +1019,19 @@ pub fn compute_diff(old: &RoomBindingKind, new: &RoomBindingKind) -> String {
         }
         (
             RoomBindingKind::Fn {
+                language: l1,
                 source: s1,
                 params: p1,
             },
             RoomBindingKind::Fn {
+                language: l2,
                 source: s2,
                 params: p2,
             },
         ) => {
-            if s1 == s2 && p1 == p2 {
+            if l1 != l2 {
+                format!("fn {l1} → {l2}")
+            } else if s1 == s2 && p1 == p2 {
                 "fn [unchanged]".into()
             } else if p1 != p2 {
                 format!("fn({}) → fn({})", p1.join(" "), p2.join(" "))
@@ -1203,6 +1223,7 @@ mod tests {
             }
         };
         let function = RoomBindingKind::Fn {
+            language: "steel".into(),
             source: source.into(),
             params: vec![],
         };
@@ -1225,7 +1246,14 @@ mod tests {
         publish(&other.id, "elsewhere", value.clone(), true);
         publish(id, "bad!", value.clone(), true);
         let first = publish(id, "rows", value.clone(), true);
-        let lookup = |who| hub.room_computation(who, id, &pin, Some("room/rows"));
+        let lookup = |who| hub.room_computation(who, id, &pin, Some("room/rows"), "steel");
+        for data in [None, Some("room/rows")] {
+            let denied = hub
+                .room_computation("owner", id, &pin, data, "monty")
+                .unwrap_err();
+            assert!(denied.contains("requires steel"));
+            assert!(!denied.contains(source));
+        }
         let (code, snapshot) = lookup("owner").unwrap();
         let snapshot = snapshot.unwrap();
         // Only the selected binding revision must be representable in Steel.
@@ -1249,7 +1277,7 @@ mod tests {
         assert_eq!(snapshot.kind, value);
         assert_eq!(lookup("owner").unwrap().1.unwrap().rev, next.revision);
         assert!(hub
-            .room_computation("owner", id, &pin, None)
+            .room_computation("owner", id, &pin, None, "steel")
             .unwrap()
             .1
             .is_none());
@@ -1265,11 +1293,14 @@ mod tests {
             &private.key,
         ] {
             assert!(
-                hub.room_computation("owner", id, &pin, Some(key)).is_err(),
+                hub.room_computation("owner", id, &pin, Some(key), "steel")
+                    .is_err(),
                 "{key}"
             );
         }
-        assert!(hub.room_computation("owner", id, &invalid, None).is_err());
+        assert!(hub
+            .room_computation("owner", id, &invalid, None, "steel")
+            .is_err());
         assert!(hub.inner.lock().unwrap().channels[id]
             .env
             .read_sets

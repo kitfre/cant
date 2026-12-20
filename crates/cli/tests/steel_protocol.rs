@@ -68,7 +68,7 @@ impl Drop for Runner {
 
 #[test]
 fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
-    let compute = |source: &str| {
+    let run = |request: Value| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cant-steel-runner"))
             .arg("--room-compute")
             .env_clear()
@@ -76,13 +76,13 @@ fn room_compute_wire_has_no_host_or_console_protocol_and_bounds_json_results() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        serde_json::to_writer(
-            child.stdin.take().unwrap(),
-            &json!({"source":source,"state":{}}),
-        )
-        .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
         child.wait_with_output().unwrap()
     };
+    // Even valid Steel must not execute if the host selected a different runner.
+    let foreign = run(json!({"language":"monty", "source":"(lambda (s) 42)", "state":{}}));
+    assert!(!foreign.status.success() && foreign.stdout.is_empty());
+    let compute = |source: &str| run(json!({"source":source,"state":{}}));
     let ok = compute(r#"(lambda (state) (display "not wire data") (obj (value json-null)))"#);
     assert!(ok.status.success());
     assert_eq!(ok.stdout, br#"{"value":null}"#);

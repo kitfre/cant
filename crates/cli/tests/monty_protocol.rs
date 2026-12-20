@@ -155,7 +155,7 @@ fn mounted_helpers_can_use_hosts_only_in_interactive_eval() {
     let frames = stream(vec![request, answer(json!(123))], true);
     assert_eq!(frames[0]["request"]["args"], json!({"record":"hello"}));
     assert_eq!(frames[1]["value"]["preview"], "123");
-    let input = json!({"source":"lambda state: card('hello')", "state":{}, "preludes":[prelude]});
+    let input = json!({"language":"monty","source":"lambda state: card('hello')", "state":{}, "preludes":[prelude]});
     let out = run(&["--room-compute"], input.to_string().as_bytes());
     assert!(!out.status.success() && out.stdout.is_empty());
 }
@@ -246,6 +246,27 @@ fn mounted_views_and_live_names_have_accurate_origin_without_evaluating_queries(
 }
 
 #[test]
+fn one_shot_requires_an_explicit_matching_language_even_without_mounts() {
+    let mut request = json!({"source":"lambda state: 42", "state":{}});
+    for lang in [None, Some("steel"), Some("python"), Some("monty")] {
+        if let Some(id) = lang {
+            request["language"] = json!(id);
+        }
+        let output = run(&["--room-compute"], request.to_string().as_bytes());
+        if lang == Some("monty") {
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"42");
+        } else {
+            assert!(!output.status.success() && output.stdout.is_empty());
+        }
+    }
+    let mut other = prelude();
+    other["language"] = json!("steel");
+    let output = run(&["--check-prelude"], other.to_string().as_bytes());
+    assert!(!output.status.success() && output.stdout.is_empty());
+}
+
+#[test]
 fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     let check = |p: Value| run(&["--check-prelude"], p.to_string().as_bytes());
     assert_eq!(check(prelude()).stdout, b"true");
@@ -268,7 +289,7 @@ fn one_shot_modes_have_no_bridge_and_accept_only_bounded_json() {
     let compute = |source: &str| {
         run(
             &["--room-compute"],
-            json!({"source":source,"state":{"message":"demo_save(1)"},"preludes":[prelude()]})
+            json!({"language":"monty","source":source,"state":{"message":"demo_save(1)"},"preludes":[prelude()]})
                 .to_string()
                 .as_bytes(),
         )

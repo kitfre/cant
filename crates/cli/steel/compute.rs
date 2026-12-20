@@ -34,11 +34,15 @@ pub fn run(input: File, mut output: File, check: bool) -> Result<(), Box<dyn std
         return Ok(());
     }
     let RoomComputation {
+        language,
         source,
         state,
         preludes,
     } = serde_json::from_slice(&bytes)?;
-    if source.len() > MAX_SOURCE_BYTES || !RoomComputation::valid_state(&state) {
+    if language != cant_protocol::daemon::STEEL
+        || source.len() > MAX_SOURCE_BYTES
+        || !RoomComputation::valid_state(&state)
+    {
         return Err("Invalid computation".into());
     }
     for p in preludes {

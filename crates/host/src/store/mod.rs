@@ -177,7 +177,10 @@ pub struct EpochReconciliation {
 #[derive(Debug, Clone)]
 pub enum StoreOp {
     MountPrelude(MountedPrelude),
-    UnmountPrelude(String),
+    UnmountPrelude {
+        language: &'static str,
+        name: String,
+    },
     Atomic(Vec<StoreOp>),
     LeaveRoom(ChannelRow, String),
     RevokePeer {
@@ -321,7 +324,7 @@ enum StoreCmd {
         op: Box<StoreOp>,
         reply: Sender<Result<(), String>>,
     },
-    LoadPreludes(Sender<Result<Vec<MountedPrelude>, String>>),
+    LoadPreludes(&'static str, Sender<Result<Vec<MountedPrelude>, String>>),
     LoadComms(Sender<Result<CommsSnapshot, String>>),
     LoadSessions(Sender<Result<SessionsSnapshot, String>>),
     LoadCompactionCeilings(Sender<Result<Vec<CompactionCeilingRow>, String>>),
@@ -545,8 +548,11 @@ impl StateStore {
         })
     }
 
-    pub(crate) fn load_preludes(&self) -> Result<Vec<MountedPrelude>, String> {
-        self.ask(StoreCmd::LoadPreludes)
+    pub(crate) fn load_preludes(
+        &self,
+        language: &'static str,
+    ) -> Result<Vec<MountedPrelude>, String> {
+        self.ask(|reply| StoreCmd::LoadPreludes(language, reply))
     }
 
     pub fn load_comms_snapshot(&self) -> Result<CommsSnapshot, String> {
@@ -943,8 +949,8 @@ fn handle_control(
             command.execute(conn, blobs, cfg.max_context_frames_per_session);
             false
         }
-        StoreCmd::LoadPreludes(reply) => {
-            let _ = reply.send(load_preludes(conn));
+        StoreCmd::LoadPreludes(language, reply) => {
+            let _ = reply.send(load_preludes(conn, language));
             false
         }
         StoreCmd::LoadComms(reply) => {
@@ -1223,9 +1229,12 @@ fn apply_op(
             )
             .map_err(|e| e.to_string())?;
         }
-        StoreOp::UnmountPrelude(name) => {
-            conn.execute("DELETE FROM mounted_preludes WHERE name=?1", [name])
-                .map_err(|e| e.to_string())?;
+        StoreOp::UnmountPrelude { language, name } => {
+            conn.execute(
+                "DELETE FROM mounted_preludes WHERE language=?1 AND name=?2",
+                params![language, name],
+            )
+            .map_err(|e| e.to_string())?;
         }
         StoreOp::LeaveRoom(row, sid) => {
             gc::prune_recovery_child(conn, sid, Some(&row.id))?;
@@ -2005,15 +2014,15 @@ fn optional_json<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-fn load_preludes(conn: &Connection) -> Result<Vec<MountedPrelude>, String> {
+fn load_preludes(conn: &Connection, language: &str) -> Result<Vec<MountedPrelude>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT name, language, preview_kinds_json, source, exports_json, sha256
-        FROM mounted_preludes ORDER BY name",
+        FROM mounted_preludes WHERE language=?1 ORDER BY name",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map([language], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
@@ -3338,7 +3347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("cant.db");
 
-        // Build a real v20 schema database by creating a v21 store, dropping v21 table, and setting user_version = 20.
+        // Exercise the v21 migration by removing its table and resetting user_version.
         {
             let cfg = PersistenceConfig {
                 enabled: true,
@@ -3489,15 +3498,15 @@ mod tests {
             .expect("insert 1.7.0");
         store.shutdown();
 
-        // Reopen and verify persistence + schema version 21 + version isolation.
+        // Reopen and verify persistence + version isolation.
         let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
         let uv: u32 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(uv, 21);
+        assert_eq!(uv, schema::CURRENT_SCHEMA_VERSION);
         drop(conn);
 
-        let (store2, notice2) = StateStore::open(&cfg).expect("reopen v21");
+        let (store2, notice2) = StateStore::open(&cfg).expect("reopen migrated database");
         assert!(notice2.is_none());
         let rows = store2.load_compaction_ceilings().expect("load ceilings");
         assert_eq!(rows.len(), 2);

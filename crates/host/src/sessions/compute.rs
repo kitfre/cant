@@ -34,13 +34,15 @@ impl SessionManager {
         let (source, input) = {
             let inner = self.inner.lock().unwrap();
             Self::check_local_kea(&inner, viewer)?;
-            self.comms.room_computation(viewer, channel_id, pin, data)?
+            self.comms
+                .room_computation(viewer, channel_id, pin, data, self.language.id)?
         };
         let provenance = input
             .map(|binding| inject_data(&mut state, &binding))
             .transpose()?;
         let command = provider.runner_command()?;
         let request = RoomComputation {
+            language: self.language.id.into(),
             source,
             state,
             preludes: self.preludes.snapshot(),

@@ -1207,7 +1207,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesEdit(CapabilityMeta {
         tool_name: "edit".into(),
         api_path: vec!["files".into(), "edit".into()],
-        description: "Apply non-overlapping edits to unique literal anchors. Use replace-text, insert-before, insert-after or replace-between in Steel.".into(),
+        description: "Apply non-overlapping edits to unique literal anchors.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,

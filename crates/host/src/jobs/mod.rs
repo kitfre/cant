@@ -140,7 +140,7 @@ impl Batch {
         if self.omitted != 0 {
             if let Some(first) = items.first_mut() {
                 first.summary = format!(
-                    "[{} earlier {} results omitted ({} failed); see (jobs/list)] {}",
+                    "[{} earlier {} results omitted ({} failed); see jobs/list] {}",
                     self.omitted, first.notify, self.failures, first.summary
                 );
             }
@@ -522,9 +522,9 @@ pub fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
     text[start..].to_string()
 }
 
-/// The Steel expression that reads a settled job's full log.
+/// A job can outlive the guest that launched it; use the capability ID, not guest syntax.
 pub(crate) fn log_hint(id: &str) -> String {
-    format!("(jobs/tail \"{id}\")")
+    format!("jobs/tail · id={id}")
 }
 
 /// One compact line per settled job, shared by inline REPL delivery and idle wakes.

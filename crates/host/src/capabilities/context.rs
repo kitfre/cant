@@ -30,7 +30,7 @@ fn enforce_runner_json_budget(cap: &str, value: &Value) -> Result<(), Capability
         return Err(CapabilityError::exec(
             "ResponseTooLarge",
             format!(
-                "{cap} encoded JSON reply ({} bytes) exceeds the {MAX_CAPABILITY_JSON_BYTES}-byte runner payload limit; reduce #:limit, #:max-tokens, or page via #:offset.",
+                "{cap} encoded JSON reply ({} bytes) exceeds the {MAX_CAPABILITY_JSON_BYTES}-byte runner payload limit; reduce the result or token limit, or page using `offset`.",
                 encoded.len()
             ),
         ));
@@ -489,7 +489,7 @@ async fn handle_checkpoint(ctx: &CallContext, args: Value) -> Result<Value, Capa
     if rotate && ctx.sessions.is_strict_import(&caller_sid) {
         return Err(CapabilityError::exec(
             "ContextError",
-            "Cannot rotate an imported native session; pass #:rotate #f to snapshot without rotating.",
+            "Cannot rotate an imported native session; set `rotate` to false to snapshot without rotating.",
         ));
     }
     let channel_id = ctx.sessions.room_channel_for_session(&caller_sid);
@@ -997,7 +997,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             CapabilityMeta {
                 tool_name: "ctx/checkpoint".into(),
                 api_path: vec!["ctx".into(), "checkpoint".into()],
-                description: "Create an immutable context checkpoint (also aliased as ctx/checkpoint!) capturing frames, workspace pins, and room digest rev, optionally scheduling deferred idle-boundary rotation.".into(),
+                description: "Create an immutable context checkpoint capturing frames, workspace pins, and room digest rev, optionally scheduling deferred idle-boundary rotation.".into(),
                 params_schema: json!({
                     "type": "object",
                     "additionalProperties": false,

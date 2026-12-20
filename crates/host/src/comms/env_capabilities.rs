@@ -1,4 +1,4 @@
-//! Steel capabilities for shared room environments (`room/*`).
+//! Guest capabilities for shared room environments (`room/*`).
 
 use super::env::{CasExpectation, RoomGetOutcome, RoomSetOpts, RoomWatchFilter};
 use super::CommsHub;
@@ -134,7 +134,11 @@ impl Capability for RoomSetFn {
                 channel.as_deref(),
                 RoomSetOpts {
                     name: name.to_string(),
-                    kind: RoomBindingKind::Fn { source, params },
+                    kind: RoomBindingKind::Fn {
+                        language: ctx.sessions.language.id.into(),
+                        source,
+                        params,
+                    },
                     doc,
                     shared,
                     expectation: CasExpectation::from_based_on(based_on),
@@ -182,6 +186,11 @@ impl Capability for RoomGet {
             }
         };
 
+        // room/use and room/import consume the meta form as executable source.
+        if let RoomBindingKind::Fn { language, .. } = &binding.kind {
+            super::env::check_function_language(language, ctx.sessions.language.id)
+                .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
+        }
         if meta_only {
             return serde_json::to_value(&binding)
                 .map_err(|e| CapabilityError::exec("RoomEnvError", e.to_string()));
@@ -189,7 +198,12 @@ impl Capability for RoomGet {
 
         match binding.kind {
             RoomBindingKind::Value { value } => Ok(value),
-            RoomBindingKind::Fn { source, params } => Ok(json!({
+            RoomBindingKind::Fn {
+                language,
+                source,
+                params,
+            } => Ok(json!({
+                "language": language,
                 "kind": "fn",
                 "key": binding.key,
                 "rev": binding.rev,
@@ -385,7 +399,7 @@ impl Capability for RoomWatch {
             (_, Some(_), Some(_)) => {
                 return Err(CapabilityError::invalid_args(
                     "room/watch",
-                    "Specify either '#:equals' or '#:in', not both.",
+                    "Specify either 'equals' or 'in', not both.",
                 ));
             }
             (Some(field), Some(value), None) => RoomWatchFilter::FieldEquals { field, value },
@@ -393,7 +407,7 @@ impl Capability for RoomWatch {
             (Some(_), None, None) => {
                 return Err(CapabilityError::invalid_args(
                     "room/watch",
-                    "'whenField' requires '#:equals' or '#:in' to specify the target value(s).",
+                    "'whenField' requires 'equals' or 'in' to specify the target value(s).",
                 ));
             }
             (None, Some(value), None) => RoomWatchFilter::Equals { value },
@@ -508,7 +522,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_set".into(),
             api_path: vec!["room".into(), "set".into()],
-            description: "Publish a JSON value to the room environment (defaults to <handle>/<name>; pass #:shared #t or 'room/<name>' for shared room bindings, and #:based-on rev for optimistic concurrency).".into(),
+            description: "Publish a JSON value to the room environment (defaults to <handle>/<name>; set `shared` to true or use 'room/<name>' for shared bindings and `basedOn` for optimistic concurrency).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -531,14 +545,14 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_set_fn".into(),
             api_path: vec!["room".into(), "setFn".into()],
-            description: "Publish a source-backed Steel function to the room environment so peers can evaluate it in their own REPL via (room/use key).".into(),
+            description: "Publish self-contained function source for the active guest. Only that guest can read or run it.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["name", "source"],
                 "properties": {
                     "name": { "type": "string" },
-                    "source": { "type": "string", "description": "Self-contained Steel lambda expression source." },
+                    "source": { "type": "string", "description": "Self-contained lambda expression in the active REPL language." },
                     "params": { "type": "array", "items": { "type": "string" }, "description": "Parameter names for compact manifest display." },
                     "doc": { "type": "string" },
                     "shared": { "type": "boolean" },
@@ -733,16 +747,16 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_room_watch".into(),
             api_path: vec!["room".into(), "watch".into()],
-            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches #:equals / #:in / #:when-field. Managed sessions keep the first once-only match; repeating matches waiting for a turn coalesce to the newest change plus a count.".into(),
+            description: "Register an opt-in reactive watch on a room binding (exact 'ns/name', 'ns/*', or '*') to wake this session when it changes or matches `equals` / `in` / `whenField`. Managed sessions keep the first once-only match; repeating matches waiting for a turn coalesce to the newest change plus a count.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["key"],
                 "properties": {
                     "key": { "type": "string", "description": "Binding key, 'ns/*', or '*'." },
-                    "whenField": { "type": "string", "description": "Optional object field name to match against #:equals or #:in." },
-                    "equals": { "description": "Optional value that the binding (or #:when-field) must equal to trigger." },
-                    "in": { "type": "array", "description": "Optional non-empty list of values; triggers when the binding (or #:when-field) matches any element." },
+                    "whenField": { "type": "string", "description": "Optional object field name to match against `equals` or `in`." },
+                    "equals": { "description": "Optional value that the binding (or `whenField`) must equal to trigger." },
+                    "in": { "type": "array", "description": "Optional non-empty list of values; triggers when the binding (or `whenField`) matches any element." },
                     "once": { "type": "boolean", "description": "Auto-remove watch after it triggers once." },
                     "note": { "type": "string", "description": "Optional context included when this watch wakes you." },
                     "channel": { "type": "string" }

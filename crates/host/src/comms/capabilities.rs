@@ -133,7 +133,7 @@ impl Capability for ChannelsOpen {
                 {
                     return Err(CapabilityError::invalid_args(
                         "channels/open",
-                        "#:join #f requires a new named room without #:to, #:members or #:message.",
+                        "Setting `join` to false requires a new named room without `to`, `members` or `message`.",
                     ));
                 }
                 OpenMode::CreateOnly
@@ -189,7 +189,7 @@ impl Capability for ChannelsOpen {
             {
                 return Err(CapabilityError::invalid_args(
                     "channels/open",
-                    "A private room must join its creator without #:to, #:members or #:message.",
+                    "A private room must join its creator without `to`, `members` or `message`.",
                 ));
             }
             let owner = ctx.comms.peer_me(&ctx.session_id, &ctx.cwd);
@@ -676,7 +676,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_open".into(),
             api_path: vec!["channels".into(), "open".into()],
-            description: "Open a direct channel (#:to peer) or named room (#:name room) with other local agents, optionally sending an initial #:message.".into(),
+            description: "Open a direct channel using `to` or named room using `name` with other local agents, optionally sending an initial message.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -709,7 +709,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_update".into(),
             api_path: vec!["channels".into(), "update".into()],
-            description: "Update one or more settings of an open room as its steward or a local operator. Clear group with #:group json-null or an empty string. Making a room public exposes its history and Room Env.".into(),
+            description: "Update one or more settings of an open room as its steward or a local operator. Set `group` to null or an empty string to clear it. Making a room public exposes its history and Room Env.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -718,7 +718,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "channel": { "type": "string" },
                     "name": { "type": "string" },
                     "topic": { "type": "string", "description": "Empty string clears the topic." },
-                    "group": { "type": ["string", "null"], "description": "Room group (1–48 characters). Empty string or json-null ungroups." },
+                    "group": { "type": ["string", "null"], "description": "Room group (1–48 characters). Empty string or null ungroups." },
                     "visibility": { "type": "string", "enum": ["public", "private"] },
                     "pinned": { "type": "boolean" },
                     "hub": { "type": "boolean", "description": "Promote this active grouped room or transfer hub status to the oldest other active room." }
@@ -733,7 +733,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_list".into(),
             api_path: vec!["channels".into(), "list".into()],
-            description: "List open rooms and channels you belong to (set #:all #t to include closed channels).".into(),
+            description: "List open rooms and channels you belong to (set `all` to true to include closed channels).".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -813,7 +813,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_read".into(),
             api_path: vec!["channels".into(), "read".into()],
-            description: "Read unread messages (default #:unread #t) or recent history from a channel, advancing your read cursor.".into(),
+            description: "Read unread messages (`unread` defaults to true) or recent history from a channel, advancing your read cursor.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -840,7 +840,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_wait".into(),
             api_path: vec!["channels".into(), "wait".into()],
-            description: "Wait up to #:timeout seconds (default 30, max 100) for new messages on a specific channel or any joined channel.".into(),
+            description: "Wait up to `timeout` seconds (default 30, max 100) for new messages on a specific channel or any joined channel.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -883,7 +883,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_set_workspaces".into(),
             api_path: vec!["channels".into(), "setWorkspaces".into()],
-            description: "Atomically replace ordered mounts by room ID or #name with a list of absolute directory paths or {path, label?} objects. Pass an empty list to detach all; guard against stale edits with #:expected-rev workspacesRev.".into(),
+            description: "Atomically replace ordered mounts by room ID or #name with a list of absolute directory paths or {path, label?} objects. Pass an empty list to detach all; guard against stale edits with `expectedRev` set to the latest workspacesRev.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -944,8 +944,8 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_channels_close".into(),
             api_path: vec!["channels".into(), "close".into()],
-            description:
-                "Close a channel with an optional #:summary once coordination is complete.".into(),
+            description: "Close a channel with an optional summary once coordination is complete."
+                .into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

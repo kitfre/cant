@@ -52,11 +52,14 @@ pub struct PreludeCheck {
     pub reserved: Vec<String>,
 }
 
-/// One-shot Steel process: one JSON request to EOF, one JSON value back on success.
+/// One-shot guest process: one JSON request to EOF, one JSON value back on success.
 /// This is deliberately separate from the interactive capability protocol.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomComputation {
+    /// One-shot runners have no ready handshake, including when no prelude is mounted.
+    #[serde(default = "crate::daemon::default_language")]
+    pub language: String,
     pub source: String,
     pub state: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

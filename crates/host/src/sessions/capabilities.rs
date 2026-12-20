@@ -712,7 +712,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "additionalProperties": false,
                 "required": ["name"],
                 "properties": {
-                    "name": { "type": "string", "description": "Skill name from (skills/list)." }
+                    "name": { "type": "string", "description": "Skill name from the active skill list." }
                 }
             }),
             result_schema: json!({

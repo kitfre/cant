@@ -933,7 +933,7 @@ fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
     let output = extract_tool_output(update);
 
     // If this is a Cant REPL call, suppress bare ACP stubs when DaemonRequest::Repl
-    // already emits the full live Scheme code & result.
+    // already emits the full live REPL code & result.
     if looks_like_cant_repl {
         let has_code = effective_input
             .and_then(|v| v.get("code").and_then(Value::as_str))
@@ -951,16 +951,9 @@ fn parse_tool_call_activity(update: &Value) -> Option<AcpEvent> {
         let code = effective_input
             .and_then(|v| v.get("code").and_then(Value::as_str))
             .map(|c| truncate_utf8(c, MAX_TOOL_OUTPUT_BYTES));
-        let language = if code.is_some() {
-            Some(
-                effective_input
-                    .and_then(|v| v.get("language").and_then(Value::as_str))
-                    .unwrap_or("scheme")
-                    .to_string(),
-            )
-        } else {
-            None
-        };
+        let language = effective_input
+            .and_then(|v| v.get("language").and_then(Value::as_str))
+            .map(str::to_owned);
         let tool_name = format!("repl {op}");
         let summary = match tool_summary {
             Some(s) => format!("{s} ({status})"),

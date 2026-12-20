@@ -631,6 +631,9 @@ impl ReplWorkspace {
             .prepare(execution, &self.sessions)
             .await
         {
+            Err(PrepareError::MountsChanged) => {
+                return self.lost(WorkspaceLoss::CatalogChanged).await
+            }
             Err(PrepareError::Frame(message)) => {
                 self.sync_meta();
                 return self.error_reply(None, "ReplPreparationError", &message, None);
@@ -1022,7 +1025,7 @@ impl ReplManager {
         let language = self.language.identity();
         if requested != language.id {
             return Err(format!(
-                "Unsupported language: {requested}. Only {} is supported.",
+                "Requested REPL language '{requested}', but this daemon runs {}. Reload the client or restart Cant after changing the configured language.",
                 language.name
             ));
         }
@@ -1817,10 +1820,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_steel_can_open_a_workspace_and_history_does_not_start_the_runner() {
+    async fn only_active_language_can_access_the_workspace_and_history_does_not_start_the_runner() {
         let mgr = ReplManager::for_test();
         let mut key: WorkspaceKey = serde_json::from_value(json!({
-            "sessionId": "demo", "cwd": "/workspace/demo", "language": "other"
+            "sessionId": "demo", "cwd": "/workspace/demo", "language": "monty"
         }))
         .unwrap();
         assert!(mgr.tool_info(&key.language, &[], None).await.is_err());
@@ -1840,6 +1843,24 @@ mod tests {
         let guard = ws.lock().await;
         assert!(guard.installed_catalog.is_none());
         assert!(guard.executor.is_none());
+        let id = guard.workspace_id.clone();
+        drop(guard);
+        key.language = "monty".into();
+        for op in [
+            ReplRequest::Reset,
+            ReplRequest::Close,
+            ReplRequest::History {
+                id: None,
+                offset: None,
+                limit: None,
+            },
+        ] {
+            assert!(mgr.run(key.clone(), op).await.is_err());
+        }
+        let slots = mgr.list_workspaces().await;
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].workspace_id, id);
+        assert_eq!(slots[0].generation, 1);
     }
 
     #[tokio::test]

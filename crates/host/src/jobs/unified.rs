@@ -296,7 +296,7 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
         labels.push("background jobs");
     }
     let description = format!(
-        "Inspect or control Cant {} without running Scheme code.\n\nOperations (`op`, defaults to `list`): `list` (workspace + job status summary), `tail` (non-destructive status + bounded live monitor/output for `id`), `cancel` (stop a running job by `id`). Scoped to the current session by default; pass `allSessions: true` to inspect or cancel across sessions.",
+        "Inspect or control Cant {} without running REPL code.\n\nOperations (`op`, defaults to `list`): `list` (workspace + job status summary), `tail` (non-destructive status + bounded live monitor/output for `id`), `cancel` (stop a running job by `id`). Scoped to the current session by default; pass `allSessions: true` to inspect or cancel across sessions.",
         labels.join(" and ")
     );
 
@@ -368,7 +368,7 @@ pub fn format_watched_notices(notices: &[CompletionNotice], channels: &[ChannelN
                 m.from_handle, m.body
             ));
             lines.push(format!(
-                "  Reply with: (channels/send \"{}\" \"...\")",
+                "  Reply using the channels/send capability to {}.",
                 m.channel_id
             ));
         }
@@ -435,7 +435,7 @@ pub fn background_tool_entry(worker_driver: &str) -> Value {
     json!({
         "name": "background",
         "title": "Cant Background",
-        "description": "Run a background shell command/script in the Cant daemon (op='run') or wait for an existing job or incoming peer channel message (op='watch'). Executed as a native background task that wakes you automatically with the result on completion; inspect live output anytime via (jobs/tail id) or the jobs tool.",
+        "description": "Run a background shell command/script in the Cant daemon (op='run') or wait for an existing job or incoming peer channel message (op='watch'). Executed as a native background task that wakes you automatically with the result on completion; inspect live output anytime via the jobs tool's tail operation.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,

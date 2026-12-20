@@ -83,11 +83,15 @@ pub fn one_shot(input: File, mut output: File, check: bool) -> io::Result<()> {
         return output.write_all(b"true");
     }
     let RoomComputation {
+        language,
         source,
         state,
         preludes,
     } = serde_json::from_slice(&bytes)?;
-    if source.len() > MAX_SOURCE_BYTES || !RoomComputation::valid_state(&state) {
+    if language != "monty"
+        || source.len() > MAX_SOURCE_BYTES
+        || !RoomComputation::valid_state(&state)
+    {
         return Err(io::Error::other("Invalid computation"));
     }
     let parsed = ruff_python_parser::parse_expression(source.trim()).map_err(io::Error::other)?;

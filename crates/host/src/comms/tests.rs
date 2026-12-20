@@ -1360,6 +1360,114 @@ fn ordered_mounts_keep_attribution_and_reject_partial_or_unauthorized_edits() {
 }
 
 #[tokio::test]
+async fn room_functions_keep_their_guest_across_restart_and_cas() {
+    use crate::{
+        config::PersistenceConfig,
+        language::{STEEL, TEST_MONTY},
+        store::StateStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let boot = |language| {
+        let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+        let hub = Arc::new(CommsHub::with_store(store.clone()));
+        let mut ctx = test_ctx(hub, "author", dir.path().to_str().unwrap());
+        Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
+        (store, ctx)
+    };
+    let (store, steel) = boot(STEEL);
+    let room = steel
+        .comms
+        .open_private_room("author", "writer", dir.path(), None, Default::default())
+        .unwrap();
+    let cap = |name: &str| {
+        steel
+            .catalog
+            .get_by_api_path(&["room".into(), name.into()])
+            .unwrap()
+    };
+    let (set, set_fn, get) = (cap("set"), cap("setFn"), cap("get"));
+    let data = json!({"kind":"fn", "source":"not code"});
+    set.call(&steel, json!({"name":"room/data", "value":data}))
+        .await
+        .unwrap();
+    let first = set_fn
+        .call(
+            &steel,
+            json!({"name":"room/f", "source":"(lambda (x) x)", "language":"monty"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get.call(&steel, json!({"key":"room/f", "meta":true}))
+            .await
+            .unwrap()["language"],
+        "steel"
+    );
+    store.shutdown();
+    // Historical rows have no language field. They must never inherit the current guest.
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    let changed = db.execute(
+        "UPDATE room_env_bindings SET kind_json=json_remove(kind_json,'$.language') WHERE key='room/f'",
+        [],
+    ).unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    let (store, monty) = boot(TEST_MONTY);
+    assert_eq!(
+        get.call(&monty, json!({"key":"room/data", "channel":room.id}))
+            .await
+            .unwrap(),
+        data
+    );
+    for meta in [false, true] {
+        let err = get
+            .call(
+                &monty,
+                json!({"key":"room/f", "meta":meta, "default":"fallback"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("requires steel"));
+    }
+    let update = json!({"name":"room/f", "source":"lambda x: x", "basedOn":first["rev"], "language":"steel"});
+    let second = set_fn.call(&monty, update.clone()).await.unwrap();
+    assert!(set_fn.call(&monty, update).await.is_err());
+    assert_eq!(
+        get.call(&monty, json!({"key":"room/f"})).await.unwrap()["language"],
+        "monty"
+    );
+    store.shutdown();
+    let (store, steel) = boot(STEEL);
+    let err = get
+        .call(&steel, json!({"key":"room/f", "meta":true}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("requires monty"));
+    let pin = cant_protocol::daemon::RoomBindingRevision {
+        key: "room/f".into(),
+        revision: second["rev"].as_u64().unwrap(),
+    };
+    assert!(steel
+        .comms
+        .room_computation("author", &room.id, &pin, None, "steel")
+        .is_err());
+    assert_eq!(
+        steel
+            .comms
+            .room_computation("author", &room.id, &pin, None, "monty")
+            .unwrap()
+            .0,
+        "lambda x: x"
+    );
+    store.shutdown();
+}
+
+#[tokio::test]
 async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
     let hub = Arc::new(CommsHub::new());
     hub.touch_peer(

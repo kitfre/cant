@@ -18,7 +18,7 @@ impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
         let mut active = Vec::new();
         if let Some(store) = store {
-            match store.load_preludes() {
+            match store.load_preludes(language.id) {
                 Ok(rows) => {
                     for row in rows {
                         if validate(&row, language).is_ok_and(|hash| hash == row.sha256) {
@@ -191,7 +191,10 @@ impl SessionManager {
         }
         let _guard = self.preludes.writer.lock().await;
         if let Some(store) = &self.store {
-            store.commit(StoreOp::UnmountPrelude(name.clone()))?;
+            store.commit(StoreOp::UnmountPrelude {
+                language: self.language.id,
+                name: name.clone(),
+            })?;
         }
         self.preludes
             .active
@@ -207,6 +210,116 @@ mod tests {
     use super::*;
     use crate::config::PersistenceConfig;
     use cant_protocol::runner::PreludeExport;
+
+    #[tokio::test]
+    async fn mounted_names_survive_guest_switch_and_unmount_independently() {
+        use crate::language::{STEEL, TEST_MONTY};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        for (lang, source) in [(STEEL, "(define n 1)"), (TEST_MONTY, "def n(): return 2")] {
+            let store = StateStore::open(&cfg).unwrap().0;
+            let mut p = MountedPrelude {
+                name: "common".into(),
+                language: lang.id.into(),
+                source: source.into(),
+                preview_kinds: vec![],
+                exports: vec![],
+                sha256: String::new(),
+            };
+            p.sha256 = validate(&p, lang).unwrap();
+            store.commit(StoreOp::MountPrelude(p)).unwrap();
+            store.shutdown();
+        }
+        let store = std::sync::Arc::new(StateStore::open(&cfg).unwrap().0);
+        let mgr = SessionManager::build(
+            std::sync::Arc::new(crate::comms::CommsHub::new()),
+            Default::default(),
+            Some(store.clone()),
+            std::sync::Arc::new(crate::jobs::JobManager::new(Default::default())),
+            TEST_MONTY,
+        );
+        assert_eq!(mgr.preludes.snapshot()[0].source, "def n(): return 2");
+        mgr.unmount_prelude("common".into()).await.unwrap();
+        assert!(Registry::new(Some(&store), TEST_MONTY)
+            .snapshot()
+            .is_empty());
+        assert_eq!(
+            Registry::new(Some(&store), STEEL).snapshot()[0].source,
+            "(define n 1)"
+        );
+        store.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runner_checks_format_and_freezes_monty_mounts_before_submission() {
+        use crate::executor::{PrepareError, RunnerExecutor};
+        use cant_protocol::runner::Bindings;
+        use cant_protocol::runner::{Program, RunnerExecution, RunnerReplOp};
+        let mut mgr = SessionManager::new(std::sync::Arc::new(crate::comms::CommsHub::new()));
+        mgr.language = crate::language::TEST_MONTY;
+        let runner = |format: &str, supported: bool| {
+            let ready = serde_json::json!({"type":"ready", "protocolVersion":1, "runner":{"id":"demo", "programFormat":format,"mountedPreludes":supported}});
+            RunnerExecutor::new(crate::runner_process::RunnerCommand {
+                executable: "/bin/sh".into(),
+                args: vec!["-c".into(), format!("echo '{ready}'; read -r frame").into()],
+            })
+        };
+        let op = || RunnerExecution {
+            program: Program {
+                format: "python".into(),
+                source: "pass".into(),
+                repl: Some(RunnerReplOp::Eval {
+                    submission_id: Some(1),
+                }),
+            },
+            inputs: Default::default(),
+            bindings: Bindings {
+                api_paths: vec![],
+                spread_api_paths: vec![],
+                language_bindings: serde_json::Value::Null,
+            },
+        };
+        assert!(matches!(
+            runner("scheme", true).prepare(op(), &mgr).await,
+            Err(PrepareError::Frame(_))
+        ));
+        let mut empty = runner("python", true);
+        assert!(empty.prepare(op(), &mgr).await.is_ok());
+        mgr.preludes.active.write().unwrap().push(MountedPrelude {
+            name: "demo".into(),
+            language: "monty".into(),
+            source: "def n(): return 1".into(),
+            preview_kinds: vec![],
+            exports: vec![],
+            sha256: "first".into(),
+        });
+        assert!(matches!(
+            empty.prepare(op(), &mgr).await,
+            Err(PrepareError::MountsChanged)
+        ));
+        assert!(matches!(
+            runner("python", false).prepare(op(), &mgr).await,
+            Err(PrepareError::Frame(_))
+        ));
+        let mut active = runner("python", true);
+        for _ in 0..2 {
+            assert!(active.prepare(op(), &mgr).await.is_ok());
+        }
+        mgr.preludes.active.write().unwrap()[0].sha256 = "next".into();
+        assert!(matches!(
+            active.prepare(op(), &mgr).await,
+            Err(PrepareError::MountsChanged)
+        ));
+        mgr.unmount_prelude("demo".into()).await.unwrap();
+        assert!(matches!(
+            active.prepare(op(), &mgr).await,
+            Err(PrepareError::MountsChanged)
+        ));
+    }
 
     #[test]
     fn hydration_skips_malformed_rows_and_export_conflicts_without_losing_neighbors() {

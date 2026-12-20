@@ -834,7 +834,7 @@ fn parse_codex_item_activity(item: &Value, active: bool) -> Option<SessionEvent>
             let tool = item["tool"].as_str().unwrap_or("mcp_tool");
             let server = item["server"].as_str().unwrap_or("mcp");
             let code = item["arguments"]["code"].as_str().map(ToString::to_string);
-            let language = code.as_ref().map(|_| "scheme".to_string());
+            let language = item["arguments"]["language"].as_str().map(str::to_owned);
             let summary = if active {
                 format!("{server}/{tool}")
             } else {

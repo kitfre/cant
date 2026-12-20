@@ -97,7 +97,7 @@ impl TurnAudience {
             Self::Room => format!("[room reply · {room}] Your answer posts automatically. Do not send it twice."),
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
-                 If the human needs a result, decision, material disagreement or failure, deliberately send a concise message with (channels/send \"{room}\" \"...\")."
+                 If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the channels/send capability."
             ),
         })
     }
@@ -1803,12 +1803,17 @@ impl SessionManager {
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
              - Only `@mention` another agent when you intentionally want to wake them (mentions inside markdown code spans/fences are ignored).".into(),
         );
-        header.push(if steel {
-             "- Shared Room Env (`room/*`): publish shared values/functions via `(room/def ...)` / `(room/share ...)`, consume via `(room/use 'ns/name)` / `(room/get ...)`, and register reactive wakeups via `(room/watch ...)`. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
-             - Steel, Room Env, and channel recipes: read the `cant-steel` skill (`references/room-env.md` and `references/channels.md`).".into()
+        let room_tools = if steel {
+            "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`"
         } else {
-            "- Shared Room Env: use the room capabilities to publish values, read shared state and register watches.".into()
-        });
+            "`room_set`, `room_set_fn`, `room_get` and `room_watch`"
+        };
+        header.push(format!(
+            "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
+             - Active REPL: {name}. If enabled, read `cant-repl` (`references/{id}/index.md`, `references/{id}/room-env.md`, `references/{id}/channels.md`).",
+            name = self.language.name,
+            id = self.language.id,
+        ));
         if let Some(prompts) = ch.prompts.as_ref() {
             if let Some(common) = prompts.common.as_deref() {
                 header.push(common.to_string());
@@ -1860,7 +1865,7 @@ impl SessionManager {
                 let list = if steel {
                     "`(room/list)`"
                 } else {
-                    "`room.list`"
+                    "`room_list()`"
                 };
                 if active.len() > 20 {
                     lines.push(format!("  … and {} more via {list}", active.len() - 20));
@@ -3460,6 +3465,19 @@ impl SessionManager {
                                             false,
                                         );
                                     }
+                                    let language = if code.is_some()
+                                        && tool_name.as_deref().is_some_and(|name| {
+                                            matches!(name, "repl" | "cant_repl" | "cant/repl")
+                                                || name.starts_with("repl ")
+                                        })
+                                        && language
+                                            .as_deref()
+                                            .is_none_or(|id| id == mgr.language.id)
+                                    {
+                                        Some(mgr.language.program_format.into())
+                                    } else {
+                                        language
+                                    };
                                     mgr.emit(
                                         &session_id,
                                         DaemonEvent::SessionActivity {

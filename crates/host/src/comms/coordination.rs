@@ -145,7 +145,7 @@ pub(crate) fn room_header(msg: &ChannelMessage) -> String {
 
 pub(crate) fn direct_header(msg: &ChannelMessage) -> String {
     format!(
-        "[direct-message {source} #{seq} from @{sender}]\nYour answer stays in session history. Reply in this direct thread with (channels/send \"{source}\" \"...\") if needed.\n\n",
+        "[direct-message {source} #{seq} from @{sender}]\nYour answer stays in session history. If needed, use the channels/send capability to reply to {source}.\n\n",
         source = msg.channel_id, seq = msg.seq, sender = msg.from_handle,
     )
 }

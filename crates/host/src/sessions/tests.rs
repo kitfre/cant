@@ -6409,7 +6409,7 @@ done
                 format!("exit={code}"),
                 format!("check-{code}"),
                 format!("rev {}", notice.revision.unwrap()),
-                format!("(jobs/tail \"{}\")", notice.job_id),
+                format!("jobs/tail · id={}", notice.job_id),
                 notice.status,
             ] {
                 assert!(line.contains(&part), "{line} lacks {part}");
@@ -7365,7 +7365,7 @@ exec sleep 10"#;
             let prompt = &turns[2 * i].text;
             assert!(prompt.starts_with(&format!("[direct-message {dm} #{} from @", i + 1)));
             assert!(
-                prompt.contains(&format!("(channels/send \"{dm}\" \"...\")"))
+                prompt.contains(&format!("channels/send capability to reply to {dm}"))
                     && prompt.ends_with(text)
             );
         }

@@ -663,7 +663,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(SystemPipeline(CapabilityMeta {
         tool_name: "__cant_system_pipeline".into(),
         api_path: vec!["system".into(), "pipeline".into()],
-        description: "Run a multi-stage OS pipeline of exec or script steps (use system/exec-step and system/script-step in Steel). Intermediate stdout stays out of model context.".into(),
+        description: "Run a multi-stage OS pipeline of exec or script steps. Intermediate stdout stays out of model context.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -711,7 +711,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(ScriptsRun(CapabilityMeta {
         tool_name: "__cant_scripts_run".into(),
         api_path: vec!["scripts".into(), "run".into()],
-        description: "Run an executable script file or inline script via an interpreter (use scripts/inline or scripts/file in Steel). Set capture to true for workspace stdoutArtifact and stderrArtifact IDs instead of spill files.".into(),
+        description: "Run an executable script file or inline script via an interpreter. Set capture to true for workspace stdoutArtifact and stderrArtifact IDs instead of spill files.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,

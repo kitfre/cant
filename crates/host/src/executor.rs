@@ -60,6 +60,7 @@ struct RunningChild {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     identity: cant_protocol::runner::RunnerIdentity,
+    frozen_mounts: Option<Vec<(String, String)>>,
     /// Last usage this process reported; a fresh process has reported none.
     usage: Option<RunnerUsage>,
 }
@@ -77,6 +78,7 @@ pub(crate) struct PreparedRun {
 }
 
 pub(crate) enum PrepareError {
+    MountsChanged,
     Startup(ExecutorError),
     Frame(String),
 }
@@ -258,6 +260,7 @@ impl RunnerExecutor {
             self.child = Some(RunningChild {
                 identity,
                 process,
+                frozen_mounts: None,
                 stdin,
                 stdout: reader,
                 usage: None,
@@ -275,6 +278,11 @@ impl RunnerExecutor {
             .prepare(execution, &ctx.sessions)
             .await
             .map_err(|err| match err {
+                PrepareError::MountsChanged => ExecutorError::Runtime {
+                    name: "CatalogChanged".into(),
+                    message: "Mounted preludes changed. Start a fresh runner.".into(),
+                    console: vec![],
+                },
                 PrepareError::Startup(error) => error,
                 PrepareError::Frame(message) => ExecutorError::Guest {
                     name: "ReplPreparationError".into(),
@@ -306,15 +314,33 @@ impl RunnerExecutor {
                 *submission_id = None;
             }
         }
-        let preludes = if child.identity.mounted_preludes
-            && child.identity.program_format == sessions.language.program_format
-            && child.identity.program_format == execution.program.format
+        if child.identity.program_format != sessions.language.program_format
+            || child.identity.program_format != execution.program.format
         {
-            sessions.preludes.snapshot()
-        } else {
-            Vec::new()
-        };
+            return Err(PrepareError::Frame(format!(
+                "Runner format '{}' does not match the active {} REPL. Check the runner installation and reset the workspace.",
+                child.identity.program_format, sessions.language.name
+            )));
+        }
+        let preludes = sessions.preludes.snapshot();
+        // Only Steel can transactionally update a live VM. Freeze the exact ordered
+        // snapshot sent to every other runner; never execute under stale definitions.
+        let mounts = (sessions.language.id != crate::language::STEEL.id).then(|| {
+            preludes
+                .iter()
+                .map(|p| (p.name.clone(), p.sha256.clone()))
+                .collect()
+        });
+        if child.frozen_mounts.is_some() && child.frozen_mounts != mounts {
+            return Err(PrepareError::MountsChanged);
+        }
+        if !preludes.is_empty() && !child.identity.mounted_preludes {
+            return Err(PrepareError::Frame(
+                "Runner does not support mounted preludes. Update the runner and reset the workspace.".into(),
+            ));
+        }
         let frame = encode_execution(&run_id, execution, preludes).map_err(PrepareError::Frame)?;
+        child.frozen_mounts = mounts;
         Ok(PreparedRun { run_id, frame })
     }
 

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 22;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -556,6 +556,24 @@ CREATE TABLE IF NOT EXISTS context_compaction_ceilings (
 );
 "#;
 
+// Mount names belong to the guest, not the installation. The version gate also
+// keeps older hosts (which ignore function provenance) from reopening this DB.
+const MIGRATION_V22: &str = r#"
+ALTER TABLE mounted_preludes RENAME TO mounted_preludes_v21;
+CREATE TABLE mounted_preludes (
+    name TEXT NOT NULL,
+    language TEXT NOT NULL,
+    preview_kinds_json TEXT NOT NULL,
+    source TEXT NOT NULL,
+    exports_json TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (language, name)
+);
+INSERT INTO mounted_preludes SELECT * FROM mounted_preludes_v21;
+DROP TABLE mounted_preludes_v21;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -814,6 +832,17 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(|e| classify_migration_error("set user_version v21", e))?;
         tx.commit()
             .map_err(|e| classify_migration_error("commit v21 migration", e))?;
+    }
+    if version < 22 {
+        let tx = conn
+            .transaction()
+            .map_err(|e| classify_migration_error("begin v22 migration", e))?;
+        tx.execute_batch(MIGRATION_V22)
+            .map_err(|e| classify_migration_error("apply v22 migration", e))?;
+        tx.pragma_update(None, "user_version", 22u32)
+            .map_err(|e| classify_migration_error("set user_version v22", e))?;
+        tx.commit()
+            .map_err(|e| classify_migration_error("commit v22 migration", e))?;
     }
     Ok(())
 }

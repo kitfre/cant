@@ -48,6 +48,13 @@ pub trait BindingPlan: Send + Sync {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_MONTY: Language = Language {
+    id: "monty",
+    name: "Monty",
+    program_format: "python",
+};
+
+#[cfg(test)]
 pub(crate) struct StubLang;
 
 #[cfg(test)]

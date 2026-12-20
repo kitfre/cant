@@ -354,7 +354,7 @@ fn render_input(tool: &str, label: &str, value: &Value) -> Result<String, Capabi
         return Err(invalid(
             tool,
             format!(
-                "{label} is {} KiB serialized; the limit is {} KiB per input. Chunk it smaller in Steel first.",
+                "{label} is {} KiB serialized; the limit is {} KiB per input. Split it into smaller inputs first.",
                 text.len().div_ceil(1024),
                 MAX_INPUT_BYTES / 1024
             ),
@@ -1084,7 +1084,7 @@ async fn map(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
         return Err(invalid(
             TOOL,
             format!(
-                "{} items exceed max-items {max_items} (hard limit {MAX_ITEMS}). Batch them in Steel.",
+                "{} items exceed max-items {max_items} (hard limit {MAX_ITEMS}). Use smaller batches.",
                 items.len()
             ),
         ));
@@ -1291,7 +1291,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_ask".into(),
         api_path: vec!["llm".into(), "ask".into()],
         description: format!(
-            "One pure sub-LM turn. #:driver overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). #:model wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with #:schema, a structured value (agy or Pi openai-codex; Pi requires a strict closed object with all properties required). Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
+            "One pure sub-LM turn. `driver` overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). `model` wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with `schema`, a structured value (agy or Pi openai-codex; Pi requires a strict closed object with all properties required). Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
             MAX_REPLY_BYTES / 1024, pi_model = pi::DEFAULT_MODEL
         ),
         params_schema: json!({
@@ -1317,7 +1317,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         tool_name: "llm_map".into(),
         api_path: vec!["llm".into(), "map".into()],
         description: format!(
-            "Run one pure sub-LM turn per item (same #:driver, #:model and #:schema rules as llm/ask), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `max-items` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate Steel request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
+            "Run one pure sub-LM turn per item (same `driver`, `model` and `schema` rules as llm/ask), `concurrency` at a time (default {DEFAULT_CONCURRENCY}, max {MAX_CONCURRENCY}). Items are strings or compact JSON (max 128 KiB each, `maxItems` default {DEFAULT_MAX_ITEMS}, hard max {MAX_ITEMS}); aggregate runner request frames are capped at 2 MiB and replies are budgeted to {} KiB (dropping duplicate `text` before turning excess rows into bounded `kind: \"size\"` errors). Keeps input order and isolates failures per item.",
             MAX_REPLY_BYTES / 1024
         ),
         params_schema: json!({

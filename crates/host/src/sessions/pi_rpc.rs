@@ -1080,12 +1080,9 @@ fn summarize_pi_tool_start(
     args: &Value,
 ) -> (Option<String>, Option<String>, String) {
     if let Some(code) = args["code"].as_str() {
-        let lang = args["language"].as_str().unwrap_or("scheme").to_string();
-        let summary = args["toolSummary"]
-            .as_str()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{tool_name} ({lang})"));
-        return (Some(code.to_string()), Some(lang), summary);
+        let language = args["language"].as_str().map(str::to_owned);
+        let summary = args["toolSummary"].as_str().unwrap_or(tool_name);
+        return (Some(code.to_string()), language, summary.to_owned());
     }
     if let Some(cmd) = args["command"].as_str() {
         let first = cmd.lines().next().unwrap_or(cmd);
