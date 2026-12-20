@@ -1230,7 +1230,7 @@ fn steel_exports_precede_adapters_and_incompatible_changes_stop_before_submissio
         assert!(reply["text"].as_str().unwrap().contains("catalog_changed"));
     };
     let mounted =
-        "(and (equal? (capabilities/describe 'fixture/echo) json-null) (fixture/echo 40))";
+        r#"(and (equal? (capabilities/describe "fixture/echo") json-null) (fixture/echo 40))"#;
     mount();
     let mut adapter = connect();
     assert_eval(run(mounted), 1, "42");
