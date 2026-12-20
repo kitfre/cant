@@ -284,11 +284,16 @@ mod tests {
             },
         };
         assert!(matches!(
-            runner("scheme", true).prepare(op(), &mgr).await,
+            runner("scheme", true)
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await,
             Err(PrepareError::Frame(_))
         ));
         let mut empty = runner("python", true);
-        assert!(empty.prepare(op(), &mgr).await.is_ok());
+        assert!(empty
+            .prepare(op(), mgr.language, mgr.preludes.snapshot())
+            .await
+            .is_ok());
         mgr.preludes.active.write().unwrap().push(MountedPrelude {
             name: "demo".into(),
             language: "monty".into(),
@@ -298,25 +303,36 @@ mod tests {
             sha256: "first".into(),
         });
         assert!(matches!(
-            empty.prepare(op(), &mgr).await,
+            empty
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await,
             Err(PrepareError::MountsChanged)
         ));
         assert!(matches!(
-            runner("python", false).prepare(op(), &mgr).await,
+            runner("python", false)
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await,
             Err(PrepareError::Frame(_))
         ));
         let mut active = runner("python", true);
         for _ in 0..2 {
-            assert!(active.prepare(op(), &mgr).await.is_ok());
+            assert!(active
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await
+                .is_ok());
         }
         mgr.preludes.active.write().unwrap()[0].sha256 = "next".into();
         assert!(matches!(
-            active.prepare(op(), &mgr).await,
+            active
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await,
             Err(PrepareError::MountsChanged)
         ));
         mgr.unmount_prelude("demo".into()).await.unwrap();
         assert!(matches!(
-            active.prepare(op(), &mgr).await,
+            active
+                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .await,
             Err(PrepareError::MountsChanged)
         ));
     }

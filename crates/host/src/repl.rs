@@ -487,8 +487,8 @@ impl ReplWorkspace {
         let plan = CallCatalog::plan(
             &self.catalog,
             self.language.as_ref(),
-            &self.adapters,
-            Some(&self.session_id),
+            self.adapters.scoped_capabilities(Some(&self.session_id)),
+            self.sessions.preludes.snapshot(),
             reply,
             &self.disabled_namespaces,
             std::slice::from_mut(&mut contracts),
@@ -506,6 +506,7 @@ impl ReplWorkspace {
     fn bind_catalog(&mut self, catalog: CallCatalog, contracts: GenerationContracts) -> Dispatch {
         let CallCatalog {
             installed,
+            preludes: _,
             extra: extra_capabilities,
             exact_tools,
             projection,
@@ -538,7 +539,7 @@ impl ReplWorkspace {
     async fn execute(
         &mut self,
         request: ReplRequest,
-        catalog: CallCatalog,
+        mut catalog: CallCatalog,
         contracts: GenerationContracts,
     ) -> ReplToolResponse {
         let mut source = String::new();
@@ -628,7 +629,11 @@ impl ReplWorkspace {
             .executor
             .as_mut()
             .unwrap()
-            .prepare(execution, &self.sessions)
+            .prepare(
+                execution,
+                self.sessions.language,
+                std::mem::take(&mut catalog.preludes),
+            )
             .await
         {
             Err(PrepareError::MountsChanged) => {
@@ -1218,8 +1223,8 @@ impl ReplManager {
         let plan = CallCatalog::plan(
             &self.catalog,
             lang,
-            &self.adapters,
-            session_id,
+            self.adapters.scoped_capabilities(session_id),
+            self.sessions.preludes.snapshot(),
             &reply,
             disabled_namespaces,
             &mut contracts,
@@ -1240,7 +1245,7 @@ impl ReplManager {
                     inputs: BTreeMap::new(),
                     bindings: plan.bindings(),
                 },
-                self.sessions.preludes.snapshot(),
+                plan.preludes,
             )?;
         }
         let description = plan.projection.tool_description();

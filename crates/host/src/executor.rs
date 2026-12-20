@@ -275,7 +275,11 @@ impl RunnerExecutor {
         ctx: CallContext,
     ) -> Result<ExecutionOutput, ExecutorError> {
         let prepared = self
-            .prepare(execution, &ctx.sessions)
+            .prepare(
+                execution,
+                ctx.sessions.language,
+                ctx.sessions.preludes.snapshot(),
+            )
             .await
             .map_err(|err| match err {
                 PrepareError::MountsChanged => ExecutorError::Runtime {
@@ -305,7 +309,8 @@ impl RunnerExecutor {
     pub(crate) async fn prepare(
         &mut self,
         mut execution: RunnerExecution,
-        sessions: &crate::sessions::SessionManager,
+        language: crate::language::Language,
+        preludes: Vec<cant_protocol::runner::MountedPrelude>,
     ) -> Result<PreparedRun, PrepareError> {
         let run_id = format!("r{}", self.next_run_id + 1);
         let child = self.ensure_started().await.map_err(PrepareError::Startup)?;
@@ -314,18 +319,17 @@ impl RunnerExecutor {
                 *submission_id = None;
             }
         }
-        if child.identity.program_format != sessions.language.program_format
+        if child.identity.program_format != language.program_format
             || child.identity.program_format != execution.program.format
         {
             return Err(PrepareError::Frame(format!(
                 "Runner format '{}' does not match the active {} REPL. Check the runner installation and reset the workspace.",
-                child.identity.program_format, sessions.language.name
+                child.identity.program_format, language.name
             )));
         }
-        let preludes = sessions.preludes.snapshot();
         // Only Steel can transactionally update a live VM. Freeze the exact ordered
         // snapshot sent to every other runner; never execute under stale definitions.
-        let mounts = (sessions.language.id != crate::language::STEEL.id).then(|| {
+        let mounts = (language.id != crate::language::STEEL.id).then(|| {
             preludes
                 .iter()
                 .map(|p| (p.name.clone(), p.sha256.clone()))

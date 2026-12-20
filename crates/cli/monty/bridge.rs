@@ -15,6 +15,9 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
 };
 
+// Host reads include the newline; encode_frame appends it after checking.
+const OUTGOING_JSON_BYTES: usize = DEFAULT_MAX_PROTOCOL_BYTES - 1;
+
 pub struct Wire {
     input: BufReader<File>,
     output: File,
@@ -27,7 +30,7 @@ impl Wire {
         }
     }
     pub fn send(&mut self, message: ChildMessage) -> io::Result<()> {
-        let frame = encode_frame(&message, DEFAULT_MAX_PROTOCOL_BYTES).map_err(io::Error::other)?;
+        let frame = encode_frame(&message, OUTGOING_JSON_BYTES).map_err(io::Error::other)?;
         self.write(&frame)
     }
 
@@ -137,7 +140,7 @@ impl Bridge<'_> {
             call_id: call_id.clone(),
             request,
         };
-        let frame = match encode_frame(&message, DEFAULT_MAX_PROTOCOL_BYTES) {
+        let frame = match encode_frame(&message, OUTGOING_JSON_BYTES) {
             Ok(frame) => frame,
             Err(message) => return Ok(MontyException::runtime_error(message).into()),
         };

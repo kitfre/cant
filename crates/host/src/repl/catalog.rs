@@ -88,6 +88,7 @@ pub(super) struct WorkspaceCatalog {
 
 pub(super) struct CallCatalog {
     pub(super) installed: WorkspaceCatalog,
+    pub(super) preludes: Vec<cant_protocol::runner::MountedPrelude>,
     pub(super) extra: Vec<Arc<dyn Capability>>,
     pub(super) exact_tools: HashSet<String>,
     pub(super) projection: Arc<dyn BindingPlan>,
@@ -112,8 +113,8 @@ impl CallCatalog {
     pub(super) fn plan(
         catalog: &CapabilityCatalog,
         language: &dyn GuestLanguage,
-        adapters: &AdapterHub,
-        session: Option<&str>,
+        adapters: Vec<(AdapterScope, Arc<dyn Capability>)>,
+        preludes: Vec<cant_protocol::runner::MountedPrelude>,
         reply: &Snapshot,
         disabled: &[String],
         generations: &mut [GenerationContracts],
@@ -128,7 +129,14 @@ impl CallCatalog {
         };
         let builtins = metas.len();
         let mut extra = Vec::new();
-        let adapters = adapters.scoped_capabilities(session);
+        // A frozen mount owns its exported names for the entire generation.
+        // Reserve them before admitting dynamic adapters or reply routes, using
+        // exactly the snapshot sent with Execute (also for tool discovery).
+        let reserved: HashSet<_> = preludes
+            .iter()
+            .filter(|p| p.language != crate::language::STEEL.id)
+            .flat_map(|p| p.exports.iter().map(|e| e.name.as_str()))
+            .collect();
         // Two fresh paths that normalize alike would both project as dotted.
         // Don't let their ordering choose a native winner. A previously
         // reserved path can still return without changing its spelling.
@@ -160,6 +168,7 @@ impl CallCatalog {
                 || !tools.insert(m.tool_name.clone())
                 || claimed.contains(&m.api_path)
                 || (m.api_path.len() > 1 && m.api_path[0] == "tools")
+                || reserved.contains(binding.as_str())
                 || is_path_disabled(&m.api_path, disabled)
                 || keys.iter().any(|k| fixed.contains(k))
             {
@@ -178,6 +187,7 @@ impl CallCatalog {
         }
         Self {
             installed,
+            preludes,
             extra,
             exact_tools: tools,
             projection: language.project(metas),
@@ -202,6 +212,58 @@ mod tests {
             arguments: Arguments::Inferred,
         };
         g.admit(owner, &meta, &names(&meta, &StubLang), 1)
+    }
+
+    #[test]
+    fn frozen_mount_exports_withhold_dynamic_routes_from_discovery_and_execution() {
+        use cant_protocol::runner::{MountedPrelude, PreludeExport};
+        let hub = AdapterHub::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let spec = cant_protocol::daemon::ExternalCapabilitySpec {
+            tool_name: "demo_save".into(),
+            api_path: vec!["demo_save".into()],
+            description: "Save".into(),
+            params_schema: json!({}),
+            result_schema: json!({}),
+            steel_positional: None,
+        };
+        let (_adapter, rejected) = hub.attach(
+            "client".into(),
+            "demo".into(),
+            AdapterScope::Session,
+            false,
+            None,
+            vec![spec],
+            tx,
+        );
+        assert!(rejected.is_empty());
+        let plan = |mounts| {
+            CallCatalog::plan(
+                &CapabilityCatalog::new(),
+                &StubLang,
+                hub.scoped_capabilities(Some("demo")),
+                mounts,
+                &Snapshot::default(),
+                &[],
+                &mut [GenerationContracts::default()],
+            )
+        };
+        assert_eq!(plan(vec![]).extra.len(), 1);
+        let mounted = plan(vec![MountedPrelude {
+            name: "demo".into(),
+            language: "monty".into(),
+            source: "def demo_save(): return 42".into(),
+            preview_kinds: vec![],
+            sha256: "first".into(),
+            exports: vec![PreludeExport {
+                name: "demo_save".into(),
+                signature: "demo_save()".into(),
+                doc: None,
+            }],
+        }]);
+        assert!(mounted.extra.is_empty());
+        assert!(mounted.projection.discovery().is_empty());
+        assert!(mounted.bindings().api_paths.is_empty());
     }
 
     #[test]

@@ -147,6 +147,65 @@ fn readding_a_name_never_reactivates_an_old_route() {
 }
 
 #[test]
+fn mounted_definitions_win_on_startup_and_late_attachment() {
+    let with_mount = |mut frame: Value| {
+        let mut mount = prelude();
+        mount["source"] = json!("def _helper(): return 42\ndef demo_save(): return _helper()");
+        mount["exports"] = json!([{"name":"demo_save", "signature":"demo_save()"}]);
+        frame["preludes"] = json!([mount]);
+        frame
+    };
+    for first in [eval(1, "1+1"), native(eval(1, "1+1"))] {
+        let frames = stream(
+            vec![
+                with_mount(first),
+                with_mount(native(eval(2, "demo_save()"))),
+                with_mount(native(metadata(
+                    json!({"op":"describe","name":"demo_save"}),
+                ))),
+            ],
+            true,
+        );
+        assert_eq!(frames[0]["value"]["preview"], "2");
+        assert_eq!(frames[1]["value"]["preview"], "42");
+        assert_eq!(frames[2]["value"]["signature"], "demo_save()");
+        assert!(frames[2]["value"].get("provenance").is_none());
+    }
+    // Private declarations are disjoint from both native and escaped adapters.
+    for private in ["demo_save", "_cap_64656d6f_73617665"] {
+        let mut mount = prelude();
+        mount["source"] = json!(format!("def {private}(): return 1\ndef card(): return 2"));
+        assert!(!run(&["--check-prelude"], mount.to_string().as_bytes())
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn outgoing_limit_includes_the_newline_and_is_recoverable() {
+    use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES as LIMIT;
+    let empty = json!({"type":"tool_call", "runId":"demo", "callId":"call_0", "request":{"kind":"path","path":["demo","save"],"args":{"record":""}}});
+    let overhead = empty.to_string().len();
+    let request = |len| native(eval(1, &format!("demo_save('a'*{})", len - overhead)));
+    let frames = stream(
+        vec![
+            request(LIMIT - 1),
+            answer(json!(1)),
+            request(LIMIT),
+            request(LIMIT + 1),
+            native(eval(2, "42")),
+        ],
+        true,
+    );
+    assert_eq!(frames[0].to_string().len() + 1, LIMIT);
+    assert_eq!(frames[1]["ok"], true);
+    for frame in &frames[2..4] {
+        assert_eq!(frame["ok"], false);
+    }
+    assert_eq!(frames[4]["value"]["preview"], "42");
+}
+
+#[test]
 fn mounted_helpers_can_use_hosts_only_in_interactive_eval() {
     let mut prelude = prelude();
     prelude["source"] = json!("def card(text): return demo_save(text)");

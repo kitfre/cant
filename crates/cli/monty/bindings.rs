@@ -101,7 +101,8 @@ impl Registry {
         let mut next = descriptors(bindings)?;
         let mut inject = NamedValues::new();
         if self.baseline.is_empty() {
-            mounts::install(vm, &mounts, next.keys().cloned().collect())?;
+            // Mounts win even if an older parent sends a colliding adapter.
+            mounts::install(vm, &mounts, BTreeSet::new())?;
             self.mounts = mounts;
             for (name, _) in HELPERS {
                 inject.push(name, MontyObject::function(format!("local:{name}"), None));

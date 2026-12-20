@@ -82,7 +82,9 @@ fn one_projection_for_real_calls_help_and_lookup() {
 #[test]
 fn describe_only_enriches_current_builtin_bindings() {
     let plan = MontyLanguage.project(builtins());
-    let value = json!({"origin":"builtin","kind":"binding","initialized":true});
+    let mounted = json!({"origin":"builtin","kind":"binding","initialized":true});
+    assert_eq!(plan.post_describe("files_read", mounted.clone()), mounted);
+    let value = json!({"origin":"builtin","kind":"binding","initialized":true,"provenance":"capability-catalog"});
     let description = plan.post_describe("files_read", value.clone());
     let cap = &description["capability"];
     assert_eq!(cap["apiPath"], "files.read");

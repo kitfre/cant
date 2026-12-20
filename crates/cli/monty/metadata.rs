@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, io};
 #[derive(Default)]
 struct Item<'a> {
     user: bool,
+    capability: bool,
     shadows: bool,
     signature: Option<&'a str>,
     doc: Option<&'a str>,
@@ -30,7 +31,9 @@ impl Registry {
             items.entry(name.into()).or_default().signature = Some(signature);
         }
         for binding in self.routes.values() {
-            items.entry(binding.name.clone()).or_default().signature = Some(&binding.signature);
+            let item = items.entry(binding.name.clone()).or_default();
+            item.capability = true;
+            item.signature = Some(&binding.signature);
         }
         for e in self.mounts.iter().flat_map(|m| &m.exports) {
             let item = items.entry(e.name.clone()).or_default();
@@ -130,6 +133,9 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         });
         if item.user {
             keys.push((items.len(), vm.has_function(&key), MontyObject::string(key)));
+        }
+        if item.capability {
+            row["provenance"] = json!("capability-catalog");
         }
         if let Some(signature) = item.signature {
             row["signature"] = json!(bounded(signature, 1024).0);

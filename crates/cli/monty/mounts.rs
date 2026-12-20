@@ -48,6 +48,15 @@ pub fn install(
                 ));
             }
             let name = def.name.as_str();
+            // The host reserves public exports before projecting adapters. Private
+            // definitions must live outside both native and escaped spellings.
+            if !mount.exports.iter().any(|e| e.name == name)
+                && (!name.starts_with('_') || name.starts_with("_cap_"))
+            {
+                return Err(io::Error::other(
+                    "Private Monty definitions need an underscore prefix",
+                ));
+            }
             if !taken.insert(name.to_string()) {
                 return Err(io::Error::other("Reserved or duplicate prelude name"));
             }

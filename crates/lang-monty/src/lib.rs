@@ -145,6 +145,7 @@ impl BindingPlan for MontyPlan {
         if value["origin"] == "builtin"
             && value["kind"] == "binding"
             && value["initialized"] == true
+            && value["provenance"] == "capability-catalog"
         {
             if let Some((meta, binding)) = self
                 .metas
