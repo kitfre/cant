@@ -324,10 +324,20 @@ fn late_bindings_preserve_guest_names_and_use_fresh_slots_after_failures() {
     );
     eval(&mut w, "(define saved demo/fresh)").unwrap();
     eval(&mut w, "(define demo/fresh 42)").unwrap();
-    w.extend(&bridge, snapshot(&["more", "fresh"])).unwrap();
+    w.extend(&bridge, snapshot(&[])).unwrap();
+    w.extend(
+        &bridge,
+        snapshot(&["more", "fresh", "value", "macro", "pending"]),
+    )
+    .unwrap();
     assert_eq!(metadata(&mut w, "demo/fresh")["shadowsBuiltin"], true);
     assert_eq!(
-        eval(&mut w, "(and (procedure? saved) demo/fresh)").unwrap()["preview"],
+        eval(
+            &mut w,
+            "(and (procedure? saved) (= (demo/macro) 7) (= tools.demo.value 11)
+            (not (procedure? demo/pending)) demo/fresh)"
+        )
+        .unwrap()["preview"],
         "42"
     );
 }

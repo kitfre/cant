@@ -11,7 +11,7 @@ use cant_protocol::daemon::{
 use cant_protocol::runner::is_valid_api_path;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -50,7 +50,7 @@ pub struct AdapterSession {
     private_room_aware: bool,
     pub driver_name: Option<String>,
     pub outbound: mpsc::Sender<DaemonResponse>,
-    pub capabilities: RwLock<Vec<Arc<dyn Capability>>>,
+    hub: Weak<RwLock<HubInner>>,
     pub pending_caps: Mutex<HashMap<String, CapabilityReply>>,
     pub pending_workers: Mutex<HashMap<String, PendingWorker>>,
 }
@@ -63,7 +63,23 @@ impl AdapterSession {
         self: &Arc<Self>,
         specs: Vec<ExternalCapabilitySpec>,
     ) -> Vec<RejectedCapability> {
-        let mut caps: Vec<Arc<dyn Capability>> = Vec::with_capacity(specs.len());
+        let (capabilities, rejected) = self.validate(specs);
+        if let Some(hub) = self.hub.upgrade() {
+            let mut guard = hub.write().unwrap();
+            if let Some(entry) = guard.by_adapter_id.get_mut(&self.adapter_id) {
+                if Arc::ptr_eq(&entry.session, self) {
+                    entry.capabilities = capabilities;
+                }
+            }
+        }
+        rejected
+    }
+
+    fn validate(
+        self: &Arc<Self>,
+        specs: Vec<ExternalCapabilitySpec>,
+    ) -> (Vec<Arc<ExternalAdapterCapability>>, Vec<RejectedCapability>) {
+        let mut caps = Vec::with_capacity(specs.len());
         let mut rejected: Vec<RejectedCapability> = Vec::new();
         let mut seen_tools = HashSet::new();
         let mut seen_paths = HashSet::new();
@@ -130,10 +146,9 @@ impl AdapterSession {
             caps.push(Arc::new(ExternalAdapterCapability {
                 meta,
                 adapter: Arc::clone(self),
-            }) as Arc<dyn Capability>);
+            }));
         }
-        *self.capabilities.write().unwrap() = caps;
-        rejected
+        (caps, rejected)
     }
 
     pub fn resolve_result(
@@ -193,30 +208,37 @@ impl Capability for ExternalAdapterCapability {
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let call_id = format!("extc_{}", Uuid::new_v4().simple());
+        let unavailable = || CapabilityError::NotFound(self.meta.public_name());
+        let adapter = &self.adapter;
+        let hub = adapter.hub.upgrade().ok_or_else(unavailable)?;
         let (tx, rx) = oneshot::channel();
-        self.adapter
-            .pending_caps
-            .lock()
-            .unwrap()
-            .insert(call_id.clone(), tx);
-
-        let send_res = self
-            .adapter
-            .outbound
-            .send(DaemonResponse::InvokeCapability {
+        {
+            // Wait for capacity without locks. Recheck the exact registration (not
+            // just its name or socket) and enqueue under the same read lock.
+            let permit = adapter
+                .outbound
+                .reserve()
+                .await
+                .map_err(|_| unavailable())?;
+            let guard = hub.read().unwrap();
+            if !guard
+                .winners(Some(&ctx.session_id))
+                .any(|(_, cap)| std::ptr::eq(cap.as_ref(), self))
+            {
+                return Err(unavailable());
+            }
+            let call_id = format!("extc_{}", Uuid::new_v4().simple());
+            adapter
+                .pending_caps
+                .lock()
+                .unwrap()
+                .insert(call_id.clone(), tx);
+            permit.send(DaemonResponse::InvokeCapability {
                 caller_session_id: Some(ctx.session_id.clone()),
-                call_id: call_id.clone(),
+                call_id,
                 tool_name: self.meta.tool_name.clone(),
                 args,
-            })
-            .await;
-        if send_res.is_err() {
-            self.adapter.pending_caps.lock().unwrap().remove(&call_id);
-            return Err(CapabilityError::exec(
-                "AdapterDisconnectedError",
-                "Harness adapter disconnected before capability call could be sent.",
-            ));
+            });
         }
 
         match rx.await {
@@ -230,9 +252,14 @@ impl Capability for ExternalAdapterCapability {
     }
 }
 
+struct Registration {
+    session: Arc<AdapterSession>,
+    capabilities: Vec<Arc<ExternalAdapterCapability>>,
+}
+
 #[derive(Default)]
 struct HubInner {
-    by_adapter_id: HashMap<String, Arc<AdapterSession>>,
+    by_adapter_id: HashMap<String, Registration>,
     /// Maps session_id -> active session-scoped adapter_id
     by_session: HashMap<String, String>,
     /// Ordered list of active daemon-wide (`AdapterScope::Global`) adapter_ids
@@ -241,9 +268,61 @@ struct HubInner {
     by_driver: HashMap<String, String>,
 }
 
+impl HubInner {
+    fn remove(&mut self, id: &str) -> Option<Arc<AdapterSession>> {
+        let session = self.by_adapter_id.remove(id)?.session;
+        if self
+            .by_session
+            .get(&session.session_id)
+            .is_some_and(|active| active == id)
+        {
+            self.by_session.remove(&session.session_id);
+        }
+        self.global_adapters.retain(|active| active != id);
+        if let Some(driver) = &session.driver_name {
+            if self
+                .by_driver
+                .get(driver)
+                .is_some_and(|active| active == id)
+            {
+                self.by_driver.remove(driver);
+            }
+        }
+        Some(session)
+    }
+
+    // Resolve precedence before namespace or generation filtering. A denied
+    // session capability must not accidentally expose a global substitute.
+    fn winners(
+        &self,
+        session_id: Option<&str>,
+    ) -> impl Iterator<Item = (AdapterScope, &Arc<ExternalAdapterCapability>)> {
+        let local = session_id.and_then(|sid| self.by_session.get(sid));
+        let mut seen_tools = HashSet::new();
+        let mut seen_paths = HashSet::new();
+        local
+            .into_iter()
+            .chain(&self.global_adapters)
+            .flat_map(move |id| {
+                let scope = if Some(id) == local {
+                    AdapterScope::Session
+                } else {
+                    AdapterScope::Global
+                };
+                self.by_adapter_id[id]
+                    .capabilities
+                    .iter()
+                    .map(move |cap| (scope, cap))
+            })
+            .filter(move |(_, cap)| {
+                seen_tools.insert(&cap.meta.tool_name) && seen_paths.insert(&cap.meta.api_path)
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct AdapterHub {
-    inner: RwLock<HubInner>,
+    inner: Arc<RwLock<HubInner>>,
 }
 
 impl AdapterHub {
@@ -268,30 +347,22 @@ impl AdapterHub {
             private_room_aware,
             driver_name: driver_name.clone(),
             outbound,
-            capabilities: RwLock::new(Vec::new()),
+            hub: Arc::downgrade(&self.inner),
             pending_caps: Mutex::new(HashMap::new()),
             pending_workers: Mutex::new(HashMap::new()),
         });
-        let rejected = session.set_capabilities(capabilities);
+        let (capabilities, rejected) = session.validate(capabilities);
 
         let replaced = {
             let mut g = self.inner.write().unwrap();
-            let old = g.by_adapter_id.remove(&adapter_id);
-            if let Some(ref prev) = old {
-                if g.by_session.get(&prev.session_id).map(String::as_str)
-                    == Some(adapter_id.as_str())
-                {
-                    g.by_session.remove(&prev.session_id);
-                }
-                g.global_adapters.retain(|id| id != &adapter_id);
-                if let Some(ref drv) = prev.driver_name {
-                    if g.by_driver.get(drv).map(String::as_str) == Some(adapter_id.as_str()) {
-                        g.by_driver.remove(drv);
-                    }
-                }
-            }
-            g.by_adapter_id
-                .insert(adapter_id.clone(), Arc::clone(&session));
+            let old = g.remove(&adapter_id);
+            g.by_adapter_id.insert(
+                adapter_id.clone(),
+                Registration {
+                    session: Arc::clone(&session),
+                    capabilities,
+                },
+            );
             match scope {
                 AdapterScope::Session => {
                     g.by_session.insert(session_id, adapter_id.clone());
@@ -311,45 +382,19 @@ impl AdapterHub {
         (session, rejected)
     }
 
-    pub fn update_capabilities(
-        &self,
-        adapter_id: &str,
-        specs: Vec<ExternalCapabilitySpec>,
-    ) -> Vec<RejectedCapability> {
-        let adapter = self
-            .inner
-            .read()
-            .unwrap()
-            .by_adapter_id
-            .get(adapter_id)
-            .cloned();
-        if let Some(a) = adapter {
-            a.set_capabilities(specs)
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub fn detach(&self, adapter_id: &str) {
-        let removed = {
+    pub fn detach(&self, session: &Arc<AdapterSession>) {
+        {
             let mut g = self.inner.write().unwrap();
-            let removed = g.by_adapter_id.remove(adapter_id);
-            if let Some(ref a) = removed {
-                if g.by_session.get(&a.session_id).map(String::as_str) == Some(adapter_id) {
-                    g.by_session.remove(&a.session_id);
-                }
-                g.global_adapters.retain(|id| id != adapter_id);
-                if let Some(ref drv) = a.driver_name {
-                    if g.by_driver.get(drv).map(String::as_str) == Some(adapter_id) {
-                        g.by_driver.remove(drv);
-                    }
-                }
+            if !g
+                .by_adapter_id
+                .get(&session.adapter_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.session, session))
+            {
+                return;
             }
-            removed
-        };
-        if let Some(a) = removed {
-            a.fail_all_pending("Harness adapter disconnected.");
+            g.remove(&session.adapter_id);
         }
+        session.fail_all_pending("Harness adapter disconnected.");
     }
 
     pub fn capabilities_for_session(&self, session_id: &str) -> Vec<Arc<dyn Capability>> {
@@ -360,48 +405,22 @@ impl AdapterHub {
         &self,
         session_id: Option<&str>,
     ) -> Vec<Arc<dyn Capability>> {
-        let adapters: Vec<Arc<AdapterSession>> = {
-            let g = self.inner.read().unwrap();
-            let mut list = Vec::new();
-            if let Some(sid) = session_id {
-                if let Some(a) = g
-                    .by_session
-                    .get(sid)
-                    .and_then(|id| g.by_adapter_id.get(id))
-                    .cloned()
-                {
-                    list.push(a);
-                }
-            }
-            for id in &g.global_adapters {
-                if let Some(a) = g.by_adapter_id.get(id).cloned() {
-                    if !list
-                        .iter()
-                        .any(|existing| existing.adapter_id == a.adapter_id)
-                    {
-                        list.push(a);
-                    }
-                }
-            }
-            list
-        };
+        self.scoped_capabilities(session_id)
+            .into_iter()
+            .map(|(_, cap)| cap)
+            .collect()
+    }
 
-        // Session-scoped capabilities take precedence over global capabilities on tool_name/api_path collision.
-        let mut out = Vec::new();
-        let mut seen_tools = HashSet::new();
-        let mut seen_paths = HashSet::new();
-        for adapter in adapters {
-            let caps = adapter.capabilities.read().unwrap();
-            for cap in caps.iter() {
-                let meta = cap.meta();
-                if seen_tools.insert(meta.tool_name.clone())
-                    && seen_paths.insert(meta.api_path.clone())
-                {
-                    out.push(Arc::clone(cap));
-                }
-            }
-        }
-        out
+    pub(crate) fn scoped_capabilities(
+        &self,
+        session_id: Option<&str>,
+    ) -> Vec<(AdapterScope, Arc<dyn Capability>)> {
+        self.inner
+            .read()
+            .unwrap()
+            .winners(session_id)
+            .map(|(scope, cap)| (scope, cap.clone() as Arc<dyn Capability>))
+            .collect()
     }
 
     pub fn driver_adapter(&self, driver_name: &str) -> Option<Arc<AdapterSession>> {
@@ -409,7 +428,7 @@ impl AdapterHub {
         g.by_driver
             .get(driver_name)
             .and_then(|id| g.by_adapter_id.get(id))
-            .cloned()
+            .map(|entry| entry.session.clone())
     }
 }
 
@@ -529,7 +548,7 @@ mod tests {
         let (tx_global, _rx_global) = mpsc::channel(8);
         let (tx_sess, _rx_sess) = mpsc::channel(8);
 
-        hub.attach(
+        let (global, _) = hub.attach(
             "global-1".into(),
             "global-owner".into(),
             AdapterScope::Global,
@@ -582,7 +601,7 @@ mod tests {
         );
 
         // Detaching the global adapter removes its capabilities from every session.
-        hub.detach("global-1");
+        hub.detach(&global);
         assert!(hub.capabilities_for_session("sess-b").is_empty());
         assert!(hub.capabilities_for_optional_session(None).is_empty());
         let caps_remaining_a = hub.capabilities_for_session("sess-a");

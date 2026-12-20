@@ -1,9 +1,9 @@
 //! Persistent REPL workspace lifecycle, history, formatting, and multi-session manager.
 
+mod catalog;
 use crate::adapter::AdapterHub;
 use crate::capability::{
-    merge_visible_metas, ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta,
-    FileCoverageLedger,
+    ArgumentMode, CallContext, Capability, CapabilityCatalog, CapabilityMeta, FileCoverageLedger,
 };
 use crate::comms::CommsHub;
 use crate::executor::{ConsoleEntry, ExecutorError, RunnerExecutor};
@@ -19,6 +19,7 @@ use cant_protocol::runner::{
     Bindings, BudgetExceeded, ConsoleLevel, Program, RunnerExecution, RunnerReplOp, RunnerUsage,
     MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
+use catalog::{CallCatalog, GenerationContracts, WorkspaceCatalog};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ pub struct WorkspaceMeta {
     cwd: String,
     workspace_id: String,
     state: std::sync::Mutex<WorkspaceLiveState>,
-    replies: std::sync::Mutex<crate::sessions::reply_routes::Contracts>,
+    contracts: std::sync::Mutex<GenerationContracts>,
 }
 
 impl WorkspaceMeta {
@@ -78,7 +79,7 @@ impl WorkspaceMeta {
             cwd: cwd.to_string_lossy().into_owned(),
             workspace_id,
             state: Default::default(),
-            replies: Default::default(),
+            contracts: Default::default(),
         }
     }
 
@@ -101,21 +102,6 @@ impl WorkspaceMeta {
             usage: state.usage,
         }
     }
-}
-
-struct WorkspaceCatalog {
-    disabled_namespaces: Vec<String>,
-    builtin_version: u64,
-    adapters: Vec<CapabilityMeta>,
-}
-
-/// Per-request projection. Only ordinary adapters participate in generation identity;
-/// reply procedures are added after the fixed snapshot has been checked and installed.
-struct CallCatalog {
-    extra: Vec<Arc<dyn Capability>>,
-    metas: Vec<CapabilityMeta>,
-    builtin_count: usize,
-    builtin_version: u64,
 }
 
 enum WorkspaceLoss {
@@ -266,7 +252,7 @@ impl ReplWorkspace {
             exec.dispose().await;
         }
         self.installed_catalog = None;
-        *self.meta.replies.lock().unwrap() = Default::default();
+        *self.meta.contracts.lock().unwrap() = Default::default();
         self.outputs = Default::default();
         self.generation += 1;
         self.usage = None;
@@ -425,8 +411,8 @@ impl ReplWorkspace {
             }
             _ => {}
         }
-        match self.snapshot_catalog() {
-            Ok(catalog) => self.execute(request, catalog, reply).await,
+        match self.snapshot_catalog(&reply) {
+            Ok((catalog, contracts)) => self.execute(request, catalog, contracts).await,
             Err(loss) => self.lost(loss).await,
         }
     }
@@ -484,56 +470,46 @@ impl ReplWorkspace {
         }
     }
 
-    fn snapshot_catalog(&self) -> Result<CallCatalog, WorkspaceLoss> {
+    fn snapshot_catalog(
+        &self,
+        reply: &crate::sessions::reply_routes::Snapshot,
+    ) -> Result<(CallCatalog, GenerationContracts), WorkspaceLoss> {
         // A dropped in-flight executor must be reported as lost before accepting more work.
         if self.installed_catalog.is_some() && self.executor.is_none() {
             return Err(WorkspaceLoss::Cancelled);
         }
-        let extra = self.adapters.capabilities_for_session(&self.session_id);
-        let builtin_version = self.catalog.version();
-        let builtins = self.catalog.metas_filtered(&self.disabled_namespaces);
-        let builtin_count = builtins.len();
-        let metas = merge_visible_metas(builtins, &extra, &self.disabled_namespaces);
-        if self.installed_catalog.as_ref().is_some_and(|prev| {
-            prev.disabled_namespaces != self.disabled_namespaces
-                || prev.builtin_version != builtin_version
-                || prev.adapters.as_slice() != &metas[builtin_count..]
-        }) {
+        let mut contracts = self.meta.contracts.lock().unwrap().clone();
+        let plan = CallCatalog::plan(
+            &self.catalog,
+            self.language.as_ref(),
+            &self.adapters,
+            Some(&self.session_id),
+            reply,
+            &self.disabled_namespaces,
+            std::slice::from_mut(&mut contracts),
+        );
+        if self
+            .installed_catalog
+            .as_ref()
+            .is_some_and(|prev| *prev != plan.installed)
+        {
             return Err(WorkspaceLoss::CatalogChanged);
         }
-        Ok(CallCatalog {
-            extra,
-            metas,
-            builtin_count,
-            builtin_version,
-        })
+        Ok((plan, contracts))
     }
 
     fn bind_catalog(
         &mut self,
         catalog: CallCatalog,
-        reply: crate::sessions::reply_routes::Snapshot,
+        contracts: GenerationContracts,
     ) -> (Vec<CapabilityMeta>, Bindings, CallContext) {
         let CallCatalog {
-            extra: mut extra_capabilities,
-            mut metas,
-            builtin_version,
-            builtin_count,
+            installed,
+            extra: extra_capabilities,
+            metas,
         } = catalog;
-        self.installed_catalog
-            .get_or_insert_with(|| WorkspaceCatalog {
-                disabled_namespaces: self.disabled_namespaces.clone(),
-                builtin_version,
-                adapters: metas[builtin_count..].to_vec(),
-            });
-        reply.extend(
-            &self.catalog,
-            &mut extra_capabilities,
-            &mut metas,
-            &self.disabled_namespaces,
-            self.language.as_ref(),
-            std::slice::from_mut(&mut self.meta.replies.lock().unwrap()),
-        );
+        self.installed_catalog = Some(installed);
+        *self.meta.contracts.lock().unwrap() = contracts;
         self.sync_meta();
 
         let api_paths: Vec<Vec<String>> = metas.iter().map(|m| m.api_path.clone()).collect();
@@ -577,7 +553,7 @@ impl ReplWorkspace {
         &mut self,
         request: ReplRequest,
         catalog: CallCatalog,
-        reply: crate::sessions::reply_routes::Snapshot,
+        contracts: GenerationContracts,
     ) -> ReplToolResponse {
         let mut source = String::new();
         let mut inputs = BTreeMap::new();
@@ -653,7 +629,7 @@ impl ReplWorkspace {
             };
             self.executor = Some(RunnerExecutor::new(command));
         }
-        let (metas, bindings, ctx) = self.bind_catalog(catalog, reply);
+        let (metas, bindings, ctx) = self.bind_catalog(catalog, contracts);
         let execution = RunnerExecution {
             program: Program {
                 format: "scheme".into(),
@@ -679,7 +655,7 @@ impl ReplWorkspace {
         let mut executor = self.executor.take().unwrap();
         let exec_res = executor.execute(execution, ctx).await;
         if !executor.additive_bindings() {
-            self.meta.replies.lock().unwrap().seal();
+            self.meta.contracts.lock().unwrap().sealed = true;
         }
         self.executor = Some(executor);
         self.sync_meta();
@@ -1109,7 +1085,7 @@ impl ReplManager {
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         let mut ws = workspace.lock().await;
         // Reusing a runner is not a policy grant. Every invocation supplies its
-        // own context; changing the installed namespace set invalidates bindings.
+        // own context; disabled namespaces are checked again at dispatch.
         ws.env = incoming_env;
         ws.disabled_namespaces = disabled_namespaces;
         ws.worker_driver = driver;
@@ -1207,35 +1183,32 @@ impl ReplManager {
     ) -> Result<(String, Value), String> {
         require_steel(language_id)?;
         let lang = self.steel();
-        let mut extras = self.adapters.capabilities_for_optional_session(session_id);
-        let mut metas = merge_visible_metas(
-            self.catalog.metas_filtered(disabled_namespaces),
-            &extras,
-            disabled_namespaces,
-        );
+        let mut contracts = Vec::new();
+        let mut reply = Default::default();
         if let Some(id) = session_id {
-            // Session-level discovery has no cwd. Only advertise names that
-            // fit every matching workspace, without reserving any new names.
-            let mut contracts: Vec<_> = self
-                .workspaces
-                .lock()
-                .await
-                .values()
-                .filter(|s| s.meta.session_id == id)
-                .map(|s| s.meta.replies.lock().unwrap().clone())
-                .collect();
-            if contracts.is_empty() {
-                contracts.push(Default::default());
-            }
-            self.sessions.reply_routes.snapshot(id).extend(
-                &self.catalog,
-                &mut extras,
-                &mut metas,
-                disabled_namespaces,
-                lang,
-                &mut contracts,
+            contracts.extend(
+                self.workspaces
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|s| s.meta.session_id == id)
+                    .map(|s| s.meta.contracts.lock().unwrap().clone()),
             );
+            reply = self.sessions.reply_routes.snapshot(id);
         }
+        if contracts.is_empty() {
+            contracts.push(Default::default());
+        }
+        let metas = CallCatalog::plan(
+            &self.catalog,
+            lang,
+            &self.adapters,
+            session_id,
+            &reply,
+            disabled_namespaces,
+            &mut contracts,
+        )
+        .metas;
         let description = lang.tool_description(&metas);
         let schema = json!({
             "type": "object",
@@ -1402,6 +1375,81 @@ mod tests {
             assert!(!reply.is_error, "{}", reply.text);
             reply.text
         }
+    }
+
+    #[tokio::test]
+    async fn adapter_dispatch_rechecks_registration_and_scope_after_binding() {
+        use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+        let mut ws = fixture();
+        ws.executor = Some(runner("exit 1"));
+        let hub = ws.adapters.clone();
+        let spec = ExternalCapabilitySpec {
+            tool_name: "demo/run".into(),
+            api_path: vec!["demo".into(), "run".into()],
+            description: "Run the demo".into(),
+            params_schema: json!({}),
+            result_schema: json!({}),
+            steel_positional: None,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let attach = |id: &str, scope| {
+            hub.attach(
+                id.into(),
+                "demo".into(),
+                scope,
+                false,
+                None,
+                vec![spec.clone()],
+                tx.clone(),
+            )
+            .0
+        };
+        let mut bind = || {
+            let (plan, contracts) = ws.snapshot_catalog(&Default::default()).ok().unwrap();
+            ws.bind_catalog(plan, contracts).2
+        };
+        async fn denied(ctx: &CallContext) {
+            let call = ctx.extra_capabilities[0].call(ctx, json!({}));
+            let error = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::capability::CapabilityError::NotFound(_)
+            ));
+        }
+
+        let original = attach("client", AdapterScope::Session);
+        let stale = bind();
+        original.set_capabilities(vec![spec.clone()]);
+        denied(&stale).await;
+        let stale = bind();
+        let replacement = attach("client", AdapterScope::Session);
+        original.set_capabilities(vec![]);
+        hub.detach(&original);
+        denied(&stale).await;
+        let current = bind();
+        assert_eq!(current.extra_capabilities.len(), 1);
+        hub.detach(&replacement);
+        denied(&current).await;
+        assert!(bind().extra_capabilities.is_empty());
+
+        // An exact match from a different scope cannot inherit the old procedure.
+        let global = attach("shared", AdapterScope::Global);
+        assert!(bind().extra_capabilities.is_empty());
+        let mut other = fixture();
+        other.adapters = hub.clone();
+        other.executor = Some(runner("exit 1"));
+        let (plan, contracts) = other.snapshot_catalog(&Default::default()).ok().unwrap();
+        let ctx = other.bind_catalog(plan, contracts).2;
+        let _local = attach("local", AdapterScope::Session);
+        denied(&ctx).await; // still attached but no longer the live winner
+        let (plan, _) = other.snapshot_catalog(&Default::default()).ok().unwrap();
+        assert!(plan.extra.is_empty()); // neither the new owner nor a fallback to the loser
+        assert_eq!(bind().extra_capabilities.len(), 1);
+        assert!(global.pending_caps.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1708,7 +1756,7 @@ mod tests {
             ))),
         ];
 
-        let merged = merge_visible_metas(base, &extras, &[]);
+        let merged = crate::capability::merge_visible_metas(base, &extras, &[]);
         let tools: Vec<&str> = merged.iter().map(|m| m.tool_name.as_str()).collect();
         assert_eq!(tools, vec!["files_read", "good_a"]);
     }

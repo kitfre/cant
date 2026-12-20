@@ -1896,7 +1896,7 @@ async fn run_adapter_connection(
     .await
     .is_err()
     {
-        manager.adapters().detach(&adapter_id);
+        manager.adapters().detach(&session);
         return;
     }
 
@@ -1920,9 +1920,7 @@ async fn run_adapter_connection(
                         };
                         match req {
                             DaemonRequest::UpdateCapabilities { capabilities } => {
-                                let rejected = manager
-                                    .adapters()
-                                    .update_capabilities(&adapter_id, capabilities);
+                                let rejected = session.set_capabilities(capabilities);
                                 if !rejected.is_empty() {
                                     let summary = rejected
                                         .iter()
@@ -1956,7 +1954,7 @@ async fn run_adapter_connection(
         }
     }
 
-    manager.adapters().detach(&adapter_id);
+    manager.adapters().detach(&session);
 }
 
 async fn write_response(

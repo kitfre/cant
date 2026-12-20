@@ -1657,7 +1657,13 @@ done
     assert_eq!(started["type"], "session_started", "{started}");
     let session = started["session"]["id"].as_str().unwrap();
     let run = |code: &str| eval_for(&socket, session, code);
-    assert_eval(run("(define retained 41) retained"), 1, "41");
+    let adapter = attach(&socket, session, "adapter", json!([fixture_cap("adapter")]));
+    assert_eval(
+        run("(define from-adapter fixture/adapter) (define retained 41) retained"),
+        1,
+        "41",
+    );
+    detach(adapter);
 
     let (_, mut events) = request(&socket, "subscribe");
     let mut turn = |caps: Value, tools: &[&str], check: &dyn Fn()| {
@@ -1706,11 +1712,9 @@ done
         assert!(client.fill_buf().unwrap().is_empty());
     };
     let cap = |name: &str, description: &str| {
-        json!({
-            "toolName":format!("fixture/{name}"), "apiPath":["fixture",name], "description":description,
-            "paramsSchema":{"type":"object","properties":{"value":{"type":"integer"}}},
-            "steelPositional":["value"], "resultSchema":{"type":"integer"}
-        })
+        let mut cap = fixture_cap(name);
+        cap["description"] = json!(description);
+        cap
     };
     let advertises_echo = || {
         let info = rpc(json!({"type":"tool_info", "session_id":session}));
@@ -1723,12 +1727,14 @@ done
     let other = cap("other", "Another operation.");
     let added = cap("added", "New operation.");
     turn(
-        json!([echo, other]),
+        json!([echo, other, fixture_cap("adapter")]),
         &["fixture/echo", "fixture/other", "fixture/echo"],
         &|| {
             assert!(advertises_echo());
+            assert_denied(run("(from-adapter 41)"));
             let code = "(define again (let ([saved fixture/echo]) (lambda () (saved retained))))
-                    (+ (fixture/echo retained) (fixture/other retained))";
+                    (and (equal? (capabilities/describe 'fixture/adapter) json-null)
+                         (+ (fixture/echo retained) (fixture/other retained)))";
             assert_eval(run(code), 1, "84");
             assert_eval(run("(again)"), 1, "42");
         },
@@ -1771,6 +1777,10 @@ done
             );
         });
     }
+    let adapter = attach(&socket, session, "adapter", json!([echo]));
+    assert!(!advertises_echo());
+    assert_denied(run("(again)"));
+    detach(adapter);
     turn(json!([echo]), &["fixture/echo"], &|| {
         assert!(advertises_echo());
         assert_eval(
@@ -1782,74 +1792,177 @@ done
     cli(&socket, "shutdown");
 }
 
+fn fixture_cap(name: &str) -> Value {
+    json!({
+        "toolName":format!("fixture/{name}"), "apiPath":["fixture",name], "description":"Fixture.",
+        "paramsSchema":{"type":"object","properties":{"value":{"type":"integer"}}},
+        "steelPositional":["value"], "resultSchema":{"type":"integer"}
+    })
+}
+
+fn assert_denied(reply: Value) {
+    assert_eq!(reply["status"], "error", "{reply}");
+    assert_eq!(reply["generation"], 1);
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("CapabilityNotFoundError") || text.contains("CapabilityDisabledError"),
+        "{text}"
+    );
+}
+
+fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnce()) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let call = read_frame(client);
+            assert_eq!(call["type"], "invoke_capability", "{call}");
+            assert_eq!(call["tool_name"], tool);
+            assert_eq!(call["args"], json!({"value":41}));
+            let response =
+                json!({"type":"adapter_result", "call_id":call["call_id"], "ok":true, "value":42});
+            writeln!(client.get_mut(), "{response}").unwrap();
+        });
+        check();
+    });
+}
+
 #[test]
-fn workspace_uses_current_adapter_and_only_resets_for_visible_metadata_changes() {
+fn workspace_hot_swaps_adapters_and_rechecks_namespace_policy() {
     let dir = TestDir::new("catalog-visible");
     let socket = dir.0.join("cant.sock");
     cli(&socket, "ping");
-    let capabilities = |result, ignored_description| {
-        json!([
-            {"toolName": "echo", "apiPath": ["fixture", "echo"], "description": "Echo a string.",
-             "paramsSchema": {"type": "object", "properties": {"message": {"type": "string"}}},
-             "steelPositional": ["message"], "resultSchema": {"type": result}},
-            {"toolName": "ignored", "apiPath": ["ignored", "fixture"], "description": ignored_description,
-             "paramsSchema": {"type": "object"}},
-        ])
-    };
-    let original = attach(
-        &socket,
-        "session-a",
-        "original",
-        capabilities("string", "Before"),
-    );
-    assert_eval(eval(&socket, "(define retained 41) retained"), 1, "41");
-
-    let mut replacement_capabilities = capabilities("string", "After");
-    replacement_capabilities.as_array_mut().unwrap().extend([
-        json!({"toolName": "invalid", "apiPath": ["fixture", "bad-path"],
-               "description": "Invalid binding path.", "paramsSchema": {"type": "object"}}),
-        json!({"toolName": "duplicate", "apiPath": ["fixture", "echo"],
-               "description": "Duplicate binding path.", "paramsSchema": {"type": "object"}}),
-    ]);
+    let echo = fixture_cap("echo");
+    let other = fixture_cap("other");
+    let original = attach(&socket, "session-a", "fixture", json!([echo, other]));
+    let run = |code: &str| eval(&socket, code);
+    let saved = run(r#"
+        (define saved fixture/echo)
+        (define dotted tools.fixture.echo)
+        (define (again) (saved 41))
+        (system/exec "printf" '("orchid") #:capture #t #:max-output-bytes 1)"#);
+    assert_eq!(saved["submissionId"], 1, "{saved}");
+    let mut revised = echo.clone();
+    revised["description"] = json!("Revised.");
+    revised["resultSchema"] = json!({"type":"number"});
     let mut replacement = attach(
         &socket,
         "session-a",
-        "replacement",
-        replacement_capabilities,
+        "fixture",
+        json!([other, revised, fixture_cap("added"),
+        fixture_cap("bad-path"), {"toolName":"duplicate", "apiPath":["fixture","echo"], "description":"duplicate"}]),
     );
-    detach(original);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let invocation = read_frame(&mut replacement);
-            assert_eq!(invocation["type"], "invoke_capability");
-            assert_eq!(invocation["args"], json!({"message":"hello"}));
-            let response = json!({"type":"adapter_result", "call_id":invocation["call_id"],
-                "ok":true, "value":"new adapter"});
-            writeln!(replacement.get_mut(), "{response}").unwrap();
-        });
-        assert_eval(
-            eval(&socket, "(list retained (fixture/echo \"hello\"))"),
-            1,
-            "(41 \"new adapter\")",
-        );
+    detach(original); // A superseded socket must not detach its replacement.
+    let info = run(r#"
+        (define info (capabilities/describe 'fixture/echo))
+        (list (procedure? fixture/added) (get info 'description) (get-in info '(resultSchema type))
+              (get (output/tail (get-in (result 1) '(stdoutArtifact id))) 'text))"#);
+    assert_eq!(info["submissionId"], 2, "{info}");
+    assert_eval(info, 1, r#"(#t "Revised." "number" "orchid")"#);
+    answer_once(&mut replacement, "fixture/echo", || {
+        assert_eval(run("(again)"), 1, "42")
     });
-
-    let saved = eval(&socket, r#"(workspace/pin "saved" (+ retained 1))"#);
-    assert_eq!(saved["status"], "ok", "{saved}");
-    let changed = attach(
-        &socket,
-        "session-a",
-        "changed",
-        capabilities("number", "After"),
-    );
     detach(replacement);
-    let lost = eval(&socket, "(fixture/echo \"do not execute\")");
+
+    let mut swapped = attach(&socket, "session-a", "fixture", json!([other]));
+    let stale = [
+        "(again)",
+        "(dotted (obj (value 41)))",
+        "(parallel-calls (saved 41))",
+        "(tool-call \"fixture/echo\" (obj (value 41)))",
+        "(tool-raw \"tools.fixture.echo\" (obj (value 41)))",
+    ];
+    let hidden = "(equal? (capabilities/describe 'fixture/echo) json-null)";
+    assert_eval(run(hidden), 1, "#t");
+    for code in stale {
+        assert_denied(run(code));
+    }
+    answer_once(&mut swapped, "fixture/other", || {
+        assert_eval(run("(fixture/other 41)"), 1, "42")
+    });
+    detach(swapped);
+
+    let mut returned = attach(&socket, "session-a", "new", json!([echo]));
+    let disabled = |code: &str| {
+        exchange(&socket, json!({"type":"repl",
+        "key":{"sessionId":"session-a", "cwd":dir.0, "disabledNamespaces":["fixture", "ignored", "fixture"]},
+        "request":{"op":"eval", "code":code}})).0
+    };
+    assert_eval(disabled(hidden), 1, "#t");
+    for code in stale {
+        assert_denied(disabled(code));
+    }
+    answer_once(&mut returned, "fixture/echo", || {
+        assert_eval(run("(car (parallel-calls (saved 41)))"), 1, "42")
+    });
+    detach(returned);
+    let lost = exchange(&socket, json!({"type":"repl", "key":{"sessionId":"session-a", "cwd":dir.0,
+        "disabledNamespaces":["files"]}, "request":{"op":"eval","code":"(error \"must not execute\")"}})).0;
     assert_eq!(lost["status"], "lost", "{lost}");
     assert_eq!(lost["generation"], 2);
     assert!(lost.get("submissionId").is_none());
     assert!(lost["text"].as_str().unwrap().contains("catalog_changed"));
-    assert_eval(eval(&socket, "(get (workspace/pins) 'saved)"), 2, "42");
-    detach(changed);
+}
+
+#[test]
+fn incompatible_adapters_cannot_take_over_absent_names_or_change_projection() {
+    let dir = TestDir::new("catalog-conflicts");
+    let socket = dir.0.join("cant.sock");
+    cli(&socket, "ping");
+    let run = |code: &str| eval(&socket, code);
+    let echo = fixture_cap("getState");
+    let alias = fixture_cap("get_state");
+    let ambiguous = attach(&socket, "session-a", "ambiguous", json!([echo, alias]));
+    assert_eval(run("(or (bound? 'fixture/get-state) (bound? 'tools.fixture.getState) (bound? 'tools.fixture.get_state))"), 1, "#f");
+    detach(ambiguous);
+    let original = attach(&socket, "session-a", "initial", json!([echo]));
+    assert_eval(
+        run("(define saved fixture/get-state) (procedure? saved)"),
+        1,
+        "#t",
+    );
+    detach(original);
+    assert_denied(run("(saved 41)"));
+    let mut changed_tool = echo.clone();
+    changed_tool["toolName"] = json!("new-name");
+    let mut changed_path = echo.clone();
+    changed_path["apiPath"] = json!(["fixture", "different"]);
+    let mut changed_schema = echo.clone();
+    changed_schema["paramsSchema"]["properties"]["value"]["type"] = json!("number");
+    let mut positional = echo.clone();
+    positional["steelPositional"] = json!([]);
+    for cap in [
+        changed_tool,
+        changed_path,
+        changed_schema,
+        positional,
+        alias.clone(),
+    ] {
+        let replacement = attach(&socket, "session-a", "change", json!([cap]));
+        let info = exchange(
+            &socket,
+            json!({"type":"tool_info", "session_id":"session-a"}),
+        )
+        .0;
+        assert!(
+            !info["description"].as_str().unwrap().contains("fixture/"),
+            "{info}"
+        );
+        assert_denied(run("(saved 41)"));
+        assert_eval(
+            run("(equal? (capabilities/describe 'fixture/get-state) json-null)"),
+            1,
+            "#t",
+        );
+        detach(replacement);
+    }
+    let mut both = attach(&socket, "session-a", "both", json!([alias, echo]));
+    answer_once(&mut both, "fixture/getState", || {
+        assert_eval(
+            run("(and (not (bound? 'tools.fixture.get_state)) (saved 41))"),
+            1,
+            "42",
+        )
+    });
+    detach(both);
 }
 
 #[test]

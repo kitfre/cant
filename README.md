@@ -202,9 +202,13 @@ Each room holds up to 32 documents, retaining 20 revisions each (256 KiB of comp
 
 A room client can advertise up to 16 `reply_capabilities` on `channel_send` and keep the sending socket open for sequential reverse calls. The first call binds the socket to that live reply turn; other turns and overlapping calls are refused. Answer each `InvokeCapability` with its matching `AdapterResult`. A disconnect, mismatched response, turn end, 20-second call timeout or five-minute socket lifetime ends the sequence. There is no automatic retry. Older clients or daemons may close after one call. Saving a procedure never saves permission to call it.
 
-A matching Steel runner adds new procedures without restarting the workspace. Reconnecting, reordering, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A removed procedure may still be bound, but it cannot call a client that did not offer it. `capabilities/describe` reports the compatible catalog, not a guarantee of a live route.
+## Live capability changes
 
-The first input schema and positional hints for a name are fixed for that workspace generation. Incompatible operations are withheld; use a new name for a changed contract. User bindings and macros win name conflicts. Each generation admits up to 64 distinct reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB per operation). Older runners only get the initial names. Changes to ordinary adapter catalogs can still restart a workspace; nothing is replayed.
+A matching Steel runner adds adapter and reply procedures without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. `bound?` can stay true after removal. Check `capabilities/describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked.
+
+Within one generation, each path reserves its tool and normalized Steel name, owner (session adapter, global adapter or reply), input schema and argument hints. A compatible return can revive a saved procedure. If two new adapter paths normalize to the same Steel name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. User bindings and macros win name conflicts. Disabled namespaces still apply on every request.
+
+The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Older runners only get initial names. A change to built-ins or which built-ins are visible still restarts the workspace before submission. Nothing is replayed.
 
 ## Skills catalog & cross-harness delivery
 
