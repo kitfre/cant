@@ -466,6 +466,12 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             }
             _ => CasExpectation::Any,
         };
+        let attached = match req {
+            DaemonRequest::ReplAttached {
+                ref workspace_id, ..
+            } => Some(workspace_id.as_str()),
+            _ => None,
+        };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
         let _response_guard = matches!(&req, DaemonRequest::RequestDaemonRestart { .. })
             .then(|| manager.sessions().response_guard());
@@ -500,7 +506,8 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     },
                 }
             }
-            DaemonRequest::Repl { key, request } => {
+            DaemonRequest::Repl { key, request }
+            | DaemonRequest::ReplAttached { key, request, .. } => {
                 repl_response = Arc::new(std::sync::OnceLock::new());
                 let is_eval = matches!(request, cant_protocol::daemon::ReplRequest::Eval { .. });
                 let track_sid = manager
@@ -529,7 +536,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 });
                 let result = tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), manager.run(key, request)) => result,
+                    result = crate::sessions::REPL_RESPONSE.scope(repl_response.clone(), manager.run_target(key, request, attached)) => result,
                 };
                 match result {
                     Ok(reply) => {

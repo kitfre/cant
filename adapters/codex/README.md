@@ -53,6 +53,8 @@ cant repl --attach        # interactive REPL sharing Codex's live workspace (:va
 cant jobs list --attach   # list jobs for the active Codex thread in this repo
 ```
 
+Attachment matches active workspaces under the current directory or its ancestors, nearest root first. At the same root it prefers Codex. For a tie, check `cant workspaces` and add `--session ID` to either command. The REPL keeps the workspace’s disabled namespaces and worker driver. If your local settings disable additional namespaces, use a separate session instead.
+
 Use `cant jobs tail "$id"` to inspect output after setting `id` to a listed job ID. To stop that job deliberately, use `cant jobs cancel "$id"`.
 
 ## Try a worker

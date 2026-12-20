@@ -1128,6 +1128,12 @@ pub enum DaemonRequest {
         key: WorkspaceKey,
         request: ReplRequest,
     },
+    /// Use the selected live workspace's policy without creating a new workspace.
+    ReplAttached {
+        key: WorkspaceKey,
+        request: ReplRequest,
+        workspace_id: String,
+    },
     ListWorkspaces,
     ToolInfo {
         #[serde(default = "default_language")]

@@ -86,6 +86,77 @@ fn repl_ignores_non_unicode_environment_entries() {
 }
 
 #[test]
+fn attach_preserves_active_policy_and_bindings_from_a_subdirectory() {
+    for (language, define) in [("steel", "(define answer 42)"), ("monty", "answer = 42")] {
+        let dir = TestDir::new(&format!("attach-{language}"));
+        let socket = dir.0.join("cant.sock");
+        let root = dir.0.join("demo");
+        let nested = root.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            dir.0.join("config.toml"),
+            json!({"language":language}).to_string(),
+        )
+        .unwrap();
+        let run = |cwd: &Path, args: &[&str], ok| {
+            let out = cli_command(&socket)
+                .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+                .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), ok, "{language} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let owner = |code| {
+            run(
+                &root,
+                &[
+                    "repl",
+                    "--language",
+                    language,
+                    "--session",
+                    "codex-demo",
+                    "--disable",
+                    "agents",
+                    "--driver",
+                    "codex",
+                    code,
+                ],
+                true,
+            )
+        };
+        owner(define);
+        let vars = run(&nested, &["repl", "--attach", "--op", "inspect"], true);
+        assert!(vars.contains("answer"), "{vars}");
+        run(
+            &nested,
+            &["repl", "--attach", "--disable", "files", "--op", "inspect"],
+            false,
+        );
+        run(&dir.0, &["jobs", "list", "--attach"], false);
+        run(
+            &nested,
+            &["jobs", "list", "--attach", "--session", "codex-missing"],
+            false,
+        );
+        let stale = exchange(
+            &socket,
+            json!({
+                "type":"repl_attached", "workspace_id":"old-workspace",
+                "key":{"sessionId":"codex-demo", "cwd":root, "language":language},
+                "request":{"op":"reset"}
+            }),
+        )
+        .0;
+        assert_eq!(stale["type"], "error", "{stale}");
+        assert!(owner("answer").contains("42"));
+        cli(&socket, "shutdown");
+    }
+}
+
+#[test]
 fn shutdown_idle_creates_nothing() {
     let dir = TestDir::new("idle");
     let socket = dir.0.join("missing/cant.sock");

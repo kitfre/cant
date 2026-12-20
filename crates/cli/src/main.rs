@@ -107,10 +107,10 @@ enum Commands {
     /// Send a REPL request to the daemon (or attach interactively if no code/op given)
     Repl {
         /// Session ID to attach to (default: "cli")
-        #[arg(long, default_value = "cli")]
-        session: String,
-        /// Attach to the active Codex/agent workspace for the current directory
         #[arg(long)]
+        session: Option<String>,
+        /// Attach to the nearest active workspace; use --session to disambiguate
+        #[arg(long, conflicts_with = "driver")]
         attach: bool,
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
@@ -693,14 +693,16 @@ async fn run(cli: Cli) -> Result<(), String> {
         }) {
             JobsCommand::List { session, attach } => {
                 async {
-                    let session_id = if attach && session.is_none() {
+                    let session_id = if attach {
                         let cwd = std::env::current_dir()
                             .unwrap_or_else(|_| PathBuf::from("."))
                             .to_string_lossy()
                             .into_owned();
-                        lookup_attached_session(&socket, &cwd)
-                            .await?
-                            .map(|ws| ws.session_id)
+                        Some(
+                            lookup_attached_session(&socket, &cwd, session.as_deref())
+                                .await?
+                                .session_id,
+                        )
                     } else {
                         session
                     };
@@ -817,17 +819,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .to_string_lossy()
                 .into_owned();
-            let (session_id, cwd) = if attach {
-                let ws = lookup_attached_session(&socket, &cwd).await?
-                    .filter(|ws| Path::new(&cwd).starts_with(&ws.cwd))
-                    .ok_or_else(|| format!("No workspace found for {cwd}. Run `cant workspaces` to inspect active sessions."))?;
+            let (session_id, cwd, attached) = if attach {
+                let ws = lookup_attached_session(&socket, &cwd, session.as_deref()).await?;
                 if ws.language != active.as_str() {
                     return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
                 }
-                // Both fields form the workspace identity, even when attaching from a subdirectory.
-                (ws.session_id, ws.cwd)
+                (ws.session_id, ws.cwd, Some(ws.workspace_id))
             } else {
-                (session, cwd)
+                (session.unwrap_or_else(|| "cli".into()), cwd, None)
             };
             let key = WorkspaceKey {
                 session_id,
@@ -840,7 +839,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 env: forwarded_env(),
             };
             if op.is_none() && code.is_none() {
-                run_interactive_repl(&socket, key).await
+                run_interactive_repl(&socket, key, attached.as_deref()).await
             } else {
                 let parsed_origin = match origin.as_deref() {
                     Some("user") => Some(ReplOrigin::User),
@@ -884,7 +883,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ReplOp::Reset => ReplRequest::Reset,
                     ReplOp::Close => ReplRequest::Close,
                 };
-                match send_daemon_request(&socket, &DaemonRequest::Repl { key, request }).await {
+                match send_daemon_request(&socket, &repl_request(key, request, attached.as_deref()))
+                    .await
+                {
                     Ok(DaemonResponse::Repl(reply)) => {
                         println!("{}", reply.text);
                         if reply.is_error {
@@ -904,50 +905,62 @@ async fn run(cli: Cli) -> Result<(), String> {
 fn resolve_attached_session<'a>(
     workspaces: &'a [WorkspaceSummary],
     cwd: &str,
-) -> Option<&'a WorkspaceSummary> {
-    let target = PathBuf::from(cwd);
-    let matches_cwd =
-        |ws: &WorkspaceSummary| ws.cwd == cwd || target.starts_with(PathBuf::from(&ws.cwd));
-
-    // 1. Active Codex workspace for this cwd (or parent repo root)
-    if let Some(ws) = workspaces
+    session: Option<&str>,
+) -> Result<&'a WorkspaceSummary, String> {
+    let target = Path::new(cwd);
+    let mut candidates: Vec<_> = workspaces
         .iter()
-        .find(|w| w.active && w.session_id.starts_with("codex-") && matches_cwd(w))
-    {
-        return Some(ws);
-    }
-    // 2. Any active workspace matching this cwd
-    if let Some(ws) = workspaces.iter().find(|w| w.active && matches_cwd(w)) {
-        return Some(ws);
-    }
-    // 3. Any Codex workspace matching this cwd
-    if let Some(ws) = workspaces
-        .iter()
-        .find(|w| w.session_id.starts_with("codex-") && matches_cwd(w))
-    {
-        return Some(ws);
-    }
-    // 4. Unique active Codex workspace anywhere
-    let active_codex: Vec<&WorkspaceSummary> = workspaces
-        .iter()
-        .filter(|w| w.active && w.session_id.starts_with("codex-"))
+        .filter(|ws| {
+            ws.active
+                && !ws.cwd.is_empty()
+                && target.starts_with(&ws.cwd)
+                && session.is_none_or(|sid| ws.session_id == sid)
+        })
         .collect();
-    if active_codex.len() == 1 {
-        return Some(active_codex[0]);
+    // Most specific root first, with Codex preferred among co-located clients.
+    let rank = |ws: &&WorkspaceSummary| {
+        (
+            Path::new(&ws.cwd).components().count(),
+            ws.session_id.starts_with("codex-"),
+        )
+    };
+    candidates.sort_unstable_by_key(rank);
+    let best = candidates.pop().ok_or_else(|| {
+        format!("No matching active workspace for {cwd}. Check `cant workspaces`.")
+    })?;
+    if candidates
+        .last()
+        .is_some_and(|other| rank(other) == rank(&best))
+    {
+        return Err(format!(
+            "Multiple active workspaces for {cwd}. Check `cant workspaces` and specify --session."
+        ));
     }
-    None
+    Ok(best)
 }
 
 async fn lookup_attached_session(
     socket: &Path,
     cwd: &str,
-) -> Result<Option<WorkspaceSummary>, String> {
+    session: Option<&str>,
+) -> Result<WorkspaceSummary, String> {
     match send_daemon_request(socket, &DaemonRequest::ListWorkspaces).await? {
         DaemonResponse::Workspaces { workspaces } => {
-            Ok(resolve_attached_session(&workspaces, cwd).cloned())
+            resolve_attached_session(&workspaces, cwd, session).cloned()
         }
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected daemon response.".into()),
+    }
+}
+
+fn repl_request(key: WorkspaceKey, request: ReplRequest, attached: Option<&str>) -> DaemonRequest {
+    match attached {
+        Some(id) => DaemonRequest::ReplAttached {
+            key,
+            request,
+            workspace_id: id.into(),
+        },
+        None => DaemonRequest::Repl { key, request },
     }
 }
 
@@ -982,7 +995,11 @@ fn interactive_request(line: &str) -> Result<ReplRequest, &'static str> {
     })
 }
 
-async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), String> {
+async fn run_interactive_repl(
+    socket: &Path,
+    key: WorkspaceKey,
+    attached: Option<&str>,
+) -> Result<(), String> {
     println!(
         "cant interactive REPL (session={}, lang={}, cwd={})",
         key.session_id, key.language, key.cwd
@@ -1047,15 +1064,7 @@ async fn run_interactive_repl(socket: &Path, key: WorkspaceKey) -> Result<(), St
             }
         };
 
-        match send_daemon_request(
-            socket,
-            &DaemonRequest::Repl {
-                key: key.clone(),
-                request: req,
-            },
-        )
-        .await
-        {
+        match send_daemon_request(socket, &repl_request(key.clone(), req, attached)).await {
             Ok(DaemonResponse::Repl(reply)) => println!("{}\n", reply.text),
             Ok(DaemonResponse::Error { message }) => eprintln!("Error: {message}\n"),
             Ok(_) => eprintln!("Unexpected response\n"),
@@ -1110,40 +1119,27 @@ mod tests {
     }
 
     #[test]
-    fn resolve_attached_prefers_active_codex_workspace_for_cwd() {
-        let workspaces = vec![
-            ws("pi-abc", "/repo", true),
-            ws("codex-old", "/repo", false),
-            ws("codex-live", "/repo", true),
-            ws("codex-other", "/other", true),
+    fn attach_requires_an_unambiguous_active_ancestor() {
+        let mut rows = vec![
+            ws("codex-parent", "/workspace", true),
+            ws("pi-demo", "/workspace/demo", true),
+            ws("codex-old", "/workspace/demo", false),
         ];
-        assert_eq!(
-            resolve_attached_session(&workspaces, "/repo").map(|ws| ws.session_id.as_str()),
-            Some("codex-live")
-        );
-    }
-
-    #[test]
-    fn resolve_attached_falls_back_to_same_cwd_or_unique_active_codex() {
-        let same_cwd = vec![
-            ws("pi-abc", "/repo", true),
-            ws("codex-other", "/other", true),
-        ];
-        assert_eq!(
-            resolve_attached_session(&same_cwd, "/repo").map(|ws| ws.session_id.as_str()),
-            Some("pi-abc")
-        );
-
-        let subdir = vec![ws("codex-live", "/repo", true)];
-        let attached = resolve_attached_session(&subdir, "/repo/crates/cli").unwrap();
-        assert_eq!(attached.session_id, "codex-live");
-        assert_eq!(attached.cwd, "/repo");
-
-        let ambiguous = vec![
-            ws("codex-a", "/other-a", true),
-            ws("codex-b", "/other-b", true),
-        ];
-        assert!(resolve_attached_session(&ambiguous, "/repo").is_none());
+        let root = "/workspace/demo/src";
+        let pick = |rows: &[WorkspaceSummary], sid| {
+            resolve_attached_session(rows, root, sid).map(|ws| ws.session_id.clone())
+        };
+        assert_eq!(pick(&rows, None).unwrap(), "pi-demo");
+        rows.push(ws("codex-live", "/workspace/demo", true));
+        assert_eq!(pick(&rows, None).unwrap(), "codex-live");
+        rows.push(ws("codex-other", "/workspace/demo", true));
+        for _ in 0..2 {
+            assert!(pick(&rows, None).unwrap_err().contains("--session"));
+            assert_eq!(pick(&rows, Some("codex-live")).unwrap(), "codex-live");
+            assert!(pick(&rows, Some("codex-old")).is_err());
+            rows.reverse();
+        }
+        assert!(resolve_attached_session(&rows[..1], "/unrelated", None).is_err());
     }
 
     #[test]

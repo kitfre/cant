@@ -1058,12 +1058,20 @@ impl ReplManager {
         key: WorkspaceKey,
         request: ReplRequest,
     ) -> Result<ReplToolResponse, String> {
+        self.run_target(key, request, None).await
+    }
+
+    pub(crate) async fn run_target(
+        &self,
+        key: WorkspaceKey,
+        request: ReplRequest,
+        attached: Option<&str>,
+    ) -> Result<ReplToolResponse, String> {
         self.require_language(&key.language)?;
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
         let reply = self.sessions.reply_routes.snapshot(&sid);
         let cwd_path = PathBuf::from(&key.cwd);
-        let harness = crate::comms::infer_harness_with_driver(&sid, &key.worker_driver);
         // Resolve a live managed Codex thread identity (`codex-<thread>`) to its active
         // managed `sess_...` ID for pool admission and job delivery. Keep the
         // original workspace identity for MCP history and statusline keying.
@@ -1078,33 +1086,52 @@ impl ReplManager {
         let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
-            guard
-                .entry(map_key)
-                .or_insert_with(|| {
-                    let ws = ReplWorkspace::new(key, self);
-                    WorkspaceSlot {
-                        meta: Arc::clone(&ws.meta),
-                        workspace: Arc::new(Mutex::new(ws)),
-                    }
-                })
-                .workspace
-                .clone()
+            if let Some(id) = attached {
+                guard
+                    .get(&map_key)
+                    .filter(|slot| slot.meta.workspace_id == id)
+                    .ok_or("Attached workspace no longer exists; check `cant workspaces`.")?
+                    .workspace
+                    .clone()
+            } else {
+                guard
+                    .entry(map_key)
+                    .or_insert_with(|| {
+                        let ws = ReplWorkspace::new(key, self);
+                        WorkspaceSlot {
+                            meta: Arc::clone(&ws.meta),
+                            workspace: Arc::new(Mutex::new(ws)),
+                        }
+                    })
+                    .workspace
+                    .clone()
+            }
         };
         let is_close = matches!(request, ReplRequest::Close);
         let eval_code = match &request {
             ReplRequest::Eval { code, .. } => Some(code.clone()),
             _ => None,
         };
-        if !is_close {
+        if !is_close && attached.is_none() {
+            let harness = crate::comms::infer_harness_with_driver(&sid, &driver);
             self.comms.touch_peer(&sid, &cwd_path, harness);
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         let mut ws = workspace.lock().await;
-        // Reusing a runner is not a policy grant. Every invocation supplies its
-        // own context; disabled namespaces are checked again at dispatch.
+        if attached.is_some() {
+            // Changing policy here would invalidate the live generation even on inspect.
+            // Don't grant a namespace disabled by either side, or copy another client's env.
+            if disabled_namespaces
+                .iter()
+                .any(|ns| !ws.disabled_namespaces.contains(ns))
+            {
+                return Err("Attached workspace has incompatible disabled namespaces; use a separate session.".into());
+            }
+        } else {
+            ws.disabled_namespaces = disabled_namespaces;
+            ws.worker_driver = driver;
+        }
         ws.env = incoming_env;
-        ws.disabled_namespaces = disabled_namespaces;
-        ws.worker_driver = driver;
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         if !is_close {
             self.sessions.register_pins(&frame_sid, &ws.pins);
