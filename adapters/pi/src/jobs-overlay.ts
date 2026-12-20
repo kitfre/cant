@@ -614,7 +614,7 @@ export function registerJobsUi(pi: ExtensionAPI, client: CantClient, sessionId: 
 		const content = [
 			`[cant channel ${label}${topic} from ${notice.fromHandle}@${notice.fromHarness}]${trunc}`,
 			notice.body,
-			`Reply with: (channels/send "${notice.channelId}" "...")`,
+			`Reply in Cant channel ${notice.channelId}.`,
 		].join("\n");
 		pi.sendMessage(
 			{

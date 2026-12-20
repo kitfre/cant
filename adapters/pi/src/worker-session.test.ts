@@ -5,10 +5,15 @@ import type {
 	BeforeAgentStartEvent,
 	ExtensionAPI,
 	ExtensionContext,
+	ExtensionToolContext,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { CantClient, type DaemonEvent, type SubscribeOptions } from "./client.ts";
+import { CantClient, type DaemonEvent, type SubscribeOptions, type WorkspaceKey } from "./client.ts";
 import { collectForwardedEnv, createCantPiExtension, resolveSessionIdentity } from "./index.ts";
+
+test.beforeEach((t) => {
+	if ("mock" in t) t.mock.method(CantClient.prototype, "ping", async () => ({ languages: ["steel"] }));
+});
 
 test("resolveSessionIdentity honors CANT_WORKER_SESSION_ID only when CANT_WORKER=1", () => {
 	const worker = resolveSessionIdentity({ CANT_WORKER: "1", CANT_WORKER_SESSION_ID: "sess_abc123" });
@@ -240,3 +245,88 @@ test("standalone Pi ignores an inherited managed-turn flag", async (t) => {
 	assert.equal(request.mock.callCount(), 0);
 	assert.deepEqual(sendMessage.mock.calls[0]!.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
 });
+
+for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
+	test(`delayed ToolInfo: ${outcome} with a pinned RPC guest`, async (t) => {
+		let language = "monty";
+		t.mock.method(CantClient.prototype, "ping", async () => ({ languages: [language], drivers: [] }));
+		t.mock.method(CantClient.prototype, "attachAdapter", async () => ({ updateCapabilities() {}, close() {} }));
+		t.mock.method(CantClient.prototype, "subscribe", async () => () => {});
+		let publish!: () => void;
+		const pending = new Promise<void>((resolve) => { publish = resolve; });
+		const info = t.mock.method(CantClient.prototype, "toolInfo", async (options: { language: string }) => {
+			await pending;
+			if (outcome === "failed") throw new Error("no catalog");
+			return {
+				description: `Catalog for ${options.language}`,
+				inputSchema: { properties: {
+					code: { description: "Python subset", maxLength: 7 },
+					inputs: { description: "Use input_text('key')" },
+					language: { enum: [options.language] },
+				} },
+			};
+		});
+		const repl = t.mock.method(CantClient.prototype, "repl", async (key: WorkspaceKey) => {
+			if (key.language !== language) throw new Error("Guest mismatch");
+			return { text: "ok", isError: false, workspaceId: "demo", generation: 1, status: "ok" };
+		});
+		const hooks = new Map<string, (event: unknown, ctx: ExtensionContext) => void>();
+		const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
+		let tool!: ToolDefinition;
+		createCantPiExtension({ env: workerEnv })({
+			registerCommand(name: string, command: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) {
+				commands.set(name, command.handler);
+			},
+			registerTool(def: ToolDefinition) { tool = def; },
+			getActiveTools: () => ["repl"], setActiveTools() {},
+			on: hooks.set.bind(hooks),
+		} as unknown as ExtensionAPI);
+		const initial = tool;
+		assert.doesNotMatch(JSON.stringify(initial), /steel|scheme|monty|python|files\/read/i);
+		const notify = t.mock.fn();
+		const ctx = { cwd: "/workspace/demo", hasUI: true, mode: "rpc", ui: { notify, setStatus() {} } } as unknown as ExtensionToolContext;
+		hooks.get("session_start")!({}, ctx);
+		await setImmediate();
+		assert.equal(tool, initial);
+		assert.equal(info.mock.calls[0]!.arguments[0].language, "monty");
+		await commands.get("repl")!("", ctx);
+		assert.match(notify.mock.calls[0]!.arguments[0], /interactive terminal UI/);
+		if (outcome === "switched") language = "steel";
+		if (outcome === "shutdown") await hooks.get("session_shutdown")!({}, ctx);
+		publish();
+		await setImmediate();
+		if (outcome !== "ready") {
+			assert.equal(tool, initial);
+			if (outcome === "switched") {
+				assert.match(notify.mock.calls.at(-1)!.arguments[0], /expected monty.*steel/);
+				await assert.rejects(tool.execute("eval", { op: "eval", code: "42" }, undefined, undefined, ctx), /Guest mismatch/);
+				assert.equal(repl.mock.callCount(), 1);
+				assert.equal(repl.mock.calls[0]!.arguments[0].language, "monty");
+			}
+			return;
+		}
+		assert.equal(tool.label, "Cant Monty REPL");
+		assert.match(tool.promptSnippet!, /Monty/);
+		assert.equal(tool.description, "Catalog for monty");
+		const { properties } = JSON.parse(JSON.stringify(tool.parameters));
+		assert.equal(properties.code.maxLength, 262_144);
+		assert.equal(properties.code.description, "Python subset");
+		assert.match(properties.inputs.description, /input_text/);
+		assert.equal(properties.language, undefined);
+		for (const op of ["eval", "inspect", "history", "reset", "close"]) {
+			await tool.execute(op, op === "eval" ? { op, code: "42" } : { op }, undefined, undefined, ctx);
+		}
+		const custom = async (factory: (...args: unknown[]) => { submit(source: string): Promise<void>; render(width: number): string[] }) => {
+			const win = factory({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_: string, s: string) => s }, { getKeys: () => [] }, () => {});
+			await win.submit(":help");
+			assert.match(win.render(90).join("\n"), /Enter Monty \(Python subset\)/);
+			await win.submit("42");
+		};
+		await commands.get("repl")!("", { ...ctx, mode: "tui", ui: { ...ctx.ui, custom } } as unknown as ExtensionContext);
+		assert.equal(repl.mock.callCount(), 6);
+		for (const call of repl.mock.calls) {
+			assert.equal(call.arguments[0].language, "monty");
+			assert.equal(call.arguments[0].sessionId, workerEnv.CANT_WORKER_SESSION_ID);
+		}
+	});
+}

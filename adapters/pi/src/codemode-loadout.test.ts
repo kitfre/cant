@@ -15,18 +15,19 @@ import { CantClient } from "./client.ts";
 import { createCantPiExtension, type CantMode } from "./index.ts";
 
 test("Pi codemode composes with Cant's refreshed description without changing active tools", async (t) => {
-	const cases: [CantMode, "on" | "only", string[]][] = [
-		["strict", "on", ["repl", "codemode"]],
-		["strict", "on", ["codemode", "repl"]],
-		["strict", "only", ["repl", "codemode"]],
-		["off", "on", ["repl", "codemode"]],
+	const cases: [CantMode, "on" | "only", string[], "steel" | "monty"][] = [
+		["strict", "on", ["repl", "codemode"], "steel"],
+		["strict", "on", ["codemode", "repl"], "monty"],
+		["strict", "only", ["repl", "codemode"], "monty"],
+		["off", "on", ["repl", "codemode"], "monty"],
 	];
-	for (const [cantMode, codemodeMode, order] of cases) {
-		await t.test(`${cantMode}, ${codemodeMode}, ${order.join(" → ")}`, async (t) => {
+	for (const [cantMode, codemodeMode, order, language] of cases) {
+		await t.test(`${language}, ${cantMode}, ${codemodeMode}, ${order.join(" → ")}`, async (t) => {
 			const cwd = await mkdtemp(join(tmpdir(), "cant-loadout-"));
 			t.after(() => rm(cwd, { recursive: true, force: true }));
 			let publish!: (description: string) => void;
 			const description = new Promise<string>((resolve) => { publish = resolve; });
+			t.mock.method(CantClient.prototype, "ping", async () => ({ languages: [language] }));
 			t.mock.method(CantClient.prototype, "attachAdapter", async () => ({
 				adapterId: "fixture", updateCapabilities() {}, close() {},
 			}));
@@ -54,17 +55,18 @@ test("Pi codemode composes with Cant's refreshed description without changing ac
 			const expected = cantMode === "off" ? ["read", "codemode"] : order;
 			assert.deepEqual(session.getActiveToolNames(), expected);
 
-			publish("Fixture catalog: (files/read path) and (files/list path).");
+			publish(`Fixture catalog: ${language}.`);
 			await setImmediate();
 			assert.equal(toolInfo.mock.callCount(), 1);
 			assert.deepEqual(session.getActiveToolNames(), expected);
+			const catalog = new RegExp(`Fixture catalog: ${language}`);
 			const tools = Object.fromEntries(session.agent.state.tools.map((tool) => [tool.name, tool.description]));
 			if (cantMode === "off") {
 				assert.equal(tools.repl, undefined);
 			} else if (codemodeMode === "only") {
-				assert.match(tools.codemode!, /Fixture catalog:.*files\/list/);
+				assert.match(tools.codemode!, catalog);
 			} else {
-				assert.match(tools.repl!, /Fixture catalog:.*files\/list/);
+				assert.match(tools.repl!, catalog);
 				assert.match(tools.repl!, /Codemode: `tools\.repl/);
 			}
 		});

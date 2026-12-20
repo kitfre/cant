@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	formatSkillsForPrompt,
 	keyHint,
@@ -8,8 +7,8 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Text, type Component } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
-import { CantClient, type ReplRequest } from "./client.ts";
+import { GUESTS, replParameters } from "./guest.ts";
+import { CantClient, resolveCantBinary, type GuestId, type ReplRequest } from "./client.ts";
 import { registerJobsUi } from "./jobs-overlay.ts";
 import { PiBridge } from "./pi-bridge.ts";
 import { collectReplCapabilities } from "./repl-providers.ts";
@@ -61,25 +60,11 @@ export function collectForwardedEnv(source: NodeJS.ProcessEnv = process.env): Re
 	return forwarded;
 }
 
-const REPL_PARAMETERS = Type.Object(
-	{
-		op: StringEnum(["eval", "inspect", "search", "describe", "history", "reset", "close"] as const),
-		code: Type.Optional(Type.String({ maxLength: 262_144, description: "Required for eval: Steel Scheme expressions." })),
-		inputs: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Eval-only literal strings; (input 'key)." })),
-		name: Type.Optional(Type.String({ maxLength: 1024, description: "Binding name for inspect; required for describe." })),
-		query: Type.Optional(Type.String({ maxLength: 4096, description: "Search text." })),
-		origin: Type.Optional(StringEnum(["user", "all"] as const)),
-		id: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "History submission id." })),
-		offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
-		limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
-	},
-	{ additionalProperties: false },
-);
-
 export interface CantPiOptions {
 	socketPath?: string;
 	binaryPath?: string;
 	defaultMode?: CantMode;
+	/** Optional assertion against the live daemon, never a fallback. */
 	defaultLanguage?: string;
 	defaultDriver?: "pi" | "agy" | string;
 	disabledNamespaces?: string[];
@@ -98,14 +83,18 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 	return (pi: ExtensionAPI) => {
 		const envSource = options.env ?? process.env;
 		const descriptionWaitMs = options.descriptionWaitMs ?? 1_500;
+		const { sessionId, isWorker } = resolveSessionIdentity(envSource);
 		const client = new CantClient({
 			socketPath: options.socketPath,
-			binaryPath: options.binaryPath,
+			binaryPath: options.binaryPath ?? resolveCantBinary(envSource),
+			expectedLanguage: options.defaultLanguage,
+			autoSpawn: !isWorker,
 		});
 		const transcript = new ReplTranscript();
-		const { sessionId, isWorker } = resolveSessionIdentity(envSource);
 		let mode: CantMode = options.defaultMode ?? "strict";
-		let language = options.defaultLanguage ?? "steel";
+		let language: GuestId | undefined;
+		let sessionContext: ExtensionContext | undefined;
+		let disposed = false;
 		let workerDriver = options.defaultDriver ?? "pi";
 		const disabledNamespaces = options.disabledNamespaces ?? [];
 		let startupTools: string[] | undefined;
@@ -120,10 +109,10 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		});
 
 		const forwardedEnv = collectForwardedEnv(envSource);
-		const workspaceKey = (cwd: string) => ({
+		const workspaceKey = async (cwd: string) => ({
 			sessionId,
 			cwd,
-			language,
+			language: await client.language(),
 			disabledNamespaces,
 			workerDriver,
 			...(Object.keys(forwardedEnv).length > 0 ? { env: forwardedEnv } : {}),
@@ -150,30 +139,23 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		};
 
 		const replOverlay = registerReplOverlayCommand(pi, {
-			language: () => language,
+			language: () => language && GUESTS[language].source,
 			transcript,
-			run: (request, ctx, signal) => client.repl(workspaceKey(ctx.cwd), request, signal),
+			run: async (request, ctx, signal) => client.repl(await workspaceKey(ctx.cwd), request, signal),
 		});
 
-		let replTool: ToolDefinition<typeof REPL_PARAMETERS> = {
+		let updatingTool = false;
+		let replTool: ToolDefinition<ReturnType<typeof replParameters>> = {
 			name: "repl",
-			label: "Cant Steel REPL",
-			description: "A persistent Steel Scheme REPL hosted by the local cant daemon. Call with op='eval', 'inspect', 'search', 'describe', 'history', 'reset', or 'close'.",
-			promptSnippet: "Use a persistent Steel workspace for files, commands and data analysis",
-			promptGuidelines: [
-				...(disabledNamespaces.some((ns) => /^files(?:[./](?:grep|read|list))?$/.test(ns.trim())) ? [] : [
-					"Prefer (grep pattern path #:context 2 #:limit 30), (excerpt path start end) and (ls path) over rg, sed and ls shell pipelines. Batch with parallel-calls; grep returns a list of hits, excerpt uses inclusive line numbers.",
-				]),
-				"Keep parsed data and helpers across turns with define. Explore recent results via (results), (shape (result 42)), page and table instead of repeating work.",
-				"Filter, group and summarize in Steel: (->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length)). See cant-steel for sort-by, pluck, stats/describe, CSV/JSONL and output capture.",
-				"Use background/start and agents/start for background work; completed jobs deliver notifications automatically — do not poll.",
-				"Use peers/list, peers/announce, and channels/* (open, send, read, wait, join, close) to discover and converse with other local agents across repos/harnesses, or pass #:channel to agents/start or agents/run to join workers into a shared channel.",
-				"Use (capabilities/search \"...\") or (capabilities/describe 'files/read) for unfamiliar capabilities.",
-			],
-			parameters: REPL_PARAMETERS,
+			label: "Cant REPL",
+			description: "A persistent local REPL. Wait for the Cant guest language before sending source.",
+			promptSnippet: "Use a persistent Cant workspace for files, commands and data analysis",
+			promptGuidelines: ["For repl jobs with completion notifications enabled, wait for delivery rather than polling."],
+			parameters: replParameters(),
 			executionMode: "sequential",
 			prepareLoadout: (loadout) => {
-				bridge.observeLoadout(loadout);
+				// Re-registering metadata can temporarily activate CLI-allowlisted direct tools.
+				if (!updatingTool) bridge.observeLoadout(loadout);
 				return undefined;
 			},
 			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -183,7 +165,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 				bridge.setActiveEval(ctx, signal);
 				const req = params as ReplRequest;
 				try {
-					const reply = await client.repl(workspaceKey(ctx.cwd), req, signal);
+					const reply = await client.repl(await workspaceKey(ctx.cwd), req, signal);
 					transcript.record(req, reply, "agent");
 					return {
 						content: [{ type: "text", text: reply.text }],
@@ -200,7 +182,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 				}
 			},
 			renderCall(args, theme) {
-				if (args.op === "eval") return renderCodeCall("repl eval", args.code ?? "", "scheme", theme);
+				if (args.op === "eval") return renderCodeCall("repl eval", args.code ?? "", language && GUESTS[language].format, theme);
 				return cachedRender((width) => {
 					const parts = ["repl", args.op ?? ""];
 					if (args.name) parts.push(args.name);
@@ -229,21 +211,36 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 
 		let refreshSeq = 0;
 		const refreshDescription = async () => {
+			if (!language || disposed) return;
 			const seq = ++refreshSeq;
 			try {
-				const { description } = await client.toolInfo({ language, disabledNamespaces, sessionId });
-				if (seq !== refreshSeq || !description || description === replTool.description) return;
-				// Publish the base description so codemode can decorate or embed it.
-				// Pi may reactivate CLI-allowlisted tools when refreshing the registry.
+				const info = await client.toolInfo({ language, disabledNamespaces, sessionId });
+				if (seq !== refreshSeq) return;
+				// The socket can have been replaced while a previous daemon was replying.
+				await client.checkedPing();
+				if (seq !== refreshSeq || !info.description) return;
+				const guest = GUESTS[language];
+				// Preserve active tools even when Pi refreshes a CLI-allowlisted registry.
 				const active = new Set(pi.getActiveTools());
-				replTool = { ...replTool, description };
-				pi.registerTool(replTool);
-				const refreshed = pi.getActiveTools();
-				if (refreshed.length !== active.size || refreshed.some((name) => !active.has(name))) {
-					pi.setActiveTools([...active]);
+				replTool = {
+					...replTool,
+					label: `Cant ${guest.name} REPL`,
+					description: info.description,
+					promptSnippet: `Use a persistent ${guest.source} workspace for files, commands and data analysis`,
+					parameters: replParameters(info),
+				};
+				updatingTool = true;
+				try {
+					pi.registerTool(replTool);
+					const refreshed = pi.getActiveTools();
+					if (refreshed.length !== active.size || refreshed.some((name) => !active.has(name))) {
+						pi.setActiveTools([...active]);
+					}
+				} finally {
+					updatingTool = false;
 				}
-			} catch {
-				// Daemon might not be started yet; first call will auto-start it.
+			} catch (err) {
+				if (seq === refreshSeq && sessionContext) reportConnectionFailure(sessionContext, "Cant tool information unavailable", err);
 			}
 		};
 
@@ -253,13 +250,13 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			const [sub, arg] = args.trim().split(/\s+/).filter(Boolean);
 			if (!sub || sub === "status") {
 				try {
-					const pong = await client.ping();
+					const pong = await client.checkedPing();
 					ctx.ui.notify(
-						`Cant v${pong.version} (pid ${pong.pid}) · mode=${mode} · lang=${language} · driver=${workerDriver} · drivers=[${pong.drivers.join(", ")}] · socket=${client.socketPath}`,
+						terminalText(`Cant v${pong.version} (pid ${pong.pid}) · mode=${mode} · lang=${pong.language} · driver=${workerDriver} · drivers=[${pong.drivers.join(", ")}] · socket=${client.socketPath} · binary=${client.binaryPath}`),
 						"info",
 					);
 				} catch (err) {
-					ctx.ui.notify(`Cant daemon unavailable: ${err instanceof Error ? err.message : String(err)}`, "error");
+					ctx.ui.notify(terminalText(`Cant daemon unavailable: ${err instanceof Error ? err.message : String(err)}`), "error");
 				}
 				return;
 			}
@@ -293,7 +290,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		const reportConnectionFailure = (ctx: ExtensionContext, problem: string, err: unknown) => {
 			const reason = err instanceof Error ? err.message : String(err);
 			const message = terminalText(
-				`${problem}: ${reason}\nCant socket: ${JSON.stringify(client.socketPath)}. ` +
+				`${problem}: ${reason}\nCant socket: ${JSON.stringify(client.socketPath)}, binary: ${JSON.stringify(client.binaryPath)}. ` +
 				"If Cant was updated, restart only that socket with cant --socket <path> restart, then /reload in Pi. " +
 				"Restarting discards shared jobs and REPL state.",
 			);
@@ -302,7 +299,13 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		};
 
 		const connectDaemon = async (ctx: ExtensionContext) => {
+			language = await client.language();
+			if (disposed) return;
 			await bridge.attach();
+			if (disposed) {
+				bridge.dispose();
+				return;
+			}
 			const sub = jobsUi.startSubscription(ctx).catch((err) => {
 				reportConnectionFailure(ctx, "Cant job and channel notifications unavailable (retrying)", err);
 			});
@@ -335,21 +338,22 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 			const codemode = declared("codemode");
 			if (directRepl && codemode) {
 				prompt.promptGuidelines.push(
-					"Prefer direct repl for ongoing workspace work. Use Pi codemode for Pi-specific tools or JavaScript orchestration when useful. Codemode's tools.repl shares the Steel workspace; store()/load() do not.",
+					"Prefer direct repl for ongoing workspace work. Use Pi codemode for Pi-specific tools or JavaScript orchestration when useful. Codemode's tools.repl shares the Cant workspace; store()/load() do not.",
 				);
 			}
 
 			// Pi handles skills when read or bash is selected, even behind codemode.
 			if (prompt.sections.skills || selected("read") || selected("bash")) return;
-			if (!selected("repl") || (!directRepl && !codemode)) return;
+			if (!language || !selected("repl") || (!directRepl && !codemode)) return;
 			if (disabledNamespaces.some((name) => ["files", "files.read"].includes(name.trim().replaceAll("/", ".")))) return;
 			const skills = formatSkillsForPrompt(prompt.skills, "indirect").trim();
 			if (!skills) return;
 			const reader = directRepl ? "repl" : "Pi codemode to call tools.repl";
-			prompt.sections.skills = `Use ${reader} with op="eval" and files/read to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
+			prompt.sections.skills = `Use ${reader} with op="eval" and ${GUESTS[language].reader} (${GUESTS[language].source}) to load a skill's SKILL.md by its absolute path.\n\n${skills}`;
 		});
 
 		pi.on("session_start", (_event, ctx) => {
+			sessionContext = ctx;
 			startupTools ??= pi.getActiveTools();
 			bridge.setProviders(collectReplCapabilities(pi.events, ctx.mode === "tui" && ctx.hasUI));
 			bridge.setContext(ctx);
@@ -362,6 +366,8 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		});
 
 		pi.on("session_shutdown", async () => {
+			disposed = true;
+			refreshSeq++;
 			await replOverlay.close();
 			jobsUi.dispose();
 			bridge.dispose();

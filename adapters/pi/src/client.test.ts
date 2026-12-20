@@ -6,8 +6,37 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CantClient, type DaemonEvent } from "./client.ts";
+import { CantClient, resolveCantBinary, type DaemonEvent } from "./client.ts";
 import { collectForwardedEnv } from "./index.ts";
+
+test("binary selection honors explicit paths then PATH, without consulting checkout targets", async (t) => {
+	assert.equal(resolveCantBinary({}), "cant");
+	assert.equal(resolveCantBinary({ CANT_BIN: " /workspace/demo/cant " }), "/workspace/demo/cant");
+	const dir = mkdtempSync(join(tmpdir(), "cant-missing-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const options = { socketPath: join(dir, "demo.sock"), binaryPath: join(dir, "missing-cli") };
+	await assert.rejects(new CantClient(options).ping(), /Cannot start .*missing-cli on .*demo\.sock/);
+	await assert.rejects(new CantClient({ ...options, autoSpawn: false }).ping(), /connect ENOENT/);
+});
+
+test("pin exactly one known language and never silently renegotiate after a switch", async (t) => {
+	for (const languages of [undefined, "steel", [], ["other"], ["steel", "monty"], ["monty", "monty"]]) {
+		const client = new CantClient();
+		t.mock.method(client, "ping", async () => ({ languages }));
+		await assert.rejects(client.language(), /expected one guest/);
+	}
+	const client = new CantClient({ expectedLanguage: "monty" });
+	let id = "monty";
+	const ping = t.mock.method(client, "ping", async () => ({ languages: [id] }));
+	assert.deepEqual(await Promise.all([client.language(), client.language()]), ["monty", "monty"]);
+	assert.equal(ping.mock.callCount(), 1);
+	id = "steel";
+	await assert.rejects(client.checkedPing(), /expected monty.*steel.*reload/);
+	assert.equal(await client.language(), "monty");
+	await assert.rejects(client.repl({ sessionId: "demo", cwd: "/workspace/demo", language: "steel" }, { op: "close" }), /expected monty.*steel/);
+	t.mock.method(client, "request", async () => ({ input_schema: { properties: { language: { enum: [id] } } } }));
+	await assert.rejects(client.toolInfo({ language: "monty" }), /expected monty.*steel/);
+});
 
 test("attachAdapter rejects immediately when daemon returns an error frame (e.g. stale daemon)", async () => {
 	const sock = join(tmpdir(), `cant-stale-test-${randomUUID().slice(0, 8)}.sock`);
@@ -102,6 +131,9 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 		assert.ok(pong.languages.includes("steel"));
 		assert.ok(pong.drivers.includes("pi"));
 		assert.ok(pong.drivers.includes("agy"));
+		const info = await client.toolInfo({ language: await client.language(), sessionId });
+		assert.match(info.inputSchema.properties?.code?.description ?? "", /Steel Scheme/);
+		assert.match(info.inputSchema.properties?.inputs?.description ?? "", /\(input 'key\)/);
 
 		const events: DaemonEvent[] = [];
 		const unsub = await client.subscribe(sessionId, (ev) => events.push(ev));

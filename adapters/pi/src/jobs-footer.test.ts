@@ -385,7 +385,7 @@ test("delivers incoming channel_message events via pi.sendMessage with triggerTu
 	assert.match(sent[0].msg.content, /ch-1/);
 	assert.match(sent[0].msg.content, /frontend/);
 	assert.match(sent[0].msg.content, /Does \/login expect access_token\?/);
-	assert.match(sent[0].msg.content, /channels\/send/);
+	assert.match(sent[0].msg.content, /Reply in Cant channel ch-1/);
 	assert.equal(sent[0].opts.triggerTurn, true);
 	assert.equal(sent[0].opts.deliverAs, "followUp");
 	ui.dispose();

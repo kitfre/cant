@@ -3,7 +3,7 @@ import { Editor, Text, truncateToWidth, visibleWidth, type Component, type Focus
 import type { ReplRequest, ReplToolResponse } from "./client.ts";
 import { terminalText } from "./rendering.ts";
 
-const HELP = `Enter Steel Scheme to evaluate in the agent's shared workspace.
+const help = (language: string) => `Enter ${language} to evaluate in the agent's shared workspace.
 :vars [name]       Inspect user bindings or one named binding
 :history [id]      List recent submissions or show retained source
 :load id           Prefill retained source in the editor without running it
@@ -200,7 +200,7 @@ function parsePositiveId(value: string | undefined): number {
 export function registerReplOverlayCommand(
 	pi: ExtensionAPI,
 	options: {
-		language: () => string;
+		language: () => string | undefined;
 		transcript: ReplTranscript;
 		run: (request: ReplRequest, ctx: ExtensionContext, signal: AbortSignal) => Promise<ReplToolResponse>;
 	},
@@ -217,17 +217,22 @@ export function registerReplOverlayCommand(
 	pi.registerCommand("repl", {
 		description: "Open an interactive Cant REPL window sharing the agent's live workspace",
 		async handler(_args, ctx) {
-			if (!ctx.hasUI) {
+			if (!ctx.hasUI || ctx.mode !== "tui") {
 				ctx.ui.notify("The /repl window requires an interactive terminal UI.", "warning");
 				return;
 			}
 			if (opening) return opening;
+			const language = options.language();
+			if (!language) {
+				ctx.ui.notify("Cant guest unavailable. Check /cant status before opening /repl.", "warning");
+				return;
+			}
 			let overlayHandle: OverlayHandle | undefined;
 			opening = ctx.ui
 				.custom<void>(
 					(tui, theme, keys, done) => {
 						const win = new ReplWindow(tui, theme, keys, {
-							language: options.language(),
+							language,
 							transcript: options.transcript,
 							done: () => {
 								activeWindow = undefined;
@@ -236,7 +241,7 @@ export function registerReplOverlayCommand(
 							async submit(source, signal) {
 								const trimmed = source.trim();
 								if (trimmed === ":help") {
-									options.transcript.append(HELP);
+									options.transcript.append(help(language));
 									return undefined;
 								}
 								if (trimmed === ":reset") {

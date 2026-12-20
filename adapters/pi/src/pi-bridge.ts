@@ -8,10 +8,11 @@ import {
 	type AgentSession,
 	type ExtensionContext,
 	type ExtensionToolContext,
+	type ToolDefinition,
 	type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import type { AdapterHandle, CantClient, ExternalCapabilitySpec, ExternalWorkerSpec } from "./client.ts";
+import { CantClient, type AdapterHandle, type ExternalCapabilitySpec, type ExternalWorkerSpec, type ReplRequest, type WorkspaceKey } from "./client.ts";
+import { GUESTS, workerParameters } from "./guest.ts";
 
 import type { ReplCapability } from "./repl-providers.ts";
 
@@ -116,6 +117,33 @@ function tryExtractJson(text: string): unknown {
 	}
 }
 
+// Restrict the SDK at construction, before session_start or any model request.
+export async function workerLoadout(client: CantClient, spec: ExternalWorkerSpec) {
+	const key = {
+		sessionId: spec.sessionId ?? `pi-worker-${randomUUID().slice(0, 10)}`,
+		cwd: spec.cwd,
+		language: await client.language(),
+		disabledNamespaces: ["agents", "background"],
+	};
+	const customTools: ToolDefinition[] = [];
+	if (spec.capabilities?.length !== 0) {
+		const info = await client.toolInfo(key);
+		await client.checkedPing();
+		const guest = GUESTS[key.language];
+		customTools.push({
+			name: "repl",
+			label: `Cant ${guest.name} Worker REPL`,
+			description: `Persistent ${guest.source} REPL for this task. Use search and describe to discover available bindings.`,
+			parameters: workerParameters(info),
+			async execute(_id, params, signal) {
+				const reply = await client.repl(key, params as ReplRequest, signal);
+				return { content: [{ type: "text", text: reply.text }], details: {}, isError: reply.isError };
+			},
+		});
+	}
+	return { key, loadout: { tools: customTools.map(tool => tool.name), customTools } };
+}
+
 /**
  * Bridges a live Pi session onto the Cant daemon's reverse-RPC channel:
  * 1. Publishes Pi MCP tools and opted-in extension capabilities in the session REPL.
@@ -195,6 +223,9 @@ export class PiBridge {
 				if (!this.activeToolCtx) {
 					throw new Error(`Pi tool context unavailable while invoking ${toolName}; MCP execution requires an active agent repl turn.`);
 				}
+				if (!this.latestCapabilities.some(cap => cap.toolName === toolName) || !this.activeToolCtx.tools.some(tool => tool.name === toolName)) {
+					throw new Error(`Pi MCP tool ${toolName} is not callable in this REPL turn.`);
+				}
 				const outcome = await this.activeToolCtx.executeTool(toolName, args, { signal: this.activeToolCtx.signal });
 				if (outcome.isError) {
 					const msg = outcome.result.content
@@ -219,58 +250,20 @@ export class PiBridge {
 	): Promise<{ text: string; data?: unknown; usage?: unknown }> {
 		const agentDir = getAgentDir();
 		const settingsManager = SettingsManager.create(spec.cwd, agentDir);
-		const workerSessionId = spec.sessionId ?? `pi-worker-${randomUUID().slice(0, 10)}`;
-		const cantClient = this.client;
-
-		// Give the fresh Pi SDK worker a scoped `repl` tool backed by cant daemon.
-		const workerExtension = {
-			name: "cant-worker",
-			hidden: true,
-			factory: (workerPi: any) => {
-				workerPi.registerTool({
-					name: "repl",
-					label: "Cant Worker REPL",
-					description: "Local Steel Scheme REPL for this delegated worker task. Keep data with define. Filter and group with (->> rows (filter (lambda (r) (get r 'ok))) (group-by 'team) (map-values length)). Use pluck, sort-by, stats/describe, csv/parse, jsonl/parse, (results), (shape (result 42)) and page.",
-					parameters: Type.Object({
-						op: Type.Union([
-							Type.Literal("eval"),
-							Type.Literal("inspect"),
-							Type.Literal("search"),
-							Type.Literal("describe"),
-						]),
-						code: Type.Optional(Type.String()),
-						inputs: Type.Optional(Type.Record(Type.String(), Type.String())),
-						name: Type.Optional(Type.String()),
-						query: Type.Optional(Type.String()),
-					}),
-					async execute(_id: string, params: any, toolSignal?: AbortSignal) {
-						const reply = await cantClient.repl(
-							{
-								sessionId: workerSessionId,
-								cwd: spec.cwd,
-								language: "steel",
-								// Prevent recursive delegation inside workers
-								disabledNamespaces: ["agents", "background"],
-							},
-							params,
-							toolSignal,
-						);
-						return { content: [{ type: "text", text: reply.text }], details: {}, isError: reply.isError };
-					},
-				});
-				workerPi.on("session_start", () => {
-					const hasCaps = spec.capabilities === undefined || spec.capabilities.length > 0;
-					workerPi.setActiveTools(hasCaps ? ["repl"] : []);
-				});
-			},
-		};
+		// The daemon may select any attached Pi adapter, not necessarily the caller's.
+		const cantClient = new CantClient({
+			socketPath: this.client.socketPath,
+			expectedLanguage: await this.client.language(),
+			autoSpawn: false,
+		});
+		const { key, loadout } = await workerLoadout(cantClient, spec);
+		signal.throwIfAborted();
 
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: spec.cwd,
 			agentDir,
 			settingsManager,
 			noExtensions: true,
-			extensionFactories: [workerExtension as any],
 			appendSystemPrompt: [
 				"You are a focused, fresh-context delegated worker. Complete the task concisely and accurately using your available tools.",
 			],
@@ -283,11 +276,12 @@ export class PiBridge {
 			agentDir,
 			settingsManager,
 			resourceLoader,
+			...loadout,
 			sessionManager: SessionManager.inMemory(spec.cwd),
 			...(parentModel ? { model: parentModel } : {}),
 		});
 
-		return runPreparedWorker(session, cantClient, workerSessionId, spec, emitProgress, signal);
+		return runPreparedWorker(session, cantClient, key, spec, emitProgress, signal);
 	}
 
 	dispose(): void {
@@ -300,7 +294,7 @@ export class PiBridge {
 export async function runPreparedWorker(
 	session: Pick<AgentSession, "abort" | "subscribe" | "followUp" | "prompt" | "dispose">,
 	cantClient: Pick<CantClient, "subscribe" | "repl">,
-	workerSessionId: string,
+	key: WorkspaceKey,
 	spec: ExternalWorkerSpec,
 	emitProgress: (chunk: string) => void,
 	parentSignal: AbortSignal,
@@ -331,11 +325,11 @@ export async function runPreparedWorker(
 	let unsubComms: (() => void) | undefined;
 	if (spec.channels && spec.channels.length > 0) {
 		unsubComms = await cantClient
-			.subscribe(workerSessionId, (ev) => {
+			.subscribe(key.sessionId, (ev) => {
 				if (ev.event !== "channel_message") return;
 				const n = ev.notice;
 				const label = n.channelName ? `#${n.channelName}` : n.channelId;
-				const msg = `[cant channel ${label} from ${n.fromHandle}]\n${n.body}\nReply with: (channels/send "${n.channelId}" "...")`;
+				const msg = `[cant channel ${label} from ${n.fromHandle}]\n${n.body}\nReply in Cant channel ${n.channelId}.`;
 				void session.followUp(msg).catch(() => undefined);
 			})
 			.catch(() => undefined);
@@ -355,6 +349,6 @@ export async function runPreparedWorker(
 		unsubComms?.();
 		unsubscribe();
 		session.dispose();
-		void cantClient.repl({ sessionId: workerSessionId, cwd: spec.cwd }, { op: "close" }).catch(() => undefined);
+		void cantClient.repl(key, { op: "close" }).catch(() => undefined);
 	}
 }

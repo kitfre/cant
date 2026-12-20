@@ -1,10 +1,22 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+
+export type GuestId = "steel" | "monty";
+
+export interface ToolInfo {
+	name: string;
+	description: string;
+	inputSchema: {
+		properties?: {
+			language?: { enum?: string[] };
+			code?: { description?: string };
+			inputs?: { description?: string };
+		};
+	};
+}
 
 export type ReplOrigin = "user" | "all";
 
@@ -20,7 +32,7 @@ export type ReplRequest =
 export interface WorkspaceKey {
 	sessionId: string;
 	cwd: string;
-	language?: string;
+	language: GuestId;
 	disabledNamespaces?: string[];
 	workerDriver?: string;
 	env?: Record<string, string>;
@@ -170,18 +182,16 @@ export function defaultSocketPath(): string {
 	return join(tmpdir(), `cant-${uid}.sock`);
 }
 
-export function resolveCantBinary(): string {
-	const explicit = process.env.CANT_BIN?.trim();
-	if (explicit) return explicit;
-	const here = dirname(fileURLToPath(import.meta.url));
-	const candidates = [
-		resolve(here, "../../../target/release/cant"),
-		resolve(here, "../../../target/debug/cant"),
-	];
-	for (const candidate of candidates) {
-		if (existsSync(candidate)) return candidate;
+export function resolveCantBinary(env = process.env): string {
+	return env.CANT_BIN?.trim() || "cant";
+}
+
+function guestId(languages: unknown, socket: string, expected?: string): GuestId {
+	const id = Array.isArray(languages) && languages.length === 1 ? languages[0] : undefined;
+	if ((id !== "steel" && id !== "monty") || (expected !== undefined && expected !== id)) {
+		throw new Error(`Cant socket ${socket}: expected ${expected ?? "one guest (steel or monty)"}, got ${JSON.stringify(languages)}. Check daemon configuration and /reload Pi.`);
 	}
-	return "cant";
+	return id;
 }
 
 function connectSocket(socketPath: string): Promise<Socket> {
@@ -219,7 +229,13 @@ export class CantClient {
 	readonly socketPath: string;
 	readonly binaryPath: string;
 
-	constructor(options?: { socketPath?: string; binaryPath?: string }) {
+	private readonly autoSpawn: boolean;
+	private readonly expectedLanguage?: string;
+	private pinned?: Promise<GuestId>;
+
+	constructor(options?: { socketPath?: string; binaryPath?: string; autoSpawn?: boolean; expectedLanguage?: string }) {
+		this.autoSpawn = options?.autoSpawn ?? true;
+		this.expectedLanguage = options?.expectedLanguage;
 		this.socketPath = options?.socketPath ?? defaultSocketPath();
 		this.binaryPath = options?.binaryPath ?? resolveCantBinary();
 	}
@@ -227,10 +243,15 @@ export class CantClient {
 	async connectOrSpawn(): Promise<Socket> {
 		try {
 			return await connectSocket(this.socketPath);
-		} catch {
+		} catch (err) {
+			if (!this.autoSpawn) throw err;
 			const child = spawn(this.binaryPath, ["daemon", "--socket", this.socketPath], {
 				detached: true,
 				stdio: "ignore",
+			});
+			await new Promise<void>((resolve, reject) => {
+				child.once("spawn", resolve);
+				child.once("error", (err) => reject(new Error(`Cannot start ${this.binaryPath} on ${this.socketPath}: ${err.message}`)));
 			});
 			child.unref();
 			for (let attempt = 0; attempt < 50; attempt++) {
@@ -241,7 +262,7 @@ export class CantClient {
 					// retry
 				}
 			}
-			throw new Error(`Timed out waiting for cant daemon on ${this.socketPath}`);
+			throw new Error(`Timed out waiting for ${this.binaryPath} daemon on ${this.socketPath}`);
 		}
 	}
 
@@ -249,6 +270,10 @@ export class CantClient {
 		if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 		const socket = await this.connectOrSpawn();
 		return new Promise<T>((resolveResp, rejectResp) => {
+			if (signal?.aborted) {
+				socket.destroy();
+				return rejectResp(signal.reason);
+			}
 			let settled = false;
 			const finish = (fn: () => void) => {
 				if (settled) return;
@@ -278,24 +303,35 @@ export class CantClient {
 	}
 
 	async ping(): Promise<{ version: string; pid: number; languages: string[]; drivers: string[] }> {
-		return this.request({ type: "ping" });
+		return this.request({ type: "ping" }, AbortSignal.timeout(5_000));
 	}
 
-	async toolInfo(options?: { language?: string; disabledNamespaces?: string[]; sessionId?: string }): Promise<{
-		name: string;
-		description: string;
-		inputSchema: unknown;
-	}> {
-		const res = await this.request<{ type: string; name: string; description: string; input_schema: unknown }>({
+	/** A failed negotiation also stays failed until reload: never replay code under another guest. */
+	language(): Promise<GuestId> {
+		return this.pinned ??= this.ping().then(({ languages }) => guestId(languages, this.socketPath, this.expectedLanguage));
+	}
+
+	async checkedPing() {
+		const language = await this.language();
+		const pong = await this.ping();
+		guestId(pong.languages, this.socketPath, language);
+		return { ...pong, language };
+	}
+
+	async toolInfo(options: { language: GuestId; disabledNamespaces?: string[]; sessionId?: string }): Promise<ToolInfo> {
+		guestId([options.language], this.socketPath, await this.language());
+		const res = await this.request<{ type: string; name: string; description: string; input_schema: ToolInfo["inputSchema"] }>({
 			type: "tool_info",
-			language: options?.language ?? "steel",
-			disabled_namespaces: options?.disabledNamespaces ?? [],
-			...(options?.sessionId ? { session_id: options.sessionId } : {}),
-		});
+			language: options.language,
+			disabled_namespaces: options.disabledNamespaces ?? [],
+			...(options.sessionId ? { session_id: options.sessionId } : {}),
+		}, AbortSignal.timeout(5_000));
+		guestId(res.input_schema?.properties?.language?.enum, this.socketPath, options.language);
 		return { name: res.name, description: res.description, inputSchema: res.input_schema };
 	}
 
 	async repl(key: WorkspaceKey, request: ReplRequest, signal?: AbortSignal): Promise<ReplToolResponse> {
+		guestId([key.language], this.socketPath, await this.language());
 		const res = await this.request<{
 			type: "repl";
 			text: string;
