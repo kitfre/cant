@@ -5,9 +5,47 @@ use std::{
 use tempfile::{Builder, TempDir};
 use tokio::process::{Child, Command};
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+mod janet;
+
+#[derive(Clone)]
+pub enum RunnerExecutable {
+    Path(PathBuf),
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    PinnedJanet(janet::PinnedJanet),
+}
+
+impl From<PathBuf> for RunnerExecutable {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl From<&str> for RunnerExecutable {
+    fn from(path: &str) -> Self {
+        Self::Path(path.into())
+    }
+}
+
+impl std::fmt::Display for RunnerExecutable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{}", path.display()),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Self::PinnedJanet(_) => f.write_str("pinned Janet runner"),
+        }
+    }
+}
+
+impl std::fmt::Debug for RunnerExecutable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 #[derive(Debug)]
 pub struct RunnerCommand {
-    pub executable: PathBuf,
+    pub executable: RunnerExecutable,
     pub args: Vec<OsString>,
 }
 
@@ -19,8 +57,11 @@ pub(crate) struct RunnerProcess {
 impl RunnerCommand {
     pub(crate) fn spawn(&self) -> io::Result<RunnerProcess> {
         // Resolve relative overrides before changing the child's working directory.
-        let executable = std::path::absolute(&self.executable)?;
-        let mut command = Command::new(executable);
+        let mut command = match &self.executable {
+            RunnerExecutable::Path(path) => Command::new(std::path::absolute(path)?),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            RunnerExecutable::PinnedJanet(pin) => pin.command(),
+        };
         command.args(&self.args);
         Self::launch(command)
     }
@@ -52,24 +93,17 @@ impl RunnerCommand {
     pub(crate) fn spawn_janet(
         &self,
     ) -> io::Result<(RunnerProcess, std::fs::File, std::os::unix::net::UnixStream)> {
-        use std::os::{
-            fd::AsRawFd,
-            unix::{fs::OpenOptionsExt, net::UnixStream},
-        };
-        if !self.args.is_empty() || !self.executable.is_absolute() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        if !self.args.is_empty() || !self.executable.is_direct() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // Pin the configured direct executable across exec and the identity check.
-        let exe = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.executable)?;
+        let exe = self.executable.janet_reader()?;
         let (socket, passed) = UnixStream::pair()?;
         let fd = passed.as_raw_fd();
         if !exe.metadata()?.is_file() || exe.as_raw_fd() < 3 || fd < 3 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut command = Command::new(format!("/proc/self/fd/{}", exe.as_raw_fd()));
+        let mut command = Command::new(janet::proc_fd(&exe));
         command.arg(format!("{}{fd}", cant_protocol::runner::janet::FD_ARG));
         // SAFETY: only async-signal-safe fcntl in the child. Never clear
         // CLOEXEC in the parent, which may be launching unrelated processes.

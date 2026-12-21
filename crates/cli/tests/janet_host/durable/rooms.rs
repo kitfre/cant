@@ -41,15 +41,22 @@ pub(super) async fn run(root: &Path, seed: bool, scenario: Scenario) {
             root.join(suffix).as_os_str()
         );
     }
+    let language = match scenario {
+        Scenario::Views => pinned::language(root, seed).await,
+        Scenario::Rooms | Scenario::Mounts => JanetLanguage::new(WORKER.into()),
+    };
     let Disk {
         mgr,
         key,
         session,
         mut rx,
         ..
-    } = Disk::with_spec_for(root, spec(), VIEWER);
+    } = Disk::with_spec_for(root, spec(), VIEWER, language);
     capabilities::workspace::register(mgr.catalog());
     comms::env_capabilities::register(mgr.catalog());
+    if seed && matches!(scenario, Scenario::Views) {
+        pinned::concurrent_starts(&mgr, &key).await;
+    }
     let mgr = Arc::new(mgr);
     let guard = DaemonSocketGuard::bind(&socket).await.unwrap();
     let meta = socket.symlink_metadata().unwrap();

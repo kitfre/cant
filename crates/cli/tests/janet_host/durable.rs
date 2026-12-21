@@ -5,6 +5,8 @@ use std::path::Path;
 
 #[path = "durable/finish.rs"]
 mod finish;
+#[path = "durable/pinned.rs"]
+mod pinned;
 #[path = "durable/restart.rs"]
 mod restart;
 #[path = "durable/rooms.rs"]
@@ -32,10 +34,15 @@ impl Disk {
     }
 
     fn with_spec(root: &Path, adapter: ExternalCapabilitySpec) -> Self {
-        Self::with_spec_for(root, adapter, SID)
+        Self::with_spec_for(root, adapter, SID, JanetLanguage::new(WORKER.into()))
     }
 
-    fn with_spec_for(root: &Path, adapter: ExternalCapabilitySpec, sid: &str) -> Self {
+    fn with_spec_for(
+        root: &Path,
+        adapter: ExternalCapabilitySpec,
+        sid: &str,
+        language: JanetLanguage,
+    ) -> Self {
         let dir = root.join("state");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -62,7 +69,7 @@ impl Disk {
         );
         assert!(rejected.is_empty());
         let mgr = ReplManager::with_store(
-            Arc::new(JanetLanguage::new(WORKER.into())),
+            Arc::new(language),
             Arc::new(CapabilityCatalog::new()),
             hub,
             Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),

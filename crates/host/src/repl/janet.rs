@@ -140,7 +140,7 @@ impl ReplManager {
             || id.program_format != "janet"
             || !self.language.live_namespaces()
             || !command.args.is_empty()
-            || !command.executable.is_absolute()
+            || !command.executable.is_direct()
             || !self.workspaces.try_lock().is_ok_and(|m| m.is_empty())
         {
             return Err("Expected a fresh direct Janet manager.".into());

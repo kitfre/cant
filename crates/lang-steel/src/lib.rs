@@ -41,7 +41,7 @@ impl SteelLanguage {
 impl GuestLanguage for SteelLanguage {
     fn runner_command(&self) -> Result<RunnerCommand, String> {
         Ok(RunnerCommand {
-            executable: self.resolve_runner_path()?,
+            executable: self.resolve_runner_path()?.into(),
             args: vec![],
         })
     }

@@ -48,7 +48,7 @@ impl GuestLanguage for MontyLanguage {
             }
         };
         Ok(RunnerCommand {
-            executable,
+            executable: executable.into(),
             args: vec![],
         })
     }

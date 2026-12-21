@@ -152,10 +152,7 @@ impl RunnerExecutor {
         if self.child.is_none() {
             let process = self.command.spawn().map_err(|e| ExecutorError::Runtime {
                 name: "RunnerLaunchError".into(),
-                message: format!(
-                    "Could not start runner {}: {e}",
-                    self.command.executable.display()
-                ),
+                message: format!("Could not start runner {}: {e}", self.command.executable),
                 console: vec![],
             })?;
 

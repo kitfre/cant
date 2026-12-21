@@ -15,7 +15,7 @@ pub use vocabulary::field_keyword;
 
 use cant_host::capability::CapabilityMeta;
 use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};
-use cant_host::runner_process::RunnerCommand;
+use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::Value;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
@@ -27,11 +27,15 @@ pub const JANET: Language = Language {
 };
 
 pub struct JanetLanguage {
-    executable: PathBuf,
+    executable: RunnerExecutable,
 }
 
 impl JanetLanguage {
     pub fn new(executable: PathBuf) -> Self {
+        Self::with_runner(executable.into())
+    }
+
+    pub fn with_runner(executable: RunnerExecutable) -> Self {
         Self { executable }
     }
 }

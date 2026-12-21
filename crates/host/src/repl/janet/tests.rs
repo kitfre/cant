@@ -139,7 +139,7 @@ impl Idle {
                 duration_ms: 0,
             });
             ws.executor = Some(RunnerExecutor::new(RunnerCommand {
-                executable: dir.path().join("absent"),
+                executable: dir.path().join("absent").into(),
                 args: vec![],
             }));
             ws.meta.set_state(1, true, None);
@@ -449,7 +449,7 @@ impl Idle {
         };
         crate::executor::janet::Opened {
             executor: RunnerExecutor::new(RunnerCommand {
-                executable: self._dir.path().join("absent"),
+                executable: self._dir.path().join("absent").into(),
                 args: vec![],
             }),
             cursor,
