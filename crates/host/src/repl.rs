@@ -19,7 +19,8 @@ use crate::sessions::reply_routes::Snapshot;
 use crate::sessions::{ReplAdmission, SessionManager};
 use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
-    ReplRequest, ReplRoomRoute, ReplToolResponse, RestartReason, WorkspaceKey, WorkspaceSummary,
+    ReplLaunchId, ReplRequest, ReplRoomRoute, ReplToolResponse, RestartReason, WorkspaceKey,
+    WorkspaceSummary,
 };
 use cant_protocol::display::Display;
 use cant_protocol::runner::{
@@ -1125,6 +1126,7 @@ pub(crate) enum ReplTarget<'a> {
     Plain,
     Attached(&'a str),
     Room(&'a ReplRoomRoute),
+    Managed(&'a ReplLaunchId),
 }
 
 // Language is fixed by the manager. A route epoch proves freshness at
@@ -1337,20 +1339,23 @@ impl ReplManager {
         on_admitted: impl FnOnce(ReplAdmission<'_>, &ReplRequest) -> T,
     ) -> Result<(ReplToolResponse, T), String> {
         self.require_language(&key.language)?;
-        let (attached, room) = match target {
-            ReplTarget::Plain => (None, None),
-            ReplTarget::Attached(id) => (Some(id), None),
-            ReplTarget::Room(route) => (None, Some(route)),
-        };
-        if room.is_some() {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
-            let supported = self.checkpoints;
-            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-            let supported = false;
-            if !supported {
+        if key.env.contains_key("CANT_REPL_LAUNCH") {
+            return Err("REPL launch must not be forwarded in the workspace environment.".into());
+        }
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let checkpoints = self.checkpoints;
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+        let checkpoints = false;
+        let attached = match target {
+            ReplTarget::Attached(id) => Some(id),
+            ReplTarget::Room(_route) if !checkpoints => {
                 return Err("Room REPL routing is unavailable.".into());
             }
-        }
+            ReplTarget::Managed(_launch) if !checkpoints => {
+                return Err("Managed REPL routing is unavailable.".into());
+            }
+            _ => None,
+        };
         let sid = key.session_id.clone();
         // Capture before waiting behind another submission, never borrow a later turn.
         let reply = self.sessions.reply_routes.snapshot(&sid);
@@ -1372,7 +1377,7 @@ impl ReplManager {
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let selection = if self.checkpoints {
             Some(
-                self.select_janet(&mut key, pool_sid.as_deref(), &_writer, attached, room)
+                self.select_janet(&mut key, pool_sid.as_deref(), &_writer, target)
                     .await?,
             )
         } else {
@@ -2401,6 +2406,27 @@ mod tests {
         assert_eq!(rows[1]["language"], "Stub");
         assert_eq!(rows[1]["signature"], "(mcp/demo_test/get)");
         assert!(rows.as_array().unwrap()[2..].iter().all(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn managed_target_and_forwarded_stamp_never_downgrade_to_plain() {
+        let mgr = ReplManager::for_test();
+        let mut key: WorkspaceKey = serde_json::from_value(json!({
+            "sessionId": "demo", "cwd": "/workspace/demo", "language": STEEL
+        }))
+        .unwrap();
+        let launch = ReplLaunchId(Uuid::new_v4().to_string());
+        let reject = |_: ReplAdmission<'_>, _: &ReplRequest| panic!("unexpected receipt");
+        let result = mgr
+            .run_target(key.clone(), eval("1"), ReplTarget::Managed(&launch), reject)
+            .await;
+        assert!(matches!(result, Err(reason) if reason.contains("unavailable")));
+        key.env.insert("CANT_REPL_LAUNCH".into(), launch.0);
+        let result = mgr
+            .run_target(key, ReplRequest::Close, ReplTarget::Plain, reject)
+            .await;
+        assert!(matches!(result, Err(reason) if reason.contains("environment")));
+        assert!(mgr.workspaces.lock().await.is_empty());
     }
 
     #[tokio::test]

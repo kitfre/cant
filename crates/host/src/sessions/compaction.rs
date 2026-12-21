@@ -613,6 +613,7 @@ impl CompactionPeakTracker {
 pub(crate) async fn probe_cli_version(program: &OsStr) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.arg("--version")
+        .env_remove("CANT_REPL_LAUNCH")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

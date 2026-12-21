@@ -1,100 +1,182 @@
 //! Resolve durable ownership before queuing, separately from the original REPL key.
-use super::{skills::resolve_live_codex_session_locked, DrainPhase, SessionManager};
+use super::{DrainPhase, InteractiveDriver, SessionManager, SessionSummary, StartSessionOpts};
 use crate::pool::runtime::Writer;
 use crate::store::janet::{Fault, Partition, Scope, ScopeGuard};
-use cant_protocol::daemon::ReplRoomRoute;
+use cant_protocol::daemon::{ReplLaunchId, ReplRoomRoute};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-// A runtime incarnation/generation owns this proof, not the durable locator.
-// Clearing the handle, detaching or replacing the writer drops it synchronously;
-// cancelling the writer also invalidates it, independently of the pool lease.
-pub(super) struct Alias(CancellationToken);
+#[derive(Clone)]
+pub(crate) enum JanetObservation {
+    Direct,
+    Room(ReplRoomRoute),
+    Managed(ReplLaunchId),
+}
 
-impl Drop for Alias {
+// Published once by the initialized Pi writer. A later request can observe
+// this proof but never create or renew one, even for the same native handle.
+pub(super) struct Published {
+    id: ReplLaunchId,
+    stop: CancellationToken,
+}
+
+impl Published {
+    pub(super) fn new(id: ReplLaunchId, writer: &CancellationToken) -> Self {
+        Self {
+            id,
+            stop: writer.child_token(),
+        }
+    }
+}
+
+impl Drop for Published {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.stop.cancel();
     }
 }
 
 impl SessionManager {
+    pub(crate) fn enable_janet_launches(&self) {
+        self.janet_launches.get_or_init(|| ());
+    }
+
+    pub(super) fn check_janet_start(
+        &self,
+        opts: &StartSessionOpts,
+        driver: InteractiveDriver,
+    ) -> Result<(), String> {
+        self.check_janet_launch(
+            driver.name(),
+            opts.cwd.trim(),
+            opts.parent_session_id.as_deref(),
+            opts.channel.as_deref(),
+        )
+    }
+
+    pub(super) fn check_janet_entry(
+        &self,
+        summary: &SessionSummary,
+        requested: Option<InteractiveDriver>,
+    ) -> Result<(), String> {
+        if self.janet_launches.get().is_some()
+            && (summary.id.is_empty() || summary.id.trim() != summary.id || summary.id.len() > 512)
+        {
+            return Err("Invalid managed Janet session ID".into());
+        }
+        self.check_janet_launch(
+            requested
+                .map(InteractiveDriver::name)
+                .unwrap_or(&summary.driver),
+            &summary.cwd,
+            summary.parent_session_id.as_deref(),
+            summary.channel_id.as_deref(),
+        )
+    }
+
+    fn check_janet_launch(
+        &self,
+        driver: &str,
+        cwd: &str,
+        parent: Option<&str>,
+        channel: Option<&str>,
+    ) -> Result<(), String> {
+        if self.janet_launches.get().is_none() {
+            return Ok(());
+        }
+        if driver != "pi" {
+            return Err("Managed Janet sessions require the Pi driver".into());
+        }
+        if parent.is_some() && channel.is_none_or(|id| id.trim().is_empty()) {
+            return Err("Managed Janet child sessions require an explicit room".into());
+        }
+        if !Path::new(cwd).is_absolute()
+            || cwd.len() > 4096
+            || !self
+                .daemon_socket
+                .get()
+                .is_some_and(|p| p.is_absolute() && p.to_str().is_some())
+        {
+            return Err("Managed Janet sessions require an absolute cwd and daemon socket".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn janet_scope(
         &self,
         sid: &str,
         cwd: &str,
         alias: Option<&str>,
         writer: &Writer,
-        route: Option<&ReplRoomRoute>,
+        observation: &JanetObservation,
     ) -> Result<ScopeGuard, Fault> {
         if sid.is_empty() || sid.len() > 512 || cwd.len() > 4096 || !Path::new(cwd).is_absolute() {
             return Err(Fault::Invalid);
         }
-        if sid
-            .strip_prefix("mcp-")
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        if alias.is_some()
+            || sid.starts_with("codex-")
+            || sid.starts_with("worker-")
+            || sid.starts_with("pi-worker-")
+            || sid
+                .strip_prefix("mcp-")
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
         {
             return Err(Fault::Stale);
         }
-        let owner = alias.unwrap_or(sid);
         let proof = self
             .pool()
-            .janet_lease(writer, owner, Path::new(cwd))
+            .janet_lease(writer, sid, Path::new(cwd))
             .map_err(|_| Fault::Stale)?;
         let (lease, stop) = match proof {
             Some((id, version, stop)) => (Some((id.0, version.0)), stop),
             None => (None, Default::default()),
         };
         let _gate = self.admit().map_err(|_| Fault::Stale)?;
-        let mut inner = self.inner.lock().unwrap();
-        if sid.starts_with("codex-") != alias.is_some()
-            || resolve_live_codex_session_locked(&inner, sid).as_deref() != alias
-        {
-            return Err(Fault::Stale);
-        }
-        let runtime = if let Some(id) = alias {
-            let runtime = &mut inner.sessions.get_mut(id).ok_or(Fault::Stale)?.runtime;
-            let live = runtime.live.as_ref().ok_or(Fault::Stale)?;
-            Some(
-                runtime
-                    .janet_alias
-                    .get_or_insert_with(|| Alias(live.stop.child_token()))
-                    .0
-                    .clone(),
-            )
-        } else {
-            None
-        };
-        let entry = inner.sessions.get(owner);
-        if entry.is_none() && (sid.starts_with("sess_") || alias.is_some() || lease.is_some()) {
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get(sid);
+        if entry.is_none() && (sid.starts_with("sess_") || lease.is_some()) {
             return Err(Fault::Stale);
         }
         // Keep the comms permit through registry capture: otherwise a reset
         // could revoke zero scopes between validating a route and publishing it.
-        let (partition, _permit) = match (entry, route) {
-            (Some(_), Some(_)) => return Err(Fault::Stale),
-            (Some(entry), None) => match &entry.summary.channel_id {
-                Some(id) => (
-                    Partition::Channel(id.clone()),
-                    Some(self.comms.check_managed_repl_home(sid, owner, id)?),
-                ),
-                // A delegated public default isn't proof of an admitted home.
-                None if entry.summary.parent_session_id.is_some() => return Err(Fault::Stale),
-                None => (Partition::Unbound, None),
-            },
-            (None, Some(route)) => (
+        let (partition, runtime, _permit) = match (entry, observation) {
+            (Some(entry), JanetObservation::Managed(id)) => {
+                let launch = entry.runtime.janet_launch.as_ref().ok_or(Fault::Stale)?;
+                if &launch.id != id
+                    || !entry.runtime.active()
+                    || entry.summary.driver != "pi"
+                    || entry.summary.id != sid
+                    || entry.summary.cwd != cwd
+                {
+                    return Err(Fault::Stale);
+                }
+                let runtime = Some(launch.stop.clone());
+                match &entry.summary.channel_id {
+                    Some(id) => (
+                        Partition::Channel(id.clone()),
+                        runtime,
+                        Some(self.comms.check_managed_repl_home(sid, sid, id)?),
+                    ),
+                    // A delegated public default isn't proof of an admitted home.
+                    None if entry.summary.parent_session_id.is_some() => return Err(Fault::Stale),
+                    None => (Partition::Unbound, runtime, None),
+                }
+            }
+            (None, JanetObservation::Room(route)) => (
                 Partition::Channel(route.channel_id.clone()),
+                None,
                 Some(
                     self.comms
                         .check_repl_route(sid, &route.channel_id, &route.epoch)?,
                 ),
             ),
-            (None, None) => (Partition::Unbound, None),
+            (None, JanetObservation::Direct) => (Partition::Unbound, None, None),
+            _ => return Err(Fault::Stale),
         };
         self.store.as_ref().ok_or(Fault::Private)?.janet_guard(
             Scope {
                 sid: sid.into(),
                 cwd: cwd.into(),
-                owner: entry.map(|_| owner.into()),
+                owner: entry.map(|_| sid.into()),
                 partition,
                 lease,
             },
@@ -120,12 +202,9 @@ impl SessionManager {
     // idle. The separate REPL_RESPONSE ticket covers a self-requested restart.
     pub(crate) fn janet_ticket(&self, guard: &ScopeGuard) -> Result<impl Send + use<>, Fault> {
         let _gate = self.admit().map_err(|_| Fault::Stale)?;
-        let inner = self.inner.lock().unwrap();
+        let _inner = self.inner.lock().unwrap();
         let scope = guard.scope();
-        if guard.is_revoked()
-            || (guard.sid().starts_with("codex-")
-                && resolve_live_codex_session_locked(&inner, guard.sid()) != scope.owner)
-        {
+        if guard.is_revoked() {
             return Err(Fault::Stale);
         }
         Ok(self.drain.ticket(

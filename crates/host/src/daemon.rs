@@ -405,6 +405,31 @@ async fn serve_epoch(
     Ok(restart)
 }
 
+// DaemonRequest requires the right selector for each scoped variant, but ignores
+// unrelated fields for compatibility. Scan just the REPL envelope for extras:
+// aliases make any two selectors a duplicate, even with escaped keys or nulls.
+fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(
+            default,
+            rename = "launch",
+            alias = "route",
+            alias = "workspace_id",
+            deserialize_with = "present"
+        )]
+        selected: bool,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(de).map(|_| true)
+    }
+
+    serde_json::from_str::<Envelope>(line)
+        .is_ok_and(|fields| fields.selected != matches!(target, ReplTarget::Plain))
+}
+
 async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: CancellationToken) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -517,6 +542,7 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 ref workspace_id, ..
             } => ReplTarget::Attached(workspace_id),
             DaemonRequest::ReplRoomV1 { ref route, .. } => ReplTarget::Room(route),
+            DaemonRequest::ReplManagedV1 { ref launch, .. } => ReplTarget::Managed(launch),
             _ => ReplTarget::Plain,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
@@ -555,7 +581,13 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
             }
             DaemonRequest::Repl { key, request }
             | DaemonRequest::ReplRoomV1 { key, request, .. }
+            | DaemonRequest::ReplManagedV1 { key, request, .. }
             | DaemonRequest::ReplAttached { key, request, .. } => 'repl: {
+                if !valid_repl_selector(&line, target) {
+                    break 'repl DaemonResponse::Error {
+                        message: "Conflicting REPL selectors.".into(),
+                    };
+                }
                 // A stale client can still name a restored session. Reject it
                 // before emitting or persisting activity for that session.
                 if let Err(message) = manager.require_language(&key.language) {
@@ -2341,6 +2373,7 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "CANT_WORKER",
     "CANT_WORKER_SESSION_ID",
     "CANT_ROOM_CHANNEL",
+    "CANT_REPL_LAUNCH",
 ];
 
 const STRIPPED_DAEMON_ENV_PREFIXES: &[&str] = &["BEAVER_", "CARGO_PKG_", "CARGO_BIN_EXE_"];
@@ -2477,7 +2510,6 @@ fn daemon_command(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    strip_ephemeral_daemon_env(&mut cmd);
     absolutize_env_path(&mut cmd, "CANT_CONFIG");
     if let Some(dir) = data_dir {
         cmd.env("CANT_DATA_DIR", absolutize_path(dir)?);
@@ -2487,6 +2519,7 @@ fn daemon_command(
     cmd.env("CANT_SOCKET", &abs_socket);
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     absolutize_env_path(&mut cmd, "CANT_MONTY_RUNNER");
+    strip_ephemeral_daemon_env(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2624,12 +2657,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn rpc(manager: &Arc<ReplManager>, req: &DaemonRequest) -> DaemonResponse {
+        raw_rpc(manager, &serde_json::to_string(req).unwrap()).await
+    }
+
+    async fn raw_rpc(manager: &Arc<ReplManager>, payload: &str) -> DaemonResponse {
         let (server, client) = UnixStream::pair().unwrap();
         let sd = CancellationToken::new();
         let task = tokio::spawn(handle_client(server, Arc::clone(manager), sd));
         let (r, mut w) = client.into_split();
-        let payload = format!("{}\n", serde_json::to_string(req).unwrap());
         w.write_all(payload.as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
         w.shutdown().await.unwrap();
         let mut reader = BufReader::new(r);
         let mut line = String::new();
@@ -3346,6 +3383,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn repl_selectors_never_downgrade_or_mix() {
+        let manager = test_manager();
+        // Send raw keys: going through Value would collapse duplicates.
+        for fields in [
+            r#""type":"repl", "launch":"demo-launch""#,
+            r#""type":"repl", "la\u0075nch":null"#,
+            r#""type":"repl", "route":{}"#,
+            r#""type":"repl", "workspace_id":"live""#,
+            r#""type":"repl_managed_v1""#,
+            r#""type":"repl_managed_v1", "launch":"demo-launch", "launch":"other""#,
+            r#""type":"repl_managed_v1", "launch":"demo-launch", "route":null"#,
+            r#""type":"repl_managed_v1", "launch":"demo-launch", "workspace_id":"live""#,
+            r#""type":"repl_room_v1", "route":{"channelId":"ch-1","epoch":"old"}, "launch":"demo-launch""#,
+            r#""type":"repl_attached", "workspace_id":"live", "launch":"demo-launch""#,
+            r#""type":"repl_attached", "workspace_id":"live", "route":null"#,
+        ] {
+            let frame = format!(
+                r#"{{{fields},"key":{{"sessionId":"visitor","cwd":"/workspace/demo"}},"request":{{"op":"history"}}}}"#
+            );
+            let DaemonResponse::Error { message } = raw_rpc(&manager, &frame).await else {
+                panic!("accepted {fields}");
+            };
+            assert!(
+                message.starts_with("Invalid request:") || message == "Conflicting REPL selectors.",
+                "{message}"
+            );
+            assert!(!message.contains("demo-launch"));
+        }
+        assert!(manager.list_workspaces().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repl_managed_v1_routes_every_op_even_without_opt_in() {
+        let manager = test_manager();
+        for op in [
+            "eval", "inspect", "search", "describe", "history", "reset", "close",
+        ] {
+            let mut frame = serde_json::json!({
+                "type":"repl_managed_v1", "launch":"demo-launch",
+                "key":{"sessionId":"visitor", "cwd":"/workspace/demo"}, "request":{"op":op}
+            });
+            match op {
+                "eval" => frame["request"]["code"] = "21".into(),
+                "describe" => frame["request"]["name"] = "demo".into(),
+                _ => {}
+            }
+            assert!(matches!(raw_rpc(&manager, &frame.to_string()).await,
+                DaemonResponse::Error { message } if message == "Managed REPL routing is unavailable."));
+        }
+        assert!(manager.list_workspaces().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn repl_room_v1_fails_closed_without_opt_in() {
         use cant_protocol::daemon::{ReplRequest, ReplRoomRoute, ReplRouteEpoch, WorkspaceKey};
         let manager = test_manager();
@@ -3798,6 +3888,12 @@ pub(crate) mod tests {
 
     #[test]
     fn daemon_env_filter_strips_ephemeral_vars_and_keeps_user_toolchain_vars() {
+        let mut cmd = std::process::Command::new("demo");
+        cmd.env("CANT_REPL_LAUNCH", "demo-launch");
+        strip_ephemeral_daemon_env(&mut cmd);
+        assert!(cmd
+            .get_envs()
+            .any(|(key, value)| key == "CANT_REPL_LAUNCH" && value.is_none()));
         for stripped in [
             "CARGO_TARGET_DIR",
             "CARGO_BUILD_TARGET_DIR",

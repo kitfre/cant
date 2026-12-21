@@ -15,7 +15,9 @@ pub(super) fn configure(cmd: &mut Command, spec: &WorkerSpec) -> Result<(), Stri
 
     // Keep CODEX_HOME, the keyring, provider configuration and credentials in
     // place. Do not copy auth.json or synthesize a different Codex identity.
-    cmd.env("CANT_WORKER", "1").env_remove("CANT_SOCKET");
+    cmd.env("CANT_WORKER", "1")
+        .env_remove("CANT_SOCKET")
+        .env_remove("CANT_REPL_LAUNCH");
     cmd.arg("--strict-config"); // no falling back to unrestricted defaults on bad overrides
     for feature in [
         "plugins",
@@ -111,10 +113,12 @@ mod tests {
     fn launch_overrides_do_not_replace_auth_or_provider_configuration() {
         let mut cmd = Command::new("codex");
         cmd.env("CODEX_HOME", "/private/config")
-            .env("OPENAI_API_KEY", "placeholder");
+            .env("OPENAI_API_KEY", "placeholder")
+            .env("CANT_REPL_LAUNCH", "fixture");
         configure(&mut cmd, &spec()).unwrap();
         let cmd = cmd.as_std();
         let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("CANT_REPL_LAUNCH")], None);
         for (k, v) in [
             ("CODEX_HOME", "/private/config"),
             ("OPENAI_API_KEY", "placeholder"),

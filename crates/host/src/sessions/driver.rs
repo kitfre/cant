@@ -239,6 +239,8 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub launch: Option<cant_protocol::daemon::ReplLaunchId>,
     pub daemon_socket: Option<PathBuf>,
     pub slot_env: std::collections::BTreeMap<String, String>,
     pub session_id: String,
@@ -255,8 +257,14 @@ pub struct InteractiveSpawnEnv {
 impl InteractiveSpawnEnv {
     pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
         cmd.envs(&self.slot_env)
+            .env_remove("CANT_REPL_LAUNCH")
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(launch) = &self.launch {
+            cmd.env("CANT_REPL_LAUNCH", &launch.0)
+                .env_remove("CANT_ROOM_CHANNEL");
+        }
         // Only the serving daemon can select a managed worker's endpoint.
         if let Some(socket) = &self.daemon_socket {
             cmd.env("CANT_SOCKET", socket);

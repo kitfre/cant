@@ -129,6 +129,7 @@ where
                 return value.is_empty() || auto_wrapper.as_ref() != Some(value);
             }
             key != "CANT_POOL_RUSTC_WRAPPER"
+                && key != "CANT_REPL_LAUNCH"
                 && !value.is_empty()
                 && (FORWARDED_ENV_PREFIXES
                     .iter()
@@ -456,6 +457,17 @@ impl RoomPrompts {
             AgentRole::Steward => self.steward.as_deref(),
             AgentRole::Peer => self.peer.as_deref(),
         }
+    }
+}
+
+/// Observed interactive process launch. Not a credential or part of the workspace key.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ReplLaunchId(pub String);
+
+impl std::fmt::Debug for ReplLaunchId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplLaunchId(<redacted>)")
     }
 }
 
@@ -1156,6 +1168,12 @@ pub enum DaemonRequest {
         key: WorkspaceKey,
         request: ReplRequest,
         route: ReplRoomRoute,
+    },
+    /// A managed process must never fall back to unscoped dispatch on an older daemon.
+    ReplManagedV1 {
+        key: WorkspaceKey,
+        launch: ReplLaunchId,
+        request: ReplRequest,
     },
     /// Use the selected live workspace's policy without creating a new workspace.
     ReplAttached {
@@ -2113,6 +2131,49 @@ mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
 
     #[test]
+    fn repl_managed_v1_requires_a_launch_and_cannot_decode_as_legacy() {
+        use super::{DaemonRequest, ReplLaunchId};
+        use serde_json::json;
+
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Legacy {
+            #[serde(rename = "repl")]
+            Plain,
+            ReplRoomV1,
+            ReplAttached,
+        }
+
+        let mut wire = json!({
+            "type": "repl_managed_v1", "request": {"op": "close"},
+            "key": {"sessionId": "visitor", "cwd": "/workspace/demo", "language": "janet", "workerDriver": "pi"}
+        });
+        assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        wire["launch"] = json!(null);
+        assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        wire["launch"] = json!("demo-launch");
+        let req: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(&req, DaemonRequest::ReplManagedV1 { launch: ReplLaunchId(id), .. } if id == "demo-launch")
+        );
+        assert!(!format!("{req:?}").contains("demo-launch"));
+        assert_eq!(serde_json::to_value(req).unwrap(), wire);
+        assert!(serde_json::from_value::<Legacy>(wire.clone()).is_err());
+
+        for mut old in [
+            json!({"type":"repl"}),
+            json!({"type":"repl_attached", "workspace_id":"live"}),
+            json!({"type":"repl_room_v1", "route":{"channelId":"ch-1", "epoch":"generation"}}),
+        ] {
+            old["request"] = wire["request"].clone();
+            old["key"] = wire["key"].clone();
+            let req: DaemonRequest = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(serde_json::to_value(req).unwrap(), old);
+            serde_json::from_value::<Legacy>(old).unwrap();
+        }
+    }
+
+    #[test]
     fn repl_room_v1_requires_a_route_but_old_summaries_still_decode() {
         use super::{ChannelSummary, DaemonRequest};
         use serde_json::json;
@@ -2330,7 +2391,11 @@ mod tests {
             ("BEAVER_WORKSPACE", "/repo/spindle"),
             ("SCCACHE_DIR", "/cache/sccache"),
             ("RUSTC_WRAPPER", "sccache"),
-            ("CANT_FORWARD_ENV", "CUSTOM_TOOL_CACHE, EMPTY_VAR"),
+            (
+                "CANT_FORWARD_ENV",
+                "CUSTOM_TOOL_CACHE, EMPTY_VAR, CANT_REPL_LAUNCH",
+            ),
+            ("CANT_REPL_LAUNCH", "demo-launch"),
             ("CANT_SUB_LLM", "1"),
             ("CUSTOM_TOOL_CACHE", "/cache/custom"),
             ("EMPTY_VAR", ""),
@@ -2359,6 +2424,7 @@ mod tests {
             Some("/cache/custom")
         );
         assert!(!env.contains_key("EMPTY_VAR"));
+        assert!(!env.contains_key("CANT_REPL_LAUNCH"));
         assert!(!env.contains_key("TERM"));
         assert!(!env.contains_key("SSH_AUTH_SOCK"));
     }

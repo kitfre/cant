@@ -163,6 +163,7 @@ async fn probe_pi_models() -> Vec<DiscoveredModel> {
     let program = std::env::var_os("CANT_PI_BIN").unwrap_or_else(|| "pi".into());
     let mut cmd = Command::new(program);
     cmd.arg("--list-models")
+        .env_remove("CANT_REPL_LAUNCH")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

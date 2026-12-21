@@ -321,6 +321,7 @@ impl AgyWorkerDriver {
         cmd.args(["acp", "--stdio"])
             .current_dir(cwd)
             .env("CANT_WORKER", "1")
+            .env_remove("CANT_REPL_LAUNCH")
             .env_remove("CANT_WORKER_SESSION_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

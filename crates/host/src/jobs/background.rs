@@ -137,6 +137,7 @@ async fn short_revision(cwd: &Path) -> Option<String> {
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("CANT_REPL_LAUNCH")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -192,10 +193,9 @@ pub(crate) async fn start_script_job(
 
     let writer = sessions.pool().command(&session_id, &cwd, &mut env)?;
     let resolved_cmd = resolve_script_command(&cwd, &script);
-    let mut cmd = Command::new(&resolved_cmd);
+    let mut cmd = crate::capabilities::process::child_command(&resolved_cmd, &env);
     cmd.args(&argv)
         .current_dir(&cwd)
-        .envs(&env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -819,4 +819,130 @@ pub fn register(catalog: &CapabilityCatalog) {
         }),
         arguments: Arguments::positional(&["id"]),
     })));
+}
+
+#[cfg(all(test, unix))]
+mod launch_tests {
+    use super::*;
+    use crate::sessions::{catalog::ModelCatalogCache, compaction::probe_cli_version};
+    use cant_protocol::daemon::DaemonEvent;
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn probes_drop_inherited_launch() {
+        // Re-enter only this test so the sentinel and fake PATH never affect
+        // another test thread. The probe directory contains no real tools.
+        if env::var_os("TEST_PROBE_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["git", "pi"] {
+                let path = dir.path().join(name);
+                fs::write(
+                    &path,
+                    r#"#!/bin/sh
+[ -z "${CANT_REPL_LAUNCH+x}" ] || exit 1
+case "$1" in
+  --list-models) printf 'provider model\nfixture synthetic-model\n' ;;
+  rev-parse|--version) echo clean ;;
+  *) exit 2 ;;
+esac
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "jobs::background::launch_tests::probes_drop_inherited_launch",
+                ])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("TMPDIR", env::temp_dir())
+                .env("RUST_TEST_THREADS", "4")
+                .env("PATH", dir.path())
+                .env("TEST_PROBE_CHILD", dir.path())
+                .env("CANT_REPL_LAUNCH", "inherited")
+                .current_dir(dir.path())
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success() && dir.path().join("checked").exists());
+            return;
+        }
+        let root = PathBuf::from(env::var_os("TEST_PROBE_CHILD").unwrap());
+        assert_eq!(env::var_os("PATH").unwrap(), root);
+        assert_eq!(env::var("CANT_REPL_LAUNCH").unwrap(), "inherited");
+        let ordinary = crate::capabilities::process::child_command("/bin/sh", &BTreeMap::new())
+            .args(["-c", r#"[ -z "${CANT_REPL_LAUNCH+x}" ]"#])
+            .status()
+            .await
+            .unwrap();
+        assert!(ordinary.success());
+        assert_eq!(short_revision(&root).await.as_deref(), Some("clean"));
+        assert_eq!(
+            probe_cli_version(root.join("pi").as_os_str())
+                .await
+                .as_deref(),
+            Some("clean")
+        );
+        let models = ModelCatalogCache::new().list_models(vec![], true).await;
+        assert!(models.iter().any(|m| m.canonical_id == "synthetic-model"));
+        fs::write(root.join("checked"), "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn commands_pipeline_and_jobs_drop_launch_after_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(JobManager::new(Default::default()));
+        let mut ctx = crate::jobs::unified_tests::make_ctx(jobs.clone(), "fixture");
+        ctx.cwd = dir.path().to_owned();
+        ctx.env
+            .insert("CANT_REPL_LAUNCH".into(), "forwarded".into());
+        ctx.env.insert("KEEP".into(), "base".into());
+        crate::capabilities::process::register(&ctx.catalog);
+        let tool = |name| ctx.catalog.get_by_tool_name(name).unwrap();
+        let overlay = json!({
+            "CANT_REPL_LAUNCH": "explicit", "CANT_REPL_LAUNCH=alias": "invalid", "KEEP": "override"
+        });
+        let check = r#"[ -z "${CANT_REPL_LAUNCH+x}" ] || exit 1; echo "$KEEP""#;
+        let first = json!({"command":"/bin/sh", "args":["-c",check], "env":overlay});
+        let result = tool("__cant_system_exec")
+            .call(&ctx, first.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["stdout"], "override\n");
+        let script = json!({"script":{"kind":"inline","interpreter":"/bin/sh","content":check}});
+        let result = tool("__cant_scripts_run").call(&ctx, script).await.unwrap();
+        assert_eq!(result["stdout"], "base\n");
+        let second = json!({
+            "command": "/bin/sh", "env": overlay,
+            "args": ["-c", format!("read -r line; echo \"$line\"; {check}")]
+        });
+        let pipeline = tool("__cant_system_pipeline")
+            .call(&ctx, json!({"steps":[first,second]}))
+            .await
+            .unwrap();
+        assert_eq!(pipeline["ok"], true);
+        assert_eq!(pipeline["stdout"], "override\noverride\n");
+
+        let mut events = jobs.subscribe_events();
+        let job = json!({
+            "script": "/bin/sh", "env": overlay, "notify": "off",
+            "args": ["-c", r#"[ -z "${CANT_REPL_LAUNCH+x}" ] && [ "$KEEP" = override ]"#]
+        });
+        tool("__cant_background_start")
+            .call(&ctx, job)
+            .await
+            .unwrap();
+        let _start = events.try_recv().unwrap();
+        let (_, DaemonEvent::JobUpdated { job }) =
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected terminal job event")
+        };
+        assert_eq!(job.status, "succeeded");
+    }
 }

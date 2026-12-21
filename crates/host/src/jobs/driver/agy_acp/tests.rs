@@ -51,7 +51,8 @@ impl Fixture {
     ) -> Result<WorkerOutcome, String> {
         // Avoid exec'ing a freshly written script while parallel tests fork.
         let mut cmd = Command::new(&self.driver.executable);
-        cmd.arg(self.dir.path().join("agy"));
+        cmd.arg(self.dir.path().join("agy"))
+            .env("CANT_REPL_LAUNCH", "fixture");
         self.driver.run_command(cmd, spec, progress, cancel).await
     }
 
@@ -78,7 +79,8 @@ impl Fixture {
 #[tokio::test]
 async fn streams_text_and_denies_server_requests() {
     let mut fixture = Fixture::new(&format!(
-        r#"{OPEN_SESSION}
+        r#"[ -z "${{CANT_REPL_LAUNCH+x}}" ]
+{OPEN_SESSION}
 read -r model
 printf '%s' "$model" > model.json
 echo '{{"jsonrpc":"2.0","id":3,"result":{{"configOptions":[{{"id":"model","currentValue":"fixture-model"}},{{"id":"mode","currentValue":"auto"}}]}}}}'

@@ -9,6 +9,7 @@ pub(super) use admission::{Intent, Pending};
 use super::*;
 use crate::{
     executor::{ExecutionOutput, PreparedRun},
+    sessions::JanetObservation,
     store::janet::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
 };
 use cant_protocol::runner::janet::{Frontier, MountId};
@@ -69,7 +70,7 @@ impl Durable {
 pub(super) struct Selection {
     pub scope: ScopeGuard,
     pub original: Option<Arc<Mutex<ReplWorkspace>>>,
-    route: Option<ReplRoomRoute>,
+    observation: JanetObservation,
 }
 
 impl ReplManager {
@@ -78,35 +79,37 @@ impl ReplManager {
         key: &mut WorkspaceKey,
         alias: Option<&str>,
         writer: &crate::pool::runtime::Writer,
-        attached: Option<&str>,
-        room: Option<&ReplRoomRoute>,
+        target: ReplTarget<'_>,
     ) -> Result<Selection, String> {
         // An attachment names exactly one existing slot. Recover the original
         // observation, not a freshly listed epoch or the attaching client's env.
-        let (route, prior, original) = if let Some(id) = attached {
-            let slots = self.workspaces.lock().await;
-            let mut matches = slots.iter().filter(|(k, s)| {
-                s.visible()
-                    && k.sid == key.session_id
-                    && k.cwd == key.cwd
-                    && s.meta.workspace_id == id
-            });
-            let (_, slot) = matches.next().ok_or(STALE)?;
-            let watch = slot.watch.as_ref().ok_or(STALE)?;
-            if matches.next().is_some() || watch.scope.is_revoked() {
-                return Err(STALE.into());
+        let (observation, prior, original) = match target {
+            ReplTarget::Plain => (JanetObservation::Direct, None, None),
+            ReplTarget::Room(route) => (JanetObservation::Room(route.clone()), None, None),
+            ReplTarget::Managed(launch) => (JanetObservation::Managed(launch.clone()), None, None),
+            ReplTarget::Attached(id) => {
+                let slots = self.workspaces.lock().await;
+                let mut matches = slots.iter().filter(|(k, s)| {
+                    s.visible()
+                        && k.sid == key.session_id
+                        && k.cwd == key.cwd
+                        && s.meta.workspace_id == id
+                });
+                let (_, slot) = matches.next().ok_or(STALE)?;
+                let watch = slot.watch.as_ref().ok_or(STALE)?;
+                if matches.next().is_some() || watch.scope.is_revoked() {
+                    return Err(STALE.into());
+                }
+                (
+                    watch.observation.clone(),
+                    Some(watch.scope.clone()),
+                    Some(slot.workspace.clone()),
+                )
             }
-            (
-                watch.route.clone(),
-                Some(watch.scope.clone()),
-                Some(slot.workspace.clone()),
-            )
-        } else {
-            (room.cloned(), None, None)
         };
         let scope = self
             .sessions
-            .janet_scope(&key.session_id, &key.cwd, alias, writer, route.as_ref())
+            .janet_scope(&key.session_id, &key.cwd, alias, writer, &observation)
             .map_err(|e| e.to_string())?;
         if prior.is_some_and(|old| !old.same_epoch(&scope)) {
             return Err(STALE.into());
@@ -125,7 +128,7 @@ impl ReplManager {
         }
         Ok(Selection {
             scope,
-            route,
+            observation,
             original,
         })
     }
@@ -149,6 +152,7 @@ impl ReplManager {
         GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
         self.store.enable_janet().map_err(|e| e.to_string())?;
         self.comms.enable_repl_routes();
+        self.sessions.enable_janet_launches();
         self.checkpoints = true;
         Ok(self)
     }
@@ -159,7 +163,7 @@ impl ReplManager {
 pub(super) struct Watch {
     pub published: bool,
     pub scope: ScopeGuard,
-    route: Option<ReplRoomRoute>,
+    observation: JanetObservation,
     _task: AbortOnDropHandle<()>,
 }
 impl Watch {
@@ -188,7 +192,7 @@ impl Watch {
         Self {
             scope,
             published: false,
-            route: selected.route.clone(),
+            observation: selected.observation.clone(),
             _task: AbortOnDropHandle::new(task),
         }
     }

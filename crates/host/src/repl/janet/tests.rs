@@ -61,6 +61,7 @@ impl ReplManager {
         );
         // Exercise the internal lifecycle without opting a stub into real child startup.
         mgr.comms.enable_repl_routes();
+        mgr.sessions.enable_janet_launches();
         mgr.checkpoints = true;
         mgr
     }
@@ -195,6 +196,43 @@ impl Idle {
 }
 
 #[tokio::test]
+async fn unknown_or_missing_launch_cannot_borrow_an_ownerless_workspace() {
+    let f = Idle::new(false).await;
+    let launch = ReplLaunchId(Uuid::new_v4().to_string());
+    let mut reserved = f.key.clone();
+    reserved.session_id = "sess_missing".into();
+    let mut spoof = f.key.clone();
+    spoof
+        .env
+        .insert("CANT_REPL_LAUNCH".into(), launch.0.clone());
+    for (key, target) in [
+        (&f.key, ReplTarget::Managed(&launch)),
+        (&reserved, ReplTarget::Plain),
+        (&reserved, ReplTarget::Managed(&launch)),
+        (&reserved, ReplTarget::Attached(&f.old)),
+        (&spoof, ReplTarget::Plain),
+        (&spoof, ReplTarget::Attached(&f.old)),
+    ] {
+        for request in [eval(), history(), ReplRequest::Reset, ReplRequest::Close] {
+            let rejected = f
+                .mgr
+                .run_target(key.clone(), request, target, |_, _| {
+                    panic!("unexpected receipt")
+                })
+                .await;
+            assert!(rejected.is_err());
+        }
+    }
+    assert_eq!(f.mgr.workspaces.lock().await.len(), 1);
+    f.unchanged(&*f.slot.lock().await);
+    assert!(matches!(
+        f.mgr.store.load(&f.owner, OFFER).await.unwrap(),
+        Load::Empty(_)
+    ));
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
 async fn idle_clean_exit_refuses_old_attachment_and_requires_exact_frontier() {
     let f = Idle::new(false).await;
     f.stale(&f.old, eval()).await;
@@ -233,6 +271,53 @@ async fn idle_live_only_exit_is_sticky_loss_not_cold_recovery() {
     f.mgr.shutdown().await;
 }
 
+impl ReplManager {
+    /// Hold the original slot across revocation and replacement. Every caller
+    /// must leave via its original guard, without a receipt or a workspace lock.
+    pub(crate) async fn assert_queued_janet_revoked<T>(
+        &self,
+        key: &WorkspaceKey,
+        target: ReplTarget<'_>,
+        workspace_id: &str,
+        revoke: impl AsyncFnOnce() -> T,
+    ) -> T {
+        let slot = self
+            .workspaces
+            .lock()
+            .await
+            .values()
+            .find(|s| s.meta.workspace_id == workspace_id)
+            .unwrap()
+            .workspace
+            .clone();
+        let held = slot.lock().await;
+        let mut queued = Vec::new();
+        for target in [target, ReplTarget::Attached(workspace_id)] {
+            for request in [eval(), history(), ReplRequest::Reset, ReplRequest::Close] {
+                let mut call = Box::pin(
+                    self.run_target(key.clone(), request, target, |_, _| panic!("stale receipt")),
+                );
+                tokio::select! {
+                    biased;
+                    _ = &mut call => panic!("did not queue"),
+                    _ = std::future::ready(()) => (),
+                }
+                queued.push(call);
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let result = revoke().await;
+            assert!(held.durable.as_ref().unwrap().scope.is_revoked());
+            for call in queued {
+                assert!(matches!(call.await, Err(reason) if reason == STALE));
+            }
+            result
+        })
+        .await
+        .unwrap()
+    }
+}
+
 #[tokio::test]
 async fn queued_work_and_delayed_old_route_cannot_cross_reset() {
     let f = Idle::new(false).await;
@@ -251,64 +336,44 @@ async fn queued_work_and_delayed_old_route_cannot_cross_reset() {
         )
         .await
         .unwrap();
-    let slot = f
+    let replacement = f
         .mgr
-        .workspaces
-        .lock()
-        .await
-        .values()
-        .find(|s| s.meta.workspace_id == room.workspace_id)
-        .unwrap()
-        .workspace
-        .clone();
-    let held = slot.lock().await;
-    let queued = run(ReplTarget::Room(&route), ReplRequest::Close);
-    let attached = run(ReplTarget::Attached(&room.workspace_id), ReplRequest::Reset);
-    tokio::pin!(queued, attached);
-    // Both requests captured the old guard and are waiting for this slot.
-    tokio::select! {
-        biased;
-        _ = &mut queued => panic!("close did not queue"),
-        _ = &mut attached => panic!("reset did not queue"),
-        _ = std::future::ready(()) => (),
-    }
-    let next = f
-        .mgr
-        .comms
-        .reset_channel(
-            &f.key.session_id,
-            &route.channel_id,
-            None,
-            &[],
-            &[],
-            SessionStatus::Stopped,
+        .assert_queued_janet_revoked(
+            &f.key,
+            ReplTarget::Room(&route),
+            &room.workspace_id,
+            async || {
+                let next = f
+                    .mgr
+                    .comms
+                    .reset_channel(
+                        &f.key.session_id,
+                        &route.channel_id,
+                        None,
+                        &[],
+                        &[],
+                        SessionStatus::Stopped,
+                    )
+                    .unwrap();
+                let fresh = ReplRoomRoute {
+                    channel_id: next.id,
+                    epoch: next.repl_route_epoch.unwrap(),
+                };
+                assert_ne!(fresh, route);
+                f.mgr
+                    .run_target(
+                        f.key.clone(),
+                        history(),
+                        ReplTarget::Room(&fresh),
+                        |_, _| (),
+                    )
+                    .await
+                    .unwrap()
+                    .0
+            },
         )
-        .unwrap();
-    let fresh = ReplRoomRoute {
-        channel_id: next.id,
-        epoch: next.repl_route_epoch.unwrap(),
-    };
-    assert_ne!(fresh, route);
-    let (replacement, ()) = f
-        .mgr
-        .run_target(
-            f.key.clone(),
-            history(),
-            ReplTarget::Room(&fresh),
-            |_, _| (),
-        )
-        .await
-        .unwrap();
+        .await;
     assert_ne!(replacement.workspace_id, room.workspace_id);
-    // Queued callers must be released by revocation, not by executing on
-    // the replacement or waiting for the old workspace to unlock.
-    let (closed, reset) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(queued, attached)
-    })
-    .await
-    .unwrap();
-    assert!(closed.is_err() && reset.is_err());
-    drop(held);
     assert!(run(ReplTarget::Room(&route), history()).await.is_err());
     assert!(run(ReplTarget::Attached(&room.workspace_id), eval())
         .await
@@ -341,8 +406,7 @@ async fn room_defaults_are_per_call_and_close_spares_siblings_and_notices() {
             &mut key,
             None,
             &Default::default(),
-            Some(&first.workspace_id),
-            None,
+            ReplTarget::Attached(&first.workspace_id),
         )
         .await
         .unwrap();

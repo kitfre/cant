@@ -1251,6 +1251,8 @@ mod tests {
         let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
         let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            launch: None,
             daemon_socket: None,
             slot_env: Default::default(),
             session_id: "demo".into(),

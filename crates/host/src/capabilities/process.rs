@@ -136,6 +136,19 @@ async fn capture_stream<R: AsyncRead + Unpin>(
     })
 }
 
+/// Keep the interactive launch stamp out of ordinary children, even after
+/// per-call and workspace build overrides have been merged.
+pub(crate) fn child_command(program: &str, env: &BTreeMap<String, String>) -> Command {
+    let mut cmd = Command::new(program);
+    // Unix serializes overlays as NAME=value; do not admit an embedded `=` alias.
+    cmd.envs(
+        env.iter()
+            .filter(|(key, _)| !key.starts_with("CANT_REPL_LAUNCH=")),
+    )
+    .env_remove("CANT_REPL_LAUNCH");
+    cmd
+}
+
 fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     cmd.process_group(0);
@@ -273,10 +286,9 @@ async fn run_single_command(
     timeout_secs: f64,
     output: OutputOptions<'_>,
 ) -> Result<Value, CapabilityError> {
-    let mut cmd = Command::new(command);
+    let mut cmd = child_command(command, env);
     cmd.args(args)
         .current_dir(cwd)
-        .envs(env)
         .stdin(if stdin_data.is_some() {
             Stdio::piped()
         } else {
@@ -512,10 +524,9 @@ impl Capability for SystemPipeline {
                 .sessions
                 .pool()
                 .command(&ctx.session_id, step_cwd, step_env)?;
-            let mut cmd = Command::new(&*command);
+            let mut cmd = child_command(command, step_env);
             cmd.args(&*argv)
                 .current_dir(step_cwd)
-                .envs(&*step_env)
                 .stderr(Stdio::piped())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true);

@@ -76,7 +76,8 @@ pub(crate) async fn wait_for_status(
 
 #[tokio::test]
 async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
-    let script = r#"if read -r unwanted; then exit 1; fi
+    let script = r#"[ -z "${CANT_REPL_LAUNCH+x}" ] || exit 3
+        if read -r unwanted; then exit 1; fi
         dd if=/dev/zero bs=1024 count=1024 2>/dev/null || exit 2
         printf '%s' "$CANT_SOCKET" > eof"#;
     let prefix_args = vec!["-c".into(), script.into()];
@@ -97,9 +98,15 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     for driver in ["agy", "pi", "codex"] {
         let dir = tempfile::tempdir().unwrap();
         let env = InteractiveSpawnEnv {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            launch: None,
             session_id: "demo".into(),
             daemon_socket: Some(dir.path().join("daemon.sock")),
-            slot_env: [("CANT_SOCKET".into(), "stale.sock".into())].into(),
+            slot_env: [
+                ("CANT_SOCKET".into(), "stale.sock".into()),
+                ("CANT_REPL_LAUNCH".into(), "stale".into()),
+            ]
+            .into(),
             room_channel: None,
             model: None,
             system_prompt: None,
@@ -6572,6 +6579,335 @@ done
     }
 
     #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    use cant_protocol::daemon::ReplLaunchId;
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    impl World {
+        fn managed(
+            &self,
+            mgr: &SessionManager,
+            sid: &str,
+            launch: &ReplLaunchId,
+        ) -> Result<crate::store::janet::ScopeGuard, crate::store::janet::Fault> {
+            mgr.janet_scope(
+                sid,
+                self.fixture.dir.path().to_str().unwrap(),
+                None,
+                &Default::default(),
+                &JanetObservation::Managed(launch.clone()),
+            )
+        }
+    }
+
+    // Simulate a completed handshake in the store/queue tests. Every attachment
+    // has the same native handle for its SID but a different launch ID.
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    fn publish_pi(mgr: &SessionManager, sid: &str) -> (Inbox, ReplLaunchId) {
+        mgr.enable_janet_launches();
+        let inbox = attach(mgr, sid);
+        let id = ReplLaunchId(Uuid::new_v4().to_string());
+        let mut inner = mgr.inner.lock().unwrap();
+        let entry = inner.sessions.get_mut(sid).unwrap();
+        entry.summary.driver = "pi".into();
+        entry.set_driver_handle(Some(
+            serde_json::to_string(&DriverSessionHandle::Pi {
+                session_file: Path::new(&entry.summary.cwd).join(format!("{sid}.jsonl")),
+            })
+            .unwrap(),
+        ));
+        entry.runtime.janet_launch = Some(janet::Published::new(id.clone(), &inbox.stop));
+        (inbox, id)
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[test]
+    fn janet_launch_overrides_slot_and_inherited_env_without_leaking_in_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("fixture.sock");
+        let id = ReplLaunchId(Uuid::new_v4().to_string());
+        let mut env = InteractiveSpawnEnv {
+            launch: Some(id.clone()),
+            session_id: CHIEF.into(),
+            daemon_socket: Some(socket.clone()),
+            slot_env: [
+                "CANT_SOCKET",
+                "CANT_REPL_LAUNCH",
+                "CANT_ROOM_CHANNEL",
+                "CANT_WORKER_SESSION_ID",
+            ]
+            .into_iter()
+            .map(|key| (key.into(), "stale".into()))
+            .collect(),
+            room_channel: None,
+            model: None,
+            system_prompt: None,
+            session_skills: Default::default(),
+            pi_session_file: None,
+            resume_handle: None,
+            strict_native: false,
+        };
+        assert!(!format!("{env:?}").contains(&id.0));
+        for room in [None, Some("ch-demo")] {
+            env.room_channel = room.map(str::to_string);
+            let mut cmd = tokio::process::Command::new("fixture");
+            cmd.env("CANT_ROOM_CHANNEL", "inherited");
+            env.apply_to(&mut cmd);
+            let read = |key: &str| {
+                cmd.as_std()
+                    .get_envs()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .and_then(std::ffi::OsStr::to_str)
+            };
+            assert_eq!(read("CANT_SOCKET"), socket.to_str());
+            assert_eq!(read("CANT_WORKER_SESSION_ID"), Some(CHIEF));
+            assert_eq!(read("CANT_ROOM_CHANNEL"), room);
+            assert_eq!(read("CANT_REPL_LAUNCH"), Some(id.0.as_str()));
+        }
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_replacement_refuses_queued_attached_and_delayed_first_calls() {
+        use crate::repl::{ReplManager, ReplTarget};
+        use cant_protocol::daemon::{ReplRequest, WorkspaceKey};
+        use std::os::unix::fs::PermissionsExt;
+
+        let w = World::new(false, false);
+        let dir = w.fixture.dir.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let repl = ReplManager::for_janet_admission_test(World::open(&w.cfg, dir));
+        let mgr = repl.sessions();
+        let key = WorkspaceKey {
+            session_id: CHIEF.into(),
+            cwd: dir.to_str().unwrap().into(),
+            language: mgr.language.id.into(),
+            disabled_namespaces: vec![],
+            worker_driver: "demo".into(),
+            env: Default::default(),
+        };
+        let history = || ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
+        };
+        let reject = |target, request| {
+            repl.run_target(key.clone(), request, target, |_, _| panic!("stale receipt"))
+        };
+        // The first process never opened a workspace. Neither its SID nor its
+        // native handle may stand in for the process that replaced it.
+        let (_first, delayed) = publish_pi(mgr, CHIEF);
+        let (_second, old) = publish_pi(mgr, CHIEF);
+        assert!(reject(ReplTarget::Managed(&delayed), history())
+            .await
+            .is_err());
+        let (reply, ()) = repl
+            .run_target(key.clone(), history(), ReplTarget::Managed(&old), |_, _| ())
+            .await
+            .unwrap();
+        let (_writer, current, fresh) = repl
+            .assert_queued_janet_revoked(
+                &key,
+                ReplTarget::Managed(&old),
+                &reply.workspace_id,
+                async || {
+                    mgr.reset_session(CHIEF).unwrap();
+                    assert!(w.managed(mgr, CHIEF, &old).is_err());
+                    let (writer, current) = publish_pi(mgr, CHIEF);
+                    let (fresh, ()) = repl
+                        .run_target(
+                            key.clone(),
+                            history(),
+                            ReplTarget::Managed(&current),
+                            |_, _| (),
+                        )
+                        .await
+                        .unwrap();
+                    (writer, current, fresh)
+                },
+            )
+            .await;
+        assert_ne!(fresh.workspace_id, reply.workspace_id);
+        for target in [
+            ReplTarget::Plain,
+            ReplTarget::Managed(&delayed),
+            ReplTarget::Managed(&old),
+            ReplTarget::Attached(&reply.workspace_id),
+        ] {
+            for request in [
+                ReplRequest::Eval {
+                    code: "42".into(),
+                    inputs: Default::default(),
+                },
+                history(),
+                ReplRequest::Reset,
+                ReplRequest::Close,
+            ] {
+                assert!(reject(target, request).await.is_err());
+            }
+        }
+        let (kept, ()) = repl
+            .run_target(key, history(), ReplTarget::Managed(&current), |_, _| ())
+            .await
+            .unwrap();
+        assert!(!reply.is_error && !fresh.is_error && !kept.is_error);
+        assert_eq!(kept.workspace_id, fresh.workspace_id);
+        assert!(mgr.session_activities(CHIEF, 10).unwrap().is_empty());
+        repl.shutdown().await;
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_unsupported_launches_fail_before_binding_or_changing_existing_entries() {
+        let w = World::new(false, false);
+        let dir = w.fixture.dir.path();
+        w.db()
+            .execute(
+                "UPDATE sessions SET driver='pi', channel_id=NULL WHERE id=?1",
+                [CHILD],
+            )
+            .unwrap();
+        let mut mgr = w.boot();
+        let launch = &mut Arc::get_mut(&mut mgr).unwrap().launch;
+        launch.pi.program = dir.join("missing").into();
+        launch.codex.program = dir.join("missing").into();
+        mgr.enable_janet_launches();
+        mgr.daemon_socket.set(dir.join("fixture.sock")).unwrap();
+        let before = mgr.list_sessions().0;
+        let members = || {
+            mgr.comms
+                .list_channels(Some("cli"), false)
+                .into_iter()
+                .find(|c| c.id == w.room)
+                .unwrap()
+                .member_ids
+        };
+        let original = members();
+        for (driver, channel) in [
+            ("agy", Some(w.room.clone())),
+            ("codex", Some(w.room.clone())),
+            ("pi", None),
+        ] {
+            let opts = StartSessionOpts {
+                cwd: dir.to_str().unwrap().into(),
+                driver: driver.into(),
+                channel,
+                parent_session_id: Some(CHIEF.into()),
+                ..Default::default()
+            };
+            let err = mgr.start_session(opts).await.unwrap_err();
+            assert!(err.contains("Managed Janet"));
+        }
+        for sid in [CHIEF, CHILD] {
+            assert!(mgr
+                .wake_session(sid, false)
+                .await
+                .unwrap_err()
+                .contains("Managed Janet"));
+            assert!(mgr
+                .set_runtime_with_options(sid, None, "demo", true)
+                .await
+                .is_err());
+            assert!(mgr.prompt(sid, "demo".into()).await.is_err());
+        }
+        assert!(w.pending(&mgr).is_empty());
+        assert_eq!(members(), original);
+        assert!(!mgr.router_started.load(Ordering::Acquire));
+        assert_eq!(mgr.list_sessions().0, before);
+        w.close(mgr);
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
+    async fn janet_pi_process_cannot_use_its_launch_until_initialized_or_after_reset() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new(false, false);
+        let dir = w.fixture.dir.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut mgr = w.boot();
+        Arc::get_mut(&mut mgr).unwrap().launch.codex.program = dir.join("missing").into();
+        // The fixture relays the environment to the test before answering get_state.
+        let script = r#"set -eu
+read -r init
+[ -z "${CANT_ROOM_CHANNEL+x}" ]
+printf '%s\n' "$CANT_WORKER_SESSION_ID" "$CANT_SOCKET" "$CANT_REPL_LAUNCH" > observation.tmp
+mv observation.tmp observation
+while [ ! -f ready ]; do sleep 0.01; done
+rm ready
+echo '{"id":"init-1","type":"response","success":true,"data":{"version":"fixture"}}'
+cat >/dev/null"#;
+        Arc::get_mut(&mut mgr).unwrap().launch.pi = pi_rpc::PiLaunchConfig {
+            program: "/bin/sh".into(),
+            prefix_args: vec!["-c".into(), script.into()],
+        };
+        mgr.store.as_ref().unwrap().enable_janet().unwrap();
+        mgr.enable_janet_launches();
+        let opts = StartSessionOpts {
+            driver: "pi".into(),
+            cwd: dir.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        assert!(mgr.start_session(opts.clone()).await.is_err());
+        let socket = dir.join("fixture.sock");
+        mgr.daemon_socket.set(socket.clone()).unwrap();
+        let mut events = mgr.subscribe_events();
+        let sid = mgr.start_session(opts).await.unwrap().id;
+        let handshake = async || {
+            let path = dir.join("observation");
+            timeout(Duration::from_secs(5), async {
+                while !path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let message = fs::read_to_string(&path).unwrap();
+            fs::remove_file(path).unwrap();
+            let mut fields = message.lines();
+            assert_eq!(fields.next(), Some(sid.as_str()));
+            assert_eq!(fields.next(), socket.to_str());
+            let launch = ReplLaunchId(fields.next().unwrap().into());
+            assert_eq!(Uuid::parse_str(&launch.0).unwrap().get_version_num(), 4);
+            assert!(w.managed(&mgr, &sid, &launch).is_err());
+            fs::write(dir.join("ready"), "").unwrap();
+            launch
+        };
+        let first = handshake().await;
+        let summary = wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        assert!(!serde_json::to_string(&summary).unwrap().contains(&first.0));
+        let old = w.managed(&mgr, &sid, &first).unwrap();
+        assert!(old.is_managed() && old.partition().channel().is_none());
+        for driver in ["agy", "codex"] {
+            assert!(mgr
+                .set_runtime_with_options(&sid, Some(driver), "demo", true)
+                .await
+                .is_err());
+            assert!(!old.is_revoked());
+        }
+        let handle = || {
+            mgr.inner.lock().unwrap().sessions[&sid]
+                .driver_handle_json
+                .clone()
+                .unwrap()
+        };
+        let original = handle();
+        mgr.reset_session(&sid).unwrap();
+        assert!(old.is_revoked());
+        assert!(w.managed(&mgr, &sid, &first).is_err());
+        mgr.wake_session(&sid, false).await.unwrap();
+        let second = handshake().await;
+        wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+        assert_ne!(first, second);
+        assert_eq!(handle(), original);
+        assert!(w.managed(&mgr, &sid, &first).is_err());
+        let active = w.managed(&mgr, &sid, &second).unwrap();
+        mgr.stop_session(&sid).unwrap();
+        assert!(active.is_revoked());
+        w.close(mgr);
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn managed_repl_receipt_cannot_cross_reset_inside_admission() {
         use crate::repl::{ReplManager, ReplTarget};
@@ -6596,6 +6932,7 @@ done
             };
             mgr.preludes.register_test_kind("demo.card/v1");
             w.publish_outline(mgr);
+            let (_old, launch) = publish_pi(mgr, CHIEF);
             let request = ReplRequest::Eval {
                 code: "42".into(),
                 inputs: Default::default(),
@@ -6603,11 +6940,16 @@ done
             // Run reset after the last workspace check, before the daemon takes
             // a receipt. The retained SID alone now identifies a new generation.
             let (reply, (mut events, stale)) = repl
-                .run_target(key, request, ReplTarget::Plain, |admission, _| {
-                    mgr.reset_channel(&viewer, &w.room, keep).unwrap();
-                    let events = mgr.subscribe_events();
-                    (events, begin_admitted_eval(mgr, admission, "stale"))
-                })
+                .run_target(
+                    key,
+                    request,
+                    ReplTarget::Managed(&launch),
+                    |admission, _| {
+                        mgr.reset_channel(&viewer, &w.room, keep).unwrap();
+                        let events = mgr.subscribe_events();
+                        (events, begin_admitted_eval(mgr, admission, "stale"))
+                    },
+                )
                 .await
                 .unwrap();
             assert!(reply.is_error && reply.submission_id.is_none());
@@ -6622,10 +6964,10 @@ done
 
             // Only live runtimes can publish a preview. Simulate reattachment
             // without launching a driver, then admit the new generation.
-            let _inbox = attach(mgr, CHIEF);
-            let fresh = mgr
-                .janet_scope(CHIEF, cwd, None, &Default::default(), None)
-                .unwrap();
+            assert!(w.managed(mgr, CHIEF, &launch).is_err());
+            let (_inbox, next) = publish_pi(mgr, CHIEF);
+            assert!(w.managed(mgr, CHIEF, &launch).is_err());
+            let fresh = w.managed(mgr, CHIEF, &next).unwrap();
             let receipt = begin_admitted_eval(mgr, ReplAdmission::Janet(&fresh), "fresh").unwrap();
             assert!(matches!(
                 events.try_recv().unwrap().1,
@@ -8827,7 +9169,7 @@ exec sleep 10"#;
 
     #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
-    async fn janet_alias_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
+    async fn janet_pi_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
         use crate::store::janet::{Load, Outcome, ResumeMeta, Save};
         use cant_protocol::runner::janet::{Frontier, Offer};
         use std::os::unix::fs::PermissionsExt;
@@ -8836,33 +9178,8 @@ exec sleep 10"#;
         let mgr = w.boot();
         let store = mgr.store.as_ref().unwrap();
         store.enable_janet().unwrap();
-        let direct = mgr
-            .janet_scope(CHIEF, "/workspace/demo", None, &Default::default(), None)
-            .unwrap();
-        let _first = attach(&mgr, CHIEF);
-        let identify = |thread: &str| {
-            let mut inner = mgr.inner.lock().unwrap();
-            let entry = inner.sessions.get_mut(CHIEF).unwrap();
-            entry.summary.driver = "codex".into();
-            entry.set_driver_handle(Some(
-                serde_json::to_string(&DriverSessionHandle::Codex {
-                    thread_id: thread.into(),
-                })
-                .unwrap(),
-            ));
-        };
-        identify("demo");
-        let capture = || {
-            mgr.janet_scope(
-                "codex-demo",
-                "/workspace/demo",
-                Some(CHIEF),
-                &Default::default(),
-                None,
-            )
-        };
-        let queued = capture().unwrap();
-        assert!(begin_admitted_eval(&mgr, ReplAdmission::Janet(&queued), "alias").is_none());
+        let (_first, first) = publish_pi(&mgr, CHIEF);
+        let queued = w.managed(&mgr, CHIEF, &first).unwrap();
         let offer = Offer {
             version: 1,
             executable: [1; 32],
@@ -8895,15 +9212,16 @@ exec sleep 10"#;
         mgr.register_pins(CHIEF, &old, Some(&queued));
         assert_eq!(mgr.snapshot_pins(CHIEF), old.snapshot());
         assert!(mgr.finish_runtime(CHIEF, 1, RuntimeEnd::Error("synthetic exit".into())));
-        // Detaching an alias does not explicitly unregister its live Pins Arc.
+        // Detaching the writer does not explicitly unregister its live Pins Arc.
         assert!(mgr.snapshot_pins(CHIEF).is_empty());
-        assert!(queued.is_revoked() && !direct.is_revoked());
+        assert!(queued.is_revoked());
         timeout(Duration::from_secs(1), queued.revoked())
             .await
             .unwrap();
-        assert!(capture().is_err());
-        let second = attach(&mgr, CHIEF);
-        let replacement = capture().unwrap();
+        assert!(w.managed(&mgr, CHIEF, &first).is_err());
+        let (_second, second) = publish_pi(&mgr, CHIEF);
+        assert!(w.managed(&mgr, CHIEF, &first).is_err());
+        let replacement = w.managed(&mgr, CHIEF, &second).unwrap();
         assert!(!replacement.same_epoch(&queued));
         let fresh = Arc::new(crate::capabilities::workspace::Pins::default());
         fresh.set_for_test("epoch", json!("fresh"));
@@ -8917,12 +9235,30 @@ exec sleep 10"#;
             store.load(&replacement, offer).await.unwrap(),
             Load::Clean(..)
         ));
-        identify("other");
-        identify("demo");
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(CHIEF).unwrap();
+            let original = entry.driver_handle_json.clone();
+            entry.set_driver_handle(original.clone());
+            assert!(!replacement.is_revoked());
+            entry.set_driver_handle(None);
+            entry.set_driver_handle(original);
+        }
         assert!(replacement.is_revoked());
-        let changed = capture().unwrap();
-        second.stop.cancel();
-        assert!(changed.is_revoked() && !direct.is_revoked());
+        assert!(w.managed(&mgr, CHIEF, &second).is_err());
+        let (writer, third) = publish_pi(&mgr, CHIEF);
+        let active = w.managed(&mgr, CHIEF, &third).unwrap();
+        writer.stop.cancel();
+        assert!(active.is_revoked());
+        assert!(w.managed(&mgr, CHIEF, &third).is_err());
+        let (_last, last) = publish_pi(&mgr, CHIEF);
+        let removed = w.managed(&mgr, CHIEF, &last).unwrap();
+        let entry = mgr
+            .take_session(&mut mgr.inner.lock().unwrap(), CHIEF)
+            .unwrap();
+        assert!(removed.is_revoked());
+        assert!(entry.runtime.active()); // finish_removal has not run yet
+        mgr.finish_removal(entry);
         w.close(mgr);
     }
 
@@ -8934,15 +9270,13 @@ exec sleep 10"#;
         fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mgr = w.boot();
         mgr.store.as_ref().unwrap().enable_janet().unwrap();
-        let capture = || {
-            mgr.janet_scope(CHIEF, "/workspace/demo", None, &Default::default(), None)
-                .unwrap()
-        };
-        let stale = capture();
+        let (_old, first) = publish_pi(&mgr, CHIEF);
+        let stale = w.managed(&mgr, CHIEF, &first).unwrap();
         // Suspend the old reply immediately after the caller's last token check.
         assert!(!stale.is_revoked());
         mgr.reset_session(CHIEF).unwrap();
-        let current = capture();
+        let (_new, next) = publish_pi(&mgr, CHIEF);
+        let current = w.managed(&mgr, CHIEF, &next).unwrap();
         w.hit(&mgr);
         mgr.jobs.push_notice(
             CHIEF.into(),
@@ -8984,13 +9318,10 @@ exec sleep 10"#;
         fs::set_permissions(w.fixture.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let mgr = w.boot();
         mgr.store.as_ref().unwrap().enable_janet().unwrap();
-        let capture = |sid| {
-            mgr.janet_scope(sid, "/workspace/demo", None, &Default::default(), None)
-                .unwrap()
-        };
+        let (_old, first) = publish_pi(&mgr, CHIEF);
         let old = Arc::new(Pins::default());
         old.set_for_test("epoch", json!("old"));
-        let queued = capture(CHIEF);
+        let queued = w.managed(&mgr, CHIEF, &first).unwrap();
         mgr.register_pins(CHIEF, &old, Some(&queued));
         assert_eq!(mgr.snapshot_pins(CHIEF), old.snapshot());
         mgr.reset_session(CHIEF).unwrap();
@@ -8999,13 +9330,23 @@ exec sleep 10"#;
 
         let fresh = Arc::new(Pins::default());
         fresh.set_for_test("epoch", json!("fresh"));
-        mgr.register_pins(CHIEF, &fresh, Some(&capture(CHIEF)));
+        let (_new, next) = publish_pi(&mgr, CHIEF);
+        mgr.register_pins(CHIEF, &fresh, Some(&w.managed(&mgr, CHIEF, &next).unwrap()));
         mgr.register_pins(CHIEF, &old, Some(&queued));
         assert_eq!(mgr.snapshot_pins(CHIEF), fresh.snapshot());
         drop(fresh);
         assert!(mgr.snapshot_pins(CHIEF).is_empty());
 
-        mgr.register_pins("visitor", &old, Some(&capture("visitor")));
+        let visitor = mgr
+            .janet_scope(
+                "visitor",
+                "/workspace/demo",
+                None,
+                &Default::default(),
+                &JanetObservation::Direct,
+            )
+            .unwrap();
+        mgr.register_pins("visitor", &old, Some(&visitor));
         assert!(mgr.snapshot_pins("visitor").is_empty());
         assert_eq!(old.snapshot()["epoch"], json!("old"));
         w.close(mgr);
@@ -9028,27 +9369,44 @@ exec sleep 10"#;
             .unwrap();
         let mgr = w.boot();
         mgr.store.as_ref().unwrap().enable_janet().unwrap();
-        let capture =
-            |id, alias| mgr.janet_scope(id, "/workspace/demo", alias, &Default::default(), None);
-        for sid in [CHILD, "sess_fern", "sess_orphan", "codex-demo", "mcp-123"] {
-            assert!(capture(sid, None).is_err());
+        let cwd = w.fixture.dir.path().to_str().unwrap();
+        let capture = |id, alias, obs| mgr.janet_scope(id, cwd, alias, &Default::default(), obs);
+        for sid in [
+            CHIEF,
+            CHILD,
+            "sess_fern",
+            "sess_orphan",
+            "codex-demo",
+            "mcp-123",
+            "worker-demo",
+            "pi-worker-demo",
+        ] {
+            assert!(capture(sid, None, &JanetObservation::Direct).is_err());
         }
-        let owner = capture(CHIEF, None).unwrap();
+        let (_chief, id) = publish_pi(&mgr, CHIEF);
+        let managed = JanetObservation::Managed(id.clone());
+        let owner = capture(CHIEF, None, &managed).unwrap();
         assert!(owner.is_managed());
         assert_eq!(owner.partition().channel(), Some(w.room.as_str()));
-        let _inbox = attach(&mgr, CHIEF);
-        {
-            let mut inner = mgr.inner.lock().unwrap();
-            let entry = inner.sessions.get_mut(CHIEF).unwrap();
-            entry.summary.driver = "codex".into();
-            entry.set_driver_handle(Some(
-                serde_json::to_string(&DriverSessionHandle::Codex {
-                    thread_id: "demo".into(),
-                })
-                .unwrap(),
-            ));
+        assert!(capture(CHIEF, None, &JanetObservation::Direct).is_err());
+        assert!(capture(CHIEF, Some(CHIEF), &managed).is_err());
+        assert!(capture("codex-demo", Some(CHIEF), &managed).is_err());
+        assert!(capture("visitor", None, &managed).is_err());
+        assert!(mgr
+            .janet_scope(
+                CHIEF,
+                "/workspace/other",
+                None,
+                &Default::default(),
+                &managed
+            )
+            .is_err());
+        for sid in [CHILD, "sess_fern"] {
+            let (_writer, other) = publish_pi(&mgr, sid);
+            assert!(w.managed(&mgr, CHIEF, &other).is_err());
+            // A parent is not a home; a home alone does not confer membership.
+            assert!(w.managed(&mgr, sid, &other).is_err());
         }
-        assert!(capture("codex-demo", Some(CHIEF)).is_err());
         w.close(mgr);
     }
 
@@ -9074,7 +9432,7 @@ exec sleep 10"#;
             store.enable_janet().unwrap();
             let viewer = previews::local_kea_id();
             w.publish_outline(&mgr);
-            let cwd = "/workspace/demo";
+            let cwd = w.fixture.dir.path().to_str().unwrap();
             mgr.comms.enable_repl_routes();
             let observed = || {
                 let room = mgr
@@ -9088,8 +9446,15 @@ exec sleep 10"#;
                     epoch: room.repl_route_epoch.unwrap(),
                 }
             };
-            let routed =
-                |id, route| mgr.janet_scope(id, cwd, None, &Default::default(), Some(route));
+            let routed = |id, route: &cant_protocol::daemon::ReplRoomRoute| {
+                mgr.janet_scope(
+                    id,
+                    cwd,
+                    None,
+                    &Default::default(),
+                    &JanetObservation::Room(route.clone()),
+                )
+            };
             let before = observed();
             assert!(routed(CHIEF, &before).is_err());
             let guest = routed("guest", &before).unwrap();
@@ -9101,32 +9466,32 @@ exec sleep 10"#;
                 panic!()
             };
             let pending = store.begin(&guest, &empty, 1).await.unwrap();
-            let capture = |id, alias| mgr.janet_scope(id, cwd, alias, &Default::default(), None);
-            // Detached direct managed identities work, unresolved aliases never fall back.
-            let direct = capture(CHIEF, None).unwrap();
+            let (_chief, first) = publish_pi(&mgr, CHIEF);
+            let direct = w.managed(&mgr, CHIEF, &first).unwrap();
+            assert!(routed(CHIEF, &before).is_err());
             let Load::Empty(queued) = store.load(&direct, offer).await.unwrap() else {
                 panic!()
             };
-            assert!(capture("codex-demo", None).is_err());
-            let _inbox = attach(&mgr, CHIEF);
-            {
-                let mut inner = mgr.inner.lock().unwrap();
-                let e = inner.sessions.get_mut(CHIEF).unwrap();
-                e.summary.driver = "codex".into();
-                e.driver_handle_json = Some(
-                    serde_json::to_string(&DriverSessionHandle::Codex {
-                        thread_id: "demo".into(),
-                    })
-                    .unwrap(),
-                );
-            }
-            let alias = capture("codex-demo", Some(CHIEF)).unwrap();
-            let Load::Empty(c) = store.load(&alias, offer).await.unwrap() else {
+            let (_child, second) = publish_pi(&mgr, CHILD);
+            let child = w.managed(&mgr, CHILD, &second).unwrap();
+            let Load::Empty(c) = store.load(&child, offer).await.unwrap() else {
                 panic!()
             };
-            let late = store.begin(&alias, &c, 1).await.unwrap();
-            for sid in [CHILD, "unrelated"] {
-                let g = capture(sid, None).unwrap();
+            let late = store.begin(&child, &c, 1).await.unwrap();
+            let unrelated = mgr
+                .janet_scope(
+                    "unrelated",
+                    cwd,
+                    None,
+                    &Default::default(),
+                    &JanetObservation::Direct,
+                )
+                .unwrap();
+            let (_fern, fern) = publish_pi(&mgr, "sess_fern");
+            for g in [
+                w.managed(&mgr, "sess_fern", &fern).unwrap(),
+                unrelated.clone(),
+            ] {
                 let Load::Empty(c) = store.load(&g, offer).await.unwrap() else {
                     panic!()
                 };
@@ -9143,7 +9508,9 @@ exec sleep 10"#;
             db.execute_batch("CREATE TRIGGER reject_reset BEFORE DELETE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
             assert!(mgr.reset_channel(&viewer, &w.room, keep).is_err());
             assert_eq!(count(), 4);
-            assert!(!alias.is_revoked() && !direct.is_revoked());
+            assert!(!child.is_revoked() && !direct.is_revoked());
+            assert!(direct.same_epoch(&w.managed(&mgr, CHIEF, &first).unwrap()));
+            assert!(child.same_epoch(&w.managed(&mgr, CHILD, &second).unwrap()));
             assert!(guest.same_epoch(&routed("guest", &before).unwrap()));
             db.execute_batch("DROP TRIGGER reject_reset").unwrap();
             mgr.reset_channel(&viewer, &w.room, keep).unwrap();
@@ -9152,7 +9519,7 @@ exec sleep 10"#;
                 usize::from(keep.is_some())
             );
             assert_eq!(count(), 1);
-            assert!(direct.is_revoked() && alias.is_revoked());
+            assert!(direct.is_revoked() && child.is_revoked());
             assert!(guest.is_revoked() && unused.is_revoked());
             assert!(routed("first-arrival", &before).is_err());
             let next = observed();
@@ -9168,14 +9535,11 @@ exec sleep 10"#;
             assert!(store.begin(&unused, &waiting, 1).await.is_err());
             store.forget(&replacement).await.unwrap();
             assert!(matches!(
-                store
-                    .load(&capture("unrelated", None).unwrap(), offer)
-                    .await
-                    .unwrap(),
+                store.load(&unrelated, offer).await.unwrap(),
                 Load::Lost(_)
             ));
             assert!(store.begin(&direct, &queued, 1).await.is_err());
-            assert!(store.finish(&alias, late, Save::Unavailable).await.is_err());
+            assert!(store.finish(&child, late, Save::Unavailable).await.is_err());
             store.send_janet_frame(
                 &direct,
                 Box::new(NewContextFrame {
@@ -9189,7 +9553,10 @@ exec sleep 10"#;
                     created_at_ms: 2,
                 }),
             );
-            let new = capture(CHIEF, None).unwrap();
+            assert!(w.managed(&mgr, CHIEF, &first).is_err());
+            let (_new, next) = publish_pi(&mgr, CHIEF);
+            assert!(w.managed(&mgr, CHIEF, &first).is_err());
+            let new = w.managed(&mgr, CHIEF, &next).unwrap();
             let Load::Empty(c) = store.load(&new, offer).await.unwrap() else {
                 panic!()
             };
@@ -9203,7 +9570,8 @@ exec sleep 10"#;
             mgr.reset_session(CHIEF).unwrap();
             assert!(new.is_revoked());
             assert_eq!(count(), 1);
-            let active = capture(CHIEF, None).unwrap();
+            let (_last, last) = publish_pi(&mgr, CHIEF);
+            let active = w.managed(&mgr, CHIEF, &last).unwrap();
             let ticket = mgr.janet_ticket(&active).unwrap();
             let (status, ack) = mgr.request_shutdown(Some(5000)).unwrap();
             assert!(matches!(

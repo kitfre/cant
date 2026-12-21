@@ -16,6 +16,8 @@ mod janet;
 use cant_protocol::daemon::DrainPhase;
 pub(crate) use drain::REPL_RESPONSE;
 use drain::{Drain, Phase, Ticket};
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub(crate) use janet::JanetObservation;
 pub mod driver;
 pub mod pi_rpc;
 mod preludes;
@@ -200,7 +202,7 @@ struct SessionRuntime {
     generation: u64,
     live: Option<LiveSession>,
     #[cfg(all(feature = "janet-images", target_os = "linux"))]
-    janet_alias: Option<janet::Alias>,
+    janet_launch: Option<janet::Published>,
     turn: TurnState,
     auto_paused: bool,
     /// Queued inputs parked while a rotated driver process shuts down; cleared on reset/stop
@@ -275,7 +277,7 @@ impl SessionRuntime {
         }
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         {
-            self.janet_alias = None;
+            self.janet_launch = None;
         }
         self.generation = self.generation.saturating_add(1);
         let overflow_ready = Arc::new(tokio::sync::Notify::new());
@@ -300,7 +302,7 @@ impl SessionRuntime {
     fn take_live(&mut self) -> Option<LiveSession> {
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         {
-            self.janet_alias = None;
+            self.janet_launch = None;
         }
         self.live.take()
     }
@@ -442,7 +444,7 @@ impl SessionEntry {
     fn set_driver_handle(&mut self, handle: Option<String>) {
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.driver_handle_json != handle {
-            self.runtime.janet_alias = None;
+            self.runtime.janet_launch = None;
         }
         self.driver_handle_json = handle;
     }
@@ -682,6 +684,8 @@ impl PinRegistration {
 
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    janet_launches: OnceLock<()>,
     pub(crate) language: crate::language::Language,
     pub(crate) preludes: preludes::Registry,
     pool: Arc<PoolRuntime>,
@@ -938,6 +942,8 @@ impl SessionManager {
         Self {
             language,
             daemon_socket: OnceLock::new(),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            janet_launches: OnceLock::new(),
             preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
             reply_routes: Default::default(),
@@ -2209,6 +2215,8 @@ impl SessionManager {
         use crate::pool::{Acquire, Claimant};
         drop(self.admit()?);
         let driver = InteractiveDriver::parse(&opts.driver)?;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        self.check_janet_start(&opts, driver)?;
         let caller = || match admission {
             SessionAdmission::LocalAdmin => Ok(Caller::Admin),
             SessionAdmission::Agent => Caller::resolve(
@@ -2344,6 +2352,8 @@ impl SessionManager {
         session_id: String,
         branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        self.check_janet_start(&opts, driver)?;
         let cwd_trimmed = opts.cwd.trim();
         if cwd_trimmed.is_empty() {
             return Err("Session working directory (cwd) cannot be empty.".into());
@@ -2519,6 +2529,8 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            self.check_janet_entry(&entry.summary, None)?;
             if entry.runtime.live.is_some() {
                 return Ok(false);
             }
@@ -2566,6 +2578,15 @@ impl SessionManager {
         session_id: &str,
         retry_interrupted: bool,
     ) -> Result<SessionSummary, String> {
+        // A refused wake must not start background delivery. Revalidate under
+        // the session locks before pool rebind and again before attachment.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.janet_launches.get().is_some() && !self.router_started.load(Ordering::Acquire) {
+            let inner = self.inner.lock().unwrap();
+            if let Some(entry) = inner.sessions.get(session_id) {
+                self.check_janet_entry(&entry.summary, None)?;
+            }
+        }
         self.ensure_channel_router();
         let intent = if retry_interrupted {
             WakeIntent::Retry
@@ -2642,6 +2663,8 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            self.check_janet_entry(&entry.summary, None)?;
             if entry.runtime.live.is_some() {
                 if !intent.automatic()
                     && entry.runtime.auto_paused
@@ -2780,7 +2803,16 @@ impl SessionManager {
         if let Some(wrapper) = slot_env.get("RUSTC_WRAPPER").cloned() {
             slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
         }
+        // Preflight before bind/rebind; recheck the actual backend at issuance.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        self.check_janet_entry(&summary, Some(driver))?;
+        slot_env.remove("CANT_REPL_LAUNCH");
         let spawn_env = InteractiveSpawnEnv {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            launch: self
+                .janet_launches
+                .get()
+                .map(|()| cant_protocol::daemon::ReplLaunchId(Uuid::new_v4().to_string())),
             daemon_socket: self.daemon_socket.get().cloned(),
             slot_env,
             session_id: session_id.clone(),
@@ -3168,7 +3200,11 @@ impl SessionManager {
                         entry.runtime.generation == runtime_gen
                             && !stop.is_cancelled()
                             && entry.summary.status != SessionStatus::Stopped
-                            && entry.runtime.active()
+                            // The inbox also identifies the exact writer if a SID is reused.
+                            && entry.runtime.live.as_ref().is_some_and(|live| {
+                                !live.stop.is_cancelled()
+                                    && Arc::ptr_eq(&live.overflow_ready, &overflow_ready)
+                            })
                     })
                     .map(|entry| {
                         let handle_changed =
@@ -3222,6 +3258,10 @@ impl SessionManager {
                         }
                         if handle_json.is_some() {
                             entry.set_driver_handle(handle_json.clone());
+                            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                            if let Some(id) = spawn_env.launch {
+                                entry.runtime.janet_launch = Some(janet::Published::new(id, &stop));
+                            }
                         }
                         if let Some(m) = init_outcome.model {
                             entry.summary.model = Some(m);
@@ -4133,6 +4173,8 @@ impl SessionManager {
             ));
         }
         entry.runtime.ensure_available()?;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        self.check_janet_entry(&entry.summary, None)?;
         let key =
             self.comms
                 .stage_prompt(session_id, entry.summary.channel_id.as_deref(), prompt)?;
@@ -4344,6 +4386,8 @@ impl SessionManager {
                 .get(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            self.check_janet_entry(&entry.summary, requested_driver)?;
             let effective = requested_driver
                 .map(|d| d.name().to_owned())
                 .unwrap_or_else(|| entry.summary.driver.clone());
@@ -4399,6 +4443,8 @@ impl SessionManager {
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            self.check_janet_entry(&entry.summary, requested_driver)?;
             match entry.runtime.commands() {
                 Some(tx) => Target::Live(tx),
                 None => {
@@ -4825,6 +4871,11 @@ impl SessionManager {
     }
 
     fn take_session(&self, inner: &mut SessionsInner, session_id: &str) -> Option<SessionEntry> {
+        // Removal cleanup runs outside `inner`; revoke the launch before handing it off.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(entry) = inner.sessions.get_mut(session_id) {
+            entry.runtime.janet_launch = None;
+        }
         let entry = inner.sessions.remove(session_id)?;
         self.comms.coordination_ready.notify_one();
         inner.order.retain(|id| id != session_id);
