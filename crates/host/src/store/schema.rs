@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 23;
+pub const CURRENT_SCHEMA_VERSION: u32 = 24;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -597,6 +597,11 @@ CREATE INDEX janet_home ON janet_checkpoints(home);
 CREATE INDEX janet_slot ON janet_checkpoints(slot);
 "#;
 
+const MIGRATION_V24: &str = r#"
+ALTER TABLE channels ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0 CHECK(ephemeral IN (0, 1));
+CREATE INDEX idx_channels_ephemeral_updated ON channels(ephemeral, pinned, updated_at) WHERE ephemeral = 1;
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,6 +880,14 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(migration)?;
         tx.commit().map_err(migration)?;
     }
+    if version < 24 {
+        let migration = |e| classify_migration_error("v24 ephemeral channels", e);
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(MIGRATION_V24).map_err(migration)?;
+        tx.pragma_update(None, "user_version", 24u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
+    }
     // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
 }
@@ -1040,7 +1053,9 @@ mod tests {
     fn janet_v23_upgrades_v22_even_without_image_support() {
         let mut db = open_in_memory().unwrap();
         db.execute_batch(
-            "DROP TABLE janet_checkpoints;
+            "DROP INDEX idx_channels_ephemeral_updated;
+            ALTER TABLE channels DROP COLUMN ephemeral;
+            DROP TABLE janet_checkpoints;
             INSERT INTO meta VALUES ('demo', 'kept'); PRAGMA user_version=22;",
         )
         .unwrap();
@@ -1800,5 +1815,81 @@ mod tests {
         };
         assert_eq!(schema_objects(&upgraded), schema_objects(&fresh));
         assert_eq!(schema_objects(&upgraded).len(), 8);
+    }
+
+    #[test]
+    fn migrates_v23_to_v24_preserving_channels_and_matching_fresh_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in [
+                MIGRATION_V1,
+                MIGRATION_V2,
+                MIGRATION_V3,
+                MIGRATION_V4,
+                MIGRATION_V5,
+                MIGRATION_V6,
+                MIGRATION_V7,
+                MIGRATION_V8,
+                MIGRATION_V9,
+                MIGRATION_V10,
+                MIGRATION_V11,
+                MIGRATION_V12,
+                MIGRATION_V13,
+                MIGRATION_V14,
+                MIGRATION_V15,
+                MIGRATION_V16,
+                MIGRATION_V17,
+                MIGRATION_V18,
+                MIGRATION_V19,
+                MIGRATION_V20,
+                MIGRATION_V21,
+                MIGRATION_V22,
+                MIGRATION_V23,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO channels(id, kind, name, created_at, updated_at)
+                 VALUES ('ch-1', 'room', 'general', 100, 200);
+                 PRAGMA user_version = 23;",
+            )
+            .unwrap();
+        }
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).expect("migrate v23 to v24");
+        assert!(notice.is_none());
+        let snap = store.load_comms_snapshot().unwrap();
+        assert_eq!(snap.channels.len(), 1);
+        assert_eq!(snap.channels[0].row.id, "ch-1");
+        assert_eq!(snap.channels[0].row.name.as_deref(), Some("general"));
+        assert!(!snap.channels[0].row.ephemeral);
+        store.shutdown();
+
+        let upgraded = Connection::open(&path).unwrap();
+        let fresh = open_in_memory().unwrap();
+        assert_eq!(
+            upgraded
+                .pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let idx_sql = |conn: &Connection| -> Option<String> {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_channels_ephemeral_updated'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert!(idx_sql(&upgraded).is_some());
+        assert_eq!(idx_sql(&upgraded), idx_sql(&fresh));
     }
 }

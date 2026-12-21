@@ -230,7 +230,7 @@ impl CommsHub {
         ch.workspaces = next;
         ch.workspaces_rev = rev;
         ch.updated_at = updated_at;
-        let summary = ch.summary(caller, peers);
+        let summary = ch.summary(caller, peers, self.ephemeral_ttl_ms);
         let _ = self.channel_updates_tx.send((id, None));
         Ok(summary)
     }

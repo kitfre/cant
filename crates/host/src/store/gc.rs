@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+const MS_PER_HOUR: u64 = 60 * 60 * 1000;
+const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
 
 fn db_files_size(db_path: Option<&Path>) -> u64 {
     let Some(path) = db_path else {
@@ -370,6 +371,13 @@ fn evict_channel(conn: &Connection, id: &str) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct GcOptions {
+    pub now_ms: u64,
+    pub dry_run: bool,
+    pub include_ephemeral: bool,
+}
+
 pub fn run_gc(
     conn: &mut Connection,
     db_path: Option<&Path>,
@@ -379,6 +387,33 @@ pub fn run_gc(
     now_ms: u64,
     dry_run: bool,
 ) -> Result<GcReport, String> {
+    run_gc_with_options(
+        conn,
+        db_path,
+        blobs,
+        driver_sessions_dir,
+        cfg,
+        GcOptions {
+            now_ms,
+            dry_run,
+            include_ephemeral: true,
+        },
+    )
+}
+
+pub fn run_gc_with_options(
+    conn: &mut Connection,
+    db_path: Option<&Path>,
+    blobs: &BlobStore,
+    driver_sessions_dir: Option<&Path>,
+    cfg: &PersistenceConfig,
+    opts: GcOptions,
+) -> Result<GcReport, String> {
+    let GcOptions {
+        now_ms,
+        dry_run,
+        include_ephemeral,
+    } = opts;
     let mut report = GcReport {
         dry_run,
         ..Default::default()
@@ -467,6 +502,49 @@ pub fn run_gc(
         };
         report.expired_closed_rooms = expired_rooms.len();
         for cid in expired_rooms {
+            let pi_freed =
+                remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
+            report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
+            if !dry_run {
+                evict_channel(conn, &cid)?;
+            }
+        }
+    }
+
+    // 2b) Expire unpinned ephemeral rooms older than `ephemeral_room_ttl_hours` (0 = never auto-expire),
+    // skipping rooms with active, in-flight, or interrupted sessions.
+    if include_ephemeral && cfg.ephemeral_room_ttl_hours > 0 {
+        let cutoff = now_ms
+            .saturating_sub(u64::from(cfg.ephemeral_room_ttl_hours).saturating_mul(MS_PER_HOUR))
+            as i64;
+        let expired_ephemeral: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id FROM channels c
+                     WHERE c.ephemeral = 1
+                       AND c.pinned = 0
+                       AND c.updated_at < ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sessions s
+                           WHERE s.channel_id = c.id
+                             AND (
+                                 s.status IN ('starting', 'running', 'waiting_permission', 'interrupted')
+                                 OR s.in_flight_turn_seq IS NOT NULL
+                                 OR s.interrupted_turn_seq IS NOT NULL
+                             )
+                       )
+                     ORDER BY c.updated_at ASC, c.id ASC",
+                )
+                .map_err(|e| format!("prepare ephemeral rooms gc: {e}"))?;
+            let out = stmt
+                .query_map(params![cutoff], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query ephemeral rooms gc: {e}"))?
+                .flatten()
+                .collect();
+            out
+        };
+        report.expired_ephemeral_rooms = expired_ephemeral.len();
+        for cid in expired_ephemeral {
             let pi_freed =
                 remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
             report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);

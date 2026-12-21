@@ -2129,3 +2129,168 @@ fn set_guest_language_preflight_failures_leave_daemon_and_config_untouched() {
         let _ = request(&socket, "shutdown");
     }
 }
+
+#[test]
+fn ephemeral_channel_create_promote_discard_over_live_daemon_socket() {
+    let dir = TestDir::new("ephemeral-channel-lifecycle");
+    let socket = dir.0.join("cant.sock");
+    let data = dir.0.join("data");
+    let cfg_path = dir.0.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&json!({
+            "language": "janet",
+            "persistence": {
+                "enabled": true,
+                "dataDir": data,
+                "ephemeralRoomTtlHours": 12
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let boot = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", &data)
+        .env("CANT_CONFIG", &cfg_path)
+        .env("CANT_LANGUAGE", "janet")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping")
+        .output()
+        .unwrap();
+    assert!(
+        boot.status.success(),
+        "boot cantd failed: {}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let slug: String = user
+        .trim()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => c.to_ascii_lowercase(),
+            _ => '-',
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let viewer = format!("kea-{}", if slug.is_empty() { "human" } else { slug });
+
+    let (sub_ok, mut sub_reader) = exchange(
+        &socket,
+        json!({
+            "type": "subscribe",
+            "include_channel_updates": true
+        }),
+    );
+    assert_eq!(sub_ok["type"], "ok");
+
+    // 1. Open ephemeral channel with initial message.
+    let (opened, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_open",
+            "name": "quick-q1",
+            "message": "hello scratch",
+            "session_id": viewer,
+            "handle": "demo",
+            "cwd": dir.0.display().to_string(),
+            "ephemeral": true
+        }),
+    );
+    assert_eq!(opened["type"], "channel_opened", "got: {opened}");
+    let ch_id = opened["channel"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened["channel"]["ephemeral"], true);
+    assert!(opened["channel"]["expiresAtMs"].as_u64().is_some());
+
+    // 2. Atomically promote in-place to persistent room.
+    let (promoted, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_update",
+            "channel": ch_id,
+            "name": "saved-room",
+            "ephemeral": false
+        }),
+    );
+    assert_eq!(promoted["type"], "channel_updated_resp", "got: {promoted}");
+    assert_eq!(promoted["channel"]["ephemeral"], false);
+    assert!(promoted["channel"].get("expiresAtMs").is_none());
+    assert_eq!(promoted["channel"]["name"], "saved-room");
+    assert_eq!(promoted["channel"]["messageCount"], 1);
+
+    // 3. One-way guard: cannot demote promoted room back to ephemeral.
+    let (demote, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_update",
+            "channel": ch_id,
+            "ephemeral": true
+        }),
+    );
+    assert_eq!(demote["type"], "error", "expected error, got: {demote}");
+
+    // 4. Discard refuses promoted persistent room.
+    let (bad_discard, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_delete_ephemeral",
+            "session_id": viewer,
+            "channel_id": ch_id
+        }),
+    );
+    assert_eq!(
+        bad_discard["type"], "error",
+        "expected error discarding persistent room, got: {bad_discard}"
+    );
+
+    // 5. Open a second ephemeral room and discard it immediately; live subscriber receives channel_deleted.
+    let (opened2, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_open",
+            "topic": "ephemeral-to-discard",
+            "session_id": viewer,
+            "handle": "demo",
+            "cwd": dir.0.display().to_string(),
+            "ephemeral": true
+        }),
+    );
+    assert_eq!(opened2["type"], "channel_opened", "got: {opened2}");
+    let discard_id = opened2["channel"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened2["channel"]["ephemeral"], true);
+
+    let (discarded, _) = exchange(
+        &socket,
+        json!({
+            "type": "channel_delete_ephemeral",
+            "session_id": viewer,
+            "channel_id": discard_id
+        }),
+    );
+    assert_eq!(discarded["type"], "channel_deleted", "got: {discarded}");
+    assert_eq!(discarded["channel_id"], discard_id);
+
+    let mut saw_deleted = false;
+    for _ in 0..16 {
+        let frame = read_frame(&mut sub_reader);
+        if frame["type"] == "channel_deleted" && frame["channel_id"] == discard_id {
+            saw_deleted = true;
+            break;
+        }
+    }
+    assert!(
+        saw_deleted,
+        "live subscriber did not receive channel_deleted"
+    );
+
+    let (gc_resp, _) = exchange(&socket, json!({ "type": "storage_gc", "dry_run": true }));
+    assert_eq!(gc_resp["type"], "storage_gc", "got: {gc_resp}");
+    assert_eq!(gc_resp["report"]["expiredEphemeralRooms"], 0);
+
+    let _ = request(&socket, "shutdown");
+}

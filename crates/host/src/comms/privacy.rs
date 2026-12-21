@@ -46,6 +46,7 @@ pub(crate) struct PrivateRoomOpts {
     pub topic: Option<String>,
     pub prompts: RoomPrompts,
     pub workspaces: Option<Vec<ChannelWorkspace>>,
+    pub ephemeral: bool,
 }
 
 fn stage_private_room(
@@ -140,6 +141,7 @@ impl CommsHub {
             opts.name.as_deref(),
             opts.topic,
         )?;
+        room.ephemeral = opts.ephemeral;
         room.set_initial_group(&inner, group);
         room.workspaces = mounts;
         room.prompts = opts
@@ -156,7 +158,7 @@ impl CommsHub {
             HandleScope::Room(&room.id),
             now,
         )?;
-        let summary = room.summary(Some(owner_id), &inner.peers);
+        let summary = room.summary(Some(owner_id), &inner.peers, self.ephemeral_ttl_ms);
         self.commit_new_channel(&mut inner, room)
             .inspect_err(|_| inner.restore_sender(owner_id, previous, displaced))?;
         Ok(summary)

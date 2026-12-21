@@ -61,6 +61,8 @@ pub(crate) struct ChannelUpdate {
     pub visibility: Option<ChannelVisibility>,
     pub pinned: Option<bool>,
     pub hub: Option<bool>,
+    #[serde(default)]
+    pub ephemeral: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,6 +75,7 @@ pub struct OpenChannelOpts {
     pub workspaces: Vec<ChannelWorkspace>,
     pub prompts: Option<RoomPrompts>,
     pub message: Option<String>,
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,6 +318,7 @@ struct ChannelRecord {
     summary: Option<String>,
     pinned: bool,
     archived_at: Option<u64>,
+    ephemeral: bool,
     created_at: u64,
     updated_at: u64,
     members: BTreeSet<String>,
@@ -362,6 +366,7 @@ impl ChannelRecord {
             summary: self.summary.clone(),
             pinned: self.pinned,
             archived_at: self.archived_at,
+            ephemeral: self.ephemeral,
             group: self.group.clone(),
             hub: self.hub,
             workspaces_rev: self.workspaces_rev,
@@ -409,6 +414,9 @@ impl ChannelRecord {
         ) {
             return Err("Only this room's steward or a local operator can update it.".into());
         }
+        if update.ephemeral == Some(true) {
+            return Err("Persistent rooms cannot be marked ephemeral.".into());
+        }
         if self.privatizing(update) {
             if self.members.iter().any(|id| {
                 peers
@@ -440,6 +448,9 @@ impl ChannelRecord {
         }
         row.visibility = update.visibility.unwrap_or(self.visibility);
         row.pinned = update.pinned.unwrap_or(self.pinned);
+        if let Some(ephemeral) = update.ephemeral {
+            row.ephemeral = ephemeral;
+        }
         row.updated_at = now_ms();
         Ok(row)
     }
@@ -539,6 +550,7 @@ impl ChannelRecord {
         &self,
         viewer_id: Option<&str>,
         peers: &HashMap<String, PeerRecord>,
+        ephemeral_ttl_ms: u64,
     ) -> ChannelSummary {
         let member_ids: Vec<String> = self.members.iter().cloned().collect();
         let members: Vec<String> = member_ids
@@ -586,6 +598,9 @@ impl ChannelRecord {
             prompts: self.prompts.clone(),
             pinned: self.pinned,
             archived_at: self.archived_at,
+            ephemeral: self.ephemeral,
+            expires_at_ms: (self.ephemeral && !self.pinned && ephemeral_ttl_ms > 0)
+                .then(|| self.updated_at.saturating_add(ephemeral_ttl_ms)),
         }
     }
 }
@@ -767,6 +782,7 @@ pub struct CommsHub {
     inner: Mutex<CommsInner>,
     store: Option<Arc<StateStore>>,
     stale_after_ms: u64,
+    ephemeral_ttl_ms: u64,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     deletions_tx: broadcast::Sender<String>,
     channel_updates_tx: broadcast::Sender<(String, Option<ChannelMessage>)>,
@@ -915,6 +931,7 @@ impl CommsHub {
                                 summary: pc.row.summary,
                                 pinned: pc.row.pinned,
                                 archived_at: pc.row.archived_at,
+                                ephemeral: pc.row.ephemeral,
                                 created_at: pc.row.created_at,
                                 updated_at: pc.row.updated_at,
                                 members: pc.row.members,
@@ -941,6 +958,10 @@ impl CommsHub {
                 Err(e) => eprintln!("cant comms hydrate error: {e}"),
             }
         }
+        let ephemeral_ttl_ms = store.as_ref().map_or_else(
+            || crate::config::PersistenceConfig::default().ephemeral_room_ttl_ms(),
+            |s| s.ephemeral_room_ttl_ms(),
+        );
         let (event_tx, _) = broadcast::channel(256);
         let (channel_updates_tx, _) = broadcast::channel(256);
         let (env_updates_tx, _) = broadcast::channel(256);
@@ -950,12 +971,25 @@ impl CommsHub {
             coordination_ready: Default::default(),
             store,
             stale_after_ms: stale_after.as_millis().min(u64::MAX as u128) as u64,
+            ephemeral_ttl_ms,
             event_tx,
             channel_updates_tx,
             deletions_tx: broadcast::channel(64).0,
             env_updates_tx,
             wait_tx,
         }
+    }
+
+    pub(crate) fn ephemeral_ttl_ms(&self) -> u64 {
+        self.ephemeral_ttl_ms
+    }
+
+    pub(crate) fn has_expired_ephemeral(&self, cutoff_ms: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .channels
+            .values()
+            .any(|ch| ch.ephemeral && !ch.pinned && ch.updated_at < cutoff_ms)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<(String, DaemonEvent)> {
@@ -1000,7 +1034,7 @@ impl CommsHub {
         if !ch.can_access(viewer_id) {
             return None;
         }
-        Some(ch.summary(viewer_id, &inner.peers))
+        Some(ch.summary(viewer_id, &inner.peers, self.ephemeral_ttl_ms))
     }
 
     pub(crate) fn project_channel_update(
@@ -1023,7 +1057,7 @@ impl CommsHub {
             }
         }
         Some(DaemonEvent::ChannelUpdated {
-            channel: ch.summary(viewer_id, &inner.peers),
+            channel: ch.summary(viewer_id, &inner.peers, self.ephemeral_ttl_ms),
             last_message,
         })
     }
@@ -1097,7 +1131,7 @@ impl CommsHub {
         ch.ensure_access(caller_id)?;
         ch.pinned = pinned;
         ch.updated_at = now_ms();
-        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        let out = inner.channels[&ch_id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms);
         if let Some(ref store) = self.store {
             store.send(StoreOp::SetChannelPinned {
                 channel_id: ch_id.clone(),
@@ -1140,6 +1174,69 @@ impl CommsHub {
         inner.room_by_name.retain(|_, target| target != id);
         let _ = self.deletions_tx.send(id.to_owned());
         Ok(())
+    }
+
+    /// Called with the sessions lock held.
+    /// Never follow aliases or discard non-ephemeral rooms.
+    pub(crate) fn delete_ephemeral(&self, viewer: &str, id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let room = inner
+            .channels
+            .get(id)
+            .filter(|ch| ch.kind == ChannelKind::Room && ch.can_access(Some(viewer)))
+            .ok_or("Unknown or inaccessible channel.")?;
+        if !room.ephemeral {
+            return Err("Only ephemeral channels can be discarded.".into());
+        }
+        if let Some(store) = &self.store {
+            store.delete_channel(id)?;
+        }
+        inner.retire_home(id);
+        inner.channels.remove(id);
+        inner.room_by_name.retain(|_, target| target != id);
+        let _ = self.deletions_tx.send(id.to_owned());
+        Ok(())
+    }
+
+    /// Called with the sessions lock held.
+    /// Prunes unpinned ephemeral rooms whose `updated_at < cutoff_ms` and are not in `busy_channels`.
+    pub(crate) fn prune_expired_ephemeral(
+        &self,
+        cutoff_ms: u64,
+        busy_channels: &std::collections::HashSet<String>,
+        dry_run: bool,
+    ) -> Result<Vec<String>, (Vec<String>, String)> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut expired: Vec<(u64, String)> = inner
+            .channels
+            .values()
+            .filter(|ch| {
+                ch.ephemeral
+                    && !ch.pinned
+                    && ch.updated_at < cutoff_ms
+                    && !busy_channels.contains(&ch.id)
+            })
+            .map(|ch| (ch.updated_at, ch.id.clone()))
+            .collect();
+        expired.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let ids: Vec<String> = expired.into_iter().map(|(_, id)| id).collect();
+        if dry_run || ids.is_empty() {
+            return Ok(ids);
+        }
+        let mut deleted = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(store) = &self.store {
+                if let Err(err) = store.delete_channel(&id) {
+                    return Err((deleted, err));
+                }
+            }
+            inner.retire_home(&id);
+            inner.channels.remove(&id);
+            inner.room_by_name.retain(|_, target| target != &id);
+            let _ = self.deletions_tx.send(id.clone());
+            deleted.push(id);
+        }
+        Ok(deleted)
     }
 
     /// Reset establishes a replay floor, not admission of any discarded prompts.
@@ -1223,7 +1320,7 @@ impl CommsHub {
                 let _ = ch.env.remove_watch(sid, "*");
             }
         }
-        Ok(inner.channels[id].summary(Some(viewer), &inner.peers))
+        Ok(inner.channels[id].summary(Some(viewer), &inner.peers, self.ephemeral_ttl_ms))
     }
 
     pub(crate) fn emit_channel_reset(&self, channel_id: String, event: DaemonEvent) {
@@ -1263,7 +1360,7 @@ impl CommsHub {
         } else {
             self.coordination_ready.notify_one();
         }
-        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers))
+        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms))
     }
 
     pub fn touch_peer(&self, session_id: &str, cwd: &Path, harness: HarnessKind) -> PeerSummary {
@@ -1682,6 +1779,9 @@ impl CommsHub {
             if mode == OpenMode::CreateOnly || ch.visibility == ChannelVisibility::Private {
                 return Err("Room name is unavailable.".into());
             }
+            if opts.ephemeral && !ch.ephemeral {
+                return Err("Cannot mark an existing persistent room as ephemeral.".into());
+            }
             if group.is_some() || !mounts.is_empty() {
                 return Err("Room already exists. Update its settings or replace its mounted workspaces separately.".into());
             }
@@ -1731,11 +1831,14 @@ impl CommsHub {
                 ChannelKind::Room
             } else if opts.to.is_none() && opts.members.is_empty() {
                 let has_topic = opts.topic.as_deref().is_some_and(|t| !t.trim().is_empty());
-                if mounts.is_empty() && !has_topic && group.is_none() {
+                if mounts.is_empty() && !has_topic && group.is_none() && !opts.ephemeral {
                     return Err("channels/open requires `name` (for a room) or `to` / `members` (for a direct channel).".into());
                 }
                 ChannelKind::Room
             } else {
+                if opts.ephemeral {
+                    return Err("Only rooms can be ephemeral.".into());
+                }
                 if group.is_some() || !mounts.is_empty() {
                     return Err("Only rooms can have groups or mounted workspaces.".into());
                 }
@@ -1749,6 +1852,7 @@ impl CommsHub {
                 opts.topic,
                 target_peer_ids,
             );
+            ch.ephemeral = opts.ephemeral;
             ch.set_initial_group(inner, group);
             ch.workspaces = mounts;
             let explicit_prompts = opts.prompts.and_then(RoomPrompts::normalized);
@@ -1787,7 +1891,11 @@ impl CommsHub {
             (id, None, Vec::new())
         };
         Ok(OpenChannelResult {
-            channel: inner.channels[&channel_id].summary(Some(caller_id), &inner.peers),
+            channel: inner.channels[&channel_id].summary(
+                Some(caller_id),
+                &inner.peers,
+                self.ephemeral_ttl_ms,
+            ),
             message,
             deliveries,
         })
@@ -1802,7 +1910,7 @@ impl CommsHub {
                 ch.can_access(caller_id)
                     && (include_all || (!ch.closed && ch.archived_at.is_none()))
             })
-            .map(|ch| ch.summary(caller_id, &inner.peers))
+            .map(|ch| ch.summary(caller_id, &inner.peers, self.ephemeral_ttl_ms))
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
@@ -1879,7 +1987,8 @@ impl CommsHub {
             now,
             self.stale_after_ms,
         )?;
-        let summary = inner.channels[&ch_id].summary(Some(caller_id), &inner.peers);
+        let summary =
+            inner.channels[&ch_id].summary(Some(caller_id), &inner.peers, self.ephemeral_ttl_ms);
         self.publish_locked(&mut inner, ch_id);
         Ok(summary)
     }
@@ -1912,7 +2021,8 @@ impl CommsHub {
             ch.rotate_repl_route();
         }
         ch.updated_at = now;
-        let summary = inner.channels[&id].summary(Some(caller_id), &inner.peers);
+        let summary =
+            inner.channels[&id].summary(Some(caller_id), &inner.peers, self.ephemeral_ttl_ms);
         let _ = self.channel_updates_tx.send((id, None));
         Ok(summary)
     }
@@ -2141,7 +2251,8 @@ impl CommsHub {
             .get_mut(&ch_id)
             .unwrap()
             .read(caller_id, limit, mode, managed)?;
-        let summary = inner.channels[&ch_id].summary(caller_id, &inner.peers);
+        let summary =
+            inner.channels[&ch_id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms);
         Ok((summary, messages))
     }
 
@@ -2238,7 +2349,7 @@ impl CommsHub {
         let ch = inner.channels.get_mut(&id).unwrap();
         ch.ensure_open(caller_id)?;
         ch.prompts = prompts.and_then(RoomPrompts::normalized);
-        let summary = inner.channels[&id].summary(caller_id, &inner.peers);
+        let summary = inner.channels[&id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms);
         self.publish_locked(&mut inner, id);
         Ok(summary)
     }
@@ -2257,9 +2368,11 @@ impl CommsHub {
             && update.visibility.is_none()
             && update.pinned.is_none()
             && update.hub.is_none()
+            && update.ephemeral.is_none()
         {
             return Err(
-                "Specify at least one of name, topic, group, visibility, pinned or hub.".into(),
+                "Specify at least one of name, topic, group, visibility, pinned, hub or ephemeral."
+                    .into(),
             );
         }
         let mut inner = self.inner.lock().unwrap();
@@ -2278,7 +2391,7 @@ impl CommsHub {
         let hub = update.hub;
         let row = ch.updated_row(update)?;
         self.commit_room_change(&mut inner, row, hub)?;
-        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers))
+        Ok(inner.channels[&ch_id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms))
     }
 
     pub fn close_channel(
@@ -2311,7 +2424,7 @@ impl CommsHub {
         ch.pending.clear();
         ch.claimed_watches.clear();
         inner.retire_home(&id);
-        Ok(inner.channels[&id].summary(caller_id, &inner.peers))
+        Ok(inner.channels[&id].summary(caller_id, &inner.peers, self.ephemeral_ttl_ms))
     }
 
     pub fn attach_worker_to_channels(
@@ -2387,7 +2500,7 @@ impl CommsHub {
         ];
         for ch_id in &channel_ids {
             if let Some(ch) = inner.channels.get(ch_id) {
-                let s = ch.summary(Some(worker_id), &inner.peers);
+                let s = ch.summary(Some(worker_id), &inner.peers, self.ephemeral_ttl_ms);
                 let topic = s
                     .topic
                     .as_deref()
@@ -2716,6 +2829,7 @@ fn stage_channel(
         summary: None,
         pinned: false,
         archived_at: None,
+        ephemeral: false,
         created_at: ts,
         updated_at: ts,
         members,

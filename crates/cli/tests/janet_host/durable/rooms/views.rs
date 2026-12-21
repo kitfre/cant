@@ -72,6 +72,7 @@ impl Wire {
                 prompts: Default::default(),
                 group: None,
                 workspaces: Some(vec![]),
+                ephemeral: false,
             })
             .await
         else {
@@ -349,6 +350,7 @@ impl Wire {
                 group: None,
                 workspaces: vec![],
                 prompts: None,
+                ephemeral: false,
             })
             .await
         else {

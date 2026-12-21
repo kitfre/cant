@@ -180,6 +180,12 @@ impl Capability for ChannelsOpen {
                 .get("message")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
+            ephemeral: args
+                .get("ephemeral")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(invalid)?
+                .unwrap_or(false),
         };
         if visibility == ChannelVisibility::Private {
             if mode != OpenMode::Join
@@ -204,6 +210,7 @@ impl Capability for ChannelsOpen {
                         group: opts.group,
                         workspaces: Some(opts.workspaces),
                         topic: opts.topic,
+                        ephemeral: opts.ephemeral,
                         ..Default::default()
                     },
                 )
@@ -558,7 +565,9 @@ fn channel_summary_schema() -> Value {
                 }
             },
             "pinned": { "type": "boolean" },
-            "archivedAt": { "type": "integer" }
+            "archivedAt": { "type": "integer" },
+            "ephemeral": { "type": "boolean" },
+            "expiresAtMs": { "type": "integer" }
         }
     })
 }
@@ -690,7 +699,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "group": { "type": "string", "description": "Initial group for a new room (1–48 characters)." },
                     "visibility": { "type": "string", "enum": ["public", "private"], "description": "Private creates a new room with just you; no join=false, to, members or message." },
                     "workspaces": { "type": "array", "description": "Initial absolute directory paths (strings or {path, label?} objects) for a new room." },
-                    "message": { "type": "string", "description": "Optional initial message to send immediately." }
+                    "message": { "type": "string", "description": "Optional initial message to send immediately." },
+                    "ephemeral": { "type": "boolean", "description": "Create an auto-pruning ephemeral room (default: false)." }
                 }
             }),
             result_schema: json!({
@@ -722,7 +732,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "group": { "type": ["string", "null"], "description": "Room group (1–48 characters). Empty string or null ungroups." },
                     "visibility": { "type": "string", "enum": ["public", "private"] },
                     "pinned": { "type": "boolean" },
-                    "hub": { "type": "boolean", "description": "Promote this active grouped room or transfer hub status to the oldest other active room." }
+                    "hub": { "type": "boolean", "description": "Promote this active grouped room or transfer hub status to the oldest other active room." },
+                    "ephemeral": { "type": "boolean", "description": "Set to false to promote an ephemeral room into a persistent room in-place (persistent rooms cannot be marked ephemeral)." }
                 }
             }),
             result_schema: channel_summary_schema(),

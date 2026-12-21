@@ -530,6 +530,10 @@ fn default_closed_room_ttl_days() -> u32 {
     90
 }
 
+fn default_ephemeral_room_ttl_hours() -> u32 {
+    24
+}
+
 fn default_max_blob_bytes() -> usize {
     2 * 1024 * 1024
 }
@@ -561,6 +565,9 @@ pub struct PersistenceConfig {
     /// Age in days before unpinned closed rooms are pruned (`0` = keep closed chat forever; default: 90).
     #[serde(default = "default_closed_room_ttl_days")]
     pub closed_room_ttl_days: u32,
+    /// Age in hours since last activity before unpinned ephemeral rooms are pruned (`0` = never auto-expire; default: 24).
+    #[serde(default = "default_ephemeral_room_ttl_hours")]
+    pub ephemeral_room_ttl_hours: u32,
     /// Max pre-compression payload size per stored output before middle-truncation (default: 2 MiB).
     #[serde(default = "default_max_blob_bytes")]
     pub max_blob_bytes: usize,
@@ -580,6 +587,7 @@ impl Default for PersistenceConfig {
             max_total_mb: default_max_total_mb(),
             blob_ttl_days: default_blob_ttl_days(),
             closed_room_ttl_days: default_closed_room_ttl_days(),
+            ephemeral_room_ttl_hours: default_ephemeral_room_ttl_hours(),
             max_blob_bytes: default_max_blob_bytes(),
             inline_threshold_bytes: default_inline_threshold_bytes(),
             max_context_frames_per_session: default_max_context_frames_per_session(),
@@ -611,6 +619,10 @@ impl PersistenceConfig {
 
     pub fn max_total_bytes(&self) -> u64 {
         self.max_total_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn ephemeral_room_ttl_ms(&self) -> u64 {
+        u64::from(self.ephemeral_room_ttl_hours).saturating_mul(60 * 60 * 1000)
     }
 }
 

@@ -2554,6 +2554,7 @@ done
             topic: None,
             pinned: None,
             visibility: Some(cant_protocol::daemon::ChannelVisibility::Private),
+            ephemeral: None,
         },
     )
     .await
@@ -5129,6 +5130,283 @@ async fn delete_archived_channel_checks_identity_and_survives_reopen() {
     );
     assert!(hub.delete_archived(&viewer, &fresh, "orchard", at).is_err());
     assert!(hub.channel_summary(None, &fresh).is_some());
+}
+
+#[tokio::test]
+async fn ephemeral_channel_discard_and_live_gc_clean_sessions_and_protect_busy_and_promoted() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ephemeral_room_ttl_hours: 1,
+        ..Default::default()
+    };
+    let (mgr, viewer) = boot_with_local_operator(&fixture, &cfg);
+    let hub = &mgr.comms;
+    let store = mgr.store.as_ref().unwrap();
+    let dir = fixture.dir.path();
+    let mut deletions = hub.subscribe_deletions();
+    let mut events = mgr.subscribe_events();
+
+    let open_eph = |name: &str| {
+        hub.create_private_room(
+            &viewer,
+            "local",
+            dir,
+            crate::comms::PrivateRoomOpts {
+                name: Some(name.into()),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. Immediate discard cleans up messages, room env, live session, Pi file, and SQLite rows.
+    let persist = hub
+        .open_private_room(
+            &viewer,
+            "local",
+            dir,
+            Some("persistent"),
+            Default::default(),
+        )
+        .unwrap();
+    let discard_room = open_eph("discard-me");
+    assert!(discard_room.ephemeral);
+    assert!(discard_room.expires_at_ms.is_some());
+
+    hub.send_message(&viewer, dir, &discard_room.id, "ephemeralneedle".into())
+        .unwrap();
+    hub.room_env_set(
+        &viewer,
+        Some(&discard_room.id),
+        crate::comms::env::RoomSetOpts {
+            name: "scratch".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(42) },
+            shared: true,
+            expectation: CasExpectation::Any,
+            doc: None,
+        },
+    )
+    .unwrap();
+    let discard_agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(discard_room.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &discard_agent.id, SessionStatus::Idle).await;
+    let pi_file = store.pi_session_path(&discard_agent.id).unwrap();
+    fs::write(&pi_file, "ephemeral-session-log").unwrap();
+
+    // Safety guards on immediate discard: refuses persistent rooms, aliases, and agent callers.
+    assert!(mgr.delete_ephemeral_channel(&viewer, &persist.id).is_err());
+    assert!(mgr
+        .delete_ephemeral_channel(&viewer, "#discard-me")
+        .is_err());
+    assert!(mgr
+        .delete_ephemeral_channel(&discard_agent.id, &discard_room.id)
+        .is_err());
+
+    mgr.delete_ephemeral_channel(&viewer, &discard_room.id)
+        .unwrap();
+    assert_eq!(deletions.try_recv().unwrap(), discard_room.id);
+    assert!(hub.channel_summary(None, &discard_room.id).is_none());
+    assert!(mgr
+        .list_sessions()
+        .0
+        .iter()
+        .all(|s| s.id != discard_agent.id));
+    assert!(!pi_file.exists());
+    assert!(store
+        .search_messages("ephemeralneedle", 10)
+        .unwrap()
+        .is_empty());
+    let mut saw_removed = false;
+    while let Ok((sid, ev)) = events.try_recv() {
+        if sid == discard_agent.id && matches!(ev, DaemonEvent::SessionRemoved { .. }) {
+            saw_removed = true;
+            break;
+        }
+    }
+    assert!(saw_removed, "expected SessionRemoved on ephemeral discard");
+
+    // 2. Live GC prunes idle expired ephemeral rooms + sessions, but NEVER prunes busy, pinned, or promoted rooms.
+    let idle_eph = open_eph("idle-eph");
+    let busy_eph = open_eph("busy-eph");
+    let pinned_eph = open_eph("pinned-eph");
+    let promoted_eph = open_eph("promoted-eph");
+
+    hub.send_message(&viewer, dir, &promoted_eph.id, "keep-history".into())
+        .unwrap();
+    hub.room_env_set(
+        &viewer,
+        Some(&promoted_eph.id),
+        crate::comms::env::RoomSetOpts {
+            name: "decision".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value {
+                value: json!("saved"),
+            },
+            shared: true,
+            expectation: CasExpectation::Any,
+            doc: None,
+        },
+    )
+    .unwrap();
+
+    let idle_agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(idle_eph.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &idle_agent.id, SessionStatus::Idle).await;
+
+    let busy_agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(busy_eph.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &busy_agent.id, SessionStatus::Idle).await;
+
+    let promoted_agent = mgr
+        .start_session(StartSessionOpts {
+            driver: "agy".into(),
+            cwd: dir.to_string_lossy().into_owned(),
+            channel: Some(promoted_eph.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &promoted_agent.id, SessionStatus::Idle).await;
+
+    // Promote `promoted_eph` in-place; verify messages, bindings, and live session survive.
+    let promoted = mgr
+        .update_channel(
+            None,
+            ChannelUpdate {
+                channel: promoted_eph.id.clone(),
+                name: Some("kept-room".into()),
+                topic: Some("Promoted".into()),
+                group: None,
+                visibility: None,
+                pinned: None,
+                hub: None,
+                ephemeral: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!promoted.ephemeral);
+    assert_eq!(promoted.expires_at_ms, None);
+    assert_eq!(promoted.message_count, 1);
+    assert_eq!(
+        hub.room_env_snapshot(Some(&viewer), &promoted.id)
+            .unwrap()
+            .bindings
+            .len(),
+        1
+    );
+
+    // Pin `pinned_eph`.
+    let pinned = hub
+        .pin_channel(Some(&viewer), &pinned_eph.id, true)
+        .unwrap();
+    assert!(pinned.pinned);
+    assert_eq!(pinned.expires_at_ms, None);
+
+    // Mark `busy_agent` Running/Starting/WaitingPermission and verify GC never prunes `busy_eph`.
+    let future_now = crate::now_ms().saturating_add(3 * 60 * 60 * 1000);
+    for active_status in [
+        SessionStatus::Starting,
+        SessionStatus::Running,
+        SessionStatus::WaitingPermission,
+    ] {
+        mgr.inner
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(&busy_agent.id)
+            .unwrap()
+            .summary
+            .status = active_status;
+        let dry = mgr
+            .prune_expired_ephemeral_channels(future_now, true)
+            .unwrap();
+        assert_eq!(
+            dry,
+            vec![idle_eph.id.clone()],
+            "status {active_status:?} must block ephemeral prune"
+        );
+    }
+
+    // Apply live GC while `busy_agent` is still WaitingPermission: ONLY `idle_eph` is pruned!
+    let pruned = mgr
+        .prune_expired_ephemeral_channels(future_now, false)
+        .unwrap();
+    assert_eq!(pruned, vec![idle_eph.id.clone()]);
+    assert_eq!(deletions.try_recv().unwrap(), idle_eph.id);
+    assert!(hub.channel_summary(None, &idle_eph.id).is_none());
+    assert!(mgr.list_sessions().0.iter().all(|s| s.id != idle_agent.id));
+    assert!(hub.channel_summary(None, &busy_eph.id).is_some());
+    assert!(hub.channel_summary(None, &pinned_eph.id).is_some());
+    assert!(hub.channel_summary(None, &promoted_eph.id).is_some());
+    assert!(mgr
+        .list_sessions()
+        .0
+        .iter()
+        .any(|s| s.id == promoted_agent.id));
+
+    // Once `busy_agent` finishes and becomes Idle, the next GC pass prunes `busy_eph` cleanly.
+    mgr.inner
+        .lock()
+        .unwrap()
+        .sessions
+        .get_mut(&busy_agent.id)
+        .unwrap()
+        .summary
+        .status = SessionStatus::Idle;
+    let pruned2 = mgr
+        .prune_expired_ephemeral_channels(future_now, false)
+        .unwrap();
+    assert_eq!(pruned2, vec![busy_eph.id.clone()]);
+    assert_eq!(deletions.try_recv().unwrap(), busy_eph.id);
+    assert!(hub.channel_summary(None, &busy_eph.id).is_none());
+    assert!(mgr.list_sessions().0.iter().all(|s| s.id != busy_agent.id));
+
+    // Reopen store and verify deletions persisted and promoted/pinned/persistent rooms survived.
+    mgr.shutdown_all();
+    store.shutdown();
+    let store2 = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub2 = CommsHub::with_store(store2.clone());
+    assert!(hub2.channel_summary(None, &discard_room.id).is_none());
+    assert!(hub2.channel_summary(None, &idle_eph.id).is_none());
+    assert!(hub2.channel_summary(None, &busy_eph.id).is_none());
+    assert!(hub2.channel_summary(None, &persist.id).is_some());
+    assert!(hub2.channel_summary(None, &pinned_eph.id).is_some());
+    let reloaded_promoted = hub2.channel_summary(None, &promoted_eph.id).unwrap();
+    assert!(!reloaded_promoted.ephemeral);
+    assert_eq!(reloaded_promoted.message_count, 1);
+    let remaining_sids: Vec<String> = store2
+        .load_sessions_snapshot()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|s| s.row.summary.id)
+        .collect();
+    assert_eq!(remaining_sids, vec![promoted_agent.id]);
+    store2.shutdown();
 }
 
 #[tokio::test]
@@ -8724,6 +9002,7 @@ exec sleep 10"#;
                 topic: None,
                 workspaces: vec![],
                 prompts: None,
+                ephemeral: false,
             },
         )
         .await;

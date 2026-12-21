@@ -608,6 +608,7 @@ async fn failed_post_rpcs_restore_new_and_existing_senders_and_displaced_handles
                 topic: None,
                 workspaces: vec![],
                 prompts: None,
+                ephemeral: false,
             },
         ] {
             assert!(
@@ -2424,6 +2425,7 @@ async fn channel_update_failed_watch_revocation_rolls_back_the_entire_patch() {
                 topic: Some("draft".into()),
                 pinned: Some(true),
                 visibility: Some(ChannelVisibility::Private),
+                ephemeral: None,
             },
         )
         .await

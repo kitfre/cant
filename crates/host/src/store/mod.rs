@@ -17,7 +17,7 @@ pub mod schema;
 mod skills;
 
 use self::blobs::BlobStore;
-use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
+use self::gc::{compute_stats, run_gc_with_options, GcOptions, GcReport, StorageStats};
 pub(crate) use self::restarts::RestartEvent;
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
@@ -62,6 +62,8 @@ pub struct ChannelRow {
     pub summary: Option<String>,
     pub pinned: bool,
     pub archived_at: Option<u64>,
+    #[serde(default)]
+    pub ephemeral: bool,
     #[serde(default)]
     pub group: Option<String>,
     #[serde(default)]
@@ -352,6 +354,7 @@ enum StoreCmd {
     Stats(Sender<Result<StorageStats, String>>),
     Gc {
         dry_run: bool,
+        include_ephemeral: bool,
         reply: Sender<Result<GcReport, String>>,
     },
     Search {
@@ -371,16 +374,21 @@ pub struct StateStore {
     daemon_epoch_id: String,
     data_dir: Option<PathBuf>,
     persistent: bool,
+    ephemeral_room_ttl_ms: u64,
     pub(crate) max_blob_bytes: usize,
 }
 
 impl StateStore {
     /// Ephemeral in-memory store (used in unit tests or when `persistence.enabled == false`).
     pub fn in_memory() -> Self {
-        let cfg = PersistenceConfig {
+        Self::in_memory_with_config(PersistenceConfig {
             enabled: false,
             ..Default::default()
-        };
+        })
+    }
+
+    pub fn in_memory_with_config(mut cfg: PersistenceConfig) -> Self {
+        cfg.enabled = false;
         let conn = open_in_memory().expect("open in-memory cant store");
         let blobs = BlobStore::new(None, cfg.inline_threshold_bytes, cfg.max_blob_bytes);
         Self::spawn(conn, None, blobs, None, cfg, false, None)
@@ -396,7 +404,7 @@ impl StateStore {
         lock_timeout: std::time::Duration,
     ) -> Result<(Self, Option<String>), DbOpenError> {
         if !cfg.enabled {
-            return Ok((Self::in_memory(), None));
+            return Ok((Self::in_memory_with_config(cfg.clone()), None));
         }
         let Some(data_dir) = cfg.resolved_data_dir() else {
             return Err(DbOpenError::NoDataDir);
@@ -442,6 +450,7 @@ impl StateStore {
         let data_dir = db_path
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let ephemeral_room_ttl_ms = cfg.ephemeral_room_ttl_ms();
         let max_blob_bytes = blobs.max_blob_bytes();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
         let registry = std::sync::Arc::new(janet::Registry::default());
@@ -460,8 +469,13 @@ impl StateStore {
             daemon_epoch_id,
             data_dir,
             persistent,
+            ephemeral_room_ttl_ms,
             max_blob_bytes,
         }
+    }
+
+    pub fn ephemeral_room_ttl_ms(&self) -> u64 {
+        self.ephemeral_room_ttl_ms
     }
 
     pub fn daemon_epoch_id(&self) -> &str {
@@ -653,7 +667,19 @@ impl StateStore {
     }
 
     pub fn run_gc(&self, dry_run: bool) -> Result<GcReport, String> {
-        self.ask(|reply| StoreCmd::Gc { dry_run, reply })
+        self.ask(|reply| StoreCmd::Gc {
+            dry_run,
+            include_ephemeral: true,
+            reply,
+        })
+    }
+
+    pub(crate) fn run_gc_without_ephemeral(&self, dry_run: bool) -> Result<GcReport, String> {
+        self.ask(|reply| StoreCmd::Gc {
+            dry_run,
+            include_ephemeral: false,
+            reply,
+        })
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
@@ -1079,15 +1105,22 @@ fn handle_control(
             let _ = reply.send(result);
             false
         }
-        StoreCmd::Gc { dry_run, reply } => {
-            let result = run_gc(
+        StoreCmd::Gc {
+            dry_run,
+            include_ephemeral,
+            reply,
+        } => {
+            let result = run_gc_with_options(
                 conn,
                 db_path,
                 blobs,
                 driver_sessions_dir,
                 cfg,
-                now_ms(),
-                dry_run,
+                GcOptions {
+                    now_ms: now_ms(),
+                    dry_run,
+                    include_ephemeral,
+                },
             );
             if !dry_run {
                 janet.prune(conn);
@@ -1458,15 +1491,15 @@ fn apply_op(
                 "INSERT INTO channels(
                     id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, group_name, workspaces_rev, is_hub
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, group_name, workspaces_rev, is_hub, ephemeral
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
                  ON CONFLICT(id) DO UPDATE SET
                     kind=excluded.kind, name=excluded.name, topic=excluded.topic,
                     closed=excluded.closed, summary=excluded.summary,
                     pinned=excluded.pinned, archived_at=excluded.archived_at,
                     workspaces_json=excluded.workspaces_json,
                     group_name=excluded.group_name, workspaces_rev=excluded.workspaces_rev,
-                    is_hub=excluded.is_hub,
+                    is_hub=excluded.is_hub, ephemeral=excluded.ephemeral,
                     members_json=excluded.members_json,
                     read_cursors_json=excluded.read_cursors_json,
                     notified_cursors_json=excluded.notified_cursors_json,
@@ -1494,7 +1527,7 @@ fn apply_op(
                     row.updated_at as i64,
                     prompts_json,
                     row.visibility == ChannelVisibility::Private,
-                    row.group, row.workspaces_rev, row.hub,
+                    row.group, row.workspaces_rev, row.hub, row.ephemeral as i64,
                 ],
             )
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
@@ -2231,7 +2264,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
         .prepare(
             "SELECT id, kind, name, topic, closed, summary, pinned, archived_at,
                     workspaces_json, members_json, read_cursors_json, notified_cursors_json,
-                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json, group_name, workspaces_rev, is_hub
+                    next_seq, env_rev, next_watch_seq, created_at, updated_at, prompts_json, private, workbench_skills_json, group_name, workspaces_rev, is_hub, ephemeral
              FROM channels ORDER BY created_at ASC",
         )
         .map_err(|e| format!("prepare load channels: {e}"))?;
@@ -2263,6 +2296,7 @@ fn load_comms(conn: &Connection, blobs: &BlobStore) -> Result<CommsSnapshot, Str
                 summary: r.get(5)?,
                 pinned: r.get::<_, i64>(6)? != 0,
                 archived_at: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                ephemeral: r.get::<_, i64>(23)? != 0,
                 workspaces: serde_json::from_str(&ws_json).unwrap_or_default(),
                 prompts,
                 members: serde_json::from_str(&members_json).unwrap_or_default(),
@@ -2983,6 +3017,7 @@ mod tests {
                 summary: None,
                 pinned: false,
                 archived_at: None,
+                ephemeral: false,
                 group: None,
                 hub: false,
                 workspaces_rev: 0,
@@ -3488,6 +3523,7 @@ mod tests {
             summary: None,
             pinned: false,
             archived_at: None,
+            ephemeral: false,
             group: None,
             hub: false,
             workspaces_rev: 0,
@@ -3613,7 +3649,9 @@ mod tests {
 
             let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
             conn.execute_batch(
-                "DROP TABLE janet_checkpoints;
+                "DROP INDEX idx_channels_ephemeral_updated;
+                 ALTER TABLE channels DROP COLUMN ephemeral;
+                 DROP TABLE janet_checkpoints;
                  ALTER TABLE session_activities DROP COLUMN display_json;
                  ALTER TABLE session_activities DROP COLUMN language;
                  DROP TABLE context_compaction_ceilings;
@@ -3783,5 +3821,257 @@ mod tests {
         assert_eq!(r170.ceiling_tokens, 400_000);
         assert_eq!(r170.observed_at_ms, 3_000);
         store2.shutdown();
+    }
+
+    #[test]
+    fn ephemeral_room_gc_expires_idle_and_protects_pinned_promoted_and_busy_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ephemeral_room_ttl_hours: 1,
+            inline_threshold_bytes: 64,
+            ..Default::default()
+        };
+        let now = now_ms();
+        let old_ts = now.saturating_sub(2 * 60 * 60 * 1000);
+
+        let make_channel = |id: &str, ephemeral: bool, pinned: bool, ts: u64| ChannelRow {
+            id: id.into(),
+            kind: ChannelKind::Room,
+            visibility: ChannelVisibility::Public,
+            name: Some(id.into()),
+            topic: None,
+            closed: false,
+            summary: None,
+            pinned,
+            archived_at: None,
+            ephemeral,
+            group: None,
+            hub: false,
+            workspaces_rev: 0,
+            workspaces: vec![],
+            prompts: None,
+            members: BTreeSet::from(["human".to_string()]),
+            read_cursors: HashMap::new(),
+            notified_cursors: HashMap::new(),
+            next_seq: 1,
+            env_rev: 1,
+            next_watch_seq: 0,
+            created_at: ts,
+            updated_at: ts,
+        };
+        let make_session =
+            |sid: &str, cid: &str, status: SessionStatus, interrupted: Option<u64>| SessionRow {
+                summary: SessionSummary {
+                    id: sid.into(),
+                    channel_id: Some(cid.into()),
+                    parent_session_id: None,
+                    driver: "pi".into(),
+                    cwd: "/workspace/demo".into(),
+                    model: None,
+                    available_models: Vec::new(),
+                    handle: Some("helper".into()),
+                    role: AgentRole::Steward,
+                    status,
+                    last_error: None,
+                    resume_mode: None,
+                    interrupted_turn_seq: interrupted,
+                    last_turn_metrics: None,
+                    context_usage: None,
+                    active_checkpoint_id: None,
+                    auto_rotate_percent: None,
+                },
+                daemon_epoch_id: None,
+                driver_handle_json: None,
+                in_flight_turn_seq: matches!(status, SessionStatus::Running).then_some(1),
+                interrupted_turn_seq: interrupted,
+                resume_mode: None,
+                system_prompt: None,
+                checkpoint_seed_pending: false,
+                next_turn_seq: 1,
+                created_at: old_ts,
+                updated_at: old_ts,
+            };
+
+        let (store, notice) = StateStore::open(&cfg).expect("open store");
+        assert!(notice.is_none());
+
+        // 1. Expired idle ephemeral room (MUST expire along with message, blob, env, and idle session).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-expired",
+            true,
+            false,
+            old_ts,
+        )));
+        store.send(StoreOp::InsertMessage {
+            channel_id: "ch-expired".into(),
+            message: ChannelMessage {
+                origin: None,
+                history: None,
+                reply_position: None,
+                seq: 1,
+                channel_id: "ch-expired".into(),
+                from: "human".into(),
+                from_handle: "demo".into(),
+                body: "ephemeral-blob-needle ".repeat(20),
+                timestamp_ms: old_ts,
+            },
+        });
+        store.send(StoreOp::UpsertRoomBinding {
+            channel_id: "ch-expired".into(),
+            env_rev: 1,
+            binding: RoomBinding {
+                key: "room/tmp".into(),
+                kind: RoomBindingKind::Value {
+                    value: json!("bye"),
+                },
+                owner_handle: "demo".into(),
+                owner_session_id: "human".into(),
+                doc: None,
+                shape: "str".into(),
+                rev: 1,
+                updated_ms: old_ts,
+            },
+            change: RoomEnvChange {
+                rev: 1,
+                key: "room/tmp".into(),
+                op: RoomChangeOp::Added,
+                by_handle: "demo".into(),
+                by_session_id: "human".into(),
+                shape: "str".into(),
+                diff: None,
+                doc: None,
+                timestamp_ms: old_ts,
+            },
+        });
+        store.send(StoreOp::UpsertSession(make_session(
+            "sess_idle_eph",
+            "ch-expired",
+            SessionStatus::Idle,
+            None,
+        )));
+        let pi_file = store.pi_session_path("sess_idle_eph").unwrap();
+        std::fs::write(&pi_file, "session-log").unwrap();
+
+        // 2. Fresh ephemeral room (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-fresh", true, false, now,
+        )));
+        // 3. Pinned old ephemeral room (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-pinned",
+            true,
+            true,
+            old_ts,
+        )));
+        // 4. Promoted old persistent room (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-promoted",
+            false,
+            false,
+            old_ts,
+        )));
+        // 5. Old ephemeral room with running session (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-running",
+            true,
+            false,
+            old_ts,
+        )));
+        store.send(StoreOp::UpsertSession(make_session(
+            "sess_running",
+            "ch-running",
+            SessionStatus::Running,
+            None,
+        )));
+        // 6. Old ephemeral room with interrupted turn (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-interrupted",
+            true,
+            false,
+            old_ts,
+        )));
+        store.send(StoreOp::UpsertSession(make_session(
+            "sess_interrupted",
+            "ch-interrupted",
+            SessionStatus::Hibernated,
+            Some(1),
+        )));
+        // 7. Old ephemeral room with waiting_permission session (MUST NOT expire).
+        store.send(StoreOp::UpsertChannel(make_channel(
+            "ch-perm", true, false, old_ts,
+        )));
+        store.send(StoreOp::UpsertSession(make_session(
+            "sess_perm",
+            "ch-perm",
+            SessionStatus::WaitingPermission,
+            None,
+        )));
+        store.flush();
+
+        // Dry run counts only ch-expired without deleting.
+        let dry = store.run_gc(true).expect("dry-run gc");
+        assert_eq!(dry.expired_ephemeral_rooms, 1);
+        assert!(pi_file.exists());
+        assert_eq!(store.load_comms_snapshot().unwrap().channels.len(), 7);
+
+        // Real run deletes ch-expired + its session, FTS, blobs, and Pi file; preserves all 6 others.
+        let applied = store.run_gc(false).expect("apply gc");
+        assert_eq!(applied.expired_ephemeral_rooms, 1);
+        assert!(!pi_file.exists());
+        assert!(store
+            .search_messages("ephemeral-blob-needle", 10)
+            .unwrap()
+            .is_empty());
+        let remaining: BTreeSet<String> = store
+            .load_comms_snapshot()
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|c| c.row.id)
+            .collect();
+        assert_eq!(
+            remaining,
+            BTreeSet::from([
+                "ch-fresh".to_string(),
+                "ch-pinned".to_string(),
+                "ch-promoted".to_string(),
+                "ch-running".to_string(),
+                "ch-interrupted".to_string(),
+                "ch-perm".to_string(),
+            ])
+        );
+        let sess_ids: BTreeSet<String> = store
+            .load_sessions_snapshot()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| s.row.summary.id)
+            .collect();
+        assert!(!sess_ids.contains("sess_idle_eph"));
+        assert_eq!(sess_ids.len(), 3);
+        store.shutdown();
+
+        // TTL = 0 disables auto-expiry completely.
+        let mut disabled_cfg = cfg;
+        disabled_cfg.ephemeral_room_ttl_hours = 0;
+        let (store_disabled, _) = StateStore::open(&disabled_cfg).expect("open disabled ttl");
+        store_disabled.send(StoreOp::UpsertChannel(make_channel(
+            "ch-no-ttl",
+            true,
+            false,
+            1,
+        )));
+        store_disabled.flush();
+        let report = store_disabled.run_gc(false).expect("gc disabled");
+        assert_eq!(report.expired_ephemeral_rooms, 0);
+        assert!(store_disabled
+            .load_comms_snapshot()
+            .unwrap()
+            .channels
+            .iter()
+            .any(|c| c.row.id == "ch-no-ttl"));
+        store_disabled.shutdown();
     }
 }

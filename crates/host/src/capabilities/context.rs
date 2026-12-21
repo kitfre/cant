@@ -1426,6 +1426,7 @@ mod tests {
                     group: None,
                     workspaces: None,
                     prompts: Default::default(),
+                    ephemeral: false,
                 },
             )
             .unwrap();

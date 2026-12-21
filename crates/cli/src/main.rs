@@ -711,9 +711,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                         let mode = if report.dry_run { "dry-run" } else { "applied" };
                         let freed_mb = report.freed_bytes as f64 / (1024.0 * 1024.0);
                         println!(
-                                "gc ({mode}): expired_blobs={}, expired_closed_rooms={}, budget_evicted_blobs={}, budget_evicted_rooms={}, orphan_files={}, freed={freed_mb:.2} MiB",
+                                "gc ({mode}): expired_blobs={}, expired_closed_rooms={}, expired_ephemeral_rooms={}, budget_evicted_blobs={}, budget_evicted_rooms={}, orphan_files={}, freed={freed_mb:.2} MiB",
                                 report.expired_blobs,
                                 report.expired_closed_rooms,
+                                report.expired_ephemeral_rooms,
                                 report.budget_evicted_blobs,
                                 report.budget_evicted_rooms,
                                 report.orphan_files_removed,

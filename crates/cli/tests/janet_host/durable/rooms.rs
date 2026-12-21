@@ -213,6 +213,7 @@ impl Wire {
             prompts: Default::default(),
             group: None,
             workspaces: Some(vec![]),
+            ephemeral: false,
         };
         assert!(matches!(
             self.rpc(private).await,

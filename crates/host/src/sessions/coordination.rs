@@ -42,7 +42,7 @@ enum ScanBatch {
 
 #[derive(Default)]
 pub(super) struct BootRecovery {
-    rooms: BTreeMap<String, (Vec<InterruptedSelf>, Vec<InterruptedChild>)>,
+    pub(super) rooms: BTreeMap<String, (Vec<InterruptedSelf>, Vec<InterruptedChild>)>,
     standalone: BTreeMap<String, InterruptedSelf>,
     stop: CancellationToken,
 }

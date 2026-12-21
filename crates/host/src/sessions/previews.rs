@@ -68,7 +68,7 @@ fn encoded_view(
 
 // Match Kea's stable local client ID. The same-user Unix socket is the trust
 // boundary; a self-reported ID is not authentication between local processes.
-pub(super) fn local_kea_id() -> String {
+pub(crate) fn local_kea_id() -> String {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();

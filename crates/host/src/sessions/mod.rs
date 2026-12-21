@@ -26,6 +26,8 @@ mod preludes;
 pub use preludes::encode_janet_mounts;
 pub use preludes::validate_mounts;
 mod previews;
+#[cfg(test)]
+pub(crate) use previews::local_kea_id;
 pub(crate) mod reply_routes;
 pub mod skills;
 #[cfg(all(test, unix))]
@@ -4617,6 +4619,123 @@ impl SessionManager {
             self.finish_removal(entry);
         }
         Ok(())
+    }
+
+    pub(crate) fn delete_ephemeral_channel(&self, viewer: &str, id: &str) -> Result<(), String> {
+        let _wake = self.gate();
+        let removed = {
+            let mut inner = self.inner.lock().unwrap();
+            Self::check_local_kea(&inner, viewer)?;
+            self.comms.delete_ephemeral(viewer, id)?;
+            inner.recovery.rooms.remove(id);
+            let ids: Vec<_> = inner
+                .sessions
+                .values()
+                .filter(|entry| entry.summary.channel_id.as_deref() == Some(id))
+                .map(|entry| entry.summary.id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|sid| self.take_session(&mut inner, &sid))
+                .collect::<Vec<_>>()
+        };
+        for entry in removed {
+            self.comms.retire_managed(&entry.summary.id);
+            self.finish_removal(entry);
+        }
+        Ok(())
+    }
+
+    fn blocks_ephemeral_prune(entry: &SessionEntry) -> bool {
+        matches!(
+            entry.summary.status,
+            SessionStatus::Starting
+                | SessionStatus::Running
+                | SessionStatus::WaitingPermission
+                | SessionStatus::Interrupted
+        ) || entry.summary.interrupted_turn_seq.is_some()
+            || !matches!(entry.runtime.turn, TurnState::Idle)
+            || entry.runtime.rotating_handoff.is_some()
+            || entry
+                .runtime
+                .live
+                .as_ref()
+                .is_some_and(|live| !live.queued.is_empty() || !live.overflow.is_empty())
+    }
+
+    pub(crate) fn has_expired_ephemeral_channels_now(&self) -> bool {
+        let ttl_ms = self.comms.ephemeral_ttl_ms();
+        ttl_ms > 0
+            && self
+                .comms
+                .has_expired_ephemeral(now_ms().saturating_sub(ttl_ms))
+    }
+
+    pub(crate) fn prune_expired_ephemeral_channels_now(
+        &self,
+        dry_run: bool,
+    ) -> Result<Vec<String>, String> {
+        self.prune_expired_ephemeral_channels(now_ms(), dry_run)
+    }
+
+    pub(crate) fn prune_expired_ephemeral_channels(
+        &self,
+        now: u64,
+        dry_run: bool,
+    ) -> Result<Vec<String>, String> {
+        let ttl_ms = self.comms.ephemeral_ttl_ms();
+        if ttl_ms == 0 {
+            return Ok(Vec::new());
+        }
+        let cutoff = now.saturating_sub(ttl_ms);
+        let _wake = self.gate();
+        let (result, removed) = {
+            let mut inner = self.inner.lock().unwrap();
+            let mut busy: HashSet<String> = inner
+                .sessions
+                .values()
+                .filter(|entry| Self::blocks_ephemeral_prune(entry))
+                .filter_map(|entry| entry.summary.channel_id.clone())
+                .collect();
+            busy.extend(inner.recovery.rooms.keys().cloned());
+            let (deleted_ids, err) =
+                match self.comms.prune_expired_ephemeral(cutoff, &busy, dry_run) {
+                    Ok(ids) => (ids, None),
+                    Err((partial, e)) => (partial, Some(e)),
+                };
+            let removed = if dry_run || deleted_ids.is_empty() {
+                Vec::new()
+            } else {
+                let deleted_set: HashSet<&str> = deleted_ids.iter().map(String::as_str).collect();
+                for id in &deleted_ids {
+                    inner.recovery.rooms.remove(id);
+                }
+                let sids: Vec<String> = inner
+                    .sessions
+                    .values()
+                    .filter(|entry| {
+                        entry
+                            .summary
+                            .channel_id
+                            .as_deref()
+                            .is_some_and(|cid| deleted_set.contains(cid))
+                    })
+                    .map(|entry| entry.summary.id.clone())
+                    .collect();
+                sids.into_iter()
+                    .filter_map(|sid| self.take_session(&mut inner, &sid))
+                    .collect::<Vec<_>>()
+            };
+            let result = match err {
+                Some(e) => Err(e),
+                None => Ok(deleted_ids),
+            };
+            (result, removed)
+        };
+        for entry in removed {
+            self.comms.retire_managed(&entry.summary.id);
+            self.finish_removal(entry);
+        }
+        result
     }
 
     fn reset_entry_in_memory(

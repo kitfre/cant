@@ -535,6 +535,10 @@ pub struct ChannelSummary {
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,6 +1011,8 @@ pub struct StorageGcReport {
     pub dry_run: bool,
     pub expired_blobs: usize,
     pub expired_closed_rooms: usize,
+    #[serde(default)]
+    pub expired_ephemeral_rooms: usize,
     pub budget_evicted_blobs: usize,
     pub budget_evicted_rooms: usize,
     pub orphan_files_removed: usize,
@@ -1301,6 +1307,8 @@ pub enum DaemonRequest {
         /// Omission preserves the legacy cwd mount; an explicit [] mounts nothing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspaces: Option<Vec<ChannelWorkspace>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ephemeral: bool,
     },
     ChannelOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1321,6 +1329,8 @@ pub enum DaemonRequest {
         handle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ephemeral: bool,
     },
     ChannelSetPrompts {
         channel: String,
@@ -1372,6 +1382,8 @@ pub enum DaemonRequest {
         pinned: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hub: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral: Option<bool>,
     },
     ChannelClose {
         channel: String,
@@ -1392,6 +1404,12 @@ pub enum DaemonRequest {
         channel_id: String,
         expected_name: String,
         archived_at: u64,
+    },
+    /// Local workbench only. Immediately discard an ephemeral channel and its sessions.
+    /// Never resolves name aliases or deletes non-ephemeral rooms.
+    ChannelDeleteEphemeral {
+        session_id: String,
+        channel_id: String,
     },
     /// Local workbench only. Never resolve names or reset archived/closed rooms.
     ChannelReset {
@@ -2603,6 +2621,136 @@ mod tests {
             .unwrap()
             .get("requestedAtMs")
             .is_none());
+    }
+
+    #[test]
+    fn ephemeral_channel_wire_roundtrip_and_legacy_defaults() {
+        use super::{ChannelSummary, DaemonRequest, StorageGcReport};
+        use serde_json::json;
+
+        // Legacy ChannelSummary without ephemeral / expiresAtMs deserializes cleanly.
+        let legacy_summary: ChannelSummary = serde_json::from_value(json!({
+            "id": "ch-1",
+            "kind": "room",
+            "closed": false,
+            "members": [],
+            "memberIds": [],
+            "messageCount": 0,
+            "unread": 0
+        }))
+        .unwrap();
+        assert!(!legacy_summary.ephemeral);
+        assert_eq!(legacy_summary.expires_at_ms, None);
+        assert!(serde_json::to_value(&legacy_summary)
+            .unwrap()
+            .get("expiresAtMs")
+            .is_none());
+
+        // Ephemeral summary carries ephemeral=true and expiresAtMs.
+        let eph_wire = json!({
+            "id": "ch-2",
+            "kind": "room",
+            "closed": false,
+            "members": [],
+            "memberIds": [],
+            "messageCount": 1,
+            "unread": 0,
+            "ephemeral": true,
+            "expiresAtMs": 1_700_086_400_000_u64
+        });
+        let eph: ChannelSummary = serde_json::from_value(eph_wire).unwrap();
+        assert!(eph.ephemeral);
+        assert_eq!(eph.expires_at_ms, Some(1_700_086_400_000));
+        let reencoded = serde_json::to_value(&eph).unwrap();
+        assert_eq!(reencoded["ephemeral"], true);
+        assert_eq!(reencoded["expiresAtMs"], 1_700_086_400_000_u64);
+
+        // Legacy StorageGcReport without expiredEphemeralRooms defaults to 0.
+        let legacy_gc: StorageGcReport = serde_json::from_value(json!({
+            "dryRun": false,
+            "expiredBlobs": 1,
+            "expiredClosedRooms": 2,
+            "budgetEvictedBlobs": 0,
+            "budgetEvictedRooms": 0,
+            "orphanFilesRemoved": 0,
+            "freedBytes": 64
+        }))
+        .unwrap();
+        assert_eq!(legacy_gc.expired_ephemeral_rooms, 0);
+
+        // Legacy ChannelOpen / ChannelOpenPrivate / ChannelUpdate omitting ephemeral default cleanly.
+        let legacy_open: DaemonRequest = serde_json::from_value(json!({
+            "type": "channel_open",
+            "name": "general"
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_open,
+            DaemonRequest::ChannelOpen {
+                ephemeral: false,
+                ..
+            }
+        ));
+        assert!(serde_json::to_value(&legacy_open)
+            .unwrap()
+            .get("ephemeral")
+            .is_none());
+
+        let eph_open: DaemonRequest = serde_json::from_value(json!({
+            "type": "channel_open",
+            "name": "scratch-1",
+            "ephemeral": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            eph_open,
+            DaemonRequest::ChannelOpen {
+                ephemeral: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&eph_open).unwrap()["ephemeral"], true);
+
+        let eph_priv: DaemonRequest = serde_json::from_value(json!({
+            "type": "channel_open_private",
+            "session_id": "kea-demo",
+            "handle": "demo",
+            "cwd": "/workspace/demo",
+            "prompts": {},
+            "ephemeral": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            eph_priv,
+            DaemonRequest::ChannelOpenPrivate {
+                ephemeral: true,
+                ..
+            }
+        ));
+
+        let promote: DaemonRequest = serde_json::from_value(json!({
+            "type": "channel_update",
+            "channel": "ch-2",
+            "name": "saved",
+            "ephemeral": false
+        }))
+        .unwrap();
+        assert!(matches!(
+            promote,
+            DaemonRequest::ChannelUpdate {
+                ephemeral: Some(false),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&promote).unwrap()["ephemeral"], false);
+
+        let discard_wire = json!({
+            "type": "channel_delete_ephemeral",
+            "session_id": "kea-demo",
+            "channel_id": "ch-2"
+        });
+        let discard: DaemonRequest = serde_json::from_value(discard_wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&discard).unwrap(), discard_wire);
     }
 
     #[test]

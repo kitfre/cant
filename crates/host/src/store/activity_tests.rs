@@ -67,7 +67,9 @@ fn v22_upgrade_and_reopen_preserve_activity_rows() {
     {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
-            "DROP TABLE janet_checkpoints;
+            "DROP INDEX idx_channels_ephemeral_updated;
+             ALTER TABLE channels DROP COLUMN ephemeral;
+             DROP TABLE janet_checkpoints;
              ALTER TABLE session_activities DROP COLUMN display_json;
              PRAGMA user_version = 22;",
         )

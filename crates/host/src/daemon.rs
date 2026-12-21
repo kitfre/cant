@@ -341,6 +341,32 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
     }
 }
 
+const EPHEMERAL_GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+pub(crate) fn spawn_ephemeral_gc(
+    sessions: Arc<crate::sessions::SessionManager>,
+    interval: Duration,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // consume immediate 0s tick
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tick.tick() => {
+                    let sess = Arc::clone(&sessions);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sess.prune_expired_ephemeral_channels_now(false)
+                    })
+                    .await;
+                }
+            }
+        }
+    })
+}
+
 async fn serve_epoch(
     guard: &DaemonSocketGuard,
     manager: &Arc<ReplManager>,
@@ -357,10 +383,24 @@ async fn serve_epoch(
         .boot(manager, &manager.pool_config)
         .await
         .map_err(|e| e.to_string())?;
+    // Boot sweep for expired idle ephemeral channels before starting boot recovery.
+    if manager.sessions().has_expired_ephemeral_channels_now() {
+        let boot_sessions = Arc::clone(manager.sessions());
+        let _ = tokio::task::spawn_blocking(move || {
+            boot_sessions.prune_expired_ephemeral_channels_now(false)
+        })
+        .await;
+    }
     manager.sessions().start_boot_recovery(shutdown.clone());
+    spawn_ephemeral_gc(
+        Arc::clone(manager.sessions()),
+        EPHEMERAL_GC_INTERVAL,
+        shutdown.clone(),
+    );
     // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
     if manager.store().is_persistent() {
         let gc_store = Arc::clone(manager.store());
+        let gc_sessions = Arc::clone(manager.sessions());
         let gc_stop = shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
@@ -372,7 +412,12 @@ async fn serve_epoch(
             }
             loop {
                 let st = Arc::clone(&gc_store);
-                let _ = tokio::task::spawn_blocking(move || st.run_gc(false)).await;
+                let sess = Arc::clone(&gc_sessions);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = sess.prune_expired_ephemeral_channels_now(false);
+                    st.run_gc_without_ephemeral(false)
+                })
+                .await;
                 tokio::select! {
                     _ = gc_stop.cancelled() => break,
                     _ = tick.tick() => {}
@@ -859,6 +904,7 @@ pub(crate) async fn handle_client(
                 prompts,
                 group,
                 workspaces,
+                ephemeral,
             } => match manager.comms().create_private_room(
                 &session_id,
                 &handle,
@@ -869,6 +915,7 @@ pub(crate) async fn handle_client(
                     group,
                     workspaces,
                     topic: None,
+                    ephemeral,
                 },
             ) {
                 Ok(channel) => DaemonResponse::ChannelOpened {
@@ -888,6 +935,7 @@ pub(crate) async fn handle_client(
                 session_id,
                 handle,
                 cwd,
+                ephemeral,
             } => {
                 let sid = session_id.unwrap_or_else(|| "cli".into());
                 let cwd_path = Path::new(cwd.as_deref().unwrap_or(""));
@@ -905,6 +953,7 @@ pub(crate) async fn handle_client(
                             workspaces,
                             prompts,
                             message,
+                            ephemeral,
                         },
                         crate::comms::OpenMode::Join,
                         handle.as_deref(),
@@ -981,6 +1030,7 @@ pub(crate) async fn handle_client(
                 visibility,
                 pinned,
                 hub,
+                ephemeral,
             } => match manager
                 .sessions()
                 .update_channel(
@@ -993,6 +1043,7 @@ pub(crate) async fn handle_client(
                         visibility,
                         pinned,
                         hub,
+                        ephemeral,
                     },
                 )
                 .await
@@ -1357,6 +1408,24 @@ pub(crate) async fn handle_client(
                     },
                 }
             }
+            DaemonRequest::ChannelDeleteEphemeral {
+                session_id,
+                channel_id,
+            } => {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    sessions.delete_ephemeral_channel(&session_id, &channel_id)?;
+                    Ok::<_, String>(channel_id)
+                })
+                .await
+                {
+                    Ok(Ok(channel_id)) => DaemonResponse::ChannelDeleted { channel_id },
+                    Ok(Err(message)) => DaemonResponse::Error { message },
+                    Err(e) => DaemonResponse::Error {
+                        message: format!("Ephemeral channel deletion interrupted: {e}"),
+                    },
+                }
+            }
             DaemonRequest::ChannelReset {
                 session_id,
                 channel_id,
@@ -1419,7 +1488,15 @@ pub(crate) async fn handle_client(
             }
             DaemonRequest::StorageGc { dry_run } => {
                 let st = Arc::clone(manager.store());
-                match tokio::task::spawn_blocking(move || st.run_gc(dry_run)).await {
+                let sessions = Arc::clone(manager.sessions());
+                match tokio::task::spawn_blocking(move || {
+                    let pruned = sessions.prune_expired_ephemeral_channels_now(dry_run)?;
+                    let mut report = st.run_gc_without_ephemeral(dry_run)?;
+                    report.expired_ephemeral_rooms = pruned.len();
+                    Ok::<_, String>(report)
+                })
+                .await
+                {
                     Ok(Ok(report)) => DaemonResponse::StorageGc { report },
                     Ok(Err(message)) => DaemonResponse::Error { message },
                     Err(e) => DaemonResponse::Error {
@@ -3896,6 +3973,7 @@ pub(crate) mod tests {
                         prompts: Default::default(),
                         group,
                         workspaces: Some(workspaces.clone()),
+                        ephemeral: false,
                     }
                 } else {
                     DaemonRequest::ChannelOpen {
@@ -3908,6 +3986,7 @@ pub(crate) mod tests {
                         workspaces: workspaces.clone(),
                         topic: None,
                         message: None,
+                        ephemeral: false,
                     }
                 };
                 let DaemonResponse::ChannelOpened { channel, .. } = rpc(&manager, &request).await
@@ -4119,6 +4198,7 @@ pub(crate) mod tests {
                 session_id: Some("cli-1".into()),
                 handle: Some("coord".into()),
                 cwd: Some("/workspace/demo".into()),
+                ephemeral: false,
             },
         )
         .await;
@@ -4153,6 +4233,7 @@ pub(crate) mod tests {
             topic: Some("".into()),
             visibility: Some(ChannelVisibility::Private),
             pinned: Some(true),
+            ephemeral: None,
         };
         assert!(matches!(
             rpc(&manager, &patch(Some("visitor".into()))).await,
@@ -4635,6 +4716,7 @@ pub(crate) mod tests {
             cwd: "/workspace/demo".into(),
             name: Some("design".into()),
             prompts: Default::default(),
+            ephemeral: false,
         };
         let DaemonResponse::ChannelOpened {
             channel,
@@ -4755,6 +4837,7 @@ pub(crate) mod tests {
                 session_id: Some("cli-1".into()),
                 handle: Some("coord".into()),
                 cwd: Some("/workspace/demo".into()),
+                ephemeral: false,
             },
         )
         .await;
@@ -5463,5 +5546,381 @@ pub(crate) mod tests {
             "expected preflight_janet error, got: {err}"
         );
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_channel_rpcs_promote_discard_and_periodic_gc() {
+        use cant_protocol::daemon::DaemonEvent;
+        use tokio::io::AsyncBufReadExt;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ephemeral_room_ttl_hours: 1,
+            ..Default::default()
+        };
+        let (store, _) = crate::store::StateStore::open(&cfg).unwrap();
+        let manager = Arc::new(ReplManager::with_store(
+            Arc::new(crate::language::StubMontyLang),
+            Arc::new(crate::capability::CapabilityCatalog::new()),
+            Arc::new(crate::adapter::AdapterHub::new()),
+            Arc::new(crate::jobs::JobManager::new(Arc::new(
+                crate::jobs::driver::WorkerDriverRegistry::new(),
+            ))),
+            Arc::new(store),
+        ));
+
+        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = sub_srv.into_split();
+        let shutdown = CancellationToken::new();
+        let sub_task = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: None,
+                include_channels: false,
+                include_channel_updates: true,
+                include_workspace_pool: false,
+                include_output: false,
+            },
+            BufReader::new(srv_r),
+            srv_w,
+            Arc::clone(&manager),
+            shutdown.clone(),
+        ));
+        let mut sub_reader = BufReader::new(sub_cli);
+        let mut line = String::new();
+        sub_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        // 1. Open persistent room & verify one-way ephemeral guards.
+        let DaemonResponse::ChannelOpened {
+            channel: persist, ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                group: None,
+                name: Some("persist".into()),
+                topic: None,
+                workspaces: vec![],
+                prompts: None,
+                message: None,
+                session_id: Some("cli-1".into()),
+                handle: Some("coord".into()),
+                cwd: Some("/workspace/demo".into()),
+                ephemeral: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelOpened");
+        };
+        assert!(!persist.ephemeral);
+        assert_eq!(persist.expires_at_ms, None);
+
+        // Re-opening existing persistent room with ephemeral=true MUST fail.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelOpen {
+                    group: None,
+                    name: Some("persist".into()),
+                    topic: None,
+                    workspaces: vec![],
+                    prompts: None,
+                    message: None,
+                    session_id: Some("cli-1".into()),
+                    handle: Some("coord".into()),
+                    cwd: Some("/workspace/demo".into()),
+                    ephemeral: true,
+                },
+            )
+            .await,
+            DaemonResponse::Error { message } if message.contains("persistent")
+        ));
+
+        // Demoting persistent room via ChannelUpdate { ephemeral: Some(true) } MUST fail.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelUpdate {
+                    channel: persist.id.clone(),
+                    group: None,
+                    session_id: None,
+                    name: None,
+                    topic: None,
+                    visibility: None,
+                    pinned: None,
+                    hub: None,
+                    ephemeral: Some(true),
+                },
+            )
+            .await,
+            DaemonResponse::Error { message } if message.contains("ephemeral")
+        ));
+
+        // 2. Open ephemeral private room -> ephemeral=true, expires_at_ms=Some(...).
+        let viewer = crate::sessions::local_kea_id();
+        let DaemonResponse::ChannelOpened {
+            channel: scratch, ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpenPrivate {
+                session_id: viewer.clone(),
+                handle: "demo".into(),
+                cwd: "/workspace/demo".into(),
+                name: Some("quick-ask-1".into()),
+                prompts: Default::default(),
+                group: None,
+                workspaces: Some(vec![]),
+                ephemeral: true,
+            },
+        )
+        .await
+        else {
+            panic!("expected private ephemeral ChannelOpened");
+        };
+        assert!(scratch.ephemeral);
+        let initial_exp = scratch.expires_at_ms.expect("ephemeral expires_at_ms");
+
+        // Pinning clears expires_at_ms; unpinning restores it.
+        let DaemonResponse::ChannelUpdatedResp { channel: pinned } = rpc(
+            &manager,
+            &DaemonRequest::ChannelPin {
+                channel: scratch.id.clone(),
+                pinned: true,
+                session_id: Some(viewer.clone()),
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelUpdatedResp");
+        };
+        assert!(pinned.pinned);
+        assert!(pinned.ephemeral);
+        assert_eq!(pinned.expires_at_ms, None);
+
+        let DaemonResponse::ChannelUpdatedResp { channel: unpinned } = rpc(
+            &manager,
+            &DaemonRequest::ChannelPin {
+                channel: scratch.id.clone(),
+                pinned: false,
+                session_id: Some(viewer.clone()),
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelUpdatedResp");
+        };
+        assert!(unpinned.expires_at_ms.unwrap() >= initial_exp);
+
+        // Cannot make an ephemeral room a group hub before promoting it.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelUpdate {
+                    channel: scratch.id.clone(),
+                    group: Some(Some("Ops".into())),
+                    session_id: None,
+                    name: None,
+                    topic: None,
+                    visibility: None,
+                    pinned: None,
+                    hub: Some(true),
+                    ephemeral: None,
+                },
+            )
+            .await,
+            DaemonResponse::Error { message } if message.contains("Promote")
+        ));
+
+        // Atomic in-place promotion into a grouped hub room succeeds in one RPC!
+        let DaemonResponse::ChannelUpdatedResp { channel: promoted } = rpc(
+            &manager,
+            &DaemonRequest::ChannelUpdate {
+                channel: scratch.id.clone(),
+                group: Some(Some("Ops".into())),
+                session_id: None,
+                name: Some("ops-main".into()),
+                topic: Some("Promoted thread".into()),
+                visibility: None,
+                pinned: None,
+                hub: Some(true),
+                ephemeral: Some(false),
+            },
+        )
+        .await
+        else {
+            panic!("expected atomic promotion ChannelUpdatedResp");
+        };
+        assert!(!promoted.ephemeral);
+        assert_eq!(promoted.expires_at_ms, None);
+        assert_eq!(promoted.name.as_deref(), Some("ops-main"));
+        assert_eq!(promoted.group.as_deref(), Some("Ops"));
+        assert!(promoted.hub);
+
+        // 3. Open second ephemeral room and discard immediately via ChannelDeleteEphemeral.
+        let DaemonResponse::ChannelOpened {
+            channel: discard_me,
+            ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                group: None,
+                name: None,
+                topic: Some("throwaway".into()),
+                workspaces: vec![],
+                prompts: None,
+                message: None,
+                session_id: Some(viewer.clone()),
+                handle: Some("demo".into()),
+                cwd: Some("/workspace/demo".into()),
+                ephemeral: true,
+            },
+        )
+        .await
+        else {
+            panic!("expected unnamed ephemeral ChannelOpened");
+        };
+        assert!(discard_me.ephemeral);
+
+        // Refuses persistent room.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelDeleteEphemeral {
+                    session_id: viewer.clone(),
+                    channel_id: promoted.id.clone(),
+                },
+            )
+            .await,
+            DaemonResponse::Error { message } if message.contains("Only ephemeral")
+        ));
+
+        // Discards ephemeral room and emits ChannelDeleted to live subscriber.
+        let del_resp = rpc(
+            &manager,
+            &DaemonRequest::ChannelDeleteEphemeral {
+                session_id: viewer.clone(),
+                channel_id: discard_me.id.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            del_resp,
+            DaemonResponse::ChannelDeleted { ref channel_id } if channel_id == &discard_me.id
+        ));
+
+        async fn wait_deleted(reader: &mut BufReader<UnixStream>, expected: &str) {
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                timeout(Duration::from_secs(2), reader.read_line(&mut buf))
+                    .await
+                    .expect("timed out waiting for ChannelDeleted")
+                    .unwrap();
+                match serde_json::from_str::<DaemonResponse>(buf.trim_end()).unwrap() {
+                    DaemonResponse::ChannelDeleted { channel_id } if channel_id == expected => {
+                        return;
+                    }
+                    DaemonResponse::Event(DaemonEvent::ChannelUpdated { .. }) => continue,
+                    other => panic!("unexpected subscription frame: {other:?}"),
+                }
+            }
+        }
+        wait_deleted(&mut sub_reader, &discard_me.id).await;
+
+        // 4. Periodic live GC (spawn_ephemeral_gc) prunes expired ephemeral channel and notifies subscriber.
+        let DaemonResponse::ChannelOpened { channel: stale, .. } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                group: None,
+                name: Some("stale-scratch".into()),
+                topic: None,
+                workspaces: vec![],
+                prompts: None,
+                message: None,
+                session_id: Some(viewer.clone()),
+                handle: Some("demo".into()),
+                cwd: Some("/workspace/demo".into()),
+                ephemeral: true,
+            },
+        )
+        .await
+        else {
+            panic!("expected stale ephemeral ChannelOpened");
+        };
+        // Shut down manager1, age `stale` past the 1h TTL in SQLite, and boot manager2 to exercise live periodic GC.
+        shutdown.cancel();
+        let _ = sub_task.await;
+        manager.store().flush();
+        manager.store().shutdown();
+        drop(manager);
+        let db_path = dir.path().join("cant.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE channels SET updated_at = 1 WHERE id = ?1",
+                rusqlite::params![&stale.id],
+            )
+            .unwrap();
+        }
+        let (store2, _) = crate::store::StateStore::open(&cfg).unwrap();
+        let manager2 = Arc::new(ReplManager::with_store(
+            Arc::new(crate::language::StubMontyLang),
+            Arc::new(crate::capability::CapabilityCatalog::new()),
+            Arc::new(crate::adapter::AdapterHub::new()),
+            Arc::new(crate::jobs::JobManager::new(Arc::new(
+                crate::jobs::driver::WorkerDriverRegistry::new(),
+            ))),
+            Arc::new(store2),
+        ));
+        let (sub_srv2, sub_cli2) = UnixStream::pair().unwrap();
+        let (srv_r2, srv_w2) = sub_srv2.into_split();
+        let stop2 = CancellationToken::new();
+        let sub_task2 = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: None,
+                include_channels: false,
+                include_channel_updates: true,
+                include_workspace_pool: false,
+                include_output: false,
+            },
+            BufReader::new(srv_r2),
+            srv_w2,
+            Arc::clone(&manager2),
+            stop2.clone(),
+        ));
+        let mut sub_reader2 = BufReader::new(sub_cli2);
+        line.clear();
+        sub_reader2.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        let gc_task = spawn_ephemeral_gc(
+            Arc::clone(manager2.sessions()),
+            Duration::from_millis(20),
+            stop2.clone(),
+        );
+        wait_deleted(&mut sub_reader2, &stale.id).await;
+        assert!(manager2.comms().channel_summary(None, &stale.id).is_none());
+        assert!(manager2
+            .comms()
+            .channel_summary(None, &promoted.id)
+            .is_some());
+        assert!(manager2
+            .comms()
+            .channel_summary(None, &persist.id)
+            .is_some());
+
+        stop2.cancel();
+        let _ = gc_task.await;
+        let _ = sub_task2.await;
+        manager2.store().shutdown();
     }
 }

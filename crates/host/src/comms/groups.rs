@@ -3,9 +3,10 @@ use super::*;
 
 impl ChannelRecord {
     pub(super) fn set_initial_group(&mut self, inner: &CommsInner, group: Option<String>) {
-        self.hub = group
-            .as_deref()
-            .is_some_and(|g| inner.group_hub(g).is_none());
+        self.hub = !self.ephemeral
+            && group
+                .as_deref()
+                .is_some_and(|g| inner.group_hub(g).is_none());
         self.group = group;
     }
 }
@@ -97,7 +98,11 @@ impl CommsInner {
         let destination = row.group.as_deref().filter(|_| active);
         let mut changes = Vec::new();
         row.hub = false;
-        if let Some(group) = destination {
+        if row.ephemeral {
+            if request == Some(true) {
+                return Err("Promote an ephemeral room before making it a group hub.".into());
+            }
+        } else if let Some(group) = destination {
             let incumbent = self.group_hub(group).filter(|ch| ch.id != row.id);
             row.hub = request.unwrap_or(incumbent.is_none());
             if row.hub {
@@ -217,6 +222,7 @@ impl CommsHub {
             ch.group = row.group;
             ch.hub = row.hub;
             ch.archived_at = row.archived_at;
+            ch.ephemeral = row.ephemeral;
             ch.closed = row.closed;
             ch.summary = row.summary;
             ch.updated_at = row.updated_at;
