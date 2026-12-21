@@ -168,8 +168,7 @@ export async function installManaged(pi: ExtensionAPI, client: JanetClient, exte
 			prompt.promptGuidelines.push("Prefer direct repl. Codemode's tools.repl shares the Janet workspace; store()/load() do not.");
 		}
 		if ((!direct && !viaScript) || prompt.sections.skills || !/\bfiles\/read\b/.test(info.description)) return;
-		// The packaged cant-repl guide currently routes only Steel and Monty.
-		const skills = formatSkillsForPrompt(prompt.skills.filter(skill => skill.name !== "cant-repl"), "indirect").trim();
+		const skills = formatSkillsForPrompt(prompt.skills, "indirect").trim();
 		if (!skills) return;
 		const reader = direct ? "repl" : "Pi codemode to call tools.repl";
 		prompt.sections.skills = `Use ${reader} with op="eval" and ${GUESTS.janet.reader} (Janet) to load a skill's SKILL.md by its absolute path.\n\n${skills}`;

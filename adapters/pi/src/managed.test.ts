@@ -62,10 +62,10 @@ function fixture(overrides: Partial<JanetClient> = {}) {
 		emit("session_start", { reason });
 	};
 	const prompt = (hiddenTools: string[] = []) => {
-		const skill = { name: "demo", description: "Read a fixture.", filePath: "/skills/demo/SKILL.md" };
+		const skill = (name: string) => ({ name, description: "Read a fixture.", filePath: `/skills/${name}/SKILL.md` });
 		const systemPromptOptions = {
 			selectedTools: [...state.active], hiddenTools, promptGuidelines: [] as string[], sections: {} as Record<string, string>,
-			skills: [skill, { ...skill, name: "manual", disableModelInvocation: true }, { ...skill, name: "cant-repl" }],
+			skills: [skill("demo"), { ...skill("manual"), disableModelInvocation: true }, skill("cant-repl")],
 		};
 		emit("before_agent_start", { messageType: "user", systemPromptOptions });
 		return systemPromptOptions;
@@ -101,7 +101,8 @@ test("await negotiation, then mark only after RPC startup; attach only on ordina
 	const prompt = f.prompt();
 	assert.match(prompt.sections.skills!, /Use repl.*files\/read.*Janet/);
 	assert.match(prompt.sections.skills!, /<name>demo<\/name>.*\/skills\/demo\/SKILL.md/s);
-	assert.doesNotMatch(prompt.sections.skills!, /manual|cant-repl/);
+	assert.match(prompt.sections.skills!, /<name>cant-repl<\/name>.*\/skills\/cant-repl\/SKILL\.md/s);
+	assert.doesNotMatch(prompt.sections.skills!, /manual/);
 	assert.equal(f.preflight("after", args), undefined);
 	await f.run("after", args);
 	assert.deepEqual(f.requests, [args]);

@@ -4,7 +4,7 @@
 
 Cant is a local workbench for coding agents. Search a repository, keep the matches in a live REPL, then filter them on the next turn without rereading the files. Run jobs in the background and share selected data with other sessions on the same machine.
 
-Use the CLI, stdio MCP server, or adapters for [Pi](#pi), [Antigravity](#antigravity) and [Codex](adapters/codex/). One daemon runs **Steel** (Scheme, the default) or **Monty** (a Python subset). Both call the same host operations. Available operations depend on the client and policy.
+Use the CLI, stdio MCP server, or adapters for [Pi](#pi), [Antigravity](#antigravity) and [Codex](adapters/codex/). A daemon runs one guest: **Steel** (Scheme, the default), **Monty** (a Python subset), or [**Janet**](#janet-on-linux) in an opt-in Linux build. Available operations depend on the client and policy.
 
 ## Install
 
@@ -48,9 +48,9 @@ The Python example returns the same values. For an interactive session, insert `
 
 ## Switching languages
 
-1. Choose the daemon and save anything you need from its live sessions. Finish jobs first. To change your normal daemon, **merge** `"language": "monty"` into the top-level [config](#config) object. The only values are `steel` and `monty`, lowercase. Omission selects Steel on startup. `python` and `scheme` are program formats, not selectors.
+1. Choose the daemon and save anything you need from its live sessions. Finish jobs first. To change your normal daemon, **merge** `"language": "monty"` into the top-level [config](#config) object. Standard builds accept `steel` and `monty`, lowercase. Omission selects Steel on startup. `python` and `scheme` are program formats, not selectors.
 2. From a terminal with the intended binary and environment, run `cant restart --drain 30`. This replaces the daemon on that socket, waiting up to 30 seconds for admitted turns. Work still running can be interrupted. Editing config alone doesn't switch a running daemon.
-3. Check `cant ping` for `"languages": ["monty"]`, then verify with `cant repl --language monty '2 + 3'` (expect `5`). `cant repl --language steel` now rejects the mismatch. `cant mcp --language steel` checks when the bridge first needs the REPL, not necessarily at process startup. The flag asserts a language; it never changes one. Without it, clients use the sole language reported by the daemon, not the driver, source syntax or edited config. Offline `cant skills render --language …` selects documentation only.
+3. Check `cant ping` for `"languages": ["monty"]`, then verify with `cant repl --language monty '2 + 3'` (expect `5`). `cant repl --language steel` now rejects the mismatch. `cant mcp --language steel` checks when the bridge first needs the REPL, not necessarily at process startup. The flag asserts a language; it never changes one. For Steel and Monty, clients without a flag use the sole language reported by the daemon, not the driver, source syntax or edited config. Offline `cant skills render --language …` selects documentation only.
 4. Reopen interactive terminals, restart MCP bridges and their clients, and reload Pi (`/reload`, or restart Pi for environment changes). Refresh cached plugins after upgrades. Clients pin the language for their lifetime. Wait for fresh tool help; don't resend old source on a timeout or mismatch. In a managed room, refresh [skills and processes](#skills-catalog--cross-harness-delivery) too.
 
 **Roll back** by setting `"language": "steel"`, restarting and refreshing clients the same way, then checking `cant repl --language steel '(+ 2 3)'`. Use the **new binaries** in both directions. The v22 database migration scopes installed helpers by language; changing the selector does not downgrade the database.
@@ -60,6 +60,15 @@ The Python example returns the same values. For an interactive session, insert `
 **Custom clients:** require exactly one supported ID in `Ping`'s `languages` reply. Carry it explicitly on workspace keys, including for inspection, reset and close. If the route changes, reconnect and obtain fresh help rather than guessing a language or replaying a request.
 
 Use `--socket PATH` or `CANT_SOCKET` to target a daemon. A different socket alone does **not** isolate durable state. For parallel trials give each daemon its own absolute `CANT_CONFIG`, `CANT_SOCKET` and `CANT_DATA_DIR`, as in the demo. The working files and user permissions are still shared.
+
+## Janet on Linux
+
+Janet can restore compatible definitions after a restart without replaying your code. Try `cant repl --language janet '(doc files/read)'` and `(doc "files/")` on a running Janet daemon. See the [Janet guide](skills/repl/references/janet/index.md) for examples.
+
+- **Build:** Use [the package builder](scripts/package-janet.py) with an approved clean checkout and prefetched registry in an offline sandbox. It embeds the final worker digest in `cant`; `cargo build --features janet` alone does not. Retain the printed digest separately and run [package acceptance](scripts/test-package-janet.py) before installing all four binaries together. Keep the license notices.
+- **Switch:** Finish work first. With Cant stopped, back up the entire private state directory including its key. Use a pre-existing, owned `0700` directory (absolute `CANT_DATA_DIR`), merge `"language":"janet"` into config, start the packaged daemon, and verify `cant ping` and the example above. A CLI language flag asserts the guest, not a switch. To roll back, restore the previous selector on the **new** binaries, not an older reader of the v23 database.
+- **Clients:** Use managed interactive Pi with the matching adapter, or direct stdio `cant mcp --session demo` with `"language":"janet"` on every `repl` call. Standalone Pi, Pi one-shot workers, reverse Pi tools and the bundled Codex and Antigravity adapters do not support Janet. Reconnect after switching; never retry an ambiguous effect.
+- **Recovery:** Checkpoints are bounded (128 rows, at most 32 MiB). History, result IDs and captured output are not restored. Heed live-only warnings. If state is lost, check external effects before explicitly discarding the workspace with `--op reset`. Treat definitions and backups as private data.
 
 ## Working with data
 

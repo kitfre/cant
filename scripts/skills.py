@@ -9,7 +9,10 @@ import subprocess
 
 
 SOURCES = Path("skill-sources")
-GUESTS = ("steel", "monty")
+LEGACY = ("steel", "monty")
+NATIVE = (*LEGACY, "janet")
+PROFILES = {"pi": NATIVE, "codex": LEGACY, "antigravity": LEGACY}
+JANET_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
 REPL_HEADER = """---
 name: cant-repl
 description: Use Cant’s active REPL to browse and edit files, analyze data, run commands and jobs, recover results and coordinate sessions in rooms.
@@ -22,14 +25,25 @@ to check slots. A lease is exclusive, not a sandbox. Never share lease credentia
 ROUTER = """
 Read **only** the guide matching the language named by the active Cant `repl` tool:
 
-- `steel` (Steel) → [Steel guide](references/steel/index.md)
-- `monty` (Monty) → [Monty guide](references/monty/index.md)
+{links}
 
 For sibling links in that guide, use the same `references/<language>/` directory
 under this skill. Use only enabled operations.
 If the language is missing, conflicting or stale, stop and check the connection.
 Never guess from the harness, switch languages or retry code in another guest.
 """
+
+
+def router(guests):
+    entries = "\n".join(
+        f"- `{guest}` ({guest.title()}) → [{guest.title()} guide](references/{guest}/index.md)"
+        for guest in guests
+    )
+    return ROUTER.format(links=entries)
+
+
+def links(text):
+    return re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", text)
 
 
 def render(cant, name, guest):
@@ -51,7 +65,10 @@ def disabled_calls(profile):
     disabled = {"agents": r"\bagents[/_.][\w*]"}
     if profile == "antigravity":
         config = Path("adapters/antigravity/mcp_config.json")
-        disabled.update({"web": r"\bweb[/_.][\w*]", "background.start": r"\b(?:background[/_.]|jobs\.)start\b"})
+        disabled.update({
+            "web": r"\bweb[/_.][\w*]",
+            "background.start": r"\b(?:background|jobs)[/_.]start\b",
+        })
     else:
         config = Path("adapters/codex/.mcp.json")
     args = json.loads(config.read_bytes())["mcpServers"]["cant"]["args"]
@@ -66,6 +83,10 @@ def disabled_calls(profile):
 
 def guide(cant, guest, profile):
     docs = {p.name: p.read_bytes().decode() for p in sorted((SOURCES / guest).glob("*.md"))}
+    if guest == "janet":
+        siblings = JANET_PAGES - {"index.md"}
+        if docs.keys() != JANET_PAGES or not siblings.issubset(links(docs["index.md"])):
+            raise SystemExit("Expected six Janet pages with sibling links from index.md")
     if profile == "pi":
         return docs
 
@@ -89,24 +110,32 @@ def check_content(root, docs, disabled):
     wrong_guest = {
         "steel": r"```python|\bMonty\b|\b\w+_\w+\s*\(|\bresults?\(|\b\w+\.\w+\(|\binputs\[",
         "monty": r"```scheme|\bSteel\b|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",
+        "janet": (r"```(?:python|scheme)|\b(?:Steel|Monty)\b|#[tf]\b|#:|\binputs\[|\b\w+\.\w+\("
+                  r"|\b\w+_\w+\(|\((?:define|lambda|last-result|room/set(?:-fn)?|background/start|system/exec)\b"),
     }
     for name, text in docs.items():
         forbidden = ["<!--cant:", *disabled]
         if name != Path("SKILL.md"):
             guest = name.parent.name
-            forbidden.extend([wrong_guest[guest], r"\A---\n"])
+            forbidden.extend([wrong_guest[guest], r"\A---\r?\n"])
+            if name.name == "SKILL.md":
+                raise SystemExit(f"{root / name}: nested native skill")
+            if not text.strip():
+                raise SystemExit(f"{root / name}: empty reference")
+            if guest != "janet":
+                forbidden.append(r"```janet|\bJanet\b|\((?:defn?|doc|room/put|room/publish-fn|results/last)\b")
             if guest == "monty":
                 # Also check inline examples and code embedded in JSON requests.
                 # Allow dotted methods like files.read_many and keyword options.
                 forbidden.append(r"(?<![.\w])(?:[a-z]\w*_\w+|results?)\s*\(")
-            if name.name == "SKILL.md":
-                raise SystemExit(f"{root / name}: nested native skill")
             for code in re.findall(r"^```python\n(.*?)^```", text, re.M | re.S):
                 ast.parse(code, filename=str(root / name))
         for pattern in forbidden:
             if match := re.search(pattern, text):
                 raise SystemExit(f"{root / name}: unexpected {match[0]!r}")
-        for link in re.findall(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", text):
+        for link in links(text):
+            if name != Path("SKILL.md") and Path(link).name != link:
+                raise SystemExit(f"{root / name}: expected sibling reference {link!r}")
             if name.parent / link not in docs:
                 raise SystemExit(f"{root / name}: missing reference {link!r}")
 
@@ -119,19 +148,20 @@ def main():
     pi = json.loads(Path("adapters/pi/package.json").read_bytes())["pi"]
     if pi["skills"] != ["../../skills/repl", "../../skills/pools"]:
         raise SystemExit("Unexpected Pi skill registration")
-    pools = {guest: render(args.cant, "pools.md", guest) for guest in GUESTS}
+    pools = {guest: render(args.cant, "pools.md", guest) for guest in NATIVE}
     pool_header = pools["steel"][0]
-    if pools["monty"][0] != pool_header:
+    if any(header != pool_header for header, _ in pools.values()):
         raise SystemExit("Expected one neutral pool header")
     problems = []
-    for profile in ("pi", "codex", "antigravity"):
+    for profile, guests in PROFILES.items():
+        landing = router(guests)
         disabled = disabled_calls(profile)
         parent = Path("skills") if profile == "pi" else Path("adapters") / profile / "skills"
         bundles = {
-            "repl": {Path("SKILL.md"): REPL_HEADER + ROUTER},
-            "pools": {Path("SKILL.md"): pool_header + POOL_INTRO + ROUTER},
+            "repl": {Path("SKILL.md"): REPL_HEADER + landing},
+            "pools": {Path("SKILL.md"): pool_header + POOL_INTRO + landing},
         }
-        for guest in GUESTS:
+        for guest in guests:
             refs = Path("references") / guest
             bundles["pools"][refs / "index.md"] = pools[guest][1]
             for file, text in guide(args.cant, guest, profile).items():
