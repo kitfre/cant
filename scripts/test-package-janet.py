@@ -5,6 +5,8 @@ Mount the reviewed checkout at /repo, and either the candidate at /candidate
 or the separate, deliberately unbound CLI at /control (all read-only). Supply
 an independent digest of SHA256SUMS or of the control executable respectively.
 Both invocations are mandatory; the control is never a release artifact.
+For an upgrade, also mount the approved package at /previous (read-only) and
+supply --expect-previous with its independently retained digest.
 """
 import argparse
 from contextlib import contextmanager, suppress
@@ -402,6 +404,28 @@ def reap():
         raise ValueError("unreaped descendants")
 
 
+def upgrade(p, expected):
+    previous = Path("/previous")
+    prior = package["verify"](previous, expected)
+    cli = runpy.run_path(str(SCRIPTS / "janet_cli.py"))
+    effects = p.cwd / "effects"
+    effects.write_bytes(b"s")
+    p.config.write_text('{"language":"janet"}')
+    current = p.cant, p.digest
+    p.cant, p.digest = previous / "bin/cant", prior["binaries"]["cant"]
+    with p.daemon("janet"):
+        old = p.call("repl", f'(var n 40) {cli["COUNT"]} n').stdout
+        cli["reply"](old, "g1/#1", 40)
+    p.cant, p.digest = current
+    with p.daemon("janet"):
+        restored = p.call("repl", "(set n (+ n 1)) n").stdout
+        cli["reply"](restored, "g1/#2", 41)
+        check("Restored Janet definitions" in restored, "missing upgrade notice")
+    with p.daemon("janet"):
+        cli["reply"](p.call("repl", "(+ n 1)").stdout, "g1/#3", 42)
+    check(effects.read_bytes() == b"sx", "upgrade dropped or replayed an effect")
+
+
 def suite(args, receipt, name):
     def verify():
         check(source(args.unbound) == receipt, "source changed")
@@ -432,6 +456,8 @@ def suite(args, receipt, name):
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     if name == "smoke":
                         smoke(p, hashes)
+                    elif name == "upgrade":
+                        upgrade(p, args.expect_previous)
                     else:
                         runpy.run_path(str(SCRIPTS / f"{name}.py"))["exercise"](p)
         finally:
@@ -451,6 +477,7 @@ def main():
     mode.add_argument("--candidate", type=Path)
     mode.add_argument("--unbound", type=Path)
     parser.add_argument("--expect", required=True)
+    parser.add_argument("--expect-previous")
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
@@ -471,6 +498,18 @@ def main():
     package["real_dir"](args.scratch, private=True)
     receipt = source(args.unbound)
     names = ["unbound"] if args.unbound else ["smoke", "refusals", "janet_cli", "janet_mcp"]
+    if args.candidate:
+        manifest = package["verify"](args.candidate, args.expect)
+        producers = manifest.get("janet_producers", [])
+        check(bool(producers) == bool(args.expect_previous), "expected matching upgrade inputs")
+        if producers:
+            previous = Path("/previous")
+            check(os.statvfs(previous).f_flag & os.ST_RDONLY, "previous package must be read-only")
+            prior = package["verify"](previous, args.expect_previous)
+            check(manifest["previous_package_sha256"] == args.expect_previous and
+                  producers == [prior["binaries"]["cant"], *prior.get("janet_producers", [])] and
+                  manifest["janet_sha256"] == prior["janet_sha256"], "wrong upgrade pair")
+            names.append("upgrade")
     for name in names:
         signal.alarm(180)
         try:

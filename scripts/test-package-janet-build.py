@@ -21,7 +21,7 @@ class PackageTest(unittest.TestCase):
         base = Path(tmp)
         self.root = base / "repo"
         self.args = Namespace(commit="a" * 40, out=base / "candidate", scratch=base,
-                              registry=base / "registry", jobs=2)
+                              registry=base / "registry", jobs=2, upgrade_from=None, expect_previous=None)
         for part in ("cache", "index"):
             (self.args.registry / part / "index.crates.io-abc").mkdir(parents=True)
         builder = self.root / "scripts/package-janet.py"
@@ -35,6 +35,7 @@ class PackageTest(unittest.TestCase):
             self.tree += f"100644 blob {oid} {len(data)}\t{name}\0"
             self.index += f"100644 {oid} 0\t{name}\0"
         self.calls = []
+        self.changed_runtime = self.unrelated = None
         self.dependencies = []
         self.enterContext(patch.multiple(pkg, ROOT=self.root, __file__=str(builder), run=self.fake,
                                         NOTICES={n: pkg.digest(self.root / n) for n in pkg.NOTICES}))
@@ -45,7 +46,17 @@ class PackageTest(unittest.TestCase):
     def fake(self, cwd, env, tool, *args):
         if tool == "git":
             if "rev-parse" in args:
-                return self.args.commit if args[-1] == "HEAD" else "b" * 40
+                if args[-1] == "HEAD":
+                    return self.args.commit
+                return hashlib.sha1(args[-1].encode(), usedforsecurity=False).hexdigest()
+            if "cat-file" in args:
+                return "commit"
+            if "merge-base" in args:
+                return "f" * 40 if args[-2] == self.unrelated else args[-2]
+            if "ls-tree" in args and "--" in args:
+                self.assertEqual(args[-len(pkg.RUNTIME):], pkg.RUNTIME)
+                old = args[args.index("--") - 1] == self.changed_runtime
+                return "".join(f"{old} {path}\0" for path in pkg.RUNTIME)
             return self.tree if "ls-tree" in args else self.index if "--stage" in args else ""
         if args == ("--version",):
             return f"{tool} 1.2.3"
@@ -64,10 +75,11 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(args[:8], ("rustc", "--locked", "--offline", "--release", "-p", "cant",
                                    "--features", "janet"))
         name = args[args.index("--bin") + 1]
-        self.calls.append((name, env.get("CANT_BUILD_JANET_SHA256")))
+        stamp = env.get("CANT_BUILD_JANET_PRODUCERS")
+        self.calls.append((name, env.get("CANT_BUILD_JANET_SHA256"), stamp))
         target = Path(env["CARGO_TARGET_DIR"]) / "release" / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(name)
+        target.write_text(name + (self.args.commit if name == "cant" else ""))
         target.chmod(0o700)
         vm = " 0x1234 janet_init\n 0x2345 cant_janet_new\n"
         Path(args[-1].split("=")[-1]).write_text(
@@ -81,8 +93,11 @@ class PackageTest(unittest.TestCase):
         manifest = pkg.verify(out, expect)
         pin = hashlib.sha256(pkg.WORKER.encode()).hexdigest()
         self.assertEqual(manifest["janet_sha256"], pin)
-        self.assertEqual(self.calls, [("cant-janet-runner", None), ("cant-steel-runner", None),
-                                      ("cant-monty-runner", None), ("cant", pin)])
+        self.assertEqual(manifest["janet_producers"], [])
+        self.assertEqual(manifest["janet_runner_commit"], self.args.commit)
+        self.assertIsNone(manifest["previous_package_sha256"])
+        self.assertEqual(self.calls, [("cant-janet-runner", None, None), ("cant-steel-runner", None, None),
+                                      ("cant-monty-runner", None, None), ("cant", pin, None)])
         with self.assertRaises(ValueError):
             pkg.verify(out, "0" * 64)
         (out / "extra").touch()
@@ -92,6 +107,86 @@ class PackageTest(unittest.TestCase):
         (out / "LICENSE").write_text("different")
         with self.assertRaises(ValueError):
             pkg.verify(out, expect)
+
+    def previous(self):
+        out = self.args.out
+        prior = pkg.verify(out, pkg.package(self.args))
+        self.calls.clear()
+        self.args.upgrade_from = out
+        self.args.out = out.with_name("next")
+        self.args.commit = "c" * 40
+        for key in pkg.LINEAGE:
+            del prior[key]  # original first-party release
+        self.receipt(prior)
+        self.mount = self.enterContext(patch.object(pkg.os, "statvfs"))
+        self.mount.return_value = Namespace(f_flag=os.ST_RDONLY)
+        return prior
+
+    def receipt(self, prior):
+        root = self.args.upgrade_from
+        (root / "manifest.json").write_bytes(pkg.manifest_bytes(prior))
+        sums = root / "SHA256SUMS"
+        sums.write_bytes(pkg.sums({str(p.relative_to(root)): pkg.digest(p) for p in root.rglob("*")
+                                   if p.is_file() and p != sums}))
+        self.args.expect_previous = pkg.digest(sums)
+
+    def test_upgrade_reuses_verified_worker_and_stamps_only_final_host_newest_first(self):
+        prior = self.previous()
+        origin = prior["commit"]
+        producers = []
+        for commit in ("c" * 40, "e" * 40):
+            self.args.commit = commit
+            self.args.out = self.args.scratch / commit
+            self.calls.clear()
+            producers.insert(0, prior["binaries"]["cant"])
+            out = self.args.out
+            expect = pkg.package(self.args)
+            current = pkg.verify(out, expect)
+            self.assertEqual(current["janet_producers"], producers)
+            self.assertEqual(current["janet_runner_commit"], origin)
+            self.assertEqual(current["previous_package_sha256"], self.args.expect_previous)
+            self.assertEqual(current["janet_sha256"], prior["janet_sha256"])
+            self.assertEqual(self.calls, [("cant-steel-runner", None, None), ("cant-monty-runner", None, None),
+                                          ("cant", prior["janet_sha256"], ",".join(producers))])
+            pkg.verify(self.args.upgrade_from, self.args.expect_previous)
+            self.args.upgrade_from, self.args.expect_previous = out, expect
+            prior = current
+
+    def test_upgrade_requires_trusted_readonly_matching_history_before_build(self):
+        prior = self.previous()
+        with patch.object(self.args, "expect_previous", None), self.assertRaisesRegex(ValueError, "together"):
+            pkg.package(self.args)
+        with patch.object(self.mount.return_value, "f_flag", 0), self.assertRaisesRegex(ValueError, "read-only"):
+            pkg.package(self.args)
+        with patch.object(self.args, "expect_previous", "f" * 64), self.assertRaisesRegex(ValueError, "digest"):
+            pkg.package(self.args)
+        self.changed_runtime = prior["commit"]
+        with self.assertRaisesRegex(ValueError, "runtime changed"):
+            pkg.package(self.args)
+        self.unrelated, self.changed_runtime = prior["commit"], None
+        with self.assertRaisesRegex(ValueError, "ancestor"):
+            pkg.package(self.args)
+        self.unrelated = None
+        for overrides in ({"target": "aarch64-unknown-linux-gnu"}, {"tree": "f" * 40},
+                          {"cargo_lock_sha256": "0" * 64}, {"commit": self.args.commit}):
+            self.receipt(dict(prior, **overrides))
+            with self.assertRaises(ValueError):
+                pkg.package(self.args)
+        self.assertFalse(self.calls)
+
+    def test_reject_invalid_or_overflowing_lineage_and_wrong_worker_origin(self):
+        prior = self.previous()
+        prior.update(janet_runner_commit="b" * 40, previous_package_sha256="1" * 64)
+        for producers in [["A" * 64], ["0" * 64] * 2, [prior["binaries"]["cant"]],
+                          [f"{i:064x}" for i in range(64)]]:
+            self.receipt(dict(prior, janet_producers=producers))
+            with self.assertRaisesRegex(ValueError, "producer"):
+                pkg.package(self.args)
+        self.unrelated = prior["janet_runner_commit"]
+        self.receipt(dict(prior, janet_producers=["2" * 64]))
+        with self.assertRaisesRegex(ValueError, "ancestor"):
+            pkg.package(self.args)
+        self.assertFalse(self.calls)
 
     def test_dirty_filtered_or_linked_checkout_never_builds(self):
         lock = self.root / "Cargo.lock"

@@ -20,6 +20,33 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Seal {
     key: hmac::Key,
     host: [u8; 32],
+    previous: Vec<[u8; 32]>,
+}
+
+// Only the package build can opt in. Missing means self-only; never accept a
+// partial list or infer ancestry from a checkpoint or a runtime setting.
+fn previous_hosts(host: [u8; 32], stamp: Option<&str>) -> Result<Vec<[u8; 32]>> {
+    let mut previous = Vec::new();
+    let Some(stamp) = stamp else {
+        return Ok(previous);
+    };
+    for pin in stamp.split(',') {
+        if previous.len() == 64
+            || pin.len() != 64
+            || !pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Fault::Invalid);
+        }
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&pin[2 * i..2 * i + 2], 16).map_err(|_| Fault::Invalid)?;
+        }
+        if digest == host || previous.contains(&digest) {
+            return Err(Fault::Invalid);
+        }
+        previous.push(digest);
+    }
+    Ok(previous)
 }
 
 fn owned_file(meta: &fs::Metadata) -> bool {
@@ -101,6 +128,7 @@ impl Seal {
                 Some(digest.finalize().into())
             })
             .ok_or(Fault::Private)?;
+        let previous = previous_hosts(host, option_env!("CANT_BUILD_JANET_PRODUCERS"))?;
         let path = dir.join("janet.key");
         let mut bytes = [0; 32];
         match OpenOptions::new()
@@ -138,6 +166,7 @@ impl Seal {
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
             host,
+            previous,
         })
     }
 
@@ -149,18 +178,24 @@ impl Seal {
     ) -> Result<[u8; 32]> {
         let encoded = serde_json::to_vec(&fields).map_err(|_| Fault::Invalid)?;
         let mut msg = b"cant/janet/checkpoint/v2\0".to_vec();
+        let producer = msg.len()..msg.len() + self.host.len();
         msg.extend_from_slice(&self.host);
         for part in [encoded.as_slice()].into_iter().chain(parts) {
             msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
             msg.extend_from_slice(part);
         }
-        let tag = match stored {
-            Some(tag) => {
-                hmac::verify(&self.key, &msg, tag).map_err(|_| Fault::Invalid)?;
-                return tag.try_into().map_err(|_| Fault::Invalid);
+        if let Some(tag) = stored {
+            // Reuse the complete v2 message. Only the producer bytes vary;
+            // CAS still needs the original tag, not one signed by this host.
+            for host in std::iter::once(&self.host).chain(&self.previous) {
+                msg[producer.clone()].copy_from_slice(host);
+                if hmac::verify(&self.key, &msg, tag).is_ok() {
+                    return tag.try_into().map_err(|_| Fault::Invalid);
+                }
             }
-            None => hmac::sign(&self.key, &msg),
-        };
+            return Err(Fault::Invalid);
+        }
+        let tag = hmac::sign(&self.key, &msg);
         Ok(tag.as_ref().try_into().expect("HMAC-SHA256 tag"))
     }
 }
@@ -396,5 +431,80 @@ impl Registry {
             | StoreOp::SetChannelArchived { channel_id, .. } => self.revoke_home(channel_id),
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cant_protocol::runner::janet::Offer;
+
+    #[test]
+    fn producer_stamp_is_canonical_unique_and_bounded() {
+        let parse = |stamp: &str| previous_hosts([0; 32], Some(stamp));
+        let pin = "ab".repeat(32);
+        for bad in [
+            String::new(),
+            pin.to_uppercase(),
+            "gg".repeat(32),
+            "a".repeat(63),
+            "0".repeat(64),
+            format!("{pin},"),
+            format!("{pin},{pin}"),
+            format!(" {pin}"),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+        let pins = (1..=64)
+            .map(|i| format!("{i:064x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse(&pins).unwrap().len(), 64);
+        assert!(parse(&format!("{pins},{pin}")).is_err());
+    }
+
+    #[test]
+    fn only_explicit_producers_verify_and_writes_stay_local() {
+        let package = |host, stamp| Seal {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]),
+            host,
+            previous: previous_hosts(host, stamp).unwrap(),
+        };
+        let a = "ab".repeat(32);
+        let b = "cd".repeat(32);
+        let original = package([0xab; 32], None);
+        let next = package([0xcd; 32], Some(&a));
+        let isolated = package([3; 32], None);
+        let direct_only = package([3; 32], Some(&b));
+        let chain = format!("{b},{a}");
+        let upgrade = package([3; 32], Some(&chain));
+        let offer = Offer {
+            version: 1,
+            executable: [1; 32],
+            stamp: [2; 32],
+        };
+        let fields = ("/workspace/demo", offer, [0u8; 16], 2, "clean", 1);
+        let parts: [&[u8]; 3] = [b"header", b"names", b"body"];
+        let tag = original.authenticate(fields, parts, None).unwrap();
+        for reader in [&next, &upgrade] {
+            assert_eq!(reader.authenticate(fields, parts, Some(&tag)).unwrap(), tag);
+        }
+        for reader in [&isolated, &direct_only] {
+            assert!(reader.authenticate(fields, parts, Some(&tag)).is_err());
+        }
+        let mut forged = tag;
+        forged[0] ^= 1;
+        assert!(upgrade.authenticate(fields, parts, Some(&forged)).is_err());
+        let mut changed = fields;
+        changed.1.executable[0] ^= 1;
+        assert!(upgrade.authenticate(changed, parts, Some(&tag)).is_err());
+        for i in 0..3 {
+            let mut damaged = parts;
+            damaged[i] = b"changed";
+            assert!(upgrade.authenticate(fields, damaged, Some(&tag)).is_err());
+        }
+        let current = upgrade.authenticate(fields, parts, None).unwrap();
+        assert_eq!(current, isolated.authenticate(fields, parts, None).unwrap());
+        assert!(next.authenticate(fields, parts, Some(&current)).is_err());
     }
 }
