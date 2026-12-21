@@ -2114,6 +2114,7 @@ async fn sessions_stop_settles_standalone_acquired_lease_and_plain_session_has_z
         })
         .await
         .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
     let peer = sessions
         .start_session(StartSessionOpts {
             driver: "pi".into(),
@@ -2124,7 +2125,6 @@ async fn sessions_stop_settles_standalone_acquired_lease_and_plain_session_has_z
         })
         .await
         .unwrap();
-    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
     wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
 
     // Plain (non-bound) peer acquires a standalone (bound = false) lease via workspaces/acquire.
