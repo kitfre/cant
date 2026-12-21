@@ -1797,7 +1797,7 @@ fn spawned_daemon_handles_relative_socket_path() {
 #[test]
 fn plain_build_janet_daemon_evaluates_and_checkpoints_via_runtime_fd_pin() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = TestDir::new("janet-runtime-pin");
+    let dir = TestDir::new("jpin");
     let socket = dir.0.join("cant.sock");
     let work = dir.0.join("work");
     std::fs::create_dir(&work).unwrap();
@@ -1850,7 +1850,7 @@ fn plain_build_janet_daemon_evaluates_and_checkpoints_via_runtime_fd_pin() {
         .env("CANT_DATA_DIR", dir.0.join("data"))
         .env("CANT_CONFIG", dir.0.join("config.toml"))
         .arg("--socket")
-        .arg(dir.0.join("missing-runner.sock"))
+        .arg(dir.0.join("m.sock"))
         .arg("daemon")
         .output()
         .unwrap();
