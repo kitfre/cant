@@ -207,6 +207,11 @@ async fn restart_can_be_cancelled_during_the_response_barrier_but_not_after_comm
 
 #[tokio::test]
 async fn restart_recovers_in_process_after_spawn_failure_or_early_exit() {
+    if crate::daemon::launch_tests::run_isolated(
+        "sessions::tests::restart_recovers_in_process_after_spawn_failure_or_early_exit",
+    ) {
+        return;
+    }
     use crate::daemon::{
         launch_replacement, run_with_relaunch, send_daemon_request_if_running, DaemonSocketGuard,
     };
@@ -274,6 +279,11 @@ async fn restart_recovers_in_process_after_spawn_failure_or_early_exit() {
 
 #[tokio::test]
 async fn steward_restart_protects_the_requesting_ticket_then_bounds_peer_drain() {
+    if crate::daemon::launch_tests::run_isolated(
+        "sessions::tests::steward_restart_protects_the_requesting_ticket_then_bounds_peer_drain",
+    ) {
+        return;
+    }
     use crate::daemon::{run_with_relaunch, DaemonSocketGuard};
     let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}read -r command || exit 0"));
     let path = fixture.dir.path().join("demo.sock");

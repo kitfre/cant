@@ -1,13 +1,13 @@
 //! Stdio MCP server bridge (`cant mcp`).
 //!
 //! Speaks MCP JSON-RPC 2.0 over stdin/stdout (newline-delimited) and forwards tool calls
-//! to the auto-started local `cant` daemon over its Unix socket. When running with
+//! to the local `cant` daemon (auto-started only for legacy guests). When running with
 //! `--driver codex`, also serves the Codex CLI custom statusline resource (`ui://cant/statusline`).
 
 use crate::capability::is_path_disabled;
 use crate::comms::infer_harness;
-use crate::config::GuestId;
-use crate::daemon::{open_subscription, send_daemon_request, send_daemon_request_if_running};
+use crate::config::{GuestClass, GuestId};
+use crate::daemon::{pong_guest, send_daemon_request_if_running, send_guest_request};
 use crate::jobs::unified::{
     background_tool_entry, format_job_tail, format_status_markdown, format_watched_notices,
     is_active_status, jobs_tool_entry, BackgroundToolRequest, JobsToolRequest, DEFAULT_TAIL_BYTES,
@@ -48,34 +48,143 @@ impl GuestPin {
         }
     }
 
-    pub async fn resolve(&self, socket: &Path) -> Result<GuestId, String> {
+    pub async fn resolve(&self, socket: &Path, class: GuestClass) -> Result<GuestId, String> {
+        self.resolve_with(
+            socket,
+            send_guest_request(socket, class, &DaemonRequest::Ping),
+        )
+        .await
+    }
+
+    /// Resolve an explicit guest against a running daemon only. Starting the
+    /// configured guest on a mismatch could open the wrong store.
+    pub async fn resolve_running(&self, socket: &Path) -> Result<GuestId, String> {
+        tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            self.resolve_with(socket, async {
+                send_daemon_request_if_running(socket, &DaemonRequest::Ping)
+                    .await?
+                    .ok_or_else(|| "Cant daemon is not running.".to_owned())
+            }),
+        )
+        .await
+        .map_err(|_| "Timed out verifying Cant daemon.")?
+    }
+
+    async fn resolve_with(
+        &self,
+        socket: &Path,
+        ping: impl std::future::Future<Output = Result<DaemonResponse, String>>,
+    ) -> Result<GuestId, String> {
         let active = *self
             .active
-            .get_or_try_init(|| async {
-                match send_daemon_request(socket, &DaemonRequest::Ping).await? {
-                    DaemonResponse::Pong { languages, .. } => match languages.as_slice() {
-                        [id] => id
-                            .parse::<GuestId>()
-                            .map_err(|e| format!("Unsupported daemon language: {e}.")),
-                        _ => Err("Expected exactly one active daemon language.".into()),
-                    },
-                    DaemonResponse::Error { message } => Err(message),
-                    _ => Err("Unexpected daemon response to ping.".into()),
-                }
-            })
+            .get_or_try_init(|| async { pong_guest(ping.await?) })
             .await?;
+        self.check(socket, active)?;
+        Ok(active)
+    }
+
+    fn check(&self, socket: &Path, active: GuestId) -> Result<(), String> {
         if let Some(expected) = self.expected {
             if active != expected {
                 return Err(format!("Daemon on {} uses {}, not {}. Set 'language' in the Cant config, restart the daemon and reload the client to switch.", socket.display(), active.as_str(), expected.as_str()));
             }
         }
-        Ok(active)
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "janet-images"))]
+mod janet;
+#[cfg(all(target_os = "linux", feature = "janet-images"))]
+pub use janet::Direct;
+mod legacy;
+use legacy::Endpoint;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Interactive `:jobs` has no wire language. Check the original REPL guest on
+/// the same connection before sending its session ID, never starting a daemon.
+pub async fn interactive_jobs(
+    socket: &Path,
+    guest: GuestId,
+    sid: &str,
+) -> Result<DaemonResponse, String> {
+    if !matches!(guest, GuestId::Steel | GuestId::Monty) {
+        return Err(":jobs is unavailable under Janet.".into());
+    }
+    let endpoint = Endpoint {
+        path: socket,
+        pin: &GuestPin::new(Some(guest)),
+        autostart: false,
+    };
+    tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        endpoint.send(&DaemonRequest::ListJobs {
+            session_id: Some(sid.to_owned()),
+        }),
+    )
+    .await
+    .map_err(|_| "Timed out querying Cant jobs.")?
+}
+
+#[derive(Debug, Clone)]
+pub struct McpTarget(Route);
+
+#[derive(Debug, Clone)]
+enum Route {
+    Legacy {
+        pin: GuestPin,
+        autostart: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    Janet(janet::Client),
+}
+
+impl Default for McpTarget {
+    fn default() -> Self {
+        Self(Route::Legacy {
+            pin: GuestPin::default(),
+            autostart: true,
+        })
+    }
+}
+
+fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
+    if launch.is_some() {
+        return Err("A managed launch cannot be used for standalone MCP or REPL access.".into());
+    }
+    Ok(())
+}
+
+impl McpTarget {
+    pub fn select(
+        configured: GuestId,
+        language: Option<GuestId>,
+        session: Option<String>,
+    ) -> Result<Self, String> {
+        check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
+        match (language, session) {
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            (None | Some(GuestId::Janet), Some(sid)) => {
+                Ok(Self(Route::Janet(janet::Client::new(Direct::new(sid)?)?)))
+            }
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            (Some(GuestId::Janet), None) => Err("Janet MCP requires an explicit --session.".into()),
+            (_, Some(_)) => Err(
+                "MCP --session requires Janet support and conflicts with other languages.".into(),
+            ),
+            (expected, None) => Ok(Self(Route::Legacy {
+                pin: GuestPin::new(expected),
+                autostart: configured.class() == GuestClass::Legacy,
+            })),
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct McpOptions {
-    pub guest: GuestPin,
+    pub target: McpTarget,
     pub disabled_namespaces: Vec<String>,
     pub worker_driver: String,
     pub enable_background_tool: bool,
@@ -84,7 +193,7 @@ pub struct McpOptions {
 impl Default for McpOptions {
     fn default() -> Self {
         Self {
-            guest: GuestPin::default(),
+            target: McpTarget::default(),
             disabled_namespaces: Vec::new(),
             worker_driver: "agy".into(),
             enable_background_tool: false,
@@ -125,17 +234,20 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
     let mut reader = BufReader::new(input);
     let mut line = String::new();
     let output = std::sync::Arc::new(tokio::sync::Mutex::new(output));
     let socket_path = socket_path.to_path_buf();
     let options = std::sync::Arc::new(options);
-    let fallback_session = std::sync::Arc::new(format!("mcp-{}", std::process::id()));
-    let fallback_cwd = std::sync::Arc::new(
-        std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "/tmp".into()),
-    );
+    let fallback = matches!(options.target.0, Route::Legacy { .. }).then(|| {
+        Arc::new((
+            format!("mcp-{}", std::process::id()),
+            std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/tmp".into()),
+        ))
+    });
     let mut in_flight: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let in_flight_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -174,6 +286,25 @@ where
             }
         };
 
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        if matches!(options.target.0, Route::Janet(_))
+            && matches!(msg["method"].as_str(), Some("tools/call" | "tools/list"))
+            && !janet::valid_envelope(trimmed, &msg)
+        {
+            let id = msg
+                .get("id")
+                .filter(|id| request_id_key(id).is_some())
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut out = output.lock().await;
+            write_json_line(
+                &mut *out,
+                &jsonrpc_error(id, -32602, "Invalid direct Janet MCP envelope."),
+            )
+            .await?;
+            continue;
+        }
+
         if msg.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
             if let Some(key) = msg
                 .get("params")
@@ -198,16 +329,16 @@ where
 
         let sock = socket_path.clone();
         let opts = std::sync::Arc::clone(&options);
-        let fb_sid = std::sync::Arc::clone(&fallback_session);
-        let fb_cwd = std::sync::Arc::clone(&fallback_cwd);
+        let fallback = fallback.clone();
         let out_handle = std::sync::Arc::clone(&output);
         let cancels = Arc::clone(&in_flight_cancels);
         in_flight.spawn(async move {
             let response = handle_mcp_request_with_cancel(
                 &sock,
                 &opts,
-                &fb_sid,
-                &fb_cwd,
+                fallback
+                    .as_deref()
+                    .map(|(sid, cwd)| (sid.as_str(), cwd.as_str())),
                 &msg,
                 cancel.clone(),
             )
@@ -223,9 +354,12 @@ where
         });
     }
 
-    // Cancel any still-running requests on stdin EOF so shutdown does not hang.
-    for (_, tok) in in_flight_cancels.lock().unwrap().drain() {
-        tok.cancel();
+    // EOF ends open-ended legacy watches. A piped Janet request, like a
+    // legacy REPL call, still gets its reply unless explicitly cancelled.
+    if matches!(options.target.0, Route::Legacy { .. }) {
+        for (_, tok) in in_flight_cancels.lock().unwrap().drain() {
+            tok.cancel();
+        }
     }
 
     while let Some(res) = in_flight.join_next().await {
@@ -247,8 +381,7 @@ async fn handle_mcp_request(
     handle_mcp_request_with_cancel(
         socket_path,
         options,
-        fallback_session,
-        fallback_cwd,
+        Some((fallback_session, fallback_cwd)),
         msg,
         CancellationToken::new(),
     )
@@ -258,8 +391,7 @@ async fn handle_mcp_request(
 async fn handle_mcp_request_with_cancel(
     socket_path: &Path,
     options: &McpOptions,
-    fallback_session: &str,
-    fallback_cwd: &str,
+    fallback: Option<(&str, &str)>,
     msg: &Value,
     cancel: CancellationToken,
 ) -> Option<Value> {
@@ -267,43 +399,48 @@ async fn handle_mcp_request_with_cancel(
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
-    let response = match method {
-        "initialize" => {
-            let client_proto = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or(MCP_PROTOCOL_VERSION);
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": client_proto,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": {}
-                    },
-                    "serverInfo": {
-                        "name": "cant",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
+    let endpoint = match &options.target.0 {
+        Route::Legacy { pin, autostart } => Endpoint {
+            path: socket_path,
+            pin,
+            autostart: *autostart,
+        },
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        Route::Janet(client) => {
+            return Some(match method {
+                "initialize" => initialize(id, &params, false),
+                "ping" => json!({"jsonrpc":"2.0", "id":id, "result":{}}),
+                _ => {
+                    client
+                        .tool(
+                            socket_path,
+                            &options.disabled_namespaces,
+                            id,
+                            method,
+                            params,
+                            cancel,
+                        )
+                        .await
                 }
-            })
+            });
         }
+    };
+    let (fallback_session, fallback_cwd) = fallback?;
+    let response = match method {
+        "initialize" => initialize(id, &params, true),
         "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => {
-            let language = match options.guest.resolve(socket_path).await {
-                Ok(guest) => guest.as_str(),
+            let language = match endpoint.language().await {
+                Ok(guest) => guest,
                 Err(message) => return Some(jsonrpc_error(id, -32603, &message)),
             };
-            match send_daemon_request(
-                socket_path,
-                &DaemonRequest::ToolInfo {
+            match endpoint
+                .tagged(&DaemonRequest::ToolInfo {
                     language: language.into(),
                     disabled_namespaces: options.disabled_namespaces.clone(),
                     session_id: None,
-                },
-            )
-            .await
+                })
+                .await
             {
                 Ok(DaemonResponse::ToolInfo {
                     name,
@@ -358,7 +495,7 @@ async fn handle_mcp_request_with_cancel(
                     .and_then(|m| m.get(STATUSLINE_META_KEY))
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let snapshot = query_cant_status_snapshot(socket_path, &state).await;
+                let snapshot = query_cant_status_snapshot(endpoint, &state).await;
                 let tree = render_statusline(&state, &snapshot);
                 let text = serde_json::to_string(&tree).unwrap_or_else(|_| "null".into());
                 json!({
@@ -389,8 +526,8 @@ async fn handle_mcp_request_with_cancel(
                         .unwrap_or_else(|| fallback_session.to_string());
                     let cwd = take_string_field(&mut args, "cwd")
                         .unwrap_or_else(|| fallback_cwd.to_string());
-                    let language = match options.guest.resolve(socket_path).await {
-                        Ok(guest) => guest.as_str(),
+                    let language = match endpoint.language().await {
+                        Ok(guest) => guest,
                         Err(message) => return Some(mcp_tool_result(id, message, true)),
                     };
                     if args
@@ -420,18 +557,7 @@ async fn handle_mcp_request_with_cancel(
                                 },
                                 request,
                             };
-                            match send_daemon_request(socket_path, &req).await {
-                                Ok(DaemonResponse::Repl(reply)) => {
-                                    mcp_tool_result(id, reply.text, reply.is_error)
-                                }
-                                Ok(DaemonResponse::Error { message }) => {
-                                    mcp_tool_result(id, message, true)
-                                }
-                                Ok(_) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
-                                Err(e) => {
-                                    mcp_tool_result(id, format!("Cant daemon error: {e}"), true)
-                                }
-                            }
+                            repl_result(id, endpoint.tagged(&req).await)
                         }
                     }
                 }
@@ -445,7 +571,7 @@ async fn handle_mcp_request_with_cancel(
                         .unwrap_or_else(|| fallback_session.to_string());
                     let _ = take_string_field(&mut args, "cwd");
                     strip_host_ui_fields(&mut args);
-                    handle_jobs_tool_call(socket_path, id, session_id, args).await
+                    handle_jobs_tool_call(endpoint, id, session_id, args).await
                 }
                 "background" => {
                     if !options.enable_background_tool
@@ -463,8 +589,7 @@ async fn handle_mcp_request_with_cancel(
                     let cwd = take_string_field(&mut args, "cwd")
                         .unwrap_or_else(|| fallback_cwd.to_string());
                     strip_host_ui_fields(&mut args);
-                    handle_background_tool_call(socket_path, id, session_id, cwd, args, cancel)
-                        .await
+                    handle_background_tool_call(endpoint, id, session_id, cwd, args, cancel).await
                 }
                 _ => jsonrpc_error(id, -32602, &format!("Unknown tool: {tool_name}")),
             }
@@ -473,6 +598,30 @@ async fn handle_mcp_request_with_cancel(
     };
 
     Some(response)
+}
+
+fn initialize(id: Value, params: &Value, resources: bool) -> Value {
+    let client_proto = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(MCP_PROTOCOL_VERSION);
+    let mut capabilities = json!({"tools":{"listChanged":false}});
+    if resources {
+        capabilities["resources"] = json!({});
+    }
+    json!({"jsonrpc":"2.0", "id":id, "result":{
+        "protocolVersion":client_proto, "capabilities":capabilities,
+        "serverInfo":{"name":"cant", "version":env!("CARGO_PKG_VERSION")}
+    }})
+}
+
+fn repl_result(id: Value, reply: Result<DaemonResponse, String>) -> Value {
+    match reply {
+        Ok(DaemonResponse::Repl(reply)) => mcp_tool_result(id, reply.text, reply.is_error),
+        Ok(DaemonResponse::Error { message }) => mcp_tool_result(id, message, true),
+        Ok(_) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
+        Err(e) => mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+    }
 }
 
 fn mcp_tool_result(id: Value, text: String, is_error: bool) -> Value {
@@ -487,7 +636,7 @@ fn mcp_tool_result(id: Value, text: String, is_error: bool) -> Value {
 }
 
 async fn fetch_job_tail_response(
-    socket_path: &Path,
+    endpoint: Endpoint<'_>,
     id: Value,
     session_id: &str,
     job_id: &str,
@@ -499,7 +648,7 @@ async fn fetch_job_tail_response(
         max_bytes,
         session_id: Some(session_id.to_string()),
     };
-    match send_daemon_request(socket_path, &req).await {
+    match endpoint.send(&req).await {
         Ok(DaemonResponse::JobTail {
             id: jid,
             kind,
@@ -525,7 +674,7 @@ async fn fetch_job_tail_response(
 }
 
 async fn handle_background_tool_call(
-    socket_path: &Path,
+    endpoint: Endpoint<'_>,
     id: Value,
     session_id: String,
     cwd: String,
@@ -549,14 +698,7 @@ async fn handle_background_tool_call(
                 .unwrap_or(DEFAULT_TAIL_BYTES);
 
             // Subscribe before spawning so fast-exiting commands cannot race ahead of the waiter.
-            let mut sub = match open_subscription(
-                socket_path,
-                Some(session_id.clone()),
-                false,
-                false,
-            )
-            .await
-            {
+            let mut sub = match endpoint.subscribe(&session_id, false, &cancel).await {
                 Ok(sub) => sub,
                 Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
             };
@@ -572,7 +714,7 @@ async fn handle_background_tool_call(
                 // The MCP call itself wakes the host with the result; avoid duplicate hook notices.
                 notify: "off".into(),
             };
-            let job_id = match send_daemon_request(socket_path, &start_req).await {
+            let job_id = match endpoint.before_cancel(&start_req, &cancel).await {
                 Ok(DaemonResponse::ScriptJobStarted { job, .. }) => job.id,
                 Ok(DaemonResponse::Error { message }) => return mcp_tool_result(id, message, true),
                 Ok(_) => return jsonrpc_error(id, -32603, "Unexpected daemon response"),
@@ -583,19 +725,15 @@ async fn handle_background_tool_call(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        let _ = send_daemon_request_if_running(
-                            socket_path,
-                            &DaemonRequest::CancelJob {
-                                id: job_id.clone(),
-                                session_id: Some(session_id.clone()),
-                            },
-                        )
-                        .await;
-                        return mcp_tool_result(
-                            id,
-                            format!("Cancelled background job `{job_id}`."),
-                            true,
-                        );
+                        let result = endpoint.if_running(&DaemonRequest::CancelJob {
+                            id: job_id.clone(), session_id: Some(session_id.clone()),
+                        }).await;
+                        let message = if matches!(result, Ok(Some(DaemonResponse::Ok))) {
+                            format!("Cancelled background job `{job_id}`.")
+                        } else {
+                            format!("Could not confirm cancellation of background job `{job_id}`.")
+                        };
+                        return mcp_tool_result(id, message, true);
                     }
                     ev = sub.next_event() => match ev {
                         Ok(Some(DaemonEvent::JobUpdated { job }))
@@ -619,7 +757,7 @@ async fn handle_background_tool_call(
             }
 
             drop(sub);
-            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes, None).await
+            fetch_job_tail_response(endpoint, id, &session_id, &job_id, max_bytes, None).await
         }
         BackgroundToolRequest::Watch {
             id: Some(job_id),
@@ -630,14 +768,7 @@ async fn handle_background_tool_call(
                 .map(|n| n.clamp(256, crate::jobs::MAX_OUTPUT_REPLY_BYTES))
                 .unwrap_or(DEFAULT_TAIL_BYTES);
 
-            let mut sub = match open_subscription(
-                socket_path,
-                Some(session_id.clone()),
-                false,
-                false,
-            )
-            .await
-            {
+            let mut sub = match endpoint.subscribe(&session_id, false, &cancel).await {
                 Ok(sub) => sub,
                 Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
             };
@@ -647,7 +778,7 @@ async fn handle_background_tool_call(
                 max_bytes,
                 session_id: Some(session_id.clone()),
             };
-            match send_daemon_request(socket_path, &tail_req).await {
+            match endpoint.send(&tail_req).await {
                 Ok(DaemonResponse::JobTail {
                     id: jid,
                     kind,
@@ -700,7 +831,7 @@ async fn handle_background_tool_call(
             }
 
             drop(sub);
-            fetch_job_tail_response(socket_path, id, &session_id, &job_id, max_bytes, None).await
+            fetch_job_tail_response(endpoint, id, &session_id, &job_id, max_bytes, None).await
         }
         BackgroundToolRequest::Watch {
             id: None,
@@ -718,43 +849,49 @@ async fn handle_background_tool_call(
                     cwd: Some(cwd.clone()),
                     harness: Some(infer_harness(&session_id)),
                 };
-                if let Ok(DaemonResponse::Notices {
-                    notices,
-                    channel_messages,
-                }) = send_daemon_request(socket_path, &drain_req).await
-                {
-                    if !notices.is_empty() || !channel_messages.is_empty() {
-                        return mcp_tool_result(
-                            id,
-                            format_watched_notices(&notices, &channel_messages),
-                            false,
-                        );
+                match endpoint.before_cancel(&drain_req, &cancel).await {
+                    Ok(DaemonResponse::Notices {
+                        notices,
+                        channel_messages,
+                    }) => {
+                        if !notices.is_empty() || !channel_messages.is_empty() {
+                            return mcp_tool_result(
+                                id,
+                                format_watched_notices(&notices, &channel_messages),
+                                false,
+                            );
+                        }
                     }
+                    Ok(DaemonResponse::Error { message }) | Err(message) => {
+                        return mcp_tool_result(id, message, true)
+                    }
+                    _ => return jsonrpc_error(id, -32603, "Unexpected daemon response"),
                 }
             }
 
-            let mut sub =
-                match open_subscription(socket_path, Some(session_id.clone()), channels, false)
-                    .await
-                {
-                    Ok(sub) => sub,
-                    Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
-                };
+            let mut sub = match endpoint.subscribe(&session_id, channels, &cancel).await {
+                Ok(sub) => sub,
+                Err(e) => return mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
+            };
 
             if !channels {
                 let list_req = DaemonRequest::ListJobs {
                     session_id: Some(session_id.clone()),
                 };
-                if let Ok(DaemonResponse::Jobs { jobs }) =
-                    send_daemon_request(socket_path, &list_req).await
-                {
-                    if !jobs.iter().any(|j| is_active_status(&j.status)) {
-                        return mcp_tool_result(
-                            id,
-                            "No active background jobs to watch.".into(),
-                            false,
-                        );
+                match endpoint.send(&list_req).await {
+                    Ok(DaemonResponse::Jobs { jobs }) => {
+                        if !jobs.iter().any(|j| is_active_status(&j.status)) {
+                            return mcp_tool_result(
+                                id,
+                                "No active background jobs to watch.".into(),
+                                false,
+                            );
+                        }
                     }
+                    Ok(DaemonResponse::Error { message }) | Err(message) => {
+                        return mcp_tool_result(id, message, true)
+                    }
+                    _ => return jsonrpc_error(id, -32603, "Unexpected daemon response"),
                 }
             }
 
@@ -781,7 +918,7 @@ async fn handle_background_tool_call(
                         {
                             drop(sub);
                             return fetch_job_tail_response(
-                                socket_path,
+                                endpoint,
                                 id,
                                 &session_id,
                                 &notice.job_id,
@@ -818,7 +955,7 @@ fn enrich_cross_session_hint(message: String, all_sessions: bool) -> String {
 }
 
 async fn handle_jobs_tool_call(
-    socket_path: &Path,
+    endpoint: Endpoint<'_>,
     id: Value,
     session_id: String,
     args: Value,
@@ -839,10 +976,8 @@ async fn handle_jobs_tool_call(
                 session_id: session_filter.clone(),
             };
             let ws_req = DaemonRequest::ListWorkspaces;
-            let (jobs_res, ws_res) = tokio::join!(
-                send_daemon_request_if_running(socket_path, &jobs_req),
-                send_daemon_request_if_running(socket_path, &ws_req),
-            );
+            let (jobs_res, ws_res) =
+                tokio::join!(endpoint.if_running(&jobs_req), endpoint.if_running(&ws_req));
             let jobs = match jobs_res {
                 Ok(None) => {
                     return mcp_tool_result(
@@ -885,7 +1020,7 @@ async fn handle_jobs_tool_call(
                 max_bytes,
                 session_id: session_filter,
             };
-            match send_daemon_request_if_running(socket_path, &req).await {
+            match endpoint.if_running(&req).await {
                 Ok(None) => mcp_tool_result(
                     id,
                     "Cant daemon is not running (no active jobs).".into(),
@@ -918,7 +1053,7 @@ async fn handle_jobs_tool_call(
                 id: job_id.clone(),
                 session_id: session_filter,
             };
-            match send_daemon_request_if_running(socket_path, &req).await {
+            match endpoint.if_running(&req).await {
                 Ok(None) => mcp_tool_result(
                     id,
                     "Cant daemon is not running (no active jobs to cancel).".into(),
@@ -980,7 +1115,7 @@ fn build_tool_entry(
     }
 }
 
-async fn query_cant_status_snapshot(socket_path: &Path, state: &Value) -> CantStatusSnapshot {
+async fn query_cant_status_snapshot(endpoint: Endpoint<'_>, state: &Value) -> CantStatusSnapshot {
     let Some(session_id) = codex_statusline_session(state) else {
         return CantStatusSnapshot::default();
     };
@@ -988,8 +1123,8 @@ async fn query_cant_status_snapshot(socket_path: &Path, state: &Value) -> CantSt
         session_id: Some(session_id.clone()),
     };
     let ws_req = DaemonRequest::ListWorkspaces;
-    let jobs_fut = send_daemon_request_if_running(socket_path, &jobs_req);
-    let ws_fut = send_daemon_request_if_running(socket_path, &ws_req);
+    let jobs_fut = endpoint.if_running(&jobs_req);
+    let ws_fut = endpoint.if_running(&ws_req);
 
     let (jobs_res, ws_res) = match tokio::time::timeout(STATUSLINE_QUERY_TIMEOUT, async {
         tokio::join!(jobs_fut, ws_fut)
@@ -1076,8 +1211,9 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    mod guarded;
     use super::*;
-    use crate::daemon::run_daemon;
+    use crate::daemon::{run_daemon, send_daemon_request};
     use crate::repl::ReplManager;
     use std::path::PathBuf;
 
@@ -1614,8 +1750,10 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         for ids in [&[][..], &["steel", "monty"], &["python"], &["steel"]] {
             let pin = GuestPin::new(Some(GuestId::Monty));
-            let (request, pinned) =
-                tokio::join!(exchange(&listener, pong(ids)), pin.resolve(&socket));
+            let (request, pinned) = tokio::join!(
+                exchange(&listener, pong(ids)),
+                pin.resolve(&socket, GuestClass::Legacy)
+            );
             assert_eq!(request["type"], "ping");
             assert!(pinned.is_err(), "{ids:?}");
         }
@@ -1802,7 +1940,7 @@ mod tests {
         assert!(!default_names.contains(&"background"));
 
         let agy_opts = McpOptions {
-            guest: GuestPin::default(),
+            target: McpTarget::default(),
             disabled_namespaces: vec!["background.start".into()],
             worker_driver: "agy".into(),
             enable_background_tool: true,

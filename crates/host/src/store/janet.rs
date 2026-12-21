@@ -12,6 +12,7 @@ use identity::Seal;
 pub(crate) use identity::{Partition, Registry, Scope, ScopeGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use tokio::sync::oneshot;
 
 pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
@@ -258,6 +259,33 @@ impl Command {
 }
 
 impl StateStore {
+    /// Metadata only: suitable before stopping an existing daemon. Does not
+    /// acquire its lock, open SQLite, or read or create a key.
+    pub fn preflight_janet(
+        cfg: &PersistenceConfig,
+        socket: &Path,
+        active_dir: Option<&Path>,
+    ) -> std::result::Result<(), String> {
+        if !cfg.enabled {
+            return Err("Janet requires persistent storage".into());
+        }
+        if std::env::var_os("CANT_DATA_DIR")
+            .is_some_and(|raw| raw.to_str().is_none() || !Path::new(&raw).is_absolute())
+        {
+            return Err("Janet requires an absolute UTF-8 CANT_DATA_DIR".into());
+        }
+        let configured = cfg.resolved_data_dir();
+        let dir = active_dir
+            .or(configured.as_deref())
+            .filter(|dir| dir.is_absolute() && dir.to_str().is_some())
+            .ok_or("Janet requires an absolute UTF-8 data directory")?;
+        identity::check_files(dir, false).map_err(|_| "Janet requires an existing private 0700 data directory with owned, single-link store files and a private key if present")?;
+        let socket = crate::daemon::absolute_socket_path(socket)?;
+        let lock = crate::daemon::socket_lock_path(&socket);
+        identity::check_socket(dir, &socket, &lock)
+            .map_err(|_| "Unsafe Janet socket or lock path near persistent storage".into())
+    }
+
     fn janet_command(
         &self,
         action: impl FnOnce(&mut Connection, &Registry, &PersistenceConfig, &BlobStore) + Send + 'static,
@@ -468,4 +496,71 @@ impl StateStore {
             });
         });
     }
+}
+
+#[test]
+fn janet_preflight_is_metadata_only_and_rejects_unsafe_paths() {
+    if crate::daemon::launch_tests::run_isolated(
+        "store::janet::janet_preflight_is_metadata_only_and_rejects_unsafe_paths",
+    ) {
+        return;
+    }
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap().join("private");
+    let mut cfg = PersistenceConfig {
+        data_dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
+    let check = |cfg: &PersistenceConfig| StateStore::preflight_janet(cfg, &dir.join("rpc"), None);
+    assert!(check(&cfg).is_err());
+    assert!(!dir.exists());
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(check(&cfg).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    cfg.enabled = false;
+    assert!(check(&cfg).is_err());
+    cfg.enabled = true;
+    check(&cfg).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let alias = temp.path().join("alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(identity::check_files(&alias, false).is_err());
+    let bind = |socket: &Path| StateStore::preflight_janet(&cfg, socket, None);
+    for name in identity::STORE_FILES {
+        assert!(bind(&dir.join(name)).is_err());
+        assert!(bind(&alias.join(name).join("rpc")).is_err());
+    }
+    let lock = dir.join("rpc.lock");
+    symlink(dir.join("janet.key"), &lock).unwrap();
+    assert!(bind(&dir.join("rpc")).is_err());
+    assert!(bind(&dir.join("new/../rpc")).is_err());
+    fs::remove_file(lock).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    let outside = temp.path().join("other");
+    fs::write(&outside, [0; 32]).unwrap();
+    for name in identity::STORE_FILES {
+        let file = dir.join(name);
+        symlink(&outside, &file).unwrap();
+        assert!(check(&cfg).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&outside, &file).unwrap();
+        assert!(check(&cfg).is_err());
+        fs::remove_file(&file).unwrap();
+    }
+    let key = dir.join("janet.key");
+    fs::write(&key, [0; 31]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(check(&cfg).is_err());
+    fs::write(&key, [0; 32]).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(check(&cfg).is_err());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    check(&cfg).unwrap();
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 }

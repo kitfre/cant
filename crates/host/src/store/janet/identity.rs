@@ -22,22 +22,77 @@ pub(super) struct Seal {
     host: [u8; 32],
 }
 
-impl Seal {
-    pub(super) fn open(dir: &Path, db: &Connection) -> Result<Self> {
-        let uid = rustix::process::geteuid().as_raw();
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+fn owned_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.uid() == rustix::process::geteuid().as_raw() && meta.nlink() == 1
+}
+
+fn private_key(meta: &fs::Metadata) -> bool {
+    owned_file(meta) && matches!(meta.mode() & 0o7777, 0o400 | 0o600) && meta.len() == 32
+}
+
+pub(super) const STORE_FILES: [&str; 6] = [
+    "cant.db",
+    "cant.db-wal",
+    "cant.db-shm",
+    "cant.db-journal",
+    "cant.db.lock",
+    "janet.key",
+];
+
+// Binding also creates missing ancestors and opens/chmods the sibling lock.
+// Check physical parents, not just spelling: a directory may alias the root.
+pub(super) fn check_socket(dir: &Path, socket: &Path, lock: &Path) -> Result<()> {
+    let root = fs::metadata(dir)?;
+    for path in socket.ancestors().chain([lock]) {
+        // mkdir(new) can make new/../rpc.lock resolve to an existing symlink.
+        if path.ends_with("..") && !path.is_dir() {
             return Err(Fault::Private);
         }
-        // SQLite's file modes can inherit a permissive umask. The directory
-        // protects its contents only if the files have no other names outside it.
-        for name in ["cant.db", "cant.db-wal", "cant.db-shm"] {
-            match fs::symlink_metadata(dir.join(name)) {
-                Ok(m) if m.is_file() && m.uid() == uid && m.nlink() == 1 => (),
-                Err(e) if name != "cant.db" && e.kind() == io::ErrorKind::NotFound => (),
-                _ => return Err(Fault::Private),
+        if path
+            .file_name()
+            .is_some_and(|name| STORE_FILES.iter().any(|file| name == *file))
+        {
+            let parent = fs::metadata(path.parent().ok_or(Fault::Private)?)?;
+            if (parent.dev(), parent.ino()) == (root.dev(), root.ino()) {
+                return Err(Fault::Private);
             }
         }
+    }
+    match fs::symlink_metadata(lock) {
+        Ok(meta) if owned_file(&meta) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(Fault::Private),
+    }
+}
+
+// Check before the lock or SQLite can create, chmod or follow any store file.
+// The live seal repeats these checks and verifies the opened key descriptor.
+pub(super) fn check_files(dir: &Path, require_db: bool) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o700
+        || dir.canonicalize()? != dir
+    {
+        return Err(Fault::Private);
+    }
+    // SQLite may inherit a permissive umask. The directory protects its
+    // contents only if files have no other names outside it.
+    for name in STORE_FILES {
+        let required = require_db && name == "cant.db";
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(m) if name == "janet.key" && private_key(&m) => (),
+            Ok(m) if name != "janet.key" && owned_file(&m) && m.mode() & 0o600 == 0o600 => (),
+            Err(e) if !required && e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(Fault::Private),
+        }
+    }
+    Ok(())
+}
+
+impl Seal {
+    pub(super) fn open(dir: &Path, db: &Connection) -> Result<Self> {
+        check_files(dir, true)?;
         static HOST: OnceLock<Option<[u8; 32]>> = OnceLock::new();
         let host = HOST
             .get_or_init(|| {
@@ -55,12 +110,7 @@ impl Seal {
         {
             Ok(mut file) => {
                 let meta = file.metadata()?;
-                if !meta.is_file()
-                    || meta.uid() != uid
-                    || meta.mode() & 0o077 != 0
-                    || meta.nlink() != 1
-                    || meta.len() != 32
-                {
+                if !private_key(&meta) {
                     return Err(Fault::Private);
                 }
                 file.read_exact(&mut bytes)?;

@@ -2,6 +2,7 @@
 //! live event subscriptions (`Subscribe`), and bidirectional reverse-RPC (`AttachAdapter`).
 
 use crate::comms::env::CasExpectation;
+use crate::config::{CantConfig, GuestClass, GuestId};
 use crate::jobs::NotifyMode;
 use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
@@ -145,7 +146,7 @@ fn socket_id(path: &Path) -> Result<Option<(u64, u64)>, String> {
     }
 }
 
-fn socket_lock_path(socket_path: &Path) -> PathBuf {
+pub(crate) fn socket_lock_path(socket_path: &Path) -> PathBuf {
     let mut os = socket_path.as_os_str().to_os_string();
     os.push(".lock");
     PathBuf::from(os)
@@ -168,7 +169,7 @@ impl DaemonSocketGuard {
     pub async fn bind(socket_path: &Path) -> Result<Self, String> {
         // Managed children run in their own working directories. Bind the same
         // absolute path we pass to them, including for foreground --socket.
-        let absolute = absolutize_path(socket_path)?;
+        let absolute = absolute_socket_path(socket_path)?;
         let socket_path = absolute.as_path();
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -315,7 +316,8 @@ pub(crate) async fn run_with_relaunch<F: std::future::Future<Output = Result<(),
         let restart = serve_epoch(&guard, &manager, shutdown.clone()).await?;
         // Preflight again after draining: the install may have changed. Capture
         // the active DB directory before the detached child switches to `/`.
-        let command = restart.then(|| daemon_command(&socket, manager.store().data_dir()));
+        let command =
+            restart.then(|| daemon_command(&socket, Launch::Relaunch(manager.store().data_dir())));
         shutdown.cancel();
         manager.shutdown().await;
         let Some(command) = command else {
@@ -2209,28 +2211,36 @@ async fn write_response(
 }
 
 async fn exchange_on_stream(
-    stream: UnixStream,
+    mut stream: UnixStream,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    let (read_half, mut write_half) = stream.into_split();
+    exchange(&mut stream, request).await
+}
+
+/// Keep the verified socket for a subsequent operation, never reconnect by path.
+pub(crate) async fn exchange(
+    stream: &mut UnixStream,
+    request: &DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    use tokio::io::AsyncReadExt;
     let frame = encode_frame(request, DEFAULT_MAX_PROTOCOL_BYTES)?;
-    write_half
+    stream
         .write_all(frame.as_bytes())
         .await
         .map_err(|e| format!("Failed writing to cant daemon: {e}"))?;
-    write_half
+    stream
         .flush()
         .await
         .map_err(|e| format!("Failed flushing to cant daemon: {e}"))?;
 
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(stream).take(DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1);
     let mut line = String::new();
-    let n = reader
+    reader
         .read_line(&mut line)
         .await
         .map_err(|e| format!("Failed reading from cant daemon: {e}"))?;
-    if n == 0 {
-        return Err("Cant daemon closed connection before replying.".into());
+    if !line.ends_with('\n') {
+        return Err("Incomplete or oversized cant daemon reply.".into());
     }
     serde_json::from_str(line.trim_end()).map_err(|e| format!("Malformed daemon response: {e}"))
 }
@@ -2390,20 +2400,49 @@ pub async fn stop_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
     Ok(())
 }
 
-/// Stop the current listener, then require a working RPC on the new listener.
-pub async fn restart_daemon(path: &Path, mode: StopMode) -> Result<(), String> {
-    stop_daemon(path, mode).await?;
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        send_daemon_request(path, &DaemonRequest::Ping),
-    )
-    .await
-    .map_err(|_| format!("Timed out pinging daemon on {}", path.display()))??
-    {
-        DaemonResponse::Pong { .. } => Ok(()),
+pub(crate) fn pong_guest(response: DaemonResponse) -> Result<GuestId, String> {
+    match response {
+        DaemonResponse::Pong {
+            languages, drivers, ..
+        } => match languages.as_slice() {
+            [id] if id == "janet"
+                && drivers
+                    .iter()
+                    .any(|driver| driver.trim().eq_ignore_ascii_case("pi")) =>
+            {
+                Err("Janet daemon unexpectedly advertises Pi workers.".into())
+            }
+            [id] => id
+                .parse::<GuestId>()
+                .map_err(|e| format!("Unsupported daemon language: {e}.")),
+            _ => Err("Expected exactly one active daemon language.".into()),
+        },
         DaemonResponse::Error { message } => Err(message),
-        _ => Err("Unexpected response to Ping".into()),
+        _ => Err("Unexpected daemon response to ping.".into()),
     }
+}
+
+/// A concurrent starter can win the socket. Verify the observed guest once;
+/// this does not prove which process or build won, and we must not stop it again.
+pub async fn restart_daemon(path: &Path, mode: StopMode, expected: GuestId) -> Result<(), String> {
+    // Resolve the exact child paths while failure can still spare the listener.
+    let command = daemon_command(path, Launch::Restart(expected))?;
+    stop_daemon(path, mode).await?;
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        let stream = connect_with_command(path, || Ok(command)).await?;
+        exchange_on_stream(stream, &DaemonRequest::Ping).await
+    })
+    .await
+    .map_err(|_| format!("Timed out pinging daemon on {}", path.display()))??;
+    let observed = pong_guest(reply)?;
+    if observed != expected {
+        return Err(format!(
+            "Expected daemon language {}, observed {}.",
+            expected.as_str(),
+            observed.as_str()
+        ));
+    }
+    Ok(())
 }
 
 /// Live event subscription stream from the local Cant daemon.
@@ -2441,6 +2480,15 @@ pub async fn open_subscription(
     include_output: bool,
 ) -> Result<DaemonSubscription, String> {
     let stream = connect_or_spawn(socket_path).await?;
+    subscribe_on_stream(stream, session_id, include_channels, include_output).await
+}
+
+pub(crate) async fn subscribe_on_stream(
+    stream: UnixStream,
+    session_id: Option<String>,
+    include_channels: bool,
+    include_output: bool,
+) -> Result<DaemonSubscription, String> {
     let (read_half, mut write_half) = stream.into_split();
     let req = DaemonRequest::Subscribe {
         session_id,
@@ -2535,6 +2583,13 @@ fn strip_ephemeral_daemon_env(cmd: &mut std::process::Command) {
             }
         }
     }
+}
+
+pub(crate) fn absolute_socket_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = absolutize_path(path)?;
+    std::os::unix::net::SocketAddr::from_pathname(&absolute)
+        .map_err(|e| format!("Invalid daemon socket {}: {e}", absolute.display()))?;
+    Ok(absolute)
 }
 
 fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
@@ -2632,22 +2687,74 @@ fn checked_executable(path: &Path) -> Result<PathBuf, String> {
     Ok(exe.to_owned())
 }
 
-fn daemon_command(
-    socket_path: &Path,
-    data_dir: Option<&Path>,
-) -> Result<std::process::Command, String> {
-    let abs_socket = absolutize_path(socket_path)?;
+enum Launch<'a> {
+    Auto,
+    Guest(GuestClass),
+    Restart(GuestId),
+    Relaunch(Option<&'a Path>),
+}
+
+// The detached process starts in /. Preserve the path exactly (including a
+// trailing slash or a missing config); env::var must not silently lose it.
+fn detached_path(path: &Path) -> Result<PathBuf, String> {
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Cannot resolve daemon path: {e}"))?
+            .join(path)
+    };
+    path.to_str()
+        .ok_or("Detached daemon paths must be valid UTF-8")?;
+    Ok(path)
+}
+
+fn daemon_command(socket_path: &Path, launch: Launch<'_>) -> Result<std::process::Command, String> {
+    let abs_socket = absolute_socket_path(socket_path)?;
+    let config = CantConfig::config_path()
+        .as_deref()
+        .map(detached_path)
+        .transpose()?;
+    let cfg = config
+        .as_deref()
+        .map(CantConfig::load_from)
+        .unwrap_or_default();
+    let guest = cfg.validated_language()?;
+    let active_dir = match launch {
+        Launch::Guest(class) if guest.class() != class => {
+            return Err(format!(
+                "Daemon now configured for {}; reload the client.",
+                guest.as_str()
+            ))
+        }
+        Launch::Restart(expected) if guest != expected => {
+            return Err("Daemon language changed before restart".into())
+        }
+        Launch::Relaunch(dir) => dir,
+        _ => None,
+    };
+    // Never turn an invalid relative Janet override into a valid absolute one.
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    if guest == GuestId::Janet {
+        crate::store::StateStore::preflight_janet(&cfg.persistence, &abs_socket, active_dir)?;
+    }
     let mut cmd = std::process::Command::new(daemon_executable()?);
     cmd.args(["daemon", "--socket"])
         .arg(&abs_socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    absolutize_env_path(&mut cmd, "CANT_CONFIG");
-    if let Some(dir) = data_dir {
-        cmd.env("CANT_DATA_DIR", absolutize_path(dir)?);
+    if let Some(path) = config {
+        cmd.env("CANT_CONFIG", path);
     } else {
-        absolutize_env_path(&mut cmd, "CANT_DATA_DIR");
+        cmd.env_remove("CANT_CONFIG");
+    }
+    if let Some(dir) = active_dir {
+        cmd.env("CANT_DATA_DIR", detached_path(dir)?);
+    } else if let Ok(raw) = std::env::var("CANT_DATA_DIR") {
+        if !raw.trim().is_empty() {
+            cmd.env("CANT_DATA_DIR", detached_path(Path::new(&raw))?);
+        }
     }
     cmd.env("CANT_SOCKET", &abs_socket);
     absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
@@ -2722,10 +2829,34 @@ async fn reclaim_socket(socket: &Path) -> Result<Option<DaemonSocketGuard>, Stri
 }
 
 pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> {
+    connect_with_command(socket_path, || daemon_command(socket_path, Launch::Auto)).await
+}
+
+// Try the running listener first. Only fallback may read a new selector, and
+// it must still agree with the class selected when the client was opened.
+pub(crate) async fn connect_for_guest(
+    path: &Path,
+    class: GuestClass,
+) -> Result<UnixStream, String> {
+    connect_with_command(path, || daemon_command(path, Launch::Guest(class))).await
+}
+
+pub async fn send_guest_request(
+    path: &Path,
+    class: GuestClass,
+    request: &DaemonRequest,
+) -> Result<DaemonResponse, String> {
+    exchange_on_stream(connect_for_guest(path, class).await?, request).await
+}
+
+async fn connect_with_command(
+    socket_path: &Path,
+    prepare: impl FnOnce() -> Result<std::process::Command, String>,
+) -> Result<UnixStream, String> {
     if let Ok(stream) = UnixStream::connect(socket_path).await {
         return Ok(stream);
     }
-    let mut cmd = daemon_command(socket_path, None)?;
+    let mut cmd = prepare()?;
     cmd.spawn().map_err(|e| {
         format!(
             "Failed auto-starting cant daemon ({}): {e}",
@@ -2747,6 +2878,8 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
 
 #[cfg(test)]
 mod display_tests;
+#[cfg(test)]
+pub(crate) mod launch_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2758,6 +2891,68 @@ pub(crate) mod tests {
     use crate::language::StubLang;
     use cant_protocol::daemon::{CompletionNotice, DaemonEvent, JobSummary};
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn restart_pong_must_match_without_restopping_a_competing_listener() {
+        if crate::daemon::launch_tests::run_isolated(
+            "daemon::tests::restart_pong_must_match_without_restopping_a_competing_listener",
+        ) {
+            return;
+        }
+        for (languages, accepted) in [
+            (vec!["steel"], true),
+            (vec!["monty"], false),
+            (vec!["steel", "monty"], false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rpc");
+            let old = UnixListener::bind(&path).unwrap();
+            let serve = async {
+                let (reader, mut writer) = old.accept().await.unwrap().0.into_split();
+                let mut original = BufReader::new(reader);
+                let mut line = String::new();
+                original.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line),
+                    Ok(DaemonRequest::Shutdown)
+                ));
+                std::fs::remove_file(&path).unwrap();
+                let winner = UnixListener::bind(&path).unwrap();
+                write_response(&mut writer, &mut DaemonResponse::Ok)
+                    .await
+                    .unwrap();
+                let (reader, mut writer) = winner.accept().await.unwrap().0.into_split();
+                let mut replacement = BufReader::new(reader);
+                line.clear();
+                replacement.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line),
+                    Ok(DaemonRequest::Ping)
+                ));
+                write_response(
+                    &mut writer,
+                    &mut DaemonResponse::Pong {
+                        version: "test".into(),
+                        pid: 1,
+                        languages: languages.into_iter().map(String::from).collect(),
+                        drivers: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+                winner
+            };
+            let (result, _winner) = timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    restart_daemon(&path, StopMode::Immediate, GuestId::Steel),
+                    serve
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), accepted);
+        }
+    }
 
     #[tokio::test]
     async fn restart_recovery_yields_to_a_live_listener() {

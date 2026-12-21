@@ -13,13 +13,39 @@ pub enum GuestId {
     #[default]
     Steel,
     Monty,
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    Janet,
+}
+
+/// Steel and Monty can follow each other's configured daemon. Crossing
+/// into or out of Janet requires a new selection, including on reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestClass {
+    Legacy,
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    Janet,
 }
 
 impl GuestId {
+    pub fn class(self) -> GuestClass {
+        match self {
+            Self::Steel | Self::Monty => GuestClass::Legacy,
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            Self::Janet => GuestClass::Janet,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    const EXPECTED: &'static str = "expected 'steel', 'monty' or 'janet'";
+    #[cfg(not(all(target_os = "linux", feature = "janet-images")))]
+    const EXPECTED: &'static str = "expected 'steel' or 'monty'";
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Steel => "steel",
             Self::Monty => "monty",
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            Self::Janet => "janet",
         }
     }
 }
@@ -31,7 +57,9 @@ impl std::str::FromStr for GuestId {
         match id {
             "steel" => Ok(Self::Steel),
             "monty" => Ok(Self::Monty),
-            _ => Err("expected 'steel' or 'monty'"),
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            "janet" => Ok(Self::Janet),
+            _ => Err(Self::EXPECTED),
         }
     }
 }
@@ -728,12 +756,23 @@ impl CantConfig {
         }
     }
 
+    pub fn has_parse_errors(&self) -> bool {
+        self.pool_parse_error
+            || self.llm_parse_error
+            || self.context_parse_error
+            || self.language_parse_error
+    }
+
     pub fn validated_language(&self) -> Result<GuestId, String> {
         if self.language_parse_error {
-            return Err(
-                "Cant config is unreadable or invalid; 'language' must be 'steel' or 'monty'."
-                    .into(),
-            );
+            return Err(format!(
+                "Cant config is unreadable or invalid; for 'language' {}.",
+                GuestId::EXPECTED
+            ));
+        }
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        if self.language == GuestId::Janet && self.has_parse_errors() {
+            return Err("Janet requires a fully parsed Cant config".into());
         }
         Ok(self.language)
     }
@@ -837,11 +876,7 @@ impl CantConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if self.pool_parse_error
-            || self.llm_parse_error
-            || self.context_parse_error
-            || self.language_parse_error
-        {
+        if self.has_parse_errors() {
             return Err(PoolError::InvalidConfig.to_string());
         }
         if let Some(parent) = path.parent() {
@@ -877,6 +912,10 @@ mod tests {
             r#"{"language":null}"#,
             r#"{"language":{"monty":null}}"#,
             r#"{"language":"monty","language":"steel"}"#,
+            r#"{"language":"steel","langu\u0061ge":"janet"}"#,
+            r#"{"language":"Janet"}"#,
+            r#"{"language":" janet"}"#,
+            r#"{"language":"janet","pool":{"sccache":"bad"}}"#,
         ] {
             std::fs::write(&path, bad).unwrap();
             let cfg = load();
@@ -891,6 +930,31 @@ mod tests {
         cfg.strict = Some(true);
         cfg.save_to(&path).unwrap();
         assert_eq!(load().validated_language().unwrap(), GuestId::Monty);
+    }
+
+    #[test]
+    fn janet_selector_requires_linux_and_host_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"language":"janet"}"#).unwrap();
+        let cfg = CantConfig::load_from(&path);
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        {
+            assert_eq!(cfg.validated_language().unwrap(), GuestId::Janet);
+            cfg.save_to(&path).unwrap();
+            assert_eq!(
+                CantConfig::load_from(&path)
+                    .validated_language()
+                    .unwrap()
+                    .as_str(),
+                "janet"
+            );
+        }
+        #[cfg(not(all(target_os = "linux", feature = "janet-images")))]
+        {
+            assert!(cfg.validated_language().is_err());
+            assert!(cfg.save_to(&path).is_err());
+        }
     }
 
     #[test]

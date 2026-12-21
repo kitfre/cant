@@ -1,30 +1,29 @@
+mod guest;
 mod hook;
 mod pool_cli;
 
 use cant_host::adapter::{AdapterHub, AdapterWorkerDriver};
 use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
-use cant_host::config::{CantConfig, GuestId};
+use cant_host::config::{CantConfig, GuestClass, GuestId};
 use cant_host::daemon::{
-    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request, stop_daemon,
-    StopMode,
+    default_socket_path, restart_daemon, run_daemon_with, send_daemon_request,
+    send_daemon_request_if_running, send_guest_request, stop_daemon, StopMode,
 };
 use cant_host::jobs::driver::{
     agy_acp::AgyWorkerDriver, codex::CodexWorkerDriver, WorkerDriverRegistry,
 };
 use cant_host::jobs::JobManager;
-use cant_host::language::GuestLanguage;
-use cant_host::mcp::{run_mcp_stdio, GuestPin, McpOptions};
+use cant_host::mcp::{interactive_jobs, run_mcp_stdio, GuestPin, McpOptions, McpTarget};
 use cant_host::repl::ReplManager;
 use cant_host::store::StateStore;
-use cant_lang_monty::MontyLanguage;
-use cant_lang_steel::SteelLanguage;
 use cant_protocol::daemon::{
     forwarded_env, DaemonRequest, DaemonResponse, ReplRequest, WorkspaceKey, WorkspaceSummary,
     SUB_LLM_ENV,
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use guest::Destination;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +33,7 @@ use std::sync::Arc;
 #[command(
     name = "cant",
     version,
-    about = "Local Steel or Monty REPL host, jobs daemon & MCP server"
+    about = "Local REPL host, jobs daemon & MCP server"
 )]
 struct Cli {
     /// Override daemon Unix socket path (defaults to $CANT_SOCKET or OS runtime dir)
@@ -85,10 +84,14 @@ enum Commands {
     /// Work with skill documents offline
     #[command(subcommand)]
     Skills(SkillCommand),
-    /// Start Cant on a Unix socket using config.json language (steel by default, or monty)
+    /// Start Cant on a Unix socket using config.json language (steel by default)
     Daemon,
-    /// Run the stdio MCP server bridge (auto-starts daemon if needed)
+    /// Run the stdio MCP server bridge
     Mcp {
+        /// Direct unbound Janet session on an already running daemon
+        #[cfg(all(target_os = "linux", feature = "janet"))]
+        #[arg(long, conflicts_with_all = ["driver", "background_tool"])]
+        session: Option<String>,
         /// Disable capability namespaces or paths (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
         disable: Vec<String>,
@@ -96,7 +99,7 @@ enum Commands {
         #[arg(long)]
         driver: Option<String>,
         /// Require this daemon language; to switch, edit config.json and restart Cant
-        #[arg(long, value_name = "steel|monty")]
+        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
@@ -112,14 +115,17 @@ enum Commands {
         /// Session ID to attach to (default: "cli")
         #[arg(long)]
         session: Option<String>,
-        /// Attach to the nearest active workspace; use --session to disambiguate
+        /// Attach to an active workspace (nearest unless an exact ID is given)
         #[arg(long, conflicts_with = "driver")]
         attach: bool,
+        /// Exact active workspace from `cant workspaces`, not a session ID
+        #[arg(long, requires = "attach")]
+        workspace_id: Option<String>,
         /// Working directory for file/process capabilities (default: current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// Require this daemon language; to switch, edit config.json and restart Cant
-        #[arg(long, value_name = "steel|monty")]
+        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Disable capability namespaces (repeatable, e.g. --disable web)
         #[arg(long = "disable")]
@@ -311,19 +317,19 @@ fn render_skill(language: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
-    let language: Arc<dyn GuestLanguage> = match cfg.validated_language()? {
-        GuestId::Steel => Arc::new(SteelLanguage),
-        GuestId::Monty => Arc::new(MontyLanguage),
-    };
+fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, String> {
+    let (id, language) = guest::prepare(cfg, socket)?;
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
-    drivers.register(Arc::new(AdapterWorkerDriver::new(
-        "pi",
-        Arc::clone(&adapters),
-    )));
+    // Interactive Pi sessions still use the adapter hub, not this one-shot driver.
+    if id.as_str() != "janet" {
+        drivers.register(Arc::new(AdapterWorkerDriver::new(
+            "pi",
+            Arc::clone(&adapters),
+        )));
+    }
     let jobs = Arc::new(JobManager::new(Arc::new(drivers)));
 
     let catalog = Arc::new(CapabilityCatalog::new());
@@ -335,10 +341,15 @@ fn build_manager(cfg: &CantConfig) -> Result<Arc<ReplManager>, String> {
         eprintln!("[cantd] {msg}");
     }
     let store = Arc::new(st);
-    Ok(Arc::new(
-        ReplManager::with_store(language, catalog, adapters, jobs, store)
-            .with_pool_config(cfg.clone()),
-    ))
+    let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
+        .with_pool_config(cfg.clone());
+    #[cfg(all(target_os = "linux", feature = "janet"))]
+    let manager = if id == GuestId::Janet {
+        manager.with_janet_checkpoints()?
+    } else {
+        manager
+    };
+    Ok(Arc::new(manager))
 }
 
 fn merge_disabled(cfg: &CantConfig, cli_disable: Vec<String>) -> Vec<String> {
@@ -382,16 +393,26 @@ async fn run(cli: Cli) -> Result<(), String> {
             .write_all(cant_lang_monty::sdk::builtin_stub()?.as_bytes())
             .map_err(|e| e.to_string()),
         Commands::Skills(SkillCommand::Render { language }) => render_skill(&language),
-        Commands::Daemon => run_daemon_with(&socket, || build_manager(&cfg)).await,
+        Commands::Daemon => {
+            guest::preflight(&cfg, &socket)?;
+            run_daemon_with(&socket, || build_manager(&cfg, &socket)).await
+        }
         Commands::Mcp {
+            #[cfg(all(target_os = "linux", feature = "janet"))]
+            session,
             disable,
             driver,
             language,
             background_tool,
         } => {
-            cfg.validated_language()?;
+            #[cfg(not(all(target_os = "linux", feature = "janet")))]
+            let session: Option<String> = None;
+            let configured = guest::configured(&cfg)?;
+            if session.is_some() || language.is_some_and(|id| id.as_str() == "janet") {
+                guest::check_janet(&cfg)?;
+            }
             let options = McpOptions {
-                guest: GuestPin::new(language),
+                target: McpTarget::select(configured, language, session)?,
                 disabled_namespaces: merge_disabled(&cfg, disable),
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())
@@ -706,8 +727,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             JobsCommand::List { session, attach } => {
                 async {
                     let session_id = if attach {
+                        let response =
+                            send_daemon_request(&socket, &DaemonRequest::ListWorkspaces).await?;
                         Some(
-                            lookup_attached_session(&socket, None, session)
+                            lookup_attached_session(response, None, session, None)
                                 .await?
                                 .session_id,
                         )
@@ -792,10 +815,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             .map(|()| println!("Cant daemon shut down.")),
         Commands::Restart(args) => {
             // Don't stop a working daemon if its replacement cannot select a guest.
-            cfg.validated_language()?;
+            let (expected, _) = guest::prepare(&cfg, &socket)?;
             restart_daemon(
                 &socket,
                 args.mode(StopMode::Drain(std::time::Duration::from_secs(30))),
+                expected,
             )
             .await
             .map(|()| println!("Cant daemon restarted."))
@@ -803,6 +827,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::Repl {
             session,
             attach,
+            workspace_id,
             cwd,
             language,
             disable,
@@ -813,8 +838,21 @@ async fn run(cli: Cli) -> Result<(), String> {
             origin,
             code,
         } => {
-            let configured = cfg.validated_language()?;
-            let active = GuestPin::new(language).resolve(&socket).await?;
+            let configured = guest::configured(&cfg)?;
+            let selected = language.unwrap_or(configured);
+            let worker_driver = driver
+                .or_else(|| cfg.worker_driver.clone())
+                .unwrap_or_else(|| "agy".into());
+            if selected.as_str() == "janet" {
+                guest::check_janet(&cfg)?;
+                if !attach && worker_driver.trim().eq_ignore_ascii_case("pi") {
+                    return Err("Pi workers are unavailable under Janet".into());
+                }
+            }
+            let destination = Destination::new(selected, session, cwd, attach, workspace_id)?;
+            let connection = Connection::for_guests(&socket, configured, selected);
+            let active =
+                guest::active(selected, connection.resolve(GuestPin::new(language)).await?)?;
             if configured != active {
                 eprintln!(
                     "Using active daemon language {} (config: {}; restart Cant to apply).",
@@ -822,32 +860,36 @@ async fn run(cli: Cli) -> Result<(), String> {
                     configured.as_str()
                 );
             }
-            let (session_id, cwd, attached) = if attach {
-                let ws = lookup_attached_session(&socket, cwd, session).await?;
-                if ws.language != active.as_str() {
-                    return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
+            let (session_id, cwd, attached) = match destination {
+                Destination::Attach { session, cwd, id } => {
+                    let response = connection
+                        .request(&DaemonRequest::ListWorkspaces, id.is_some())
+                        .await?;
+                    let ws = lookup_attached_session(response, cwd, session, id).await?;
+                    if ws.language != active.as_str() {
+                        return Err("Workspace language differs from the active daemon; check `cant workspaces`.".into());
+                    }
+                    (ws.session_id, ws.cwd, Some(ws.workspace_id))
                 }
-                (ws.session_id, ws.cwd, Some(ws.workspace_id))
-            } else {
-                let cwd = cwd
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .to_string_lossy()
-                    .into_owned();
-                (session.unwrap_or_else(|| "cli".into()), cwd, None)
+                Destination::Direct { session, cwd } => (session, cwd, None),
             };
             let key = WorkspaceKey {
                 session_id,
                 cwd,
                 language: active.as_str().into(),
                 disabled_namespaces: merge_disabled(&cfg, disable),
-                worker_driver: driver
-                    .or_else(|| cfg.worker_driver.clone())
-                    .unwrap_or_else(|| "agy".into()),
+                worker_driver,
                 env: forwarded_env(),
             };
             if op.is_none() && code.is_none() {
-                run_interactive_repl(&socket, key, attached.as_deref()).await
+                run_interactive_repl(
+                    connection,
+                    active,
+                    key,
+                    attached.as_deref(),
+                    io::stdin().lock(),
+                )
+                .await
             } else {
                 let parsed_origin = match origin.as_deref() {
                     Some("user") => Some(ReplOrigin::User),
@@ -891,9 +933,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ReplOp::Reset => ReplRequest::Reset,
                     ReplOp::Close => ReplRequest::Close,
                 };
-                match send_daemon_request(&socket, &repl_request(key, request, attached.as_deref()))
-                    .await
-                {
+                match send_repl(connection, key, request, attached.as_deref()).await {
                     Ok(DaemonResponse::Repl(reply)) => {
                         println!("{}", reply.text);
                         if reply.is_error {
@@ -914,6 +954,7 @@ fn resolve_attached_session<'a>(
     workspaces: &'a [WorkspaceSummary],
     cwd: &Path,
     session: Option<&str>,
+    workspace_id: Option<&str>,
 ) -> Result<&'a WorkspaceSummary, String> {
     const UTF8_ERROR: &str = "The attach directory must be valid UTF-8.";
     let cwd = cwd.to_str().ok_or(UTF8_ERROR)?;
@@ -924,6 +965,18 @@ fn resolve_attached_session<'a>(
         return Err(format!("Not a directory: {cwd}"));
     }
 
+    // Select the literal ID before applying any session or ancestor filter.
+    // A duplicate ID is ambiguous even if only one row would otherwise fit.
+    let workspaces = if let Some(id) = workspace_id {
+        let mut selected = workspaces.iter().filter(|ws| ws.workspace_id == id);
+        let ws = selected.next().ok_or("Workspace ID is no longer listed")?;
+        if id.trim().is_empty() || selected.next().is_some() {
+            return Err("Expected one exact workspace ID".into());
+        }
+        std::slice::from_ref(ws)
+    } else {
+        workspaces
+    };
     // Compare physical ancestors but keep the exact daemon key for dispatch.
     // A relative daemon cwd has no known base in this client.
     let mut candidates: Vec<_> = workspaces
@@ -958,21 +1011,83 @@ fn resolve_attached_session<'a>(
     Ok(best)
 }
 
+// An explicit assertion can match an already running daemon despite config
+// drift. Keep the no-spawn restriction through lookup and every piped line.
+#[derive(Clone, Copy)]
+enum Connection<'a> {
+    Auto(&'a Path, GuestClass),
+    RunningOnly(&'a Path),
+}
+
+impl<'a> Connection<'a> {
+    fn for_guests(socket: &'a Path, configured: GuestId, selected: GuestId) -> Self {
+        if configured.class() != selected.class() {
+            Self::RunningOnly(socket)
+        } else {
+            Self::Auto(socket, selected.class())
+        }
+    }
+
+    fn path(self) -> &'a Path {
+        match self {
+            Self::Auto(path, _) | Self::RunningOnly(path) => path,
+        }
+    }
+
+    async fn resolve(self, pin: GuestPin) -> Result<GuestId, String> {
+        match self {
+            Self::Auto(path, class) => pin.resolve(path, class).await,
+            Self::RunningOnly(path) => pin.resolve_running(path).await,
+        }
+    }
+
+    async fn request(
+        self,
+        request: &DaemonRequest,
+        pinned: bool,
+    ) -> Result<DaemonResponse, String> {
+        match self {
+            Self::Auto(path, class) if !pinned => send_guest_request(path, class, request).await,
+            _ => send_daemon_request_if_running(self.path(), request)
+                .await?
+                .ok_or_else(|| "Cant daemon is no longer running".into()),
+        }
+    }
+}
+
 async fn lookup_attached_session(
-    socket: &Path,
+    response: DaemonResponse,
     cwd: Option<PathBuf>,
     session: Option<String>,
+    workspace_id: Option<String>,
 ) -> Result<WorkspaceSummary, String> {
-    match send_daemon_request(socket, &DaemonRequest::ListWorkspaces).await? {
+    match response {
         DaemonResponse::Workspaces { workspaces } => tokio::task::spawn_blocking(move || {
             let cwd = cwd.as_deref().unwrap_or(Path::new("."));
-            resolve_attached_session(&workspaces, cwd, session.as_deref()).cloned()
+            resolve_attached_session(
+                &workspaces,
+                cwd,
+                session.as_deref(),
+                workspace_id.as_deref(),
+            )
+            .cloned()
         })
         .await
         .map_err(|e| format!("Workspace lookup failed: {e}"))?,
         DaemonResponse::Error { message } => Err(message),
         _ => Err("Unexpected daemon response.".into()),
     }
+}
+
+async fn send_repl(
+    connection: Connection<'_>,
+    key: WorkspaceKey,
+    request: ReplRequest,
+    attached: Option<&str>,
+) -> Result<DaemonResponse, String> {
+    let pinned = attached.is_some() || key.language == "janet";
+    let request = repl_request(key, request, attached);
+    connection.request(&request, pinned).await
 }
 
 fn repl_request(key: WorkspaceKey, request: ReplRequest, attached: Option<&str>) -> DaemonRequest {
@@ -1018,17 +1133,20 @@ fn interactive_request(line: &str) -> Result<ReplRequest, &'static str> {
 }
 
 async fn run_interactive_repl(
-    socket: &Path,
+    connection: Connection<'_>,
+    active: GuestId,
     key: WorkspaceKey,
     attached: Option<&str>,
+    input: impl BufRead,
 ) -> Result<(), String> {
     println!(
         "cant interactive REPL (session={}, lang={}, cwd={})",
         key.session_id, key.language, key.cwd
     );
-    println!("Enter one line of source at a time; :vars [name], :history [id], :jobs, :reset, :help, :quit");
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
+    let jobs = active.as_str() != "janet";
+    let jobs_hint = if jobs { ":jobs, " } else { "" };
+    println!("Enter one line of source at a time; :vars [name], :history [id], {jobs_hint}:reset, :help, :quit");
+    let mut lines = input.lines();
     loop {
         print!("cant> ");
         let _ = io::stdout().flush();
@@ -1045,7 +1163,9 @@ async fn run_interactive_repl(
         if trimmed == ":help" {
             println!(":vars [name]    Inspect user bindings or one binding");
             println!(":history [id]   List recent submissions or show source");
-            println!(":jobs           List background/delegate jobs for this session");
+            if jobs {
+                println!(":jobs           List background/delegate jobs for this session");
+            }
             println!(
                 ":reset          Discard bindings, results, captured output, history and pins"
             );
@@ -1053,14 +1173,11 @@ async fn run_interactive_repl(
             continue;
         }
         if trimmed == ":jobs" {
-            match send_daemon_request(
-                socket,
-                &DaemonRequest::ListJobs {
-                    session_id: Some(key.session_id.clone()),
-                },
-            )
-            .await
-            {
+            if !jobs {
+                eprintln!(":jobs is unavailable under Janet.");
+                continue;
+            }
+            match interactive_jobs(connection.path(), active, &key.session_id).await {
                 Ok(DaemonResponse::Jobs { jobs }) if jobs.is_empty() => println!("No jobs.\n"),
                 Ok(DaemonResponse::Jobs { jobs }) => {
                     for j in jobs {
@@ -1086,7 +1203,7 @@ async fn run_interactive_repl(
             }
         };
 
-        match send_daemon_request(socket, &repl_request(key.clone(), req, attached)).await {
+        match send_repl(connection, key.clone(), req, attached).await {
             Ok(DaemonResponse::Repl(reply)) => println!("{}\n", reply.text),
             Ok(DaemonResponse::Error { message }) => eprintln!("Error: {message}\n"),
             Ok(_) => eprintln!("Unexpected response\n"),
@@ -1148,12 +1265,12 @@ mod tests {
             ws("pi-current", &std::env::current_dir().unwrap(), true),
         ];
         assert_eq!(
-            resolve_attached_session(&rows, dot, None)
+            resolve_attached_session(&rows, dot, None, None)
                 .unwrap()
                 .session_id,
             "pi-current"
         );
-        assert!(resolve_attached_session(&rows[..1], dot, None).is_err());
+        assert!(resolve_attached_session(&rows[..1], dot, None, None).is_err());
     }
 
     #[test]
@@ -1179,7 +1296,7 @@ mod tests {
             ws("codex-old", &b, false),
         ];
         let pick = |rows: &[WorkspaceSummary], path: &Path, sid| {
-            resolve_attached_session(rows, path, sid).map(|ws| ws.session_id.clone())
+            resolve_attached_session(rows, path, sid, None).map(|ws| ws.session_id.clone())
         };
         for path in [a.join("../b"), alias.join("src"), src.clone()] {
             assert_eq!(pick(&rows, &path, None).unwrap(), "pi-b");
@@ -1190,7 +1307,7 @@ mod tests {
         );
         assert!(pick(&rows[1..2], &src, None).is_err());
         rows.push(ws("codex-live", &alias, true));
-        let selected = resolve_attached_session(&rows, &src, None).unwrap();
+        let selected = resolve_attached_session(&rows, &src, None, None).unwrap();
         assert_eq!(selected.session_id, "codex-live");
         assert_eq!(Path::new(&selected.cwd), alias);
         rows.push(ws("codex-other", &a.join("../b"), true));
@@ -1217,17 +1334,203 @@ mod tests {
     }
 
     #[test]
+    fn exact_attach_never_falls_back_to_a_nearer_or_replacement_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let child = parent.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let mut rows = [
+            ws("pi-active", &parent, true),
+            ws("codex-near", &child, true),
+        ];
+        let pick = |rows: &[WorkspaceSummary], session, id| {
+            resolve_attached_session(rows, &child, session, Some(id)).cloned()
+        };
+        assert!(pick(&rows, Some("pi-active"), "ws-1").is_err());
+        rows[1].workspace_id = "ws-2".into();
+        assert_eq!(pick(&rows, None, "ws-1").unwrap().session_id, "pi-active");
+        assert!(pick(&rows, Some("codex-near"), "ws-1").is_err());
+        assert!(pick(&rows, None, " ws-1").is_err());
+        rows[0].active = false;
+        assert!(pick(&rows, None, "ws-1").is_err());
+        rows[1].session_id = "pi-active".into();
+        assert!(pick(&rows[1..], Some("pi-active"), "ws-1").is_err());
+    }
+
+    #[test]
+    fn repl_connection_only_crosses_janet_on_a_running_socket() {
+        let socket = Path::new("fixture.sock");
+        for left in [GuestId::Steel, GuestId::Monty] {
+            for right in [GuestId::Steel, GuestId::Monty] {
+                assert!(matches!(
+                    Connection::for_guests(socket, left, right),
+                    Connection::Auto(_, GuestClass::Legacy)
+                ));
+            }
+            if let Ok(janet) = "janet".parse::<GuestId>() {
+                for (configured, selected) in [(left, janet), (janet, left)] {
+                    assert!(matches!(
+                        Connection::for_guests(socket, configured, selected),
+                        Connection::RunningOnly(_)
+                    ));
+                }
+                assert!(matches!(
+                    Connection::for_guests(socket, janet, janet),
+                    Connection::Auto(_, class) if class == janet.class()
+                ));
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "janet"))]
+    #[tokio::test]
+    async fn repl_connection_keeps_running_only_after_discovery() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("fixture.sock");
+        let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Steel);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let fixture = async {
+            for guest in ["steel", "janet"] {
+                let mut io = BufReader::new(listener.accept().await.unwrap().0);
+                let mut line = String::new();
+                io.read_line(&mut line).await.unwrap();
+                assert!(matches!(
+                    serde_json::from_str(&line),
+                    Ok(DaemonRequest::Ping)
+                ));
+                let pong = DaemonResponse::Pong {
+                    version: "demo".into(),
+                    pid: 1,
+                    languages: vec![guest.into()],
+                    drivers: vec![],
+                };
+                let frame = format!("{}\n", serde_json::to_string(&pong).unwrap());
+                io.get_mut().write_all(frame.as_bytes()).await.unwrap();
+                assert_eq!(
+                    io.read_line(&mut line).await.unwrap(),
+                    0,
+                    "unexpected second frame: {line}"
+                );
+            }
+        };
+        let key = WorkspaceKey {
+            session_id: "demo".into(),
+            cwd: "/workspace/demo".into(),
+            language: "steel".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "agy".into(),
+            env: BTreeMap::new(),
+        };
+        let piped = async {
+            let active = connection
+                .resolve(GuestPin::new(Some(GuestId::Steel)))
+                .await
+                .unwrap();
+            assert_eq!(active, GuestId::Steel);
+            run_interactive_repl(
+                connection,
+                active,
+                key.clone(),
+                None,
+                &b":jobs\n:quit\n"[..],
+            )
+            .await
+            .unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fixture, piped)
+        })
+        .await
+        .unwrap();
+        drop(listener);
+        let gone = "Cant daemon is no longer running";
+        assert_eq!(
+            connection
+                .request(&DaemonRequest::ListWorkspaces, false)
+                .await
+                .unwrap_err(),
+            gone
+        );
+        assert_eq!(
+            send_repl(connection, key, ReplRequest::Reset, None)
+                .await
+                .unwrap_err(),
+            gone
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "janet"))]
+    #[tokio::test]
+    async fn stale_attach_does_not_retry_or_relist() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("fixture.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let key = WorkspaceKey {
+            session_id: "pi-active".into(),
+            cwd: "/workspace/demo".into(),
+            language: "janet".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "agy".into(),
+            env: BTreeMap::new(),
+        };
+        let fixture = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert!(
+                matches!(serde_json::from_str::<DaemonRequest>(&line).unwrap(),
+                DaemonRequest::ReplAttached { key, workspace_id, request: ReplRequest::Reset }
+                    if workspace_id == "ws-original" && key.session_id == "pi-active" && key.cwd == "/workspace/demo" && key.language == "janet")
+            );
+            let reply = DaemonResponse::Error {
+                message: "stale".into(),
+            };
+            let frame = format!("{}\n", serde_json::to_string(&reply).unwrap());
+            stream.write_all(frame.as_bytes()).await.unwrap();
+        };
+        let request = send_repl(
+            Connection::Auto(&socket, GuestId::Janet.class()),
+            key,
+            ReplRequest::Reset,
+            Some("ws-original"),
+        );
+        let ((), reply) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(fixture, request)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(reply, Ok(DaemonResponse::Error { message }) if message == "stale"));
+    }
+
+    #[test]
     fn language_flags_assert_a_guest_except_for_offline_render() {
         for command in ["mcp", "repl"] {
             let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
             assert!(parse("steel").is_ok());
             assert!(parse("monty").is_ok());
             assert!(parse("python").is_err());
+            assert_eq!(parse("janet").is_ok(), guest::JANET);
             assert!(matches!(
                 Cli::try_parse_from(["cant", command]).unwrap().command,
                 Commands::Mcp { language: None, .. } | Commands::Repl { language: None, .. }
             ));
         }
+        assert_eq!(
+            Cli::try_parse_from(["cant", "mcp", "--session", "demo"]).is_ok(),
+            guest::JANET
+        );
+        assert!(
+            Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--driver", "agy"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--background-tool"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["cant", "repl", "--workspace-id", "demo"]).is_err());
         assert!(Cli::try_parse_from(["cant", "skills", "render", "--language", "mock"]).is_ok());
         assert!(matches!(
             Cli::try_parse_from(["cant", "sdk", "stubs"])
@@ -1243,6 +1546,8 @@ mod tests {
         assert!(check_sub_llm_entry(&Commands::Ping, marker).is_err());
         assert!(check_sub_llm_entry(
             &Commands::Mcp {
+                #[cfg(all(target_os = "linux", feature = "janet"))]
+                session: None,
                 disable: Vec::new(),
                 driver: None,
                 language: None,
