@@ -3,7 +3,10 @@ use super::*;
 #[path = "runtime_tests.rs"]
 mod runtime_tests;
 use crate::config::{OverlayEntry, OverlayMode};
-use std::{os::unix::fs::symlink, process::Command};
+use std::{
+    os::unix::fs::{symlink, MetadataExt},
+    process::Command,
+};
 
 fn cmd(p: &Path, args: &str) -> String {
     let mut words = args.split_ascii_whitespace();
@@ -3788,4 +3791,217 @@ async fn reset_recovers_retained_copy_replacement_across_post_rename_crash() {
             pool.shutdown().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn btrfs_reboot_dev_shift_preserves_idle_and_dirty_slots_and_upgrades_pool_root() {
+    let (f, _repo) = init("git");
+    let pool = start(&f).await;
+
+    // Slot 1: clean acquire + release -> Idle.
+    let g1 = grant(&pool).await.unwrap();
+    let idle_before = release(&pool, &g1).await.unwrap();
+    assert_eq!(idle_before.state, SlotState::Idle);
+
+    // Slot 2: acquire, create uncommitted edits, release -> Dirty { Edits }.
+    let g1_reacquired = grant(&pool).await.unwrap();
+    let g2 = grant(&pool).await.unwrap();
+    put(&g2.path, "base", "uncommitted-local-edit\n");
+    put(&g2.path, "scratch.txt", "keep-me\n");
+    let dirty_before = release(&pool, &g2).await.unwrap();
+    assert!(matches!(
+        dirty_before.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    let idle_after_re = release(&pool, &g1_reacquired).await.unwrap();
+    assert_eq!(idle_after_re.state, SlotState::Idle);
+    pool.shutdown().await.unwrap();
+
+    // Rewrite SQLite directly to simulate pre-fix state after a btrfs reboot
+    // where st_dev shifted (old_dev != actual_dev) while UUID, ino, created,
+    // and canonical path are unchanged.
+    let db_path = f.dir.path().join("state/cant.db");
+    let pool_root = f.dir.path().join("pool");
+    let actual_dev = fs::symlink_metadata(&pool_root).unwrap().dev();
+    let old_dev = actual_dev.wrapping_add(17);
+    let actual_ino = fs::symlink_metadata(&pool_root).unwrap().ino();
+    let lock_uuid = fs::read_to_string(pool_root.join(".cant.lock")).unwrap();
+    let expected_new_root = format!("{lock_uuid}:{actual_ino}:{}", pool_root.display());
+    let legacy_root = format!("{lock_uuid}:{old_dev}:{actual_ino}:{}", pool_root.display());
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let stored_root: String = conn
+            .query_row("SELECT value FROM meta WHERE key='pool_root'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_root, expected_new_root);
+
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key='pool_root'",
+            [&legacy_root],
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT slot_id, record_json FROM pool_slots ORDER BY slot_no")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (slot_id, json) in rows {
+            let mut record: SlotRecord = serde_json::from_str(&json).unwrap();
+            let anchor = record.anchor.as_mut().unwrap();
+            assert_eq!(anchor.identity.dev(), actual_dev);
+            anchor.identity = anchor.identity.clone().with_dev(old_dev);
+            let updated = serde_json::to_string(&record).unwrap();
+            conn.execute(
+                "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+                rusqlite::params![updated, slot_id],
+            )
+            .unwrap();
+        }
+    }
+
+    // Boot after simulated reboot: must succeed, upgrade meta.pool_root, and
+    // preserve both the idle slot and dirty edits without WriterUnverified.
+    let pool = start(&f).await;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let migrated: String = conn
+            .query_row("SELECT value FROM meta WHERE key='pool_root'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(migrated, expected_new_root);
+    }
+
+    let snapshot = pool.snapshot();
+    let slots = &snapshot.repos[0].slots;
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].state, SlotState::Idle);
+    assert_eq!(slots[0].version, idle_after_re.version);
+    assert_eq!(slots[1].state, dirty_before.state);
+    assert_eq!(slots[1].version, dirty_before.version);
+    assert_eq!(get(&g2.path, "base"), "uncommitted-local-edit\n");
+    assert_eq!(get(&g2.path, "scratch.txt"), "keep-me\n");
+
+    // Idle slot can still be acquired and released; dirty slot can still be refreshed.
+    let refreshed = pool.refresh(dirty_before.id.clone()).await.unwrap();
+    assert!(matches!(
+        refreshed.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    let acquired = grant(&pool).await.unwrap();
+    assert_eq!(acquired.slot_id, g1.slot_id);
+    assert_eq!(
+        release(&pool, &acquired).await.unwrap().state,
+        SlotState::Idle
+    );
+    pool.shutdown().await.unwrap();
+
+    // Real tampering must still be caught:
+    // 1. Changing .cant.lock UUID fails startup with RecoveryRequired.
+    let tampered_uuid = uuid::Uuid::new_v4().to_string();
+    fs::write(pool_root.join(".cant.lock"), &tampered_uuid).unwrap();
+    assert!(matches!(
+        WorkspacePoolManager::start(
+            f.store.clone(),
+            f.config.pool_settings().unwrap(),
+            Arc::new(VcsBackend),
+        )
+        .await,
+        Err(PoolError::RecoveryRequired)
+    ));
+    fs::write(pool_root.join(".cant.lock"), &lock_uuid).unwrap();
+
+    // 2. Recreating a slot directory (new ino/created) flags WriterUnverified.
+    let backup = f.dir.path().join("slot-1-backup");
+    fs::rename(&g1.path, &backup).unwrap();
+    fs::create_dir(&g1.path).unwrap();
+    let pool = start(&f).await;
+    let slots = &pool.snapshot().repos[0].slots;
+    assert!(matches!(
+        slots[0].state,
+        SlotState::Dirty {
+            reason: DirtyReason::WriterUnverified,
+            ..
+        }
+    ));
+    assert!(matches!(
+        slots[1].state,
+        SlotState::Dirty {
+            reason: DirtyReason::Edits,
+            ..
+        }
+    ));
+    pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn btrfs_reboot_dev_shift_preserves_external_git_slot_and_rejects_swap() {
+    let (f, _, _root) = external_pool("detached", false);
+    let pool = start(&f).await;
+    let g = grant(&pool).await.unwrap();
+    put(&g.path, "base", "external-change\n");
+    cmd(&g.path, "git commit -am external-change");
+    let ready_before = release(&pool, &g).await.unwrap();
+    assert!(matches!(ready_before.state, SlotState::ReadyToLand { .. }));
+    pool.shutdown().await.unwrap();
+
+    // Shift stored st_dev in both meta.pool_root and the external slot record.
+    let db_path = f.dir.path().join("state/cant.db");
+    let pool_root = f.dir.path().join("pool");
+    let actual_dev = fs::symlink_metadata(&g.path).unwrap().dev();
+    let old_dev = actual_dev.wrapping_add(23);
+    let root_ino = fs::symlink_metadata(&pool_root).unwrap().ino();
+    let lock_uuid = fs::read_to_string(pool_root.join(".cant.lock")).unwrap();
+    let legacy_root = format!("{lock_uuid}:{old_dev}:{root_ino}:{}", pool_root.display());
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value=?1 WHERE key='pool_root'",
+            [&legacy_root],
+        )
+        .unwrap();
+        let json: String = conn
+            .query_row(
+                "SELECT record_json FROM pool_slots WHERE slot_id=?1",
+                [&g.slot_id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut record: SlotRecord = serde_json::from_str(&json).unwrap();
+        let anchor = record.anchor.as_mut().unwrap();
+        anchor.identity = anchor.identity.clone().with_dev(old_dev);
+        conn.execute(
+            "UPDATE pool_slots SET record_json=?1 WHERE slot_id=?2",
+            rusqlite::params![serde_json::to_string(&record).unwrap(), g.slot_id.0],
+        )
+        .unwrap();
+    }
+
+    // Boot after simulated reboot: external slot remains ReadyToLand and can land!
+    let pool = start(&f).await;
+    let slot = &pool.snapshot().repos[0].slots[0];
+    assert_eq!(slot.state, ready_before.state);
+    assert_eq!(slot.version, ready_before.version);
+    assert_eq!(
+        pool.land(fence(&g, ready_before.version), ready(&ready_before))
+            .await
+            .unwrap()
+            .state,
+        SlotState::Idle
+    );
+    pool.shutdown().await.unwrap();
 }

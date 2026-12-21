@@ -125,7 +125,7 @@ impl StateStore {
 
     pub(crate) async fn pool_load(
         &self,
-        root_identity: String,
+        root_identity: crate::pool::RootIdentity,
         fresh: bool,
     ) -> Result<Vec<SlotRecord>, PoolError> {
         self.pool(move |conn| {
@@ -137,11 +137,21 @@ impl StateStore {
                     .optional()
                     .map_err(unavailable)?;
                 match known {
-                    Some(id) if !fresh && id == root_identity => (),
+                    Some(id) if !fresh => match root_identity.match_stored(&id) {
+                        Some(crate::pool::RootMatch::Current) => (),
+                        Some(crate::pool::RootMatch::LegacyNeedsUpgrade) => {
+                            tx.execute(
+                                "UPDATE meta SET value=?1 WHERE key='pool_root'",
+                                [root_identity.encode()],
+                            )
+                            .map_err(unavailable)?;
+                        }
+                        None => return Err(PoolError::RecoveryRequired),
+                    },
                     None if fresh => {
                         tx.execute(
                             "INSERT INTO meta(key,value) VALUES ('pool_root', ?1)",
-                            [&root_identity],
+                            [root_identity.encode()],
                         )
                         .map_err(unavailable)?;
                     }
@@ -373,5 +383,62 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn pool_load_migrates_legacy_pool_root_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = StateStore::open(&crate::config::PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        let nonce = "11111111-2222-3333-4444-555555555555";
+        let path = "/workspace/demo/workspaces";
+        let ino = 424242;
+        let legacy = format!("{nonce}:12:{ino}:{path}");
+        let expected = format!("{nonce}:{ino}:{path}");
+
+        // Seed legacy 4-part pool_root row directly in SQLite.
+        let db_path = dir.path().join("cant.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES ('pool_root', ?1)",
+                [&legacy],
+            )
+            .unwrap();
+        }
+
+        let current = crate::pool::RootIdentity::for_test(nonce, ino, path);
+        assert!(store
+            .pool_load(current.clone(), false)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Legacy row must be atomically upgraded to the 3-part format.
+        let stored: String = Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key='pool_root'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, expected);
+
+        // Subsequent loads with the upgraded format succeed.
+        assert!(store.pool_load(current, false).await.unwrap().is_empty());
+
+        // Real changes to uuid, ino, or path still fail with RecoveryRequired.
+        for bad in [
+            crate::pool::RootIdentity::for_test("99999999-2222-3333-4444-555555555555", ino, path),
+            crate::pool::RootIdentity::for_test(nonce, ino + 1, path),
+            crate::pool::RootIdentity::for_test(nonce, ino, "/workspace/other/workspaces"),
+        ] {
+            assert!(matches!(
+                store.pool_load(bad, false).await,
+                Err(PoolError::RecoveryRequired)
+            ));
+        }
     }
 }

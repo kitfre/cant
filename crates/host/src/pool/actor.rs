@@ -218,21 +218,34 @@ impl SlotRecord {
         true
     }
 
+    fn verify_fs(&self, root: &root::RootLock, repo: &Repository) -> Result<SlotIdentity> {
+        if let Some(ext) = &repo.config.external_git {
+            root.verify()?;
+            root::verify_external_slot(&ext.allowed_root, &self.path, &vcs::anchor(self)?.identity)
+        } else {
+            root.verify_slot(self)
+        }
+    }
+
     fn verify(
         &self,
         root: &root::RootLock,
         repo: &Repository,
         backend: &dyn PoolBackend,
     ) -> Result<()> {
-        if let Some(ext) = &repo.config.external_git {
-            root.verify()?;
-            root::verify_external_slot(
-                &ext.allowed_root,
-                &self.path,
-                &vcs::anchor(self)?.identity,
-            )?;
-        } else {
-            root.verify_slot(self)?;
+        self.verify_fs(root, repo)?;
+        backend.verify_registration(repo, self)
+    }
+
+    fn verify_and_refresh(
+        &mut self,
+        root: &root::RootLock,
+        repo: &Repository,
+        backend: &dyn PoolBackend,
+    ) -> Result<()> {
+        let observed = self.verify_fs(root, repo)?;
+        if let Some(anchor) = &mut self.anchor {
+            anchor.identity.refresh_dev(observed.dev());
         }
         backend.verify_registration(repo, self)
     }
@@ -469,12 +482,15 @@ impl Actor {
             if repo.config.external_git.is_some() {
                 if slot.anchor.is_some() {
                     if slot.quarantined() {
+                        if let Ok(observed) = slot.verify_fs(&root, &repo) {
+                            if let Some(anchor) = &mut slot.anchor {
+                                anchor.identity.refresh_dev(observed.dev());
+                            }
+                        }
                         continue;
                     }
-                    if slot.state == SlotState::Idle
-                        || slot.returning()
-                        || slot.verify(&root, &repo, backend.as_ref()).is_err()
-                    {
+                    let verified = slot.verify_and_refresh(&root, &repo, backend.as_ref());
+                    if slot.state == SlotState::Idle || slot.returning() || verified.is_err() {
                         // The pool may have removed or reassigned a tree before a
                         // crash. Fence only this slot until a confirmed reset.
                         slot.dirty(DirtyReason::Incomplete);
@@ -493,14 +509,21 @@ impl Actor {
             } else if slot.path != placeholder || (slot.anchor.is_none() && !slot.quarantined()) {
                 return Err(PoolError::RecoveryRequired);
             }
-            if repo.config.external_git.is_none()
-                && !slot.quarantined()
-                && slot.anchor.is_some()
-                && slot.verify(&root, &repo, backend.as_ref()).is_err()
-            {
-                slot.dirty(DirtyReason::WriterUnverified);
-                store.pool_cas(slot, None).await?;
-                continue;
+            if repo.config.external_git.is_none() && slot.anchor.is_some() {
+                if slot.quarantined() {
+                    if let Ok(observed) = slot.verify_fs(&root, &repo) {
+                        if let Some(anchor) = &mut slot.anchor {
+                            anchor.identity.refresh_dev(observed.dev());
+                        }
+                    }
+                } else if slot
+                    .verify_and_refresh(&root, &repo, backend.as_ref())
+                    .is_err()
+                {
+                    slot.dirty(DirtyReason::WriterUnverified);
+                    store.pool_cas(slot, None).await?;
+                    continue;
+                }
             }
             if slot.pending.is_some() {
                 // Never replay an interrupted checkout, publish or discard. Preserve

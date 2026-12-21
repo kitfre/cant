@@ -11,6 +11,7 @@ mod root;
 pub(crate) mod runtime;
 mod vcs;
 pub use root::SlotIdentity;
+pub(crate) use root::{RootIdentity, RootMatch};
 pub use runtime::redact as redact_credentials;
 pub use vcs::{slot_sccache, VcsBackend};
 #[cfg(test)]
