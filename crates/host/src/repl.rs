@@ -423,7 +423,7 @@ impl ReplWorkspace {
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
         let mut response = self.run_inner(request, turn, env).await;
-        redact_reply(&mut response);
+        redact_reply(self.language.identity(), &mut response);
         response
     }
 
@@ -973,7 +973,7 @@ impl ReplWorkspace {
     }
 }
 
-fn redact_reply(reply: &mut ReplToolResponse) {
+fn redact_reply(language: crate::language::Language, reply: &mut ReplToolResponse) {
     // Compare bytes, not lengths. Only marked replies need an original for
     // comparison, and only until the first change (including raw keys).
     let mut display = reply
@@ -984,10 +984,30 @@ fn redact_reply(reply: &mut ReplToolResponse) {
         .filter(|_| !reply.is_error && reply.status == "ok" && reply.submission_id.is_some());
     reply.text = redact_text(std::mem::take(&mut reply.text), &mut display);
     if let Some(value) = &mut reply.raw_value {
+        // A Janet view is a separate, all-or-nothing document. Never rebuild it
+        // with substituted keys, or discard it for changes to console text.
+        let view = value
+            .as_object_mut()
+            .filter(|_| language.id == "janet")
+            .and_then(|raw| raw.remove("view"));
         redact_value(value, &mut display);
+        if let Some(view) = view.filter(|v| unchanged_view(v, crate::pool::runtime::redact)) {
+            value["view"] = view;
+        }
         if let Some(wire) = display {
             value["display"] = wire;
         }
+    }
+}
+
+fn unchanged_view(value: &Value, redact: fn(String) -> String) -> bool {
+    match value {
+        Value::String(text) => redact(text.clone()) == *text,
+        Value::Array(items) => items.iter().all(|v| unchanged_view(v, redact)),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, v)| redact(key.clone()) == *key && unchanged_view(v, redact)),
+        _ => true,
     }
 }
 

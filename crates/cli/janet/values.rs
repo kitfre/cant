@@ -1,10 +1,11 @@
 //! Only a trusted result schema can introduce keyword fields. Ordinary JSON,
 //! including objects resembling a result record, keeps exact string keys.
+use crate::mounts::Frozen;
 use cant_janet_vm::{Key, Presentation, Retention, Value};
 use cant_lang_janet::{field_keyword, Arg, CheckedResult, Type};
-use cant_protocol::runner::SerializedError;
+use cant_protocol::runner::{RoomComputation, SerializedError};
 use serde_json::{json, Map, Value as Json};
-use std::num::NonZeroU64;
+use std::{io, num::NonZeroU64};
 
 fn float(n: f64) -> Result<f64, String> {
     if !n.is_finite() || n.abs() >= (1_u64 << 53) as f64 {
@@ -106,6 +107,39 @@ fn json(v: Value) -> Result<Json, String> {
     })
 }
 
+pub fn state(value: Json) -> io::Result<Value> {
+    from_json(value, &Type::Json).map_err(io::Error::other)
+}
+
+// Charge the whole escaped JSON value, not the Janet representation or text
+// preview. Never expose a partially serialized computation on the wire.
+fn bounded(value: &Json) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; RoomComputation::MAX_RESULT_BYTES];
+    let mut out = io::Cursor::new(bytes.as_mut_slice());
+    serde_json::to_writer(&mut out, value)?;
+    let len = out.position() as usize;
+    bytes.truncate(len);
+    Ok(bytes)
+}
+
+pub fn computation(value: Value) -> io::Result<Vec<u8>> {
+    bounded(&json(value).map_err(io::Error::other)?)
+}
+
+fn view(candidate: Value, mounts: &Frozen) -> Option<Json> {
+    let Value::Struct(fields) = &candidate else {
+        return None;
+    };
+    if !fields.iter().any(|(key, value)| {
+        matches!((key, value), (Key::String(k), Value::String(kind)) if k == "kind" && mounts.accepts(kind))
+    }) {
+        return None;
+    }
+    let data = json(candidate).ok()?;
+    bounded(&data).ok()?;
+    Some(data)
+}
+
 pub fn exception(binding: &str, error: SerializedError) -> Value {
     Value::Struct(
         [
@@ -121,7 +155,7 @@ pub fn exception(binding: &str, error: SerializedError) -> Value {
 
 // Only trusted completion metadata reaches the host renderer. In particular a
 // guest object is never the envelope, even if it has kind, view or display keys.
-pub fn complete(result: Presentation, id: Option<NonZeroU64>) -> Json {
+pub fn complete(result: Presentation, id: Option<NonZeroU64>, mounts: &Frozen) -> Json {
     let mut value = json!({
         "kind": "janet", "type": result.ty, "preview": result.preview,
         "truncated": result.truncated, "retained": false,
@@ -155,6 +189,11 @@ pub fn complete(result: Presentation, id: Option<NonZeroU64>) -> Json {
             value["resultHint"] =
                 format!("{prefix}Result not retained: {reason}. Use def to keep live values.")
                     .into();
+        }
+    }
+    if let (Some(_), Some(candidate)) = (id, result.candidate) {
+        if let Some(view) = view(candidate, mounts) {
+            value["view"] = view;
         }
     }
     value

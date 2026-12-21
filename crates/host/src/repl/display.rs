@@ -282,6 +282,62 @@ read -r frame
     }
 
     #[test]
+    fn janet_views_survive_only_as_whole_documents() {
+        let janet = Language {
+            id: "janet",
+            name: "Janet",
+            program_format: "janet",
+            mounts: crate::language::MountPolicy::Frozen,
+        };
+        let token = concat!("cant_", "lease_", "sample");
+        let render = |language, view: Value, console: &str| {
+            let mut raw = json!({"kind":"janet", "preview":"ok", "view":view, "display":{}});
+            assert!(take(language, Some(1), &mut raw).is_none());
+            let mut reply = ReplToolResponse {
+                text: format!("⇒ ok\n\nprint: {console}"),
+                is_error: false,
+                workspace_id: "demo".into(),
+                generation: 1,
+                submission_id: Some(1),
+                status: "ok".into(),
+                raw_value: Some(raw),
+            };
+            redact_reply(language, &mut reply);
+            assert!(!reply.is_error && reply.status == "ok");
+            let raw = reply.raw_value.unwrap();
+            assert_eq!(raw["preview"], "ok");
+            assert!(raw.get("display").is_none());
+            assert!(!raw.to_string().contains(token));
+            (reply.text, raw)
+        };
+        let safe = json!({"kind":"demo.card/v1", "items":[{"display":true}, null, 42]});
+        let (text, raw) = render(janet, safe.clone(), token);
+        assert_eq!(text, "⇒ ok\n\nprint: [redacted]");
+        assert_eq!(raw["view"], safe);
+        for item in [
+            json!({"text":token}),
+            json!({(token):1}),
+            json!({(token):1,"[redacted]":2}),
+        ] {
+            let view = json!({"kind":"demo.card/v1", "items":[{"nested":[item]}]});
+            let (_, raw) = render(janet, view, "ok");
+            assert!(raw.get("view").is_none());
+        }
+        // The selected guest, not a claimed envelope kind, determines policy.
+        for other in [STEEL, TEST_MONTY] {
+            let (_, raw) = render(other, json!({"text":token}), "ok");
+            assert_eq!(raw["view"]["text"], "[redacted]");
+        }
+    }
+
+    #[test]
+    fn same_length_replacement_invalidates_view_keys_and_values() {
+        for value in [json!([{"a":1}]), json!([{"b":"a"}])] {
+            assert!(!crate::repl::unchanged_view(&value, |s| s.replace('a', "b")));
+        }
+    }
+
+    #[test]
     fn drop_on_any_clipping_or_redaction_even_outside_the_value() {
         let (manager, key) = manager();
         let ws = ReplWorkspace::new(key, &manager);
@@ -296,7 +352,7 @@ read -r frame
                 }],
                 Some(display),
             );
-            redact_reply(&mut reply);
+            redact_reply(TEST_MONTY, &mut reply);
             reply
         };
         let token = concat!("cant_", "lease_", "sample");

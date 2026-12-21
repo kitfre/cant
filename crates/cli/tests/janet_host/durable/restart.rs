@@ -14,6 +14,7 @@ enum Case {
     Repaired,
     Rooms,
     Mounts,
+    Views,
 }
 
 impl Case {
@@ -21,6 +22,7 @@ impl Case {
         match self {
             Self::Rooms => Some(rooms::Scenario::Rooms),
             Self::Mounts => Some(rooms::Scenario::Mounts),
+            Self::Views => Some(rooms::Scenario::Views),
             _ => None,
         }
     }
@@ -51,6 +53,11 @@ fn rooms() {
 #[test]
 fn mounts() {
     pair(Case::Mounts);
+}
+
+#[test]
+fn views() {
+    pair(Case::Views);
 }
 
 const ROLE: &str = "JANET_RESTART_TEST_ROLE";
@@ -347,7 +354,7 @@ async fn recover(d: &mut Disk, case: Case) {
             assert_eq!(check.submission_id, Some(4));
             assert_ne!(check.workspace_id, old);
         }
-        Case::Rooms | Case::Mounts => unreachable!("separate socket fixture"),
+        Case::Rooms | Case::Mounts | Case::Views => unreachable!("separate socket fixture"),
         Case::InFlight | Case::Volatile => {
             for code in ["(tools/demo/read {})", "42"] {
                 let lost = d.run(eval(code)).await;

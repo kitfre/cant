@@ -17,10 +17,13 @@ const LIMIT: Duration = Duration::from_secs(45);
 
 #[path = "rooms/mounts.rs"]
 mod mounts;
+#[path = "rooms/views.rs"]
+mod views;
 
 pub(super) enum Scenario {
     Rooms,
     Mounts,
+    Views,
 }
 
 pub(super) async fn run(root: &Path, seed: bool, scenario: Scenario) {
@@ -65,6 +68,8 @@ pub(super) async fn run(root: &Path, seed: bool, scenario: Scenario) {
             Scenario::Rooms => wire.recover(root, &mgr).await,
             Scenario::Mounts if seed => wire.seed_mounts().await,
             Scenario::Mounts => wire.recover_mounts().await,
+            Scenario::Views if seed => wire.seed_views().await,
+            Scenario::Views => wire.recover_views(&mgr).await,
         }
         assert!(matches!(wire.rpc(Request::Shutdown).await, Response::Ok));
     };

@@ -1,6 +1,7 @@
 //! Persistent Janet worker. Only this process owns a native VM. One outstanding
 //! synchronous call; a transport failure discards the VM rather than replaying.
 mod bindings;
+mod compute;
 #[cfg(target_os = "linux")]
 mod image;
 mod mounts;
@@ -9,12 +10,12 @@ mod process_setup;
 mod values;
 
 use bindings::Registry;
-use cant_janet_vm::{Event, Value, Vm};
+use cant_janet_vm::{Event, Presentation, Value, Vm};
 use cant_lang_janet::{validate_snapshot, CheckedBinding, JANET};
 use cant_protocol::runner::{
     encode_frame, ChildMessage as Child, ConsoleLevel, MountedPrelude, ParentMessage as Parent,
-    RunnerIdentity, RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES,
-    MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
+    RoomComputation, RunnerIdentity, RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
+    MAX_INPUTS_BYTES, MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
 };
 use mounts::Frozen;
 use serde_json::Value as Json;
@@ -25,7 +26,7 @@ use std::{
     num::NonZeroU64,
 };
 
-type Reply = Result<Json, SerializedError>;
+type Reply<T = Json> = Result<T, SerializedError>;
 
 fn error(name: &str, message: impl Into<String>) -> SerializedError {
     SerializedError {
@@ -33,6 +34,27 @@ fn error(name: &str, message: impl Into<String>) -> SerializedError {
         message: message.into(),
         stack: None,
     }
+}
+
+// Only a successful evaluation has an optional view. Size the complete frame
+// (including the LF) before writing any bytes: a failed write is never replayed.
+fn eval_frame(mut message: Child, limit: usize) -> io::Result<String> {
+    let mut frame = serde_json::to_string(&message)?;
+    if frame.len() < limit {
+        frame.push('\n');
+        return Ok(frame);
+    }
+    if let Child::Complete {
+        ok: true,
+        value: Json::Object(envelope),
+        ..
+    } = &mut message
+    {
+        if envelope.remove("view").is_some() {
+            return encode_frame(&message, limit.saturating_sub(1)).map_err(io::Error::other);
+        }
+    }
+    Err(io::Error::other("Oversized Janet completion"))
 }
 
 struct Wire {
@@ -133,7 +155,7 @@ impl Wire {
         source: &str,
         inputs: &BTreeMap<String, String>,
         id: Option<NonZeroU64>,
-    ) -> io::Result<Reply> {
+    ) -> io::Result<Reply<Presentation>> {
         let mut step = vm.eval(source, inputs, id).map_err(io::Error::other)?;
         let mut calls = 0;
         loop {
@@ -145,7 +167,7 @@ impl Wire {
                 })?;
             }
             let response = match step.event {
-                Event::Complete(result) => return Ok(Ok(values::complete(result, id))),
+                Event::Complete(result) => return Ok(Ok(result)),
                 Event::Failed(v) => return Ok(Err(values::failure(v))),
                 Event::Call { serial, args } => {
                     // Bound suspensions, including locally rejected calls.
@@ -233,31 +255,38 @@ impl Wire {
                 }
                 last_submission = id.get();
             }
+            let is_eval = matches!(op, RunnerReplOp::Eval { .. });
             #[cfg(target_os = "linux")]
             if let Some(port) = &mut images {
-                if matches!(op, RunnerReplOp::Eval { .. }) && id.is_none() {
+                if is_eval && id.is_none() {
                     return Err(io::Error::other("Missing Janet submission ID"));
                 }
                 port.begin(&run_id)?;
             }
             registry.sync(&mut vm, checked)?;
             let reply = match op {
-                RunnerReplOp::Eval { .. } => {
-                    self.eval(&mut vm, &registry, &run_id, &program.source, &inputs, id)?
-                }
+                RunnerReplOp::Eval { .. } => self
+                    .eval(&mut vm, &registry, &run_id, &program.source, &inputs, id)?
+                    .map(|result| values::complete(result, id, mounts)),
                 op => registry.metadata(&mut vm, mounts, op)?,
             };
             let (value, error) = match reply {
                 Ok(v) => (v, None),
                 Err(e) => (Json::Null, Some(e)),
             };
-            self.send(&Child::Complete {
+            let message = Child::Complete {
                 run_id,
                 ok: error.is_none(),
                 value,
                 error,
                 usage: None,
-            })?;
+            };
+            if is_eval {
+                let frame = eval_frame(message, DEFAULT_MAX_PROTOCOL_BYTES)?;
+                self.output.write_all(frame.as_bytes())?;
+            } else {
+                self.send(&message)?;
+            }
             #[cfg(target_os = "linux")]
             if let Some(port) = &images {
                 port.save(&mut vm, registry.high_water(), last_submission)
@@ -267,11 +296,29 @@ impl Wire {
     }
 }
 
+fn one_shot<T: serde::de::DeserializeOwned>(input: impl Read) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    input
+        .take(DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > DEFAULT_MAX_PROTOCOL_BYTES {
+        return Err(io::Error::other("Oversized Janet request"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn main() -> io::Result<()> {
-    if std::env::args_os().skip(1).eq([MountedPrelude::CHECK_FLAG]) {
-        let (input, output) = process_setup::private_protocol()?;
-        process_setup::resource_limits()?;
-        return mounts::check(input, output);
+    let mut args = std::env::args_os().skip(1);
+    if let (Some(flag), None) = (args.next(), args.next()) {
+        if flag == MountedPrelude::CHECK_FLAG || flag == RoomComputation::FLAG {
+            let (input, output) = process_setup::private_protocol()?;
+            process_setup::resource_limits()?;
+            return if flag == RoomComputation::FLAG {
+                compute::run(one_shot(input)?, output)
+            } else {
+                mounts::check(one_shot(input)?, output)
+            };
+        }
     }
     #[cfg(target_os = "linux")]
     let inherited = image::inherited()?;
@@ -295,4 +342,25 @@ fn main() -> io::Result<()> {
         });
     }
     result
+}
+
+#[test]
+fn completion_limit_counts_lf_and_drops_only_the_optional_view() {
+    let envelope = serde_json::json!({"kind":"janet", "preview":"demo\n", "retained":true});
+    let complete = |value| Child::Complete {
+        run_id: "test".into(),
+        ok: true,
+        value,
+        error: None,
+        usage: None,
+    };
+    let base = encode_frame(&complete(envelope.clone()), DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+    let mut with_view = envelope;
+    with_view["view"] = serde_json::json!({"kind":"demo/v1", "text":"\u{0}"});
+    let msg = complete(with_view);
+    let full = encode_frame(&msg, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+    assert_eq!(eval_frame(msg.clone(), full.len()).unwrap(), full);
+    assert_eq!(eval_frame(msg.clone(), full.len() - 1).unwrap(), base);
+    assert_eq!(eval_frame(msg.clone(), base.len()).unwrap(), base);
+    assert!(eval_frame(msg, base.len() - 1).is_err());
 }

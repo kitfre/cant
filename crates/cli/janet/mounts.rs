@@ -3,12 +3,10 @@
 use cant_host::sessions::validate_mounts;
 use cant_janet_vm::{Export, Mode, Mount, Vm};
 use cant_lang_janet::{CheckedBinding, JANET};
-use cant_protocol::runner::{
-    MountedPrelude, PreludeCheck, PreludeExport, DEFAULT_MAX_PROTOCOL_BYTES,
-};
+use cant_protocol::runner::{MountedPrelude, PreludeCheck, PreludeExport};
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Write},
+    io::{self, Write},
 };
 
 pub struct Frozen {
@@ -96,6 +94,12 @@ impl Frozen {
         Ok(frozen)
     }
 
+    pub fn accepts(&self, kind: &str) -> bool {
+        self.records
+            .iter()
+            .any(|p| p.preview_kinds.iter().any(|k| k == kind))
+    }
+
     pub fn lookup(&self, name: &str) -> io::Result<(&str, &PreludeExport)> {
         let &(i, j) = self
             .exports
@@ -106,19 +110,12 @@ impl Frozen {
     }
 }
 
-pub fn check(input: impl Read, mut output: impl Write) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    input
-        .take(DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > DEFAULT_MAX_PROTOCOL_BYTES {
-        return Err(io::Error::other("Oversized Janet prelude check"));
-    }
+pub fn check(request: PreludeCheck, mut output: impl Write) -> io::Result<()> {
     let PreludeCheck {
         candidate,
         mut siblings,
         reserved,
-    } = serde_json::from_slice(&bytes)?;
+    } = request;
     let compile = |records| {
         let frozen = Frozen::new(records)?;
         if reserved

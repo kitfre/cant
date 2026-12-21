@@ -34,6 +34,8 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "janet_host/compute.rs"]
+mod compute;
 #[cfg(target_os = "linux")]
 #[path = "janet_host/durable.rs"]
 mod durable;
