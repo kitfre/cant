@@ -301,12 +301,17 @@ impl RunnerExecutor {
         execution: RunnerExecution,
         ctx: CallContext,
     ) -> Result<ExecutionOutput, ExecutorError> {
+        let preludes =
+            ctx.sessions
+                .preludes
+                .snapshot()
+                .map_err(|message| ExecutorError::Runtime {
+                    name: "PreludesUnavailable".into(),
+                    message,
+                    console: vec![],
+                })?;
         let prepared = self
-            .prepare(
-                execution,
-                ctx.sessions.language,
-                ctx.sessions.preludes.snapshot(),
-            )
+            .prepare(execution, ctx.sessions.language, preludes)
             .await
             .map_err(|err| match err {
                 PrepareError::MountsChanged => ExecutorError::Runtime {

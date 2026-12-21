@@ -15,6 +15,7 @@ use crate::executor::{
 use crate::jobs::JobManager;
 use crate::language::{BindingPlan, GuestLanguage};
 use crate::sessions::driver::InteractiveLaunchConfig;
+use crate::sessions::reply_routes::Snapshot;
 use crate::sessions::{ReplAdmission, SessionManager};
 use crate::store::{RestartEvent, StateStore};
 use cant_protocol::daemon::{
@@ -168,7 +169,35 @@ struct ReplWorkspace {
     retained_bytes: usize,
 }
 
+enum Turn {
+    Standard(Snapshot),
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    Janet(Option<Box<Plan>>),
+}
+
+struct Plan {
+    catalog: CallCatalog,
+    contracts: GenerationContracts,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    reservations: Option<Vec<u8>>,
+}
+
 impl ReplWorkspace {
+    fn check_attachment(&self, disabled_namespaces: &[String]) -> Result<(), String> {
+        // Changing policy here would invalidate the live generation even on inspect.
+        // Don't grant a namespace disabled by either side, or copy another client's env.
+        if disabled_namespaces
+            .iter()
+            .any(|ns| !self.disabled_namespaces.contains(ns))
+        {
+            return Err(
+                "Attached workspace has incompatible disabled namespaces; use a separate session."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn new(key: WorkspaceKey, manager: &ReplManager) -> Self {
         let WorkspaceKey {
             session_id,
@@ -383,16 +412,17 @@ impl ReplWorkspace {
     #[cfg(test)]
     async fn run(&mut self, request: ReplRequest) -> ReplToolResponse {
         let reply = self.sessions.reply_routes.snapshot(&self.session_id);
-        self.run_scoped(request, reply, BTreeMap::new()).await
+        self.run_scoped(request, Turn::Standard(reply), BTreeMap::new())
+            .await
     }
 
     async fn run_scoped(
         &mut self,
         request: ReplRequest,
-        reply: crate::sessions::reply_routes::Snapshot,
+        turn: Turn,
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
-        let mut response = self.run_inner(request, reply, env).await;
+        let mut response = self.run_inner(request, turn, env).await;
         redact_reply(&mut response);
         response
     }
@@ -400,7 +430,7 @@ impl ReplWorkspace {
     async fn run_inner(
         &mut self,
         request: ReplRequest,
-        reply: crate::sessions::reply_routes::Snapshot,
+        turn: Turn,
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
         // Keep the original admission epoch for every operation, even those
@@ -456,14 +486,22 @@ impl ReplWorkspace {
             }
             _ => {}
         }
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        if self.durable.is_some() && self.open_janet().await.is_none() {
-            return self.janet_loss(WorkspaceLoss::Cancelled);
-        }
-        match self.snapshot_catalog(&reply) {
-            Ok((catalog, contracts)) => self.execute(request, catalog, contracts, env).await,
-            Err(loss) => self.lost(loss).await,
-        }
+        let plan = match turn {
+            Turn::Standard(reply) => match self.snapshot_catalog(&reply) {
+                Ok((catalog, contracts)) => Plan {
+                    catalog,
+                    contracts,
+                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                    reservations: None,
+                },
+                Err(loss) => return self.lost(loss).await,
+            },
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Turn::Janet(Some(plan)) => *plan,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Turn::Janet(None) => return self.janet_loss(WorkspaceLoss::Cancelled),
+        };
+        self.execute(request, plan, env).await
     }
 
     async fn lost(&mut self, loss: WorkspaceLoss) -> ReplToolResponse {
@@ -523,29 +561,41 @@ impl ReplWorkspace {
         }
     }
 
+    fn plan_catalog(
+        &self,
+        reply: &Snapshot,
+        disabled: &[String],
+        rows: Vec<cant_protocol::runner::MountedPrelude>,
+        contracts: &mut GenerationContracts,
+    ) -> CallCatalog {
+        CallCatalog::plan(
+            &self.catalog,
+            self.language.as_ref(),
+            self.adapters.scoped_registrations(Some(&self.session_id)),
+            rows,
+            reply,
+            disabled,
+            std::slice::from_mut(contracts),
+        )
+    }
+
     fn snapshot_catalog(
         &self,
-        reply: &crate::sessions::reply_routes::Snapshot,
+        reply: &Snapshot,
     ) -> Result<(CallCatalog, GenerationContracts), WorkspaceLoss> {
         // A dropped in-flight executor must be reported as lost before accepting more work.
         if self.installed_catalog.is_some() && self.executor.is_none() {
             return Err(WorkspaceLoss::Cancelled);
         }
         let mut contracts = self.meta.contracts.lock().unwrap().clone();
-        let plan = CallCatalog::plan(
-            &self.catalog,
-            self.language.as_ref(),
-            self.adapters.scoped_registrations(Some(&self.session_id)),
-            // Durable Janet admitted exactly [] before restore. A mount racing the
-            // handshake must not change the catalog or the first Execute.
-            if self.durable() {
-                Vec::new()
-            } else {
-                self.sessions.preludes.snapshot()
-            },
+        let plan = self.plan_catalog(
             reply,
             &self.disabled_namespaces,
-            std::slice::from_mut(&mut contracts),
+            self.sessions
+                .preludes
+                .snapshot()
+                .map_err(|_| WorkspaceLoss::CatalogChanged)?,
+            &mut contracts,
         );
         let refresh = self.language.live_namespaces()
             && self
@@ -609,10 +659,15 @@ impl ReplWorkspace {
     async fn execute(
         &mut self,
         request: ReplRequest,
-        mut catalog: CallCatalog,
-        contracts: GenerationContracts,
+        plan: Plan,
         env: BTreeMap<String, String>,
     ) -> ReplToolResponse {
+        let Plan {
+            mut catalog,
+            contracts,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            reservations,
+        } = plan;
         let mut source = String::new();
         let mut inputs = BTreeMap::new();
         let runner_op = match request {
@@ -727,10 +782,10 @@ impl ReplWorkspace {
         };
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let attempt = if self.durable.is_some() {
-            let Ok(run) = &prepared else {
+            let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
-            let Some(attempt) = self.begin_janet(run, &contracts, submission_id).await else {
+            let Some(attempt) = self.begin_janet(run, reservations, submission_id).await else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
             Some(attempt)
@@ -1069,6 +1124,16 @@ struct WorkspaceSlot {
     workspace: Arc<Mutex<ReplWorkspace>>,
 }
 
+impl WorkspaceSlot {
+    fn visible(&self) -> bool {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(watch) = &self.watch {
+            return watch.published;
+        }
+        true
+    }
+}
+
 /// Manages isolated workspaces by original session, cwd and optional room.
 pub struct ReplManager {
     pub(crate) pool_config: crate::config::CantConfig,
@@ -1213,7 +1278,7 @@ impl ReplManager {
                 language.name
             ));
         }
-        Ok(())
+        self.sessions.preludes.ready()
     }
 
     pub(crate) fn language(&self) -> &dyn GuestLanguage {
@@ -1279,6 +1344,12 @@ impl ReplManager {
             Path::new(&key.cwd),
         )?;
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let intent = if self.checkpoints {
+            janet::Intent::capture(&self.sessions, &request)?
+        } else {
+            None
+        };
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let selection = if self.checkpoints {
             Some(
                 self.select_janet(&mut key, pool_sid.as_deref(), &_writer, attached, room)
@@ -1319,7 +1390,7 @@ impl ReplManager {
             if let Some(id) = attached {
                 guard
                     .get(&map_key)
-                    .filter(|slot| slot.meta.workspace_id == id)
+                    .filter(|slot| slot.visible() && slot.meta.workspace_id == id)
                     .ok_or("Attached workspace no longer exists; check `cant workspaces`.")?
                     .workspace
                     .clone()
@@ -1361,17 +1432,15 @@ impl ReplManager {
         };
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let admitted = if let Some(owner) = scope {
-            Some(
-                janet::admit(
-                    &self.workspaces,
-                    &map_key,
-                    &workspace,
-                    owner,
-                    attached,
-                    &request,
-                )
-                .await?,
-            )
+            let pending = janet::Pending {
+                slots: &self.workspaces,
+                key: &map_key,
+                workspace: &workspace,
+                owner,
+                attached,
+                disabled: &disabled_namespaces,
+            };
+            Some(pending.admit(intent, &reply).await?)
         } else {
             None
         };
@@ -1381,20 +1450,15 @@ impl ReplManager {
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
         #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        let mut ws = workspace.lock().await;
+        let (mut ws, turn) = (workspace.lock().await, Turn::Standard(reply));
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        let mut ws = match admitted {
-            Some(ws) => ws,
-            None => workspace.lock().await,
+        let (mut ws, turn) = match admitted {
+            Some(admitted) => admitted,
+            None => (workspace.lock().await, Turn::Standard(reply)),
         };
         if attached.is_some() {
-            // Changing policy here would invalidate the live generation even on inspect.
-            // Don't grant a namespace disabled by either side, or copy another client's env.
-            if disabled_namespaces
-                .iter()
-                .any(|ns| !ws.disabled_namespaces.contains(ns))
-            {
-                return Err("Attached workspace has incompatible disabled namespaces; use a separate session.".into());
+            if !ws.durable() {
+                ws.check_attachment(&disabled_namespaces)?;
             }
         } else {
             ws.disabled_namespaces = disabled_namespaces;
@@ -1421,7 +1485,7 @@ impl ReplManager {
                 scope,
             );
         }
-        let mut resp = ws.run_scoped(request, reply, incoming_env).await;
+        let mut resp = ws.run_scoped(request, turn, incoming_env).await;
         #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(owner) = scope {
             if owner.is_revoked() {
@@ -1534,7 +1598,11 @@ impl ReplManager {
 
     pub async fn list_workspaces(&self) -> Vec<WorkspaceSummary> {
         let guard = self.workspaces.lock().await;
-        guard.values().map(|slot| slot.meta.snapshot()).collect()
+        guard
+            .values()
+            .filter(|slot| slot.visible())
+            .map(|slot| slot.meta.snapshot())
+            .collect()
     }
 
     pub async fn tool_info(
@@ -1553,7 +1621,7 @@ impl ReplManager {
                     .lock()
                     .await
                     .values()
-                    .filter(|s| s.meta.session_id == id)
+                    .filter(|s| s.visible() && s.meta.session_id == id)
                     .map(|s| s.meta.contracts.lock().unwrap().clone()),
             );
             reply = self.sessions.reply_routes.snapshot(id);
@@ -1571,11 +1639,16 @@ impl ReplManager {
         } else {
             adapters
         };
+        let rows = self.sessions.preludes.snapshot()?;
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.checkpoints {
+            GenerationContracts::check_builtins(&self.catalog, lang, &rows)?;
+        }
         let plan = CallCatalog::plan(
             &self.catalog,
             lang,
             adapters,
-            self.sessions.preludes.snapshot(),
+            rows,
             &reply,
             disabled_namespaces,
             &mut contracts,

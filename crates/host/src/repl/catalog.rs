@@ -75,11 +75,12 @@ impl GenerationContracts {
     ) -> bool {
         self.exports
             .extend(export_globals(language, mounts).map(str::to_owned));
+        let janet = language.identity().id == "janet";
         self.exports.len() <= crate::language::MAX_MOUNT_GLOBALS
-            && self
-                .paths
-                .values()
-                .all(|c| !self.exports.contains(language.binding_root(&c.binding)))
+            && self.paths.iter().all(|(path, c)| {
+                !self.exports.contains(language.binding_root(&c.binding))
+                    && !(janet && self.exports.contains(path))
+            })
     }
 
     fn admit(
@@ -178,6 +179,29 @@ impl CallCatalog {
         disabled: &[String],
         generations: &mut [GenerationContracts],
     ) -> Self {
+        let registrations: Vec<_> = adapters
+            .into_iter()
+            .map(|(scope, cap)| (Owner::Adapter(scope), cap))
+            .chain(reply.capabilities().map(|cap| (Owner::Reply, cap)))
+            .collect();
+        Self::from_registrations(
+            catalog,
+            language,
+            registrations,
+            preludes,
+            disabled,
+            generations,
+        )
+    }
+
+    fn from_registrations(
+        catalog: &CapabilityCatalog,
+        language: &dyn GuestLanguage,
+        registrations: Vec<(Owner, Arc<dyn Capability>)>,
+        preludes: Vec<cant_protocol::runner::MountedPrelude>,
+        disabled: &[String],
+        generations: &mut [GenerationContracts],
+    ) -> Self {
         let version = catalog.version();
         let mut metas = catalog.metas();
         let live = language.live_namespaces();
@@ -208,18 +232,15 @@ impl CallCatalog {
         let builtins = if live { total_builtins } else { metas.len() };
         let mut incarnations = HashMap::new();
         let mut extra = Vec::new();
-        // A mounted export owns its name for both guests.
+        // Janet's exact symbols reserve both the raw slash path and the
+        // projected name (e.g. demo/read and tools/demo/read).
         // Reserve them before admitting dynamic adapters or reply routes, using
         // exactly the snapshot sent with Execute (also for tool discovery).
         let reserved: HashSet<_> = export_globals(language, &preludes).collect();
+        let janet = language.identity().id == "janet";
         // Don't promote a losing reply when the winning adapter is hidden.
         // Count normalized names before filtering by policy, so two new names
         // cannot change meaning as their visibility or ordering changes.
-        let registrations: Vec<_> = adapters
-            .into_iter()
-            .map(|(scope, cap)| (Owner::Adapter(scope), cap))
-            .chain(reply.capabilities().map(|cap| (Owner::Reply, cap)))
-            .collect();
         let mut claims = crate::adapter::Claims::default();
         let candidates: Vec<_> = registrations
             .iter()
@@ -241,6 +262,11 @@ impl CallCatalog {
             if claims.fallbacks.contains(&m.api_path)
                 || (m.api_path.len() > 1 && m.api_path[0] == "tools")
                 || reserved.contains(language.binding_root(binding))
+                || (janet
+                    && (reserved.contains(path.as_str())
+                        || generations
+                            .iter()
+                            .any(|g| g.exports.contains(path) || g.exports.contains(binding))))
                 || is_path_disabled(&m.api_path, disabled)
                 || keys.iter().any(|k| fixed.contains(k))
             {

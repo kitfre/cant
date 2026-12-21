@@ -15,7 +15,15 @@ const VIEWER: &str = "kea-demo";
 const EFFECT: &str = "(tools/demo/read {})";
 const LIMIT: Duration = Duration::from_secs(45);
 
-pub(super) async fn run(root: &Path, seed: bool) {
+#[path = "rooms/mounts.rs"]
+mod mounts;
+
+pub(super) enum Scenario {
+    Rooms,
+    Mounts,
+}
+
+pub(super) async fn run(root: &Path, seed: bool, scenario: Scenario) {
     let socket = root.join("s");
     assert!(root.is_absolute() && !socket.try_exists().unwrap());
     assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
@@ -52,10 +60,11 @@ pub(super) async fn run(root: &Path, seed: bool) {
         };
         assert_eq!(pid, std::process::id());
         assert_eq!(languages, ["janet"]);
-        if seed {
-            wire.seed(root, &mgr).await;
-        } else {
-            wire.recover(root, &mgr).await;
+        match scenario {
+            Scenario::Rooms if seed => wire.seed(root, &mgr).await,
+            Scenario::Rooms => wire.recover(root, &mgr).await,
+            Scenario::Mounts if seed => wire.seed_mounts().await,
+            Scenario::Mounts => wire.recover_mounts().await,
         }
         assert!(matches!(wire.rpc(Request::Shutdown).await, Response::Ok));
     };

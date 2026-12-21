@@ -14,6 +14,11 @@ use cant_protocol::{
 };
 use std::os::unix::fs::PermissionsExt;
 
+const OFFER: Offer = Offer {
+    version: cant_protocol::runner::janet::VERSION,
+    executable: [1; 32],
+    stamp: [2; 32],
+};
 const LAST: Frontier = Frontier {
     attempt: 4,
     submission: 3,
@@ -63,6 +68,10 @@ impl ReplManager {
 
 impl Idle {
     async fn new(live_only: bool) -> Self {
+        Self::fixture(live_only, false).await
+    }
+
+    async fn fixture(live_only: bool, mounted: bool) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -75,7 +84,28 @@ impl Idle {
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         let (store, notice) = StateStore::open(&cfg).unwrap();
         assert!(notice.is_none() && store.is_persistent() && store.data_dir() == Some(dir.path()));
+        if mounted {
+            use sha2::{Digest, Sha256};
+            let mut row = cant_protocol::runner::MountedPrelude {
+                name: "demo".into(),
+                language: "steel".into(),
+                preview_kinds: vec![],
+                source: "(define demo/value 1)".into(),
+                exports: vec![],
+                sha256: String::new(),
+            };
+            let bytes =
+                serde_json::to_vec(&(&row.language, &row.preview_kinds, &row.source, &row.exports))
+                    .unwrap();
+            row.sha256 = format!("{:x}", Sha256::digest(bytes));
+            store
+                .commit(crate::store::StoreOp::MountPrelude(row))
+                .unwrap();
+        }
         let mgr = ReplManager::for_janet_admission_test(store);
+        let rows = mgr.sessions.preludes.snapshot().unwrap();
+        assert_eq!(rows.len(), usize::from(mounted));
+        let mounts = crate::sessions::encode_janet_mounts(&rows).unwrap().0;
         let key = WorkspaceKey {
             session_id: "demo-idle".into(),
             cwd: dir.path().to_str().unwrap().into(),
@@ -89,18 +119,14 @@ impl Idle {
         let owner = {
             let mut ws = slot.lock().await;
             let d = ws.durable.as_mut().unwrap();
-            let offer = Offer {
-                version: 1,
-                executable: [1; 32],
-                stamp: [2; 32],
-            };
             // Rotation discards the cursor. Use a real opaque empty cursor, never an image.
-            let Load::Empty(cursor) = mgr.store.load(&d.scope, offer).await.unwrap() else {
+            let Load::Empty(cursor) = mgr.store.load(&d.scope, OFFER).await.unwrap() else {
                 panic!("expected a fresh slot");
             };
             d.phase = Phase::Idle {
                 cursor,
                 frontier: LAST,
+                mounts,
                 live_only,
             };
             let owner = d.scope.clone();
@@ -149,18 +175,6 @@ impl Idle {
         }
     }
 
-    async fn admit_plain(&self) -> tokio::sync::MutexGuard<'_, ReplWorkspace> {
-        let slots = &self.mgr.workspaces;
-        let key = SlotKey {
-            sid: self.key.session_id.clone(),
-            cwd: self.key.cwd.clone(),
-            partition: self.owner.partition().clone(),
-        };
-        admit(slots, &key, &self.slot, &self.owner, None, &eval())
-            .await
-            .unwrap()
-    }
-
     async fn stale(&self, id: &str, req: ReplRequest) {
         let result = self
             .mgr
@@ -190,9 +204,9 @@ async fn idle_clean_exit_refuses_old_attachment_and_requires_exact_frontier() {
     for req in [eval(), history(), ReplRequest::Reset, ReplRequest::Close] {
         f.stale(&new, req).await;
     }
-    let ws = f.admit_plain().await;
+    let ws = f.slot.lock().await;
     assert!(
-        matches!(ws.durable.as_ref().unwrap().phase, Phase::Cold(Some(frontier)) if frontier == LAST)
+        matches!(ws.durable.as_ref().unwrap().phase, Phase::Cold(Some((frontier, _))) if frontier == LAST)
     );
     assert!(ws.executor.is_none() && ws.history.is_empty() && ws.retained_bytes == 0);
     assert_eq!(ws.generation, 1);
@@ -426,4 +440,289 @@ async fn attach_never_relaxes_the_callers_disabled_namespaces() {
         .await;
     assert!(matches!(result, Err(reason) if reason.contains("disabled namespaces")));
     mgr.shutdown().await;
+}
+
+impl Idle {
+    async fn empty_candidate(&self) -> crate::executor::janet::Opened<(u64, GenerationContracts)> {
+        let Load::Empty(cursor) = self.mgr.store.load(&self.owner, OFFER).await.unwrap() else {
+            panic!("expected no checkpoint")
+        };
+        crate::executor::janet::Opened {
+            executor: RunnerExecutor::new(RunnerCommand {
+                executable: self._dir.path().join("absent"),
+                args: vec![],
+            }),
+            cursor,
+            frontier: Frontier::default(),
+            restored: None,
+        }
+    }
+
+    fn intent(&self) -> Intent {
+        Intent::capture(&self.mgr.sessions, &eval())
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn unmount(&self) {
+        self.mgr
+            .sessions
+            .unmount_prelude("demo".into())
+            .await
+            .unwrap();
+        assert!(self.mgr.sessions.preludes.snapshot().unwrap().is_empty());
+    }
+
+    fn unchanged(&self, ws: &ReplWorkspace) {
+        assert_eq!(ws.workspace_id, self.old);
+        assert_eq!(ws.next_submission, LAST.submission);
+        assert_eq!(ws.history.len(), 1);
+        assert!(ws.executor.is_some());
+        assert!(
+            matches!(ws.durable.as_ref().unwrap().phase, Phase::Idle { frontier, .. } if frontier == LAST)
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_first_request_cannot_adopt_empty_mounts_or_publish_a_slot() {
+    let f = Idle::fixture(false, true).await;
+    let mut key = f.key.clone();
+    key.session_id = "demo-queued".into();
+    let slots = f.mgr.workspaces.lock().await;
+    let queued = f
+        .mgr
+        .run_target(key.clone(), eval(), ReplTarget::Plain, |_, _| {
+            panic!("unexpected receipt")
+        });
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        _ = &mut queued => panic!("did not queue"),
+        _ = std::future::ready(()) => (),
+    }
+    drop(slots);
+    f.unmount().await;
+    assert!(matches!(queued.await, Err(e) if e == admission::MISMATCH));
+    let slot = f.mgr.workspace_mutex_for_test(&key).await.unwrap();
+    let id = slot.lock().await.workspace_id.clone();
+    assert_eq!(f.mgr.list_workspaces().await.len(), 1);
+    let attached = f
+        .mgr
+        .run_target(key, history(), ReplTarget::Attached(&id), |_, _| {
+            panic!("hidden slot")
+        })
+        .await;
+    assert!(matches!(attached, Err(e) if e == STALE));
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn dead_clean_mismatch_preserves_history_until_stale_attach_or_explicit_recovery() {
+    for recovery in [ReplRequest::Close, ReplRequest::Reset] {
+        let f = Idle::fixture(false, true).await;
+        f.unmount().await;
+        let rejected = f
+            .mgr
+            .run_target(f.key.clone(), eval(), ReplTarget::Plain, |_, _| {
+                panic!("unexpected receipt")
+            })
+            .await;
+        assert!(matches!(rejected, Err(e) if e == admission::MISMATCH));
+        let history = f.mgr.run(f.key.clone(), history()).await.unwrap();
+        assert_eq!(history.workspace_id, f.old);
+        let ws = f.slot.lock().await;
+        f.unchanged(&ws);
+        drop(ws);
+        f.stale(&f.old, eval()).await;
+        assert_ne!(f.inactive_id().await, f.old);
+        assert!(
+            matches!(f.mgr.run(f.key.clone(), eval()).await, Err(e) if e == admission::MISMATCH)
+        );
+        assert!(!f.mgr.run(f.key.clone(), recovery).await.unwrap().is_error);
+        assert!(f.owner.is_revoked());
+        f.mgr.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn warm_including_live_only_can_retry_the_exact_snapshot() {
+    for live_only in [false, true] {
+        let f = Idle::fixture(live_only, true).await;
+        let mut ws = f.slot.lock().await;
+        // Simulate the live probe and a generation bound to [] before demo was mounted.
+        let Phase::Idle { mounts, .. } = &mut ws.durable.as_mut().unwrap().phase else {
+            unreachable!()
+        };
+        *mounts = crate::sessions::encode_janet_mounts(&[]).unwrap().0;
+        assert!(
+            matches!(ws.stage(f.intent(), true, &Default::default(), &[]).await, Err(e) if e == admission::MISMATCH)
+        );
+        f.unchanged(&ws);
+        f.unmount().await;
+        let retry = ws
+            .stage(f.intent(), true, &Default::default(), &[])
+            .await
+            .unwrap();
+        assert!(retry.publish(&mut ws).unwrap().is_some());
+        f.unchanged(&ws);
+        assert!(
+            matches!(ws.durable.as_ref().unwrap().phase, Phase::Idle { live_only: flag, .. } if flag == live_only)
+        );
+        drop(ws);
+        f.mgr.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn empty_recovery_requires_the_exact_never_begun_frontier() {
+    let f = Idle::fixture(false, true).await;
+    let mut ws = f.slot.lock().await;
+    let rows = f.mgr.sessions.preludes.snapshot().unwrap();
+    let id = crate::sessions::encode_janet_mounts(&rows).unwrap().0;
+    let stage = |ws: &ReplWorkspace, opened| {
+        ws.stage_plan(
+            rows.clone(),
+            id,
+            Some(Box::new(opened)),
+            &Default::default(),
+            &[],
+        )
+        .unwrap()
+    };
+    // Missing committed state is loss, even for a metadata-only attempt with no submission.
+    for expected in [
+        LAST,
+        Frontier {
+            attempt: 1,
+            ..Default::default()
+        },
+    ] {
+        ws.durable.as_mut().unwrap().phase = Phase::Cold(Some((expected, id)));
+        assert!(matches!(
+            stage(&ws, f.empty_candidate().await),
+            admission::Stage::Lost(_)
+        ));
+    }
+
+    // Fresh open, then a first-frame rejection before Begin leaves the store empty.
+    ws.durable.as_mut().unwrap().phase = Phase::Cold(None);
+    ws.history.clear();
+    ws.retained_bytes = 0;
+    let first = stage(&ws, f.empty_candidate().await)
+        .publish(&mut ws)
+        .unwrap();
+    let oversized = ReplRequest::Eval {
+        code: "x".repeat(MAX_SOURCE_BYTES + 1),
+        inputs: Default::default(),
+    };
+    let reply = ws
+        .run_inner(oversized, Turn::Janet(first), Default::default())
+        .await;
+    assert!(
+        reply.is_error
+            && reply.submission_id.is_none()
+            && reply.text.contains("ReplPreparationError")
+    );
+
+    // An empty-set request queued before the exact set was remounted cannot replace it.
+    let empty = Intent::capture(&ReplManager::for_test().sessions, &eval())
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ws.stage(empty, false, &Default::default(), &[]).await, Err(e) if e == admission::MISMATCH)
+    );
+    assert_eq!(ws.workspace_id, f.old);
+    let retry = stage(&ws, f.empty_candidate().await)
+        .publish(&mut ws)
+        .unwrap();
+    assert!(retry.is_some());
+    assert_ne!(ws.workspace_id, f.old);
+    assert_eq!(ws.next_submission.checked_add(1), Some(1));
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn remount_before_publication_drops_only_the_open_candidate() {
+    let f = Idle::fixture(false, true).await;
+    let rows = f.mgr.sessions.preludes.snapshot().unwrap();
+    let id = crate::sessions::encode_janet_mounts(&rows).unwrap().0;
+    let mut opened = f.empty_candidate().await;
+    opened.frontier = LAST;
+    opened.restored = Some((9, GenerationContracts::default()));
+    let mut ws = f.slot.lock().await;
+    // Open has returned, but its locks, runner and counters are still off-side.
+    let stage = ws
+        .stage_plan(rows, id, Some(Box::new(opened)), &Default::default(), &[])
+        .unwrap();
+    f.unmount().await;
+    assert!(matches!(stage.publish(&mut ws), Err(e) if e == admission::MISMATCH));
+    f.unchanged(&ws);
+    assert_eq!(ws.generation, 1);
+    assert!(matches!(
+        f.mgr.store.load(&f.owner, OFFER).await.unwrap(),
+        Load::Empty(_)
+    ));
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn after_publication_execute_and_reservations_keep_the_admitted_set() {
+    let f = Idle::fixture(false, true).await;
+    let mut ws = f.slot.lock().await;
+    let stage = ws
+        .stage(f.intent(), true, &Default::default(), &[])
+        .await
+        .unwrap();
+    let plan = stage.publish(&mut ws).unwrap().unwrap();
+    f.unmount().await;
+    let rows = &plan.catalog.preludes;
+    assert_eq!(rows.len(), 1);
+    let id = crate::sessions::encode_janet_mounts(rows).unwrap().0;
+    GenerationContracts::unpack(
+        &plan.reservations.unwrap(),
+        &ws.catalog,
+        ws.language.as_ref(),
+        id,
+        rows,
+    )
+    .unwrap();
+    assert!(
+        matches!(ws.stage(f.intent(), true, &Default::default(), &[]).await, Err(e) if e == admission::MISMATCH)
+    );
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn reservation_overflow_does_not_downgrade_or_publish_a_turn() {
+    use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+    let f = Idle::new(false).await;
+    let ws = f.slot.lock().await;
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_, rejected) = ws.adapters.attach(
+        "demo".into(),
+        ws.session_id.clone(),
+        AdapterScope::Session,
+        false,
+        None,
+        vec![ExternalCapabilitySpec {
+            tool_name: "x".repeat(crate::store::janet::MAX_RESERVATIONS),
+            api_path: vec!["demo".into(), "card".into()],
+            description: String::new(),
+            params_schema: json!({}),
+            result_schema: json!({}),
+            steel_positional: None,
+        }],
+        tx,
+    );
+    assert!(rejected.is_empty());
+    assert!(
+        matches!(ws.stage(f.intent(), true, &Default::default(), &[]).await, Err(e) if e == admission::OVERFLOW)
+    );
+    f.unchanged(&ws);
+    drop(ws);
+    f.mgr.shutdown().await;
 }

@@ -2168,6 +2168,9 @@ fn load_preludes(conn: &Connection, language: &str) -> Result<Vec<MountedPrelude
         let (Ok(preview_kinds), Ok(exports)) =
             (serde_json::from_str(&kinds), serde_json::from_str(&exports))
         else {
+            if language == "janet" {
+                return Err("Malformed stored Janet prelude JSON.".into());
+            }
             eprintln!("cant: ignoring prelude with malformed stored JSON");
             continue;
         };

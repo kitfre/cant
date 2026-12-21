@@ -13,6 +13,17 @@ enum Case {
     Volatile,
     Repaired,
     Rooms,
+    Mounts,
+}
+
+impl Case {
+    fn socket(self) -> Option<rooms::Scenario> {
+        match self {
+            Self::Rooms => Some(rooms::Scenario::Rooms),
+            Self::Mounts => Some(rooms::Scenario::Mounts),
+            _ => None,
+        }
+    }
 }
 
 #[test]
@@ -35,6 +46,11 @@ fn repaired() {
 #[test]
 fn rooms() {
     pair(Case::Rooms);
+}
+
+#[test]
+fn mounts() {
+    pair(Case::Mounts);
 }
 
 const ROLE: &str = "JANET_RESTART_TEST_ROLE";
@@ -64,7 +80,7 @@ fn pair(case: Case) {
             let mut expected = String::from("{\"once\":1}\n");
             assert_eq!(fs::read_to_string("effects").unwrap(), expected);
             spawn(case, &root, "recover");
-            if matches!(case, Case::Orderly | Case::Rooms) {
+            if case == Case::Orderly || case.socket().is_some() {
                 expected.push_str("{\"fresh\":2}\n");
             }
             assert_eq!(fs::read_to_string("effects").unwrap(), expected);
@@ -75,8 +91,8 @@ fn pair(case: Case) {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    if case == Case::Rooms {
-                        return super::rooms::run(&root, role == "seed").await;
+                    if let Some(scenario) = case.socket() {
+                        return rooms::run(&root, role == "seed", scenario).await;
                     }
                     let mut d = Disk::open(&root);
                     capabilities::workspace::register(d.mgr.catalog());
@@ -101,7 +117,7 @@ fn spawn(case: Case, root: &Path, role: &str) {
         command.process_group(0);
     }
     command.env_clear();
-    if case == Case::Rooms {
+    if case.socket().is_some() {
         command
             .env("USER", "demo")
             .env("CANT_CONFIG", root.join("cfg/config.json"))
@@ -124,7 +140,7 @@ fn spawn(case: Case, root: &Path, role: &str) {
         .spawn()
         .unwrap();
     // The room case starts up to six workers sequentially per epoch.
-    let budget = if case == Case::Rooms { 180 } else { 60 };
+    let budget = if case.socket().is_some() { 180 } else { 60 };
     let timed_out = !observe(&child, if supervisor { 2 * budget + 30 } else { budget });
     if supervisor {
         // process_group(0) made our direct child the private leader. WNOWAIT
@@ -331,7 +347,7 @@ async fn recover(d: &mut Disk, case: Case) {
             assert_eq!(check.submission_id, Some(4));
             assert_ne!(check.workspace_id, old);
         }
-        Case::Rooms => unreachable!("separate socket fixture"),
+        Case::Rooms | Case::Mounts => unreachable!("separate socket fixture"),
         Case::InFlight | Case::Volatile => {
             for code in ["(tools/demo/read {})", "42"] {
                 let lost = d.run(eval(code)).await;

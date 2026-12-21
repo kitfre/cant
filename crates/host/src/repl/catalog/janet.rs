@@ -1,12 +1,18 @@
 //! Non-authorizing generation locks. No callable, projection, route,
 //! incarnation, documentation or schema is part of the durable record.
 use super::*;
+use crate::executor::janet::RestoreError::{self, Invalid, Mismatch};
 use crate::store::janet::MAX_RESERVATIONS;
+use cant_protocol::runner::{janet::MountId, MountedPrelude};
 use serde::{Deserialize, Serialize};
 
+const VERSION: u8 = 2;
+
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Reservations {
     version: u8,
+    mounts: MountId,
     builtins: [u8; 32],
     entries: Vec<Entry>,
 }
@@ -33,11 +39,34 @@ fn fingerprint(catalog: &CapabilityCatalog) -> Option<([u8; 32], usize)> {
 }
 
 impl GenerationContracts {
-    pub(in crate::repl) fn pack(&self, catalog: &CapabilityCatalog) -> Option<Vec<u8>> {
-        if self.sealed || !self.exports.is_empty() {
+    // Include disabled builtins: re-enabling one cannot change the meaning
+    // of an already compiled export. Never project only a subset of a mount.
+    pub(in crate::repl) fn check_builtins(
+        catalog: &CapabilityCatalog,
+        language: &dyn GuestLanguage,
+        rows: &[MountedPrelude],
+    ) -> Result<(), String> {
+        let exports: HashSet<_> = export_globals(language, rows).collect();
+        if !exports.is_empty()
+            && catalog.metas().iter().any(|m| {
+                exports.contains(language.binding_key(&m.api_path).as_str())
+                    || exports.contains(language.raw_binding_key(&m.api_path).as_str())
+            })
+        {
+            return Err("Janet prelude conflicts with a builtin binding".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::repl) fn pack(
+        &self,
+        catalog: &CapabilityCatalog,
+        mounts: MountId,
+    ) -> Option<Vec<u8>> {
+        let (builtins, count) = fingerprint(catalog)?;
+        if self.sealed || count + self.paths.len() > MAX_BINDINGS {
             return None;
         }
-        let (builtins, _) = fingerprint(catalog)?;
         let mut entries = self
             .paths
             .iter()
@@ -59,7 +88,8 @@ impl GenerationContracts {
         serde_json::to_writer(
             &mut out,
             &Reservations {
-                version: 1,
+                version: VERSION,
+                mounts,
                 builtins,
                 entries,
             },
@@ -75,31 +105,39 @@ impl GenerationContracts {
         bytes: &[u8],
         catalog: &CapabilityCatalog,
         language: &dyn GuestLanguage,
-    ) -> Option<Self> {
-        if bytes.len() > MAX_RESERVATIONS {
-            return None;
+        id: MountId,
+        rows: &[MountedPrelude],
+    ) -> Result<Self, RestoreError> {
+        if bytes.len() > MAX_RESERVATIONS || bytes.first() != Some(&b'{') {
+            return Err(Invalid);
         }
-        let r: Reservations = serde_json::from_slice(bytes).ok()?;
-        let (builtins, count) = fingerprint(catalog)?;
-        if r.version != 1 || builtins != r.builtins || count + r.entries.len() > MAX_BINDINGS {
-            return None;
+        let r: Reservations = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
+        let (builtins, count) = fingerprint(catalog).ok_or(Invalid)?;
+        if r.version != VERSION
+            || builtins != r.builtins
+            || count + r.entries.len() > MAX_BINDINGS
+            || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(Invalid);
         }
         let mut locks = Self::default();
         for Entry(path, binding, owner, spread, shape, tool, cost) in r.entries {
             let api_path = path.split('/').map(str::to_owned).collect::<Vec<_>>();
             let fallback = crate::capability::tool_path(&tool).join("/");
-            locks.bytes = locks.bytes.checked_add(cost)?;
+            locks.bytes = locks.bytes.checked_add(cost).ok_or(Invalid)?;
             locks.replies += usize::from(owner == Owner::Reply);
             if cost == 0
                 || locks.bytes > MAX_CONTRACT_BYTES
                 || locks.replies > MAX_REPLY_NAMES
                 || !language.admits_path(&api_path)
+                || (api_path.len() > 1 && api_path[0] == "tools")
+                || (owner == Owner::Reply && (tool != path || api_path.len() < 2))
                 || language.binding_key(&api_path) != binding
                 || [&path, &binding, &fallback, &tool]
                     .iter()
                     .any(|n| locks.names.contains(*n))
             {
-                return None;
+                return Err(Invalid);
             }
             locks
                 .names
@@ -110,11 +148,272 @@ impl GenerationContracts {
                     binding,
                     owner,
                     spread,
-                    shape: blake3::Hash::from_hex(shape).ok()?,
+                    shape: blake3::Hash::from_hex(shape).map_err(|_| Invalid)?,
                     reservation: (tool, cost),
                 },
             );
         }
-        Some(locks)
+        // A different current snapshot may itself collide with dormant names.
+        // Do not compare its exports with this generation until IDs agree.
+        if r.mounts != id {
+            return Err(Mismatch);
+        }
+        Self::check_builtins(catalog, language, rows).map_err(|_| Invalid)?;
+        if !locks.reserve_exports(rows, language) {
+            return Err(Invalid);
+        }
+        Ok(locks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::language::{Language, MountPolicy, StubLang};
+    use crate::sessions::encode_janet_mounts;
+    use cant_protocol::runner::PreludeExport;
+    use sha2::{Digest, Sha256};
+
+    // The real provider depends on this crate. Model one displaced builtin
+    // and the two distinct names of every external registration.
+    struct Janet;
+    impl GuestLanguage for Janet {
+        fn identity(&self) -> Language {
+            Language {
+                id: "janet",
+                name: "Janet",
+                program_format: "janet",
+                mounts: MountPolicy::Frozen,
+            }
+        }
+        fn runner_command(&self) -> Result<crate::runner_process::RunnerCommand, String> {
+            unreachable!()
+        }
+        fn live_namespaces(&self) -> bool {
+            true
+        }
+        fn binding_key(&self, path: &[String]) -> String {
+            if path == ["room", "set"] {
+                "room/put".into()
+            } else {
+                format!("tools/{}", path.join("/"))
+            }
+        }
+        fn raw_binding_key(&self, path: &[String]) -> String {
+            path.join("/")
+        }
+        fn admits_path(&self, path: &[String]) -> bool {
+            cant_protocol::runner::is_valid_api_path(path) && path != ["room", "set"]
+        }
+        fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
+            StubLang.project(metas)
+        }
+        fn source_description(&self) -> &'static str {
+            unreachable!()
+        }
+        fn inputs_description(&self) -> &'static str {
+            unreachable!()
+        }
+        fn format_metadata(&self, _: &Value) -> String {
+            unreachable!()
+        }
+    }
+
+    fn rows(name: &str) -> Vec<MountedPrelude> {
+        let mut row = MountedPrelude {
+            name: "demo".into(),
+            language: "janet".into(),
+            preview_kinds: vec![],
+            source: format!("(defn {name} [] 1)"),
+            sha256: String::new(),
+            exports: vec![PreludeExport {
+                name: name.into(),
+                signature: format!("({name})"),
+                doc: None,
+            }],
+        };
+        let content =
+            serde_json::to_vec(&(&row.language, &row.preview_kinds, &row.source, &row.exports))
+                .unwrap();
+        row.sha256 = format!("{:x}", Sha256::digest(content));
+        vec![row]
+    }
+    fn id(rows: &[MountedPrelude]) -> MountId {
+        crate::sessions::validate_mounts(Janet.identity(), rows).unwrap();
+        encode_janet_mounts(rows).unwrap().0
+    }
+    fn cap(path: &str, tool: &str) -> Arc<dyn Capability> {
+        struct Meta(CapabilityMeta);
+        #[async_trait::async_trait]
+        impl Capability for Meta {
+            fn meta(&self) -> &CapabilityMeta {
+                &self.0
+            }
+            async fn call(
+                &self,
+                _: &CallContext,
+                _: Value,
+            ) -> Result<Value, crate::capability::CapabilityError> {
+                unreachable!()
+            }
+        }
+        Arc::new(Meta(CapabilityMeta {
+            tool_name: tool.into(),
+            api_path: path.split('/').map(str::to_owned).collect(),
+            description: String::new(),
+            params_schema: Value::Null,
+            result_schema: Value::Null,
+            arguments: Arguments::Inferred,
+        }))
+    }
+
+    #[test]
+    fn exact_set_including_empty_rebuilds_exports_and_dormant_claims() {
+        let catalog = CapabilityCatalog::new();
+        for original in [vec![], rows("demo/card")] {
+            let mut locks = GenerationContracts::default();
+            let reply = cap("demo/read", "demo/read");
+            assert!(locks.admit(Owner::Reply, reply.meta(), &names(reply.meta(), &Janet), 0));
+            assert!(locks.reserve_exports(&original, &Janet));
+            let bytes = locks.pack(&catalog, id(&original)).unwrap();
+            let restore = |bytes: &[u8], current: &[MountedPrelude]| {
+                GenerationContracts::unpack(bytes, &catalog, &Janet, id(current), current)
+            };
+            let mut restored = restore(&bytes, &original).unwrap();
+            assert_eq!(restored.exports, locks.exports);
+            assert_eq!(restored.names, locks.names);
+            assert_eq!(restored.pack(&catalog, id(&original)).unwrap(), bytes);
+            assert!(!restored.admit(
+                Owner::Adapter(AdapterScope::Session),
+                reply.meta(),
+                &names(reply.meta(), &Janet),
+                0
+            ));
+            let other = if original.is_empty() {
+                rows("demo/card")
+            } else {
+                vec![]
+            };
+            assert!(matches!(restore(&bytes, &other), Err(Mismatch)));
+            for name in ["demo/read", "tools/demo/read"] {
+                let conflict = rows(name);
+                assert!(matches!(restore(&bytes, &conflict), Err(Mismatch)));
+                // An authenticated record claiming both meanings is invalid,
+                // not a temporary drift in the currently mounted set.
+                let conflicting = locks.pack(&catalog, id(&conflict)).unwrap();
+                assert!(matches!(restore(&conflicting, &conflict), Err(Invalid)));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_record_or_changed_builtins_precede_mount_mismatch() {
+        let catalog = CapabilityCatalog::new();
+        let mut locks = GenerationContracts::default();
+        let reply = cap("demo/read", "demo/read");
+        assert!(locks.admit(Owner::Reply, reply.meta(), &names(reply.meta(), &Janet), 0));
+        let bytes = locks.pack(&catalog, id(&[])).unwrap();
+        let current = rows("demo/card");
+        let invalid = |b: &[u8]| {
+            matches!(
+                GenerationContracts::unpack(b, &catalog, &Janet, id(&current), &current),
+                Err(Invalid)
+            )
+        };
+        assert!(invalid(&bytes[1..]));
+        assert!(invalid(&vec![0; MAX_RESERVATIONS + 1]));
+        for field in ["version", "mounts", "entries", "unexpected"] {
+            let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+            match field {
+                "version" => record[field] = json!(1),
+                "mounts" => {
+                    record.as_object_mut().unwrap().remove(field);
+                }
+                "entries" => record[field][0][4] = json!("bad-shape"),
+                _ => record[field] = json!(true),
+            }
+            assert!(invalid(&serde_json::to_vec(&record).unwrap()), "{field}");
+        }
+        catalog.register(cap("room/set", "room/set"));
+        assert!(invalid(&bytes));
+        let disabled = CallCatalog::plan(
+            &catalog,
+            &Janet,
+            vec![],
+            vec![],
+            &Snapshot::default(),
+            &["room".into()],
+            &mut [GenerationContracts::default()],
+        );
+        assert!(disabled.bindings().api_paths.is_empty());
+        for name in ["room/set", "room/put"] {
+            assert!(GenerationContracts::check_builtins(&catalog, &Janet, &rows(name)).is_err());
+        }
+        assert!(GenerationContracts::check_builtins(&catalog, &Janet, &current).is_ok());
+    }
+
+    #[test]
+    fn hidden_adapter_still_claims_the_losing_reply() {
+        let plan = |claims, mounts, locks: &mut GenerationContracts| {
+            CallCatalog::from_registrations(
+                &CapabilityCatalog::new(),
+                &Janet,
+                claims,
+                mounts,
+                &[],
+                std::slice::from_mut(locks),
+            )
+        };
+        let reply = || (Owner::Reply, cap("other/read", "other/read"));
+        assert_eq!(
+            plan(vec![reply()], vec![], &mut GenerationContracts::default())
+                .extra
+                .len(),
+            1
+        );
+        for name in ["demo/read", "tools/demo/read"] {
+            let mut locks = GenerationContracts::default();
+            let claims = || {
+                vec![
+                    (
+                        Owner::Adapter(AdapterScope::Session),
+                        cap("demo/read", "other/read"),
+                    ),
+                    reply(),
+                ]
+            };
+            let live = plan(claims(), vec![], &mut GenerationContracts::default());
+            assert_eq!(live.extra.len(), 1);
+            assert_eq!(live.extra[0].meta().api_path, ["demo", "read"]);
+            let hidden = plan(claims(), rows(name), &mut locks);
+            assert!(hidden.extra.is_empty() && hidden.bindings().api_paths.is_empty());
+            assert!(hidden.projection.discovery().is_empty());
+            assert!(hidden.exact_tools.contains("other/read"));
+            assert!(locks.paths.is_empty());
+            assert!(locks.reserve_exports(&rows(name), &Janet));
+            assert!(plan(claims(), vec![], &mut locks).extra.is_empty());
+        }
+    }
+
+    #[test]
+    fn bounded_pack_does_not_truncate_dormant_contracts() {
+        let mut locks = GenerationContracts::default();
+        let catalog = CapabilityCatalog::new();
+        let id = id(&[]);
+        for i in 0..300 {
+            let path = format!("demo/f{i}{}", "x".repeat(900));
+            let c = cap(&path, &path);
+            assert!(locks.admit(
+                Owner::Adapter(AdapterScope::Session),
+                c.meta(),
+                &names(c.meta(), &Janet),
+                0
+            ));
+            if i == 0 {
+                assert!(locks.pack(&catalog, id).is_some());
+            }
+        }
+        assert!(locks.pack(&catalog, id).is_none());
+        assert_eq!(locks.paths.len(), 300);
     }
 }

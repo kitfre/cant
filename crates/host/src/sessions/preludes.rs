@@ -16,61 +16,75 @@ use std::{
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
-    active: RwLock<Vec<MountedPrelude>>,
+    // None is latched for the lifetime of the registry, not a valid empty set.
+    active: Option<RwLock<Vec<MountedPrelude>>>,
     writer: Mutex<()>,
 }
 
 impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
-        let mut active = Vec::new();
-        if let Some(store) = store {
-            match store.load_preludes(language.id) {
-                Ok(rows) => {
-                    for row in rows {
-                        let hash = match validate(&row, language) {
-                            Ok(hash) => hash,
-                            Err(reason) => {
-                                eprintln!("cant: ignoring invalid stored prelude: {reason}");
-                                continue;
-                            }
-                        };
-                        if hash == row.sha256 {
-                            active.push(row);
-                            if validate_set(&active, language.mount_names()).is_ok() {
-                                continue;
-                            }
-                            active.pop();
-                        }
-                        eprintln!("cant: ignoring invalid or conflicting stored prelude");
-                    }
+        let rows = store.map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
+        let active = if language.id == "janet" {
+            // A checkpoint may depend on any row, including a private helper.
+            // Never publish a subset or let a failed load match an empty image.
+            match rows.and_then(|rows| validate_mounts(language, &rows).map(|()| rows)) {
+                Ok(rows) => Some(rows),
+                Err(e) => {
+                    eprintln!("cant: Janet preludes unavailable: {e}");
+                    None
                 }
-                Err(e) => eprintln!("cant prelude hydrate error: {e}"),
             }
-        }
+        } else {
+            Some(load_neighbors(rows, language))
+        };
         Self {
-            active: RwLock::new(active),
+            active: active.map(RwLock::new),
             writer: Mutex::default(),
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<MountedPrelude> {
-        self.active.read().unwrap().clone()
+    fn active(&self) -> Result<&RwLock<Vec<MountedPrelude>>, String> {
+        self.active.as_ref().ok_or_else(|| {
+            "Stored Janet preludes are unavailable. Repair the stored set and restart Cant.".into()
+        })
+    }
+
+    pub(crate) fn ready(&self) -> Result<(), String> {
+        self.active().map(|_| ())
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub(crate) fn matches(&self, rows: &[MountedPrelude]) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.read().unwrap().as_slice() == rows)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<Vec<MountedPrelude>, String> {
+        Ok(self.active()?.read().unwrap().clone())
     }
 
     #[cfg(test)]
     pub(super) fn register_test_kind(&self, kind: &str) {
-        self.active.write().unwrap().push(MountedPrelude {
-            name: "demo".into(),
-            language: "steel".into(),
-            preview_kinds: vec![kind.into()],
-            source: "(define demo/value 1)".into(),
-            exports: vec![],
-            sha256: String::new(),
-        });
+        self.active()
+            .unwrap()
+            .write()
+            .unwrap()
+            .push(MountedPrelude {
+                name: "demo".into(),
+                language: "steel".into(),
+                preview_kinds: vec![kind.into()],
+                source: "(define demo/value 1)".into(),
+                exports: vec![],
+                sha256: String::new(),
+            });
     }
 
     pub(super) fn preview_kinds(&self) -> HashSet<String> {
-        self.active
+        let Some(active) = &self.active else {
+            return HashSet::new();
+        };
+        active
             .read()
             .unwrap()
             .iter()
@@ -79,12 +93,46 @@ impl Registry {
     }
 
     pub(super) fn accepts(&self, kind: &str) -> bool {
-        self.active
-            .read()
-            .unwrap()
-            .iter()
-            .any(|p| p.preview_kinds.iter().any(|k| k == kind))
+        self.active.as_ref().is_some_and(|active| {
+            active
+                .read()
+                .unwrap()
+                .iter()
+                .any(|p| p.preview_kinds.iter().any(|k| k == kind))
+        })
     }
+}
+
+fn load_neighbors(
+    rows: Result<Vec<MountedPrelude>, String>,
+    language: Language,
+) -> Vec<MountedPrelude> {
+    let mut active = Vec::new();
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => {
+            eprintln!("cant prelude hydrate error: {e}");
+            return active;
+        }
+    };
+    for row in rows {
+        let hash = match validate(&row, language) {
+            Ok(hash) => hash,
+            Err(reason) => {
+                eprintln!("cant: ignoring invalid stored prelude: {reason}");
+                continue;
+            }
+        };
+        if hash == row.sha256 {
+            active.push(row);
+            if validate_set(&active, language.mount_names()).is_ok() {
+                continue;
+            }
+            active.pop();
+        }
+        eprintln!("cant: ignoring invalid or conflicting stored prelude");
+    }
+    active
 }
 
 fn slug(s: &str, limit: usize, slash: bool) -> bool {
@@ -244,6 +292,7 @@ impl SessionManager {
         catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
+        let active = self.preludes.active()?;
         p.sha256 = validate(&p, self.language)?;
         let mut reserved = BTreeSet::new();
         for m in catalog.metas() {
@@ -269,7 +318,7 @@ impl SessionManager {
             return Err("Prelude failed validation.".into());
         }
         let _guard = self.preludes.writer.lock().await;
-        let mut next = self.preludes.snapshot();
+        let mut next = active.read().unwrap().clone();
         match next.binary_search_by(|old| old.name.cmp(&p.name)) {
             Ok(i) if next[i].sha256 == p.sha256 => return Ok((p.sha256, false)),
             Ok(i) => next[i] = p.clone(),
@@ -301,11 +350,12 @@ impl SessionManager {
         if let Some(store) = &self.store {
             store.commit(StoreOp::MountPrelude(p.clone()))?;
         }
-        *self.preludes.active.write().unwrap() = next;
+        *active.write().unwrap() = next;
         Ok((p.sha256, true))
     }
 
     pub(crate) async fn unmount_prelude(&self, name: String) -> Result<(), String> {
+        let active = self.preludes.active()?;
         if !slug(&name, 64, false) {
             return Err("Invalid prelude name.".into());
         }
@@ -316,14 +366,13 @@ impl SessionManager {
                 name: name.clone(),
             })?;
         }
-        self.preludes
-            .active
-            .write()
-            .unwrap()
-            .retain(|p| p.name != name);
+        active.write().unwrap().retain(|p| p.name != name);
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod hydration;
 
 #[cfg(test)]
 mod tests {
@@ -410,14 +459,19 @@ mod tests {
         old.sha256 = content_hash(&old).unwrap();
         store.commit(StoreOp::MountPrelude(old.clone())).unwrap();
         let loaded = Registry::new(Some(&store), TEST_MONTY);
-        assert!(loaded.snapshot().is_empty());
+        assert!(loaded.snapshot().unwrap().is_empty());
         assert!(!loaded.accepts("demo.card/v1"));
         assert_eq!(store.load_preludes("monty").unwrap(), [old.clone()]);
 
         // Even a matching in-memory entry must not trigger the no-op fast path.
         let mut mgr = SessionManager::new(std::sync::Arc::new(crate::comms::CommsHub::new()));
         mgr.language = TEST_MONTY;
-        mgr.preludes.active.write().unwrap().push(old.clone());
+        mgr.preludes
+            .active()
+            .unwrap()
+            .write()
+            .unwrap()
+            .push(old.clone());
         let err = mgr
             .mount_prelude(&StubLang, &CapabilityCatalog::new(), old.clone())
             .await
@@ -553,15 +607,16 @@ mod tests {
             TEST_MONTY,
         );
         assert_eq!(
-            mgr.preludes.snapshot()[0].source,
+            mgr.preludes.snapshot().unwrap()[0].source,
             "def _demo__n(): return 2"
         );
         mgr.unmount_prelude("common".into()).await.unwrap();
         assert!(Registry::new(Some(&store), TEST_MONTY)
             .snapshot()
+            .unwrap()
             .is_empty());
         assert_eq!(
-            Registry::new(Some(&store), STEEL).snapshot()[0].source,
+            Registry::new(Some(&store), STEEL).snapshot().unwrap()[0].source,
             "(define n 1)"
         );
         store.shutdown();
@@ -598,53 +653,58 @@ mod tests {
         };
         assert!(matches!(
             runner("scheme", true)
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await,
             Err(PrepareError::Frame(_))
         ));
         let mut empty = runner("python", true);
         assert!(empty
-            .prepare(op(), mgr.language, mgr.preludes.snapshot())
+            .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
             .await
             .is_ok());
-        mgr.preludes.active.write().unwrap().push(MountedPrelude {
-            name: "demo".into(),
-            language: "monty".into(),
-            source: "def _demo__n(): return 1".into(),
-            preview_kinds: vec![],
-            exports: vec![export("demo.n")],
-            sha256: "first".into(),
-        });
+        mgr.preludes
+            .active()
+            .unwrap()
+            .write()
+            .unwrap()
+            .push(MountedPrelude {
+                name: "demo".into(),
+                language: "monty".into(),
+                source: "def _demo__n(): return 1".into(),
+                preview_kinds: vec![],
+                exports: vec![export("demo.n")],
+                sha256: "first".into(),
+            });
         assert!(matches!(
             empty
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await,
             Err(PrepareError::MountsChanged)
         ));
         assert!(matches!(
             runner("python", false)
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await,
             Err(PrepareError::Frame(_))
         ));
         let mut active = runner("python", true);
         for _ in 0..2 {
             assert!(active
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await
                 .is_ok());
         }
-        mgr.preludes.active.write().unwrap()[0].sha256 = "next".into();
+        mgr.preludes.active().unwrap().write().unwrap()[0].sha256 = "next".into();
         assert!(matches!(
             active
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await,
             Err(PrepareError::MountsChanged)
         ));
         mgr.unmount_prelude("demo".into()).await.unwrap();
         assert!(matches!(
             active
-                .prepare(op(), mgr.language, mgr.preludes.snapshot())
+                .prepare(op(), mgr.language, mgr.preludes.snapshot().unwrap())
                 .await,
             Err(PrepareError::MountsChanged)
         ));
@@ -694,8 +754,13 @@ mod tests {
             id: "other",
             ..crate::language::STEEL
         };
-        assert!(Registry::new(Some(&store), other).snapshot().is_empty());
-        let loaded = Registry::new(Some(&store), crate::language::STEEL).snapshot();
+        assert!(Registry::new(Some(&store), other)
+            .snapshot()
+            .unwrap()
+            .is_empty());
+        let loaded = Registry::new(Some(&store), crate::language::STEEL)
+            .snapshot()
+            .unwrap();
         assert_eq!(
             loaded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["a", "d"]

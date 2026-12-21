@@ -1,14 +1,17 @@
 //! Private checkpoint lifecycle. A live runner and the cursor returned for
 //! that precise attempt move together. No retry after a dispatch fence.
+mod admission;
 #[cfg(test)]
 mod tests;
+
+pub(super) use admission::{Intent, Pending};
 
 use super::*;
 use crate::{
     executor::{ExecutionOutput, PreparedRun},
     store::janet::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
 };
-use cant_protocol::runner::janet::Frontier;
+use cant_protocol::runner::janet::{Frontier, MountId};
 use tokio_util::task::AbortOnDropHandle;
 
 pub(super) const STALE: &str = "Janet workspace expired; check the current attachment.";
@@ -23,10 +26,11 @@ pub(super) struct Durable {
 }
 
 enum Phase {
-    Cold(Option<Frontier>),
+    Cold(Option<(Frontier, MountId)>),
     Idle {
         cursor: Cursor,
         frontier: Frontier,
+        mounts: MountId,
         live_only: bool,
     },
     // Also the cancellation default while a fence or commit is outstanding.
@@ -82,7 +86,10 @@ impl ReplManager {
         let (route, prior, original) = if let Some(id) = attached {
             let slots = self.workspaces.lock().await;
             let mut matches = slots.iter().filter(|(k, s)| {
-                k.sid == key.session_id && k.cwd == key.cwd && s.meta.workspace_id == id
+                s.visible()
+                    && k.sid == key.session_id
+                    && k.cwd == key.cwd
+                    && s.meta.workspace_id == id
             });
             let (_, slot) = matches.next().ok_or(STALE)?;
             let watch = slot.watch.as_ref().ok_or(STALE)?;
@@ -134,11 +141,12 @@ impl ReplManager {
             || !self.language.live_namespaces()
             || !command.args.is_empty()
             || !command.executable.is_absolute()
-            || !self.sessions.preludes.snapshot().is_empty()
             || !self.workspaces.try_lock().is_ok_and(|m| m.is_empty())
         {
-            return Err("Expected a fresh direct Janet manager without mounted preludes.".into());
+            return Err("Expected a fresh direct Janet manager.".into());
         }
+        let rows = self.sessions.preludes.snapshot()?;
+        GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
         self.store.enable_janet().map_err(|e| e.to_string())?;
         self.comms.enable_repl_routes();
         self.checkpoints = true;
@@ -149,6 +157,7 @@ impl ReplManager {
 // The monitor holds no workspace or manager alive. Remove by epoch, never
 // by key alone: a new workspace may have reused the same session and cwd.
 pub(super) struct Watch {
+    pub published: bool,
     pub scope: ScopeGuard,
     route: Option<ReplRoomRoute>,
     _task: AbortOnDropHandle<()>,
@@ -178,6 +187,7 @@ impl Watch {
         });
         Self {
             scope,
+            published: false,
             route: selected.route.clone(),
             _task: AbortOnDropHandle::new(task),
         }
@@ -195,81 +205,28 @@ pub(super) async fn retire(slots: &Slots, key: &SlotKey, old: &ScopeGuard) {
     }
 }
 
-// Never hold the map lock while waiting behind another turn. A queued
-// caller must still name this very slot and epoch after taking its lock.
-pub(super) async fn admit<'a>(
-    slots: &Slots,
-    map_key: &SlotKey,
-    workspace: &'a Arc<Mutex<ReplWorkspace>>,
-    owner: &ScopeGuard,
-    attached: Option<&str>,
-    request: &ReplRequest,
-) -> Result<tokio::sync::MutexGuard<'a, ReplWorkspace>, String> {
-    let mut ws = tokio::select! {
-        biased;
-        _ = owner.revoked() => return Err(STALE.into()),
-        ws = workspace.lock() => ws,
-    };
-    let mut slots = slots.lock().await;
-    let slot = slots
-        .get_mut(map_key)
-        .filter(|s| Arc::ptr_eq(&s.workspace, workspace))
-        .ok_or(STALE)?;
-    if owner.is_revoked()
-        || !ws
-            .durable
-            .as_ref()
-            .is_some_and(|d| d.scope.same_epoch(owner))
-    {
-        return Err(STALE.into());
-    }
-    if attached.is_some()
-        || !matches!(
-            request,
-            ReplRequest::Reset | ReplRequest::Close | ReplRequest::History { .. }
-        )
-    {
-        let live = ws.rotate_idle();
-        slot.meta = ws.meta.clone();
-        // Only a plain/routed request may open a cold graph. LiveOnly loss
-        // retains its UUID, so UUID equality alone is not an attachment proof.
-        if attached.is_some_and(|id| id != ws.workspace_id || !live) {
-            return Err(STALE.into());
-        }
-    }
-    Ok(ws)
-}
-
 impl ReplWorkspace {
-    // Called under the slot lock, before admission. A dead idle child is
-    // replaceable only from the exact committed frontier, never from LiveOnly.
-    fn rotate_idle(&mut self) -> bool {
-        let Some(d) = &mut self.durable else {
-            return false;
-        };
-        d.restored = false;
+    // Only retire a dead child after committing to recovery, or when refusing
+    // a stale attachment. A retryable mismatch leaves even its history intact.
+    fn rotate_dead(&mut self) {
+        let d = self.durable.as_mut().unwrap();
         let Phase::Idle {
             frontier,
+            mounts,
             live_only,
             ..
         } = d.phase
         else {
-            return false;
+            return;
         };
-        if self
-            .executor
-            .as_mut()
-            .is_some_and(RunnerExecutor::janet_idle)
-        {
-            return true;
-        }
+        d.restored = false;
         self.executor = None;
         if live_only {
             d.phase = Phase::Lost;
             self.sync_meta();
-            return false;
+            return;
         }
-        d.phase = Phase::Cold(Some(frontier));
+        d.phase = Phase::Cold(Some((frontier, mounts)));
         self.installed_catalog = None;
         self.workspace_id = Uuid::new_v4().to_string();
         self.meta = Arc::new(WorkspaceMeta::new(
@@ -283,57 +240,6 @@ impl ReplWorkspace {
         self.file_coverage = Default::default();
         self.history.clear();
         self.retained_bytes = 0;
-        false
-    }
-
-    pub async fn open_janet(&mut self) -> Option<()> {
-        let d = self.durable.as_mut()?;
-        if d.scope.is_revoked() || !self.sessions.preludes.snapshot().is_empty() {
-            return None;
-        }
-        let expected = match d.phase {
-            Phase::Idle { .. } => return Some(()),
-            Phase::Lost => return None,
-            Phase::Cold(expected) => expected,
-        };
-        let version = d.version;
-        let command = self.language.runner_command().ok()?;
-        let open = RunnerExecutor::open_janet(command, &self.store, &d.scope, |meta| {
-            if meta.generation == 0 || meta.generation == u64::MAX || meta.usage.is_some() {
-                return None;
-            }
-            let locks = GenerationContracts::unpack(
-                &meta.reservations,
-                &self.catalog,
-                self.language.as_ref(),
-            )?;
-            (self.catalog.version() == version).then_some((meta.generation, locks))
-        });
-        let opened = tokio::select! {
-            biased;
-            _ = d.scope.revoked() => return None,
-            ready = open => ready.map_err(|reason| d.failure = Some(reason.to_string())).ok()?,
-        };
-        if expected.is_some_and(|f| f != opened.frontier)
-            || self.catalog.version() != version
-            || d.scope.is_revoked()
-        {
-            return None;
-        }
-        if let Some((generation, locks)) = opened.restored {
-            self.generation = generation;
-            *self.meta.contracts.lock().unwrap() = locks;
-            d.restored = true;
-        }
-        self.executor = Some(opened.executor);
-        self.next_submission = opened.frontier.submission;
-        d.phase = Phase::Idle {
-            cursor: opened.cursor,
-            frontier: opened.frontier,
-            live_only: false,
-        };
-        self.sync_meta();
-        Some(())
     }
 
     pub fn janet_loss(&mut self, loss: WorkspaceLoss) -> ReplToolResponse {
@@ -367,13 +273,14 @@ impl ReplWorkspace {
     pub async fn begin_janet(
         &mut self,
         run: &PreparedRun,
-        contracts: &GenerationContracts,
+        reservations: Vec<u8>,
         submission: Option<u64>,
     ) -> Option<Attempt<impl Send + use<>>> {
         let d = self.durable.as_mut()?;
         let Phase::Idle {
             cursor,
             mut frontier,
+            mounts,
             ..
         } = std::mem::replace(&mut d.phase, Phase::Lost)
         else {
@@ -383,13 +290,11 @@ impl ReplWorkspace {
         if let Some(id) = submission {
             frontier.submission = id;
         }
-        let meta = contracts
-            .pack(&self.catalog)
-            .map(|reservations| ResumeMeta {
-                generation: self.generation,
-                usage: self.usage,
-                reservations,
-            });
+        let meta = ResumeMeta {
+            generation: self.generation,
+            usage: self.usage,
+            reservations,
+        };
         let mut executor = self.executor.take()?;
         if !executor.janet_idle() || self.catalog.version() != d.version {
             return None;
@@ -408,6 +313,7 @@ impl ReplWorkspace {
         Some(Attempt {
             flight,
             frontier,
+            mounts,
             meta,
             run_id: run.id().to_owned(),
             _ticket: ticket,
@@ -418,7 +324,8 @@ impl ReplWorkspace {
 pub(super) struct Attempt<T> {
     flight: Flight,
     frontier: Frontier,
-    meta: Option<ResumeMeta>,
+    mounts: MountId,
+    meta: ResumeMeta,
     run_id: String,
     _ticket: T,
 }
@@ -449,11 +356,11 @@ impl<T> Attempt<T> {
             };
             if let Some(report) = report {
                 let frontier = report.frontier;
-                let save = match (report.image, self.meta) {
-                    (Some(body), Some(meta)) => Save::Image {
+                let save = match report.image {
+                    Some(body) => Save::Image {
                         offer: report.offer,
                         frontier,
-                        meta,
+                        meta: self.meta,
                         body,
                     },
                     _ => Save::Unavailable,
@@ -465,6 +372,7 @@ impl<T> Attempt<T> {
                         d.phase = Phase::Idle {
                             cursor,
                             frontier,
+                            mounts: self.mounts,
                             live_only,
                         };
                     }

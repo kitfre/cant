@@ -5,7 +5,7 @@ use crate::store::{
     janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard},
     StateStore,
 };
-use cant_protocol::runner::janet::*;
+use cant_protocol::runner::{janet::*, MountedPrelude};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -18,18 +18,68 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+pub(crate) struct EncodedMounts {
+    pub id: MountId,
+    bytes: Vec<u8>,
+    pairs: Vec<(String, String)>,
+}
+
+impl EncodedMounts {
+    /// Capture one ordered, validated registry snapshot for both the private
+    /// admission and the first (and subsequent) prepare checks.
+    pub(crate) fn new(rows: &[MountedPrelude]) -> Result<Self, String> {
+        let (id, bytes) = crate::sessions::encode_janet_mounts(rows)?;
+        let pairs = rows
+            .iter()
+            .map(|p| (p.name.clone(), p.sha256.clone()))
+            .collect();
+        Ok(Self { id, bytes, pairs })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RestoreError {
+    Invalid,
+    Mismatch,
+}
+
+#[derive(Debug)]
+pub(crate) enum OpenError {
+    Lost(Reason),
+    Mismatch,
+}
+
+const INVALID: OpenError = OpenError::Lost(Reason::Invalid);
+
+impl From<RestoreError> for OpenError {
+    fn from(error: RestoreError) -> Self {
+        match error {
+            RestoreError::Invalid => INVALID,
+            RestoreError::Mismatch => Self::Mismatch,
+        }
+    }
+}
+
 pub(super) struct Link {
     socket: UnixStream,
     launch: u64,
     offer: Offer,
 }
 
+struct Admitted {
+    link: Link,
+    pairs: Vec<(String, String)>,
+}
+
 impl Link {
-    fn admit(self, frontier: Frontier, body: &[u8], deadline: Instant) -> io::Result<Self> {
+    fn admit(
+        self,
+        frontier: Frontier,
+        body: &[u8],
+        snapshot: EncodedMounts,
+        deadline: Instant,
+    ) -> io::Result<Admitted> {
         let mut wire = Transfer::new(&self.socket, deadline.into_std());
-        // Only the empty snapshot is eligible until checkpoints bind reservations to mounts.
-        let (mounts, bytes) =
-            crate::sessions::encode_janet_mounts(&[]).map_err(|_| io::ErrorKind::InvalidData)?;
         let start = if body.is_empty() {
             Start::Fresh
         } else {
@@ -41,18 +91,21 @@ impl Link {
         wire.send(&Admission {
             launch: self.launch,
             offer: self.offer,
-            mounts_len: bytes.len() as u32,
-            mounts,
+            mounts_len: snapshot.bytes.len() as u32,
+            mounts: snapshot.id,
             start,
         })?;
-        wire.write_all(&bytes)?;
+        wire.write_all(&snapshot.bytes)?;
         wire.write_all(body)?;
         self.socket.shutdown(Shutdown::Write)?;
         let ack: Accepted = wire.receive()?;
-        if ack.launch != self.launch || ack.frontier != frontier || ack.mounts != mounts {
+        if ack.launch != self.launch || ack.frontier != frontier || ack.mounts != snapshot.id {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(self)
+        Ok(Admitted {
+            link: self,
+            pairs: snapshot.pairs,
+        })
     }
 }
 
@@ -129,16 +182,17 @@ impl RunnerExecutor {
         command: RunnerCommand,
         store: &StateStore,
         scope: &ScopeGuard,
-        validate: impl FnOnce(ResumeMeta) -> Option<T>,
-    ) -> Result<Opened<T>, Reason> {
+        mounts: EncodedMounts,
+        validate: impl FnOnce(ResumeMeta) -> Result<T, RestoreError>,
+    ) -> Result<Opened<T>, OpenError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let deadline = Instant::now() + Duration::from_secs(30);
         timeout_at(deadline, async {
             let launch = NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .ok()?;
-            let (process, pinned, socket) = command.spawn_janet().ok()?;
-            let mut child = Self::ready(process, true).await.ok()?;
+                .map_err(|_| INVALID)?;
+            let (process, pinned, socket) = command.spawn_janet().map_err(|_| INVALID)?;
+            let mut child = Self::ready(process, true).await.map_err(|_| INVALID)?;
             let id = &child.identity;
             if id.id != "janet"
                 || id.program_format != "janet"
@@ -146,21 +200,22 @@ impl RunnerExecutor {
                 || !id.additive_bindings
                 || !id.mounted_preludes
             {
-                return None;
+                return Err(INVALID);
             }
-            let pid = child.process.child.id()?;
+            let pid = child.process.child.id().ok_or(INVALID)?;
             let link = tokio::task::spawn_blocking(move || {
-                let offer = identify(pinned, pid, &socket, deadline).ok()?;
-                Some(Link {
-                    socket,
-                    launch,
-                    offer,
-                })
+                identify(pinned, pid, &socket, deadline)
+                    .map(|offer| Link {
+                        socket,
+                        launch,
+                        offer,
+                    })
+                    .map_err(|_| INVALID)
             })
             .await
-            .ok()??;
+            .map_err(|_| INVALID)??;
             let (cursor, frontier, restored, body) =
-                match store.load(scope, link.offer).await.ok()? {
+                match store.load(scope, link.offer).await.map_err(|_| INVALID)? {
                     Load::Empty(cursor) => (cursor, Frontier::default(), None, vec![]),
                     Load::Clean(cursor, verified) => {
                         let (frontier, meta, body) = verified.into_parts();
@@ -169,35 +224,38 @@ impl RunnerExecutor {
                             || frontier.serial > i32::MAX as u32
                             || !(1..=MAX_BODY).contains(&body.len())
                         {
-                            return None;
+                            return Err(INVALID);
                         }
+                        // Check the authenticated reservations (including mount identity)
+                        // before handing the link or the original body to the writer.
                         (cursor, frontier, Some(validate(meta)?), body)
                     }
-                    Load::Lost(reason) => return Some(Err(reason)),
+                    Load::Lost(reason) => return Err(OpenError::Lost(reason)),
                 };
-            if scope.is_revoked() {
-                return None;
-            }
-            child.link = Some(
-                tokio::task::spawn_blocking(move || link.admit(frontier, &body, deadline))
-                    .await
-                    .ok()?
-                    .ok()?,
-            );
-            child.frozen_mounts = Some(Vec::new());
+            let guard = scope.clone();
+            let admitted = tokio::task::spawn_blocking(move || {
+                // The blocking pool may have queued us after validation.
+                if guard.is_revoked() {
+                    return Err(INVALID);
+                }
+                link.admit(frontier, &body, mounts, deadline)
+                    .map_err(|_| INVALID)
+            })
+            .await
+            .map_err(|_| INVALID)??;
+            child.link = Some(admitted.link);
+            child.frozen_mounts = Some(admitted.pairs);
             let mut executor = Self::new(command);
             executor.child = Some(child);
-            Some(Ok(Opened {
+            Ok(Opened {
                 executor,
                 cursor,
                 frontier,
                 restored,
-            }))
+            })
         })
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(Err(Reason::Invalid))
+        .unwrap_or(Err(INVALID))
     }
 
     /// Only probe between attempts. After the fence even a failed first write
@@ -283,8 +341,39 @@ impl RunnerExecutor {
 }
 
 #[test]
-fn admission_sends_empty_array_and_requires_exact_ack() {
-    let (mounts, _) = crate::sessions::encode_janet_mounts(&[]).unwrap();
+fn mismatched_reservations_are_retryable_not_lost() {
+    assert!(matches!(
+        OpenError::from(RestoreError::Mismatch),
+        OpenError::Mismatch
+    ));
+    assert!(matches!(
+        OpenError::from(RestoreError::Invalid),
+        OpenError::Lost(Reason::Invalid)
+    ));
+}
+
+#[test]
+fn admission_returns_ordered_pairs_only_after_exact_ack() {
+    use cant_protocol::runner::PreludeExport;
+
+    let module = |name: &str| {
+        let source = format!("(defn demo/{name} [] nil)");
+        let exports = vec![PreludeExport {
+            name: format!("demo/{name}"),
+            signature: format!("(demo/{name})"),
+            doc: None,
+        }];
+        let preview_kinds = vec![];
+        let bytes = serde_json::to_vec(&("janet", &preview_kinds, &source, &exports)).unwrap();
+        MountedPrelude {
+            name: name.into(),
+            language: "janet".into(),
+            preview_kinds,
+            source,
+            exports,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }
+    };
     let frontier = Frontier::default();
     let launch = 7;
     let offer = Offer {
@@ -292,48 +381,56 @@ fn admission_sends_empty_array_and_requires_exact_ack() {
         executable: [1; 32],
         stamp: [2; 32],
     };
-    let exchange = |ack: Accepted| {
-        let (socket, peer) = UnixStream::pair().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut wire = Transfer::new(&peer, deadline.into_std());
-        wire.send(&ack).unwrap();
-        let link = Link {
-            socket,
-            launch,
-            offer,
+    for rows in [vec![], vec![module("card"), module("panel")]] {
+        let (mounts, expected) = crate::sessions::encode_janet_mounts(&rows).unwrap();
+        let exchange = |ack: Accepted| {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut wire = Transfer::new(&peer, deadline.into_std());
+            wire.send(&ack).unwrap();
+            let link = Link {
+                socket,
+                launch,
+                offer,
+            };
+            let result = link.admit(frontier, &[], EncodedMounts::new(&rows).unwrap(), deadline);
+            let admission: Admission = wire.receive().unwrap();
+            assert!(matches!(admission.start, Start::Fresh));
+            assert!(admission.mounts == mounts && admission.mounts_len as usize == expected.len());
+            let mut bytes = Vec::new();
+            wire.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, expected);
+            result
         };
-        let result = link.admit(frontier, &[], deadline);
-        let admission: Admission = wire.receive().unwrap();
-        assert!(matches!(admission.start, Start::Fresh));
-        assert!(admission.mounts == mounts && admission.mounts_len == 2);
-        let mut bytes = Vec::new();
-        wire.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"[]");
-        result
-    };
-    let ack = || Accepted {
-        launch,
-        mounts,
-        frontier,
-    };
-    assert!(exchange(ack()).is_ok());
-    for bad in [
-        Accepted {
-            launch: launch + 1,
-            ..ack()
-        },
-        Accepted {
-            mounts: MountId([0; 32]),
-            ..ack()
-        },
-        Accepted {
-            frontier: Frontier {
-                serial: 1,
-                ..frontier
+        let ack = || Accepted {
+            launch,
+            mounts,
+            frontier,
+        };
+        let admitted = exchange(ack()).unwrap();
+        let pairs: Vec<_> = rows
+            .iter()
+            .map(|p| (p.name.clone(), p.sha256.clone()))
+            .collect();
+        assert_eq!(admitted.pairs, pairs);
+        for bad in [
+            Accepted {
+                launch: launch + 1,
+                ..ack()
             },
-            ..ack()
-        },
-    ] {
-        assert!(matches!(exchange(bad), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            Accepted {
+                mounts: MountId([0; 32]),
+                ..ack()
+            },
+            Accepted {
+                frontier: Frontier {
+                    serial: 1,
+                    ..frontier
+                },
+                ..ack()
+            },
+        ] {
+            assert!(matches!(exchange(bad), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
     }
 }

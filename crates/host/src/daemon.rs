@@ -1151,8 +1151,9 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
-            DaemonRequest::ListPreludes => DaemonResponse::Preludes {
-                preludes: manager.sessions().preludes.snapshot(),
+            DaemonRequest::ListPreludes => match manager.sessions().preludes.snapshot() {
+                Ok(preludes) => DaemonResponse::Preludes { preludes },
+                Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::MountPrelude {
                 name,

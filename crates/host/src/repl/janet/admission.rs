@@ -1,0 +1,277 @@
+//! An idle child stays owned by the workspace until final admission. A cold
+//! candidate, its restored locks and a proposed catalog are disposable until then.
+use super::*;
+use crate::executor::janet::{EncodedMounts, OpenError, Opened, RestoreError};
+use cant_protocol::runner::MountedPrelude;
+
+pub(super) const MISMATCH: &str = "Mounted preludes changed. Restore the exact prelude set and retry, or explicitly reset the workspace.";
+pub(super) const OVERFLOW: &str = "Janet catalog reservations exceed the checkpoint limit.";
+
+pub(in crate::repl) struct Intent {
+    rows: Vec<MountedPrelude>,
+    encoded: EncodedMounts,
+}
+
+impl Intent {
+    pub(in crate::repl) fn capture(
+        sessions: &SessionManager,
+        request: &ReplRequest,
+    ) -> Result<Option<Self>, String> {
+        if matches!(
+            request,
+            ReplRequest::History { .. } | ReplRequest::Reset | ReplRequest::Close
+        ) {
+            return Ok(None);
+        }
+        let rows = sessions.preludes.snapshot()?;
+        let encoded = EncodedMounts::new(&rows)?;
+        Ok(Some(Self { rows, encoded }))
+    }
+}
+
+pub(in crate::repl) struct Pending<'a, 'w> {
+    pub slots: &'a Slots,
+    pub key: &'a SlotKey,
+    pub workspace: &'w Arc<Mutex<ReplWorkspace>>,
+    pub owner: &'a ScopeGuard,
+    pub attached: Option<&'a str>,
+    pub disabled: &'a [String],
+}
+
+impl<'w> Pending<'_, 'w> {
+    fn slot<'s>(
+        &self,
+        slots: &'s mut HashMap<SlotKey, WorkspaceSlot>,
+        ws: &mut ReplWorkspace,
+    ) -> Result<&'s mut WorkspaceSlot, String> {
+        let slot = slots
+            .get_mut(self.key)
+            .filter(|s| Arc::ptr_eq(&s.workspace, self.workspace))
+            .ok_or(STALE)?;
+        if self.owner.is_revoked()
+            || !ws
+                .durable
+                .as_ref()
+                .is_some_and(|d| d.scope.same_epoch(self.owner))
+            || self
+                .attached
+                .is_some_and(|id| id != ws.workspace_id || !slot.visible())
+        {
+            return Err(STALE.into());
+        }
+        // UUID equality alone is insufficient: a LiveOnly loss retains its UUID.
+        // Probe again after the final wait for the slot map.
+        if self.attached.is_some() && !ws.live_janet() {
+            ws.rotate_dead();
+            slot.meta = ws.meta.clone();
+            return Err(STALE.into());
+        }
+        Ok(slot)
+    }
+
+    pub(in crate::repl) async fn admit(
+        &self,
+        intent: Option<Intent>,
+        reply: &Snapshot,
+    ) -> Result<(tokio::sync::MutexGuard<'w, ReplWorkspace>, Turn), String> {
+        let mut ws = tokio::select! {
+            biased;
+            _ = self.owner.revoked() => return Err(STALE.into()),
+            ws = self.workspace.lock() => ws,
+        };
+        let intent = {
+            let mut slots = self.slots.lock().await;
+            let slot = self.slot(&mut slots, &mut ws)?;
+            if self.attached.is_some() {
+                ws.check_attachment(self.disabled)?;
+            }
+            let Some(intent) = intent else {
+                slot.watch.as_mut().unwrap().published = true;
+                return Ok((ws, Turn::Janet(None)));
+            };
+            intent
+        };
+        let live = self.attached.is_some() || ws.live_janet();
+        let disabled = if self.attached.is_some() {
+            &ws.disabled_namespaces
+        } else {
+            self.disabled
+        };
+        let staged = ws.stage(intent, live, reply, disabled).await;
+        let mut slots = self.slots.lock().await;
+        let slot = self.slot(&mut slots, &mut ws)?;
+        let plan = staged?.publish(&mut ws)?;
+        slot.meta = ws.meta.clone();
+        slot.watch.as_mut().unwrap().published = true;
+        Ok((ws, Turn::Janet(plan)))
+    }
+}
+
+type Candidate = Opened<(u64, GenerationContracts)>;
+
+pub(super) enum Stage {
+    Lost(Option<String>),
+    Ready {
+        plan: Box<Plan>,
+        opened: Option<Box<Candidate>>,
+        mounts: MountId,
+    },
+}
+
+impl ReplWorkspace {
+    fn live_janet(&mut self) -> bool {
+        matches!(self.durable.as_ref().unwrap().phase, Phase::Idle { .. })
+            && self
+                .executor
+                .as_mut()
+                .is_some_and(RunnerExecutor::janet_idle)
+    }
+
+    pub(super) async fn stage(
+        &self,
+        intent: Intent,
+        live: bool,
+        reply: &Snapshot,
+        disabled: &[String],
+    ) -> Result<Stage, String> {
+        let d = self.durable.as_ref().unwrap();
+        let Intent { rows, encoded } = intent;
+        let id = encoded.id;
+        let expected = match d.phase {
+            Phase::Idle {
+                live_only: true, ..
+            } if !live => return Ok(Stage::Lost(None)),
+            Phase::Lost => return Ok(Stage::Lost(None)),
+            Phase::Idle { mounts, .. } | Phase::Cold(Some((_, mounts))) => Some(mounts),
+            Phase::Cold(None) => None,
+        };
+        if expected.is_some_and(|mounts| mounts != id) || !self.sessions.preludes.matches(&rows) {
+            return Err(MISMATCH.into());
+        }
+        GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
+        let opened = if live {
+            None
+        } else {
+            let Ok(command) = self.language.runner_command() else {
+                return Ok(Stage::Lost(None));
+            };
+            let open =
+                RunnerExecutor::open_janet(command, &self.store, &d.scope, encoded, |meta| {
+                    if meta.generation == 0
+                        || meta.generation == u64::MAX
+                        || meta.usage.is_some()
+                        || self.catalog.version() != d.version
+                    {
+                        return Err(RestoreError::Invalid);
+                    }
+                    let locks = GenerationContracts::unpack(
+                        &meta.reservations,
+                        &self.catalog,
+                        self.language.as_ref(),
+                        id,
+                        &rows,
+                    )?;
+                    Ok((meta.generation, locks))
+                });
+            let result = tokio::select! {
+                biased;
+                _ = d.scope.revoked() => return Err(STALE.into()),
+                result = open => result,
+            };
+            match result {
+                Err(OpenError::Mismatch) => return Err(MISMATCH.into()),
+                Err(OpenError::Lost(reason)) => return Ok(Stage::Lost(Some(reason.to_string()))),
+                Ok(candidate) => Some(Box::new(candidate)),
+            }
+        };
+        self.stage_plan(rows, id, opened, reply, disabled)
+    }
+
+    pub(super) fn stage_plan(
+        &self,
+        rows: Vec<MountedPrelude>,
+        mounts: MountId,
+        opened: Option<Box<Candidate>>,
+        reply: &Snapshot,
+        disabled: &[String],
+    ) -> Result<Stage, String> {
+        let mut contracts = match (&self.durable.as_ref().unwrap().phase, &opened) {
+            // Before the first Begin, an idle child can die with no image. Only
+            // Empty has the default frontier; verified images have attempt > 0.
+            (Phase::Idle { frontier, .. } | Phase::Cold(Some((frontier, _))), Some(candidate))
+                if *frontier != candidate.frontier =>
+            {
+                return Ok(Stage::Lost(None));
+            }
+            (_, Some(candidate)) => candidate
+                .restored
+                .as_ref()
+                .map(|(_, locks)| locks.clone())
+                .unwrap_or_default(),
+            (_, None) => self.meta.contracts.lock().unwrap().clone(),
+        };
+        let catalog = self.plan_catalog(reply, disabled, rows, &mut contracts);
+        if !contracts.reserve_exports(&catalog.preludes, self.language.as_ref()) {
+            return Err("Janet mounted exports conflict with the workspace catalog.".into());
+        }
+        let reservations = contracts.pack(&self.catalog, mounts).ok_or(OVERFLOW)?;
+        let plan = Box::new(Plan {
+            catalog,
+            contracts,
+            reservations: Some(reservations),
+        });
+        Ok(Stage::Ready {
+            plan,
+            opened,
+            mounts,
+        })
+    }
+}
+
+impl Stage {
+    // Last fallible mount check, under the workspace and slot locks. No registry
+    // guard survives this read. Later remounts affect only the next admission.
+    pub(super) fn publish(self, ws: &mut ReplWorkspace) -> Result<Option<Box<Plan>>, String> {
+        let d = ws.durable.as_mut().unwrap();
+        let (plan, opened, mounts) = match self {
+            Self::Lost(reason) => {
+                if reason.is_some() {
+                    d.failure = reason;
+                }
+                d.restored = false;
+                return Ok(None);
+            }
+            Self::Ready {
+                plan,
+                opened,
+                mounts,
+            } => (plan, opened, mounts),
+        };
+        if !ws.sessions.preludes.matches(&plan.catalog.preludes) {
+            return Err(MISMATCH.into());
+        }
+        d.restored = false;
+        if ws.catalog.version() != d.version {
+            return Ok(None);
+        }
+        if let Some(opened) = opened {
+            ws.rotate_dead();
+            let d = ws.durable.as_mut().unwrap();
+            if let Some((generation, locks)) = opened.restored {
+                ws.generation = generation;
+                *ws.meta.contracts.lock().unwrap() = locks;
+                d.restored = true;
+            }
+            ws.executor = Some(opened.executor);
+            ws.next_submission = opened.frontier.submission;
+            d.phase = Phase::Idle {
+                cursor: opened.cursor,
+                frontier: opened.frontier,
+                mounts,
+                live_only: false,
+            };
+            ws.sync_meta();
+        }
+        Ok(Some(plan))
+    }
+}

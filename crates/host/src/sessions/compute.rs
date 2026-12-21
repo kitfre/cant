@@ -45,7 +45,7 @@ impl SessionManager {
             language: self.language.id.into(),
             source,
             state,
-            preludes: self.preludes.snapshot(),
+            preludes: self.preludes.snapshot()?,
         };
         let value = timeout(
             Duration::from_secs(5),
