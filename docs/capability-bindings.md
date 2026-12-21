@@ -27,7 +27,7 @@ receives the whole admitted catalog so it can resolve name collisions. Its
 `BindingPlan` is shared by the execution frame, capability discovery and REPL
 help for that submission. Tool info builds its own plan using the same rules,
 including frame preflight. A plan contains metadata, not authority: dispatch
-still checks the live route. See [live changes](../README.md#live-capability-changes).
+still checks the live route. See [live capability changes](client-protocol.md#live-capability-changes).
 The adapter edge uses `positional` and the contract byte encoding;
 omission and an explicit empty array are distinct.
 

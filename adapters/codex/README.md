@@ -25,7 +25,7 @@ Start a new Codex session with `cant` still on `PATH`:
 2. **Enable the Cant statusline:** open `/experimental` and enable **Custom status line** (or set `tui_extensions_statusline = true` under `[features]` in `~/.codex/config.toml`), restart Codex, then open `/statusline` → **Choose a status line provider** → **Cant**.
 3. **Verify:** ask Codex to evaluate `(+ 2 3)` for Janet or `2 + 3` for Monty in `repl`. Expect `5`. The footer shows the workspace generation and running jobs.
 
-After [switching languages](../../README.md#switching-languages), restart Codex and its MCP server. Refresh the cached plugin from the current checkout after upgrades. An already running bridge is pinned to its original language, not the latest config file.
+After [switching languages](../../docs/operations.md#switching-languages), restart Codex and its MCP server. Refresh the cached plugin from the current checkout after upgrades. An already running bridge is pinned to its original language, not the latest config file.
 
 ## Hide built-in tools with a Codex profile (`codex -p cant`)
 
