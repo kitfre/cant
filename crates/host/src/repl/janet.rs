@@ -174,6 +174,11 @@ impl Watch {
         key: SlotKey,
     ) -> Self {
         let scope = selected.scope.clone();
+        if let JanetObservation::Managed(id) = &selected.observation {
+            // The slot is still private. Bind before publishing any metadata Arc.
+            Arc::get_mut(&mut ws.meta).expect("new workspace").managed =
+                Some((id.clone(), scope.clone()));
+        }
         ws.durable = Some(Durable {
             scope: scope.clone(),
             phase: Phase::Cold(None),
@@ -233,12 +238,15 @@ impl ReplWorkspace {
         d.phase = Phase::Cold(Some((frontier, mounts)));
         self.installed_catalog = None;
         self.workspace_id = Uuid::new_v4().to_string();
-        self.meta = Arc::new(WorkspaceMeta::new(
-            self.session_id.clone(),
-            &self.cwd,
-            self.workspace_id.clone(),
-            self.language.identity().id,
-        ));
+        self.meta = Arc::new(WorkspaceMeta {
+            managed: self.meta.managed.clone(),
+            ..WorkspaceMeta::new(
+                self.session_id.clone(),
+                &self.cwd,
+                self.workspace_id.clone(),
+                self.language.identity().id,
+            )
+        });
         self.outputs = Default::default();
         self.pins = Default::default();
         self.file_coverage = Default::default();

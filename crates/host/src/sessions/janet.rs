@@ -1,5 +1,7 @@
 //! Resolve durable ownership before queuing, separately from the original REPL key.
-use super::{DrainPhase, InteractiveDriver, SessionManager, SessionSummary, StartSessionOpts};
+use super::{
+    DrainPhase, InteractiveDriver, SessionEntry, SessionManager, SessionSummary, StartSessionOpts,
+};
 use crate::pool::runtime::Writer;
 use crate::store::janet::{Fault, Partition, Scope, ScopeGuard};
 use cant_protocol::daemon::{ReplLaunchId, ReplRoomRoute};
@@ -35,7 +37,63 @@ impl Drop for Published {
     }
 }
 
+fn indirect(sid: &str) -> bool {
+    sid.starts_with("codex-")
+        || sid.starts_with("worker-")
+        || sid.starts_with("pi-worker-")
+        || sid
+            .strip_prefix("mcp-")
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl SessionEntry {
+    fn pi_launch(&self, sid: &str, id: &ReplLaunchId) -> Option<&CancellationToken> {
+        let launch = self.runtime.janet_launch.as_ref()?;
+        (self.summary.id == sid
+            && self.summary.driver == "pi"
+            && &launch.id == id
+            && self.runtime.active()
+            && !launch.stop.is_cancelled())
+        .then_some(&launch.stop)
+    }
+}
+
 impl SessionManager {
+    pub(crate) fn janet_launches_enabled(&self) -> bool {
+        self.janet_launches.get().is_some()
+    }
+
+    pub(crate) fn check_legacy_adapter(&self, sid: &str) -> Result<(), String> {
+        if self.janet_launches_enabled()
+            && (sid.starts_with("sess_") || indirect(sid) || self.has_session(sid))
+        {
+            return Err("Managed sessions require a launch-bound adapter".into());
+        }
+        Ok(())
+    }
+
+    // Publication and enqueue must be synchronous with the launch check. The
+    // caller may take the hub lock here, never wait for a socket or a reply.
+    pub(crate) fn with_pi<T>(
+        &self,
+        sid: &str,
+        id: &ReplLaunchId,
+        f: impl FnOnce(&CancellationToken) -> T,
+    ) -> Result<T, String> {
+        let stale = "Stale managed Pi launch";
+        if !self.janet_launches_enabled() || indirect(sid) {
+            return Err(stale.into());
+        }
+        let _gate = self.admit()?;
+        let inner = self.inner.lock().unwrap();
+        let stop = inner
+            .sessions
+            .get(sid)
+            .and_then(|entry| entry.pi_launch(sid, id))
+            .ok_or(stale)?;
+        Ok(f(stop))
+    }
+
     pub(crate) fn enable_janet_launches(&self) {
         self.janet_launches.get_or_init(|| ());
     }
@@ -58,7 +116,7 @@ impl SessionManager {
         summary: &SessionSummary,
         requested: Option<InteractiveDriver>,
     ) -> Result<(), String> {
-        if self.janet_launches.get().is_some()
+        if self.janet_launches_enabled()
             && (summary.id.is_empty() || summary.id.trim() != summary.id || summary.id.len() > 512)
         {
             return Err("Invalid managed Janet session ID".into());
@@ -80,7 +138,7 @@ impl SessionManager {
         parent: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(), String> {
-        if self.janet_launches.get().is_none() {
+        if !self.janet_launches_enabled() {
             return Ok(());
         }
         if driver != "pi" {
@@ -112,14 +170,7 @@ impl SessionManager {
         if sid.is_empty() || sid.len() > 512 || cwd.len() > 4096 || !Path::new(cwd).is_absolute() {
             return Err(Fault::Invalid);
         }
-        if alias.is_some()
-            || sid.starts_with("codex-")
-            || sid.starts_with("worker-")
-            || sid.starts_with("pi-worker-")
-            || sid
-                .strip_prefix("mcp-")
-                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-        {
+        if alias.is_some() || indirect(sid) {
             return Err(Fault::Stale);
         }
         let proof = self
@@ -140,16 +191,10 @@ impl SessionManager {
         // could revoke zero scopes between validating a route and publishing it.
         let (partition, runtime, _permit) = match (entry, observation) {
             (Some(entry), JanetObservation::Managed(id)) => {
-                let launch = entry.runtime.janet_launch.as_ref().ok_or(Fault::Stale)?;
-                if &launch.id != id
-                    || !entry.runtime.active()
-                    || entry.summary.driver != "pi"
-                    || entry.summary.id != sid
-                    || entry.summary.cwd != cwd
-                {
+                if entry.summary.cwd != cwd {
                     return Err(Fault::Stale);
                 }
-                let runtime = Some(launch.stop.clone());
+                let runtime = Some(entry.pi_launch(sid, id).ok_or(Fault::Stale)?.clone());
                 match &entry.summary.channel_id {
                     Some(id) => (
                         Partition::Channel(id.clone()),

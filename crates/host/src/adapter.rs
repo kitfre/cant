@@ -16,6 +16,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+mod managed;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+use cant_protocol::daemon::ReplLaunchId;
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+pub(crate) use managed::ManagedAttach;
+
 impl From<ExternalCapabilitySpec> for CapabilityMeta {
     fn from(spec: ExternalCapabilitySpec) -> Self {
         CapabilityMeta {
@@ -70,6 +77,8 @@ pub struct AdapterSession {
     pub driver_name: Option<String>,
     pub outbound: mpsc::Sender<DaemonResponse>,
     hub: Weak<RwLock<HubInner>>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    managed: Option<managed::Binding>,
     pub pending_caps: Mutex<HashMap<String, CapabilityReply>>,
     pub pending_workers: Mutex<HashMap<String, PendingWorker>>,
 }
@@ -171,6 +180,25 @@ impl AdapterSession {
         (caps, rejected)
     }
 
+    // Serialize reply acceptance with replacement and detach, including
+    // when a managed caller invoked a daemon-wide adapter.
+    fn take_reply(&self, call_id: &str) -> Option<CapabilityReply> {
+        let hub = self.hub.upgrade()?;
+        let guard = hub.read().unwrap();
+        let registration = match self {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            Self {
+                managed: Some(binding),
+                ..
+            } => guard.live_managed(&binding.launch)?,
+            _ => guard.by_adapter_id.get(&self.adapter_id)?,
+        };
+        if !std::ptr::eq(registration.session.as_ref(), self) {
+            return None;
+        }
+        self.pending_caps.lock().unwrap().remove(call_id)
+    }
+
     pub fn resolve_result(
         &self,
         call_id: &str,
@@ -178,7 +206,7 @@ impl AdapterSession {
         value: Option<Value>,
         error: Option<String>,
     ) {
-        if let Some(tx) = self.pending_caps.lock().unwrap().remove(call_id) {
+        if let Some(tx) = self.take_reply(call_id) {
             if ok {
                 let _ = tx.send(Ok(value.unwrap_or(Value::Null)));
             } else {
@@ -241,50 +269,104 @@ impl Capability for ExternalAdapterCapability {
         args: Value,
         name: &str,
     ) -> Result<Value, CapabilityError> {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some((launch, scope)) = ctx.workspace.managed_caller() {
+            return self.call_managed(ctx, launch, scope, args, name).await;
+        }
+        let hub = self
+            .adapter
+            .hub
+            .upgrade()
+            .ok_or_else(|| CapabilityError::NotFound(self.meta.public_name()))?;
+        let pending = {
+            let guard = hub.read().unwrap();
+            self.enqueue(
+                guard.registrations(Some(&ctx.session_id)),
+                &ctx.session_id,
+                args,
+                name,
+                || true,
+            )?
+        };
+        pending.receive().await
+    }
+}
+
+impl ExternalAdapterCapability {
+    // The caller holds the hub read lock through the non-blocking send.
+    fn enqueue<'a>(
+        &self,
+        registrations: impl Iterator<Item = (AdapterScope, &'a Arc<ExternalAdapterCapability>)>,
+        sid: &str,
+        args: Value,
+        name: &str,
+        live: impl FnOnce() -> bool,
+    ) -> Result<PendingCall<'_>, CapabilityError> {
         let unavailable = || CapabilityError::NotFound(self.meta.public_name());
         let adapter = &self.adapter;
-        let hub = adapter.hub.upgrade().ok_or_else(unavailable)?;
-        let (tx, rx) = oneshot::channel();
-        {
-            // Recheck identity and exact-tool precedence through enqueue.
-            // Never wait for a replaced or stalled connection to drain.
-            let guard = hub.read().unwrap();
-            let mut current = false;
-            let mut claims = Claims::default();
-            for (_, cap) in guard.registrations(Some(&ctx.session_id)) {
-                let winner = claims.register(&cap.meta);
-                if std::ptr::eq(cap.as_ref(), self) {
-                    current = winner;
-                }
+        let mut current = false;
+        let mut claims = Claims::default();
+        for (_, cap) in registrations {
+            let winner = claims.register(&cap.meta);
+            if std::ptr::eq(cap.as_ref(), self) {
+                current = winner;
             }
-            if !current
-                || claims.fallbacks.contains(&self.meta.api_path)
-                || (name != self.meta.tool_name && claims.tools.contains(name))
-            {
-                return Err(unavailable());
-            }
-            let permit = adapter.outbound.try_reserve().map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => CapabilityError::exec(
-                    "AdapterBusyError",
-                    "Adapter queue is full; call not sent.",
-                ),
-                mpsc::error::TrySendError::Closed(_) => unavailable(),
-            })?;
-            let call_id = format!("extc_{}", Uuid::new_v4().simple());
-            adapter
-                .pending_caps
-                .lock()
-                .unwrap()
-                .insert(call_id.clone(), tx);
-            permit.send(DaemonResponse::InvokeCapability {
-                caller_session_id: Some(ctx.session_id.clone()),
-                call_id,
-                tool_name: self.meta.tool_name.clone(),
-                args,
-            });
         }
+        if !current
+            || claims.fallbacks.contains(&self.meta.api_path)
+            || (name != self.meta.tool_name && claims.tools.contains(name))
+        {
+            return Err(unavailable());
+        }
+        let permit = adapter.outbound.try_reserve().map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                CapabilityError::exec("AdapterBusyError", "Adapter queue is full; call not sent.")
+            }
+            mpsc::error::TrySendError::Closed(_) => unavailable(),
+        })?;
+        let (tx, rx) = oneshot::channel();
+        let call_id = format!("extc_{}", Uuid::new_v4().simple());
+        let mut pending = adapter.pending_caps.lock().unwrap();
+        // Revocation can race the claims scan or pending lock. This final
+        // check commits the send; queued effects cannot be recalled.
+        if !live() {
+            return Err(unavailable());
+        }
+        pending.insert(call_id.clone(), tx);
+        permit.send(DaemonResponse::InvokeCapability {
+            caller_session_id: Some(sid.into()),
+            call_id: call_id.clone(),
+            tool_name: self.meta.tool_name.clone(),
+            args,
+        });
+        Ok(PendingCall {
+            adapter,
+            call_id,
+            rx,
+        })
+    }
+}
 
-        match rx.await {
+// Also clean up on scope revocation or a dropped caller future.
+struct PendingCall<'a> {
+    adapter: &'a AdapterSession,
+    call_id: String,
+    rx: oneshot::Receiver<Result<Value, (String, String)>>,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.adapter
+            .pending_caps
+            .lock()
+            .unwrap()
+            .remove(&self.call_id);
+    }
+}
+
+impl PendingCall<'_> {
+    async fn receive(mut self) -> Result<Value, CapabilityError> {
+        match (&mut self.rx).await {
             Ok(Ok(val)) => Ok(val),
             Ok(Err((name, msg))) => Err(CapabilityError::exec(name, msg)),
             Err(_) => Err(CapabilityError::exec(
@@ -302,6 +384,8 @@ struct Registration {
 
 #[derive(Default)]
 struct HubInner {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    managed: HashMap<ReplLaunchId, Registration>,
     by_adapter_id: HashMap<String, Registration>,
     /// Maps session_id -> active session-scoped adapter_id
     by_session: HashMap<String, String>,
@@ -410,6 +494,8 @@ impl AdapterHub {
             driver_name: driver_name.clone(),
             outbound,
             hub: Arc::downgrade(&self.inner),
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            managed: None,
             pending_caps: Mutex::new(HashMap::new()),
             pending_workers: Mutex::new(HashMap::new()),
         });
@@ -445,6 +531,11 @@ impl AdapterHub {
     }
 
     pub fn detach(&self, session: &Arc<AdapterSession>) {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if let Some(binding) = &session.managed {
+            self.detach_managed(session, binding);
+            return;
+        }
         {
             let mut g = self.inner.write().unwrap();
             if !g
@@ -596,7 +687,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn spec(tool_name: &str, api_path: &[&str], desc: &str) -> ExternalCapabilitySpec {
+    pub(super) fn spec(tool_name: &str, api_path: &[&str], desc: &str) -> ExternalCapabilitySpec {
         ExternalCapabilitySpec {
             tool_name: tool_name.into(),
             api_path: api_path.iter().map(|s| (*s).into()).collect(),

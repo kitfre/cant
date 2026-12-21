@@ -202,9 +202,19 @@ impl Worker {
             .ok_or_else(|| CapabilityError::invalid_args("task", "Missing 'task'."))?;
         let cwd = resolve_worker_cwd(&ctx.cwd, args.get("cwd").and_then(Value::as_str));
         check_worker(ctx, &cwd)?;
+        let driver = worker_driver(args, &ctx.worker_driver)?;
+        // A launch-bound interactive adapter is not a one-shot worker. Never
+        // fall back to an unrelated Pi registration, even for direct callers.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if driver.trim() == "pi" && ctx.sessions.janet_launches_enabled() {
+            return Err(CapabilityError::exec(
+                "WorkerUnavailable",
+                "Pi workers are unavailable with Janet checkpoints.",
+            ));
+        }
         let timeout = args.get("timeoutSec").and_then(Value::as_u64);
         Ok(Self {
-            driver: worker_driver(args, &ctx.worker_driver)?.to_owned(),
+            driver: driver.to_owned(),
             spec: WorkerSpec {
                 name: args
                     .get("name")

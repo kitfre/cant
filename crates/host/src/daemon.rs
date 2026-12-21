@@ -10,6 +10,7 @@ use cant_protocol::daemon::{
 };
 use cant_protocol::display::Display;
 use cant_protocol::runner::{encode_frame, DEFAULT_MAX_PROTOCOL_BYTES};
+use serde::Deserialize;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -405,12 +406,14 @@ async fn serve_epoch(
     Ok(restart)
 }
 
+fn field_present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de).map(|_| true)
+}
+
 // DaemonRequest requires the right selector for each scoped variant, but ignores
 // unrelated fields for compatibility. Scan just the REPL envelope for extras:
 // aliases make any two selectors a duplicate, even with escaped keys or nulls.
 fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
-    use serde::Deserialize;
-
     #[derive(Deserialize)]
     struct Envelope {
         #[serde(
@@ -418,19 +421,20 @@ fn valid_repl_selector(line: &str, target: ReplTarget<'_>) -> bool {
             rename = "launch",
             alias = "route",
             alias = "workspace_id",
-            deserialize_with = "present"
+            deserialize_with = "field_present"
         )]
         selected: bool,
-    }
-    fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
-        serde::de::IgnoredAny::deserialize(de).map(|_| true)
     }
 
     serde_json::from_str::<Envelope>(line)
         .is_ok_and(|fields| fields.selected != matches!(target, ReplTarget::Plain))
 }
 
-async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: CancellationToken) {
+pub(crate) async fn handle_client(
+    stream: UnixStream,
+    manager: Arc<ReplManager>,
+    shutdown: CancellationToken,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
@@ -496,27 +500,30 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 .await;
                 return;
             }
-            DaemonRequest::AttachAdapter {
-                private_room_aware,
-                adapter_id,
-                session_id,
-                scope,
-                capabilities,
-                worker_driver,
-            } => {
-                run_adapter_connection(
-                    private_room_aware,
-                    adapter_id,
-                    session_id,
-                    scope,
-                    capabilities,
-                    worker_driver,
+            DaemonRequest::AttachAdapter { .. } | DaemonRequest::AttachManagedV1 { .. } => {
+                if run_adapter_connection(
+                    req,
+                    line.as_bytes(),
                     reader,
-                    write_half,
-                    manager,
-                    shutdown,
+                    &mut write_half,
+                    &manager,
+                    &shutdown,
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    // Detach before reporting a protocol fault, even if the peer stopped reading.
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        write_response(
+                            &mut write_half,
+                            &mut DaemonResponse::Error {
+                                message: "Adapter attachment or message rejected.".into(),
+                            },
+                        ),
+                    )
+                    .await;
+                }
                 return;
             }
             _ => {}
@@ -1490,11 +1497,14 @@ async fn handle_client(stream: UnixStream, manager: Arc<ReplManager>, shutdown: 
                 }
             }
             DaemonRequest::UpdateCapabilities { .. }
+            | DaemonRequest::UpdateManagedCapabilitiesV1 { .. }
             | DaemonRequest::AdapterResult { .. }
             | DaemonRequest::AdapterWorkerProgress { .. } => DaemonResponse::Error {
                 message: "Adapter messages require an active AttachAdapter connection.".into(),
             },
-            DaemonRequest::Subscribe { .. } | DaemonRequest::AttachAdapter { .. } => unreachable!(),
+            DaemonRequest::Subscribe { .. }
+            | DaemonRequest::AttachAdapter { .. }
+            | DaemonRequest::AttachManagedV1 { .. } => unreachable!(),
         };
 
         if let Some(token) = ack {
@@ -1924,99 +1934,214 @@ async fn run_subscription(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_adapter_connection(
-    private_room_aware: bool,
-    adapter_id: String,
-    session_id: String,
-    scope: cant_protocol::daemon::AdapterScope,
-    capabilities: Vec<cant_protocol::daemon::ExternalCapabilitySpec>,
-    worker_driver: Option<String>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
-    manager: Arc<ReplManager>,
-    shutdown: CancellationToken,
-) {
-    let (out_tx, mut out_rx) = mpsc::channel::<DaemonResponse>(64);
-    let (session, rejected_capabilities) = manager.adapters().attach(
-        adapter_id.clone(),
-        session_id,
-        scope,
-        private_room_aware,
-        worker_driver,
-        capabilities,
-        out_tx,
-    );
+// A launch belongs only on AttachManagedV1. In particular, a legacy attach
+// must not silently discard a launch (even null) as an unknown field.
+fn unstamped_adapter_frame(frame: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(default, deserialize_with = "field_present")]
+        launch: bool,
+    }
+    serde_json::from_slice::<Envelope>(frame).is_ok_and(|fields| !fields.launch)
+}
 
-    if write_response(
-        &mut write_half,
-        &mut DaemonResponse::AdapterAttached {
-            adapter_id: adapter_id.clone(),
+struct AdapterConnection<'a> {
+    manager: &'a ReplManager,
+    session: Arc<crate::adapter::AdapterSession>,
+    // None is legacy; zero precedes the first managed update.
+    revision: Option<u64>,
+}
+
+impl Drop for AdapterConnection<'_> {
+    fn drop(&mut self) {
+        self.manager.adapters().detach(&self.session);
+    }
+}
+
+impl<'a> AdapterConnection<'a> {
+    fn attach(
+        manager: &'a ReplManager,
+        request: DaemonRequest,
+        frame: &[u8],
+        outbound: mpsc::Sender<DaemonResponse>,
+    ) -> Option<(Self, DaemonResponse)> {
+        if !frame.ends_with(b"\n") {
+            return None;
+        }
+        let (session, rejected_capabilities, revision) = match request {
+            DaemonRequest::AttachAdapter {
+                private_room_aware,
+                adapter_id,
+                session_id,
+                scope,
+                capabilities,
+                worker_driver,
+            } if unstamped_adapter_frame(frame) => {
+                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                manager.sessions().check_legacy_adapter(&session_id).ok()?;
+                let (session, rejected) = manager.adapters().attach(
+                    adapter_id,
+                    session_id,
+                    scope,
+                    private_room_aware,
+                    worker_driver,
+                    capabilities,
+                    outbound,
+                );
+                (session, rejected, None)
+            }
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            DaemonRequest::AttachManagedV1 {
+                adapter_id,
+                session_id,
+                launch,
+                private_room_aware,
+                capabilities,
+                scope: cant_protocol::daemon::AdapterScope::Session,
+                worker_driver: None,
+            } => {
+                let attach = crate::adapter::ManagedAttach {
+                    adapter_id,
+                    session_id,
+                    launch,
+                    private_room_aware,
+                    capabilities,
+                };
+                let session = manager
+                    .adapters()
+                    .attach_managed(manager.sessions(), attach, outbound)
+                    .ok()?;
+                (session, vec![], Some(0))
+            }
+            _ => return None,
+        };
+        let ack = DaemonResponse::AdapterAttached {
+            adapter_id: session.adapter_id.clone(),
             rejected_capabilities,
-        },
-    )
-    .await
-    .is_err()
-    {
-        manager.adapters().detach(&session);
-        return;
+        };
+        Some((
+            Self {
+                manager,
+                session,
+                revision,
+            },
+            ack,
+        ))
     }
 
-    let mut line = String::new();
-    loop {
-        line.clear();
-        tokio::select! {
-            _ = shutdown.cancelled() => break,
-            Some(mut msg) = out_rx.recv() => {
-                if write_response(&mut write_half, &mut msg).await.is_err() {
-                    break;
-                }
+    fn incoming(&mut self, frame: &[u8]) -> Result<Option<DaemonResponse>, ()> {
+        let request = match serde_json::from_slice::<DaemonRequest>(frame) {
+            Ok(req) if unstamped_adapter_frame(frame) => req,
+            Err(_) if self.revision.is_none() => return Ok(None),
+            _ => return Err(()),
+        };
+        match (self.revision, request) {
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            (
+                Some(last),
+                DaemonRequest::UpdateManagedCapabilitiesV1 {
+                    revision,
+                    capabilities,
+                },
+            ) if revision > last && (last != 0 || revision == 1) => {
+                self.session
+                    .update_managed(self.manager.sessions(), capabilities)
+                    .map_err(|_| ())?;
+                self.revision = Some(revision);
+                Ok(Some(DaemonResponse::ManagedCapabilitiesUpdated {
+                    revision,
+                }))
             }
-            read_res = reader.read_line(&mut line) => {
-                match read_res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) if n > DEFAULT_MAX_PROTOCOL_BYTES => break,
-                    Ok(_) => {
-                        let Ok(req) = serde_json::from_str::<DaemonRequest>(line.trim_end()) else {
-                            continue;
-                        };
-                        match req {
-                            DaemonRequest::UpdateCapabilities { capabilities } => {
-                                let rejected = session.set_capabilities(capabilities);
-                                if !rejected.is_empty() {
-                                    let summary = rejected
-                                        .iter()
-                                        .map(|r| format!("{} ({:?}): {}", r.tool_name, r.api_path, r.reason))
-                                        .collect::<Vec<_>>()
-                                        .join("; ");
-                                    if write_response(
-                                        &mut write_half,
-                                        &mut DaemonResponse::Error {
-                                            message: format!("Rejected {} external capability spec(s): {summary}", rejected.len()),
-                                        },
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                            DaemonRequest::AdapterResult { call_id, ok, value, error } => {
-                                session.resolve_result(&call_id, ok, value, error);
-                            }
-                            DaemonRequest::AdapterWorkerProgress { call_id, chunk } => {
-                                session.forward_progress(&call_id, chunk);
-                            }
-                            _ => {}
-                        }
+            (None, DaemonRequest::UpdateCapabilities { capabilities }) => {
+                let rejected = self.session.set_capabilities(capabilities);
+                Ok((!rejected.is_empty()).then(|| {
+                    let summary = rejected
+                        .iter()
+                        .map(|r| format!("{} ({:?}): {}", r.tool_name, r.api_path, r.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    DaemonResponse::Error {
+                        message: format!(
+                            "Rejected {} external capability spec(s): {summary}",
+                            rejected.len()
+                        ),
                     }
-                }
+                }))
             }
+            (
+                _,
+                DaemonRequest::AdapterResult {
+                    call_id,
+                    ok,
+                    value,
+                    error,
+                },
+            ) => {
+                self.session.resolve_result(&call_id, ok, value, error);
+                Ok(None)
+            }
+            (None, DaemonRequest::AdapterWorkerProgress { call_id, chunk }) => {
+                self.session.forward_progress(&call_id, chunk);
+                Ok(None)
+            }
+            (_, DaemonRequest::UpdateManagedCapabilitiesV1 { .. }) | (Some(_), _) => Err(()),
+            _ => Ok(None),
         }
     }
+}
 
-    manager.adapters().detach(&session);
+async fn run_adapter_connection(
+    request: DaemonRequest,
+    frame: &[u8],
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    manager: &ReplManager,
+    shutdown: &CancellationToken,
+) -> Result<(), ()> {
+    use tokio::io::AsyncReadExt;
+
+    let (tx, mut outbound) = mpsc::channel(64);
+    let (mut connection, ack) = AdapterConnection::attach(manager, request, frame, tx).ok_or(())?;
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    let closed = connection
+        .session
+        .managed_closed()
+        .cloned()
+        .unwrap_or_else(|| shutdown.clone());
+    #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+    let closed = shutdown;
+
+    // ACKs precede the next read or queued invocation. All writes (including
+    // the first ACK) must be interruptible without retrying a partial frame.
+    let mut next = Some(ack);
+    let limit = DEFAULT_MAX_PROTOCOL_BYTES as u64 + 1;
+    let mut reader = reader.take(limit);
+    let mut line = Vec::new();
+    loop {
+        if let Some(mut response) = next.take() {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = closed.cancelled() => return Ok(()),
+                sent = write_response(writer, &mut response) => if sent.is_err() { return Ok(()); },
+            }
+        }
+        // read_until retains partial bytes if outbound wins the race. Keep
+        // the same byte budget and buffer until the whole NDJSON frame arrives.
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = closed.cancelled() => return Ok(()),
+            read = reader.read_until(b'\n', &mut line) => {
+                if matches!(read, Err(_) | Ok(0)) || line.len() > DEFAULT_MAX_PROTOCOL_BYTES || !line.ends_with(b"\n") {
+                    return Ok(());
+                }
+                next = connection.incoming(&line)?;
+                line.clear();
+                reader.set_limit(limit);
+            }
+            Some(response) = outbound.recv() => next = Some(response),
+        }
+    }
 }
 
 // Keep the optional annotation from crowding out the original reply. Only
@@ -3728,6 +3853,101 @@ pub(crate) mod tests {
 
         shutdown.cancel();
         let _ = sub_task.await;
+    }
+
+    #[tokio::test]
+    async fn adapter_rejects_stamped_legacy_and_unavailable_managed_attaches() {
+        let manager = test_manager();
+        let legacy = r#"{"type":"attach_adapter","adapter_id":"bridge","session_id":"visitor","scope":"global","extra":{"launch":"nested"}}"#;
+        assert!(matches!(
+            raw_rpc(&manager, legacy).await,
+            DaemonResponse::AdapterAttached { .. }
+        ));
+        for frame in [
+            legacy.replace("\"extra\"", r#""launch":"demo-launch","extra""#),
+            legacy.replace("\"extra\"", r#""la\u0075nch":null,"extra""#),
+            r#"{"type":"attach_managed_v1","session_id":"visitor","launch":"demo-launch","adapter_id":"bridge","scope":"session","private_room_aware":true,"capabilities":[]}"#.into(),
+        ] {
+            assert!(matches!(raw_rpc(&manager, &frame).await, DaemonResponse::Error { message } if !message.contains("demo-launch")));
+        }
+    }
+
+    const DEMO_ATTACH: &[u8] = b"{\"type\":\"attach_adapter\",\"adapter_id\":\"bridge\",\"session_id\":\"visitor\",\"worker_driver\":\"demo\"}\n";
+
+    #[tokio::test]
+    async fn adapter_preserves_partial_reply_across_output_and_refuses_crossed_updates() {
+        let manager = test_manager();
+        let (server, client) = UnixStream::pair().unwrap();
+        let (reader, mut writer) = client.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let reply =
+            "{\"type\":\"adapter_result\",\"call_id\":\"one\",\"ok\":true,\"value\":\"é\"}\n";
+        let (head, tail) = reply.as_bytes().split_at(reply.find('é').unwrap() + 1);
+        writer.write_all(DEMO_ATTACH).await.unwrap();
+        writer.write_all(head).await.unwrap();
+        let task = tokio::spawn(handle_client(
+            server,
+            manager.clone(),
+            CancellationToken::new(),
+        ));
+        timeout(Duration::from_secs(2), async {
+            let ack = lines.next_line().await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_str(&ack).unwrap(), DaemonResponse::AdapterAttached { .. }));
+            let adapter = manager.adapters().driver_adapter("demo").unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            adapter.pending_caps.lock().unwrap().insert("one".into(), tx);
+            adapter.outbound.try_send(DaemonResponse::Ok).unwrap();
+            let output = lines.next_line().await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_str(&output).unwrap(), DaemonResponse::Ok));
+            writer.write_all(tail).await.unwrap();
+            assert_eq!(rx.await.unwrap().unwrap(), "é");
+
+            writer.write_all(b"{\"type\":\"update_managed_capabilities_v1\",\"revision\":1,\"capabilities\":[]}\n").await.unwrap();
+            let error = lines.next_line().await.unwrap().unwrap();
+            assert!(matches!(serde_json::from_str(&error).unwrap(), DaemonResponse::Error {..}));
+            assert!(lines.next_line().await.unwrap().is_none());
+            task.await.unwrap();
+            assert!(manager.adapters().driver_adapter("demo").is_none());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adapter_blocked_first_ack_is_cancellable_and_fails_pending_calls() {
+        let manager = test_manager();
+        let (server, _unread) = UnixStream::pair().unwrap();
+        server.writable().await.unwrap();
+        // Fill the socket before attachment so even the first ACK has to wait.
+        while server.try_write(&[0; 8192]).is_ok() {}
+        let (reader, mut writer) = server.into_split();
+        let stop = CancellationToken::new();
+        let serving = run_adapter_connection(
+            serde_json::from_slice(DEMO_ATTACH).unwrap(),
+            DEMO_ATTACH,
+            BufReader::new(reader),
+            &mut writer,
+            &manager,
+            &stop,
+        );
+        tokio::pin!(serving);
+        tokio::select! {
+            biased;
+            _ = &mut serving => panic!("attachment unexpectedly ended"),
+            _ = std::future::ready(()) => {}
+        }
+        let adapter = manager.adapters().driver_adapter("demo").unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        adapter
+            .pending_caps
+            .lock()
+            .unwrap()
+            .insert("one".into(), tx);
+        stop.cancel();
+        timeout(Duration::from_secs(2), serving)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager.adapters().driver_adapter("demo").is_none());
+        assert!(rx.await.unwrap().is_err());
     }
 
     #[tokio::test]

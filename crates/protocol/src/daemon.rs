@@ -1579,6 +1579,22 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_driver: Option<String>,
     },
+    /// A single interactive launch's session-scoped capabilities, never a worker.
+    AttachManagedV1 {
+        session_id: String,
+        launch: ReplLaunchId,
+        adapter_id: String,
+        scope: AdapterScope,
+        private_room_aware: bool,
+        capabilities: Vec<ExternalCapabilitySpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker_driver: Option<String>,
+    },
+    /// Replace the entire managed list. Revisions start at one on each connection.
+    UpdateManagedCapabilitiesV1 {
+        revision: u64,
+        capabilities: Vec<ExternalCapabilitySpec>,
+    },
     /// Update the attached adapter's live external capability list (e.g. when MCP servers connect/disconnect).
     UpdateCapabilities {
         capabilities: Vec<ExternalCapabilitySpec>,
@@ -2106,6 +2122,10 @@ pub enum DaemonResponse {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rejected_capabilities: Vec<RejectedCapability>,
     },
+    /// The entire managed capability batch was accepted on this connection.
+    ManagedCapabilitiesUpdated {
+        revision: u64,
+    },
     InvokeCapability {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caller_session_id: Option<String>,
@@ -2129,6 +2149,37 @@ pub enum DaemonResponse {
 #[cfg(test)]
 mod tests {
     use super::{collect_forwarded_env, JobSummary, PermissionRequest};
+
+    #[test]
+    fn managed_adapter_requires_explicit_launch_scope_and_versioned_updates() {
+        use super::{DaemonRequest, DaemonResponse};
+        use serde_json::json;
+
+        let attach = json!({
+            "type":"attach_managed_v1", "session_id":"visitor", "launch":"demo-launch",
+            "adapter_id":"demo", "scope":"session", "private_room_aware":true, "capabilities":[]
+        });
+        for field in ["launch", "scope", "capabilities"] {
+            let mut incomplete = attach.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<DaemonRequest>(incomplete).is_err());
+        }
+        let mut update = json!({"type":"update_managed_capabilities_v1", "capabilities":[]});
+        assert!(serde_json::from_value::<DaemonRequest>(update.clone()).is_err());
+        update["revision"] = json!(1);
+        for wire in [attach, update] {
+            let req: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert!(!format!("{req:?}").contains("demo-launch"));
+            assert_eq!(serde_json::to_value(req).unwrap(), wire);
+        }
+        let ack = json!({"type":"managed_capabilities_updated", "revision":1});
+        let reply: DaemonResponse = serde_json::from_value(ack.clone()).unwrap();
+        assert!(matches!(
+            reply,
+            DaemonResponse::ManagedCapabilitiesUpdated { revision: 1 }
+        ));
+        assert_eq!(serde_json::to_value(reply).unwrap(), ack);
+    }
 
     #[test]
     fn repl_managed_v1_requires_a_launch_and_cannot_decode_as_legacy() {

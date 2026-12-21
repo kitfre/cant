@@ -50,6 +50,42 @@ struct Idle {
 }
 
 impl ReplManager {
+    pub(crate) async fn managed_test_context(
+        &self,
+        key: &WorkspaceKey,
+        launch: &ReplLaunchId,
+    ) -> CallContext {
+        let (reply, ()) = self
+            .run_target(
+                key.clone(),
+                history(),
+                ReplTarget::Managed(launch),
+                |_, _| (),
+            )
+            .await
+            .unwrap();
+        assert!(!reply.is_error);
+        let selected = self
+            .select_janet(
+                &mut key.clone(),
+                None,
+                &Default::default(),
+                ReplTarget::Attached(&reply.workspace_id),
+            )
+            .await
+            .unwrap();
+        let slot = selected.original.unwrap();
+        let mut ws = slot.lock().await;
+        let (id, scope) = ws.meta.managed_caller().unwrap();
+        assert!(id == launch && scope.same_epoch(&selected.scope) && !scope.is_revoked());
+        let reply = self.sessions.reply_routes.snapshot(&key.session_id);
+        let (plan, contracts) = ws.snapshot_catalog(&reply).ok().unwrap();
+        let ctx = ws.bind_catalog(plan, contracts, key.env.clone()).ctx;
+        // There is no installed runner in this admission-only fixture.
+        ws.installed_catalog = None;
+        ctx
+    }
+
     pub(crate) fn for_janet_admission_test(store: StateStore) -> Self {
         store.enable_janet().unwrap();
         let mut mgr = ReplManager::with_store(
@@ -193,6 +229,123 @@ impl Idle {
         assert!(!current.active);
         current.workspace_id
     }
+}
+
+#[tokio::test]
+async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
+    use crate::store::janet::{Partition, Scope};
+    use cant_protocol::daemon::{AdapterScope, ExternalCapabilitySpec};
+
+    let f = Idle::new(false).await;
+    let mut key = f.key.clone();
+    key.session_id = "sess_demo".into();
+    key.worker_driver = "pi".into();
+    crate::jobs::agents::register(&f.mgr.catalog);
+    let mut ws = ReplWorkspace::new(key.clone(), &f.mgr);
+    // Seed a legacy SID registration below the socket gate. It must not be
+    // used even when the current launch has no connected local provider.
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    for (scope, name) in [
+        (AdapterScope::Session, "local"),
+        (AdapterScope::Global, "shared"),
+    ] {
+        let spec = ExternalCapabilitySpec {
+            tool_name: format!("demo/{name}"),
+            api_path: vec!["demo".into(), name.into()],
+            description: name.into(),
+            params_schema: json!({}),
+            result_schema: json!({}),
+            steel_positional: None,
+        };
+        let (_, rejected) = ws.adapters.attach(
+            name.into(),
+            key.session_id.clone(),
+            scope,
+            false,
+            None,
+            vec![spec],
+            tx.clone(),
+        );
+        assert!(rejected.is_empty());
+    }
+    assert_eq!(
+        ws.snapshot_catalog(&Snapshot::default())
+            .ok()
+            .unwrap()
+            .0
+            .extra
+            .len(),
+        2
+    );
+    let launch = ReplLaunchId(Uuid::new_v4().to_string());
+    let scope = f
+        .mgr
+        .store
+        .janet_guard(
+            Scope {
+                sid: key.session_id.clone(),
+                cwd: key.cwd.clone(),
+                owner: Some(key.session_id.clone()),
+                partition: Partition::Unbound,
+                lease: None,
+            },
+            Default::default(),
+            Some(Default::default()),
+        )
+        .unwrap();
+    let selected = Selection {
+        scope,
+        original: None,
+        observation: JanetObservation::Managed(launch.clone()),
+    };
+    let _watch = Watch::install(
+        &selected,
+        &mut ws,
+        &f.mgr.workspaces,
+        SlotKey {
+            sid: key.session_id.clone(),
+            cwd: key.cwd.clone(),
+            partition: Partition::Unbound,
+        },
+    );
+    // Rotation discards the opaque cursor; no runner or store operation uses it.
+    ws.durable.as_mut().unwrap().phase = Phase::Idle {
+        cursor: f.empty_candidate().await.cursor,
+        frontier: LAST,
+        mounts: MountId([0; 32]),
+        live_only: false,
+    };
+    let old = ws.meta.clone();
+    ws.rotate_dead();
+    assert_ne!(old.workspace_id, ws.workspace_id);
+    let (plan, contracts) = ws.snapshot_catalog(&Snapshot::default()).ok().unwrap();
+    let ctx = ws.bind_catalog(plan, contracts, Default::default()).ctx;
+    for meta in [&old, &ctx.workspace] {
+        let (id, guard) = meta.managed_caller().unwrap();
+        assert!(id == &launch && guard.same_epoch(&selected.scope));
+        assert!(!json!(meta.snapshot()).to_string().contains(&launch.0));
+    }
+    assert_eq!(ctx.extra_capabilities.len(), 1);
+    assert_eq!(ctx.extra_capabilities[0].meta().tool_name, "demo/shared");
+    for name in ["__cant_agents_run", "__cant_agents_start"] {
+        let tool = ctx.catalog.get_by_tool_name(name).unwrap();
+        assert_eq!(
+            tool.call(&ctx, json!({"task":"test"}))
+                .await
+                .unwrap_err()
+                .name(),
+            "WorkerUnavailable"
+        );
+    }
+    // Discovery must not even wait on a matching workspace slot.
+    let slots = f.mgr.workspaces.lock().await;
+    tokio::select! {
+        biased;
+        info = f.mgr.tool_info(&key.language, &[], Some(&key.session_id)) => assert!(info.is_ok()),
+        _ = std::future::ready(()) => panic!("discovery consulted session slots"),
+    }
+    drop(slots);
+    f.mgr.shutdown().await;
 }
 
 #[tokio::test]

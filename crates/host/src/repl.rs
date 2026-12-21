@@ -79,6 +79,8 @@ pub struct WorkspaceMeta {
     language: &'static str,
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    managed: Option<(ReplLaunchId, crate::store::janet::ScopeGuard)>,
 }
 
 impl WorkspaceMeta {
@@ -88,9 +90,15 @@ impl WorkspaceMeta {
             cwd: cwd.to_string_lossy().into_owned(),
             workspace_id,
             language,
-            state: Default::default(),
-            contracts: Default::default(),
+            ..Self::default()
         }
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    pub(crate) fn managed_caller(
+        &self,
+    ) -> Option<(&ReplLaunchId, &crate::store::janet::ScopeGuard)> {
+        self.managed.as_ref().map(|(id, scope)| (id, scope))
     }
 
     fn set_state(&self, generation: u64, active: bool, usage: Option<RunnerUsage>) {
@@ -569,10 +577,18 @@ impl ReplWorkspace {
         rows: Vec<cant_protocol::runner::MountedPrelude>,
         contracts: &mut GenerationContracts,
     ) -> CallCatalog {
+        let legacy = || self.adapters.scoped_registrations(Some(&self.session_id));
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let registrations = self
+            .meta
+            .managed_caller()
+            .map_or_else(legacy, |(id, _)| self.adapters.managed_registrations(id));
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+        let registrations = legacy();
         CallCatalog::plan(
             &self.catalog,
             self.language.as_ref(),
-            self.adapters.scoped_registrations(Some(&self.session_id)),
+            registrations,
             rows,
             reply,
             disabled,
@@ -1638,9 +1654,15 @@ impl ReplManager {
     ) -> Result<(String, Value), String> {
         self.require_language(language_id)?;
         let lang = self.language();
+        // Discovery has neither an authenticated launch nor a checkpoint.
+        // Never consult a SID's providers, reply route or reservations here.
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        let external = !self.checkpoints;
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+        let external = true;
         let mut contracts = Vec::new();
         let mut reply = Default::default();
-        if let Some(id) = session_id {
+        if let Some(id) = session_id.filter(|_| external) {
             contracts.extend(
                 self.workspaces
                     .lock()
@@ -1654,15 +1676,10 @@ impl ReplManager {
         if contracts.is_empty() {
             contracts.push(Default::default());
         }
-        // Session discovery has no cwd or authenticated checkpoint. Withhold
-        // external candidates rather than guess at cold reservations.
-        let adapters = self.adapters.scoped_registrations(session_id);
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        let adapters = if self.checkpoints {
-            reply = Default::default();
-            vec![]
+        let adapters = if external {
+            self.adapters.scoped_registrations(session_id)
         } else {
-            adapters
+            vec![]
         };
         let rows = self.sessions.preludes.snapshot()?;
         #[cfg(all(feature = "janet-images", target_os = "linux"))]

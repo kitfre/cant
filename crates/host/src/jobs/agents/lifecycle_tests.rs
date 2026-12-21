@@ -40,6 +40,71 @@ fn context() -> (CallContext, Arc<Calls>) {
     (ctx, calls)
 }
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+#[tokio::test]
+async fn checkpoints_deny_pi_before_attachment_job_or_worker_permit() {
+    use crate::adapter::{AdapterHub, AdapterWorkerDriver};
+    use cant_protocol::daemon::AdapterScope;
+
+    let hub = Arc::new(AdapterHub::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    hub.attach(
+        "other".into(),
+        "other".into(),
+        AdapterScope::Session,
+        false,
+        Some("pi".into()),
+        vec![],
+        tx,
+    );
+    assert!(hub.driver_adapter("pi").is_some());
+    let mut drivers = WorkerDriverRegistry::new();
+    drivers.register(Arc::new(AdapterWorkerDriver::new("pi", hub)));
+    drivers.register(Arc::new(Calls::default()));
+    let mut ctx = make_ctx(Arc::new(JobManager::new(Arc::new(drivers))), "demo");
+    ctx.worker_driver = "pi".into();
+    let args = json!({"task":"test", "channel":true});
+    assert_eq!(
+        Worker::prepare(&ctx, &args, Mode::Start).unwrap().driver,
+        "pi"
+    );
+    ctx.sessions.enable_janet_launches();
+    let mut events = ctx.jobs.subscribe_events();
+    let run = ctx.catalog.get_by_tool_name("__cant_agents_run").unwrap();
+    let start = ctx.catalog.get_by_tool_name("__cant_agents_start").unwrap();
+    let channels = || ctx.comms.list_channels(Some(&ctx.session_id), true).len();
+    let before = channels();
+    let pool = &ctx.jobs.worker_pool;
+    let held = pool
+        .try_acquire_many(pool.available_permits() as u32)
+        .unwrap();
+    for (default, request) in [
+        ("pi", args),
+        (
+            "count",
+            json!({"task":"test", "driver":" pi ", "capabilities":[]}),
+        ),
+    ] {
+        ctx.worker_driver = default.into();
+        for tool in [&run, &start] {
+            tokio::select! {
+                biased;
+                result = tool.call(&ctx, request.clone()) => assert_eq!(result.unwrap_err().name(), "WorkerUnavailable"),
+                _ = std::future::ready(()) => panic!("queued a Pi worker"),
+            }
+        }
+    }
+    drop(held);
+    assert_eq!(channels(), before);
+    assert!(ctx.jobs.list_all_jobs(None).is_empty());
+    assert!(events.try_recv().is_err() && rx.try_recv().is_err());
+    let reply = run
+        .call(&ctx, json!({"task":"test", "driver":"count"}))
+        .await
+        .unwrap();
+    assert_eq!(reply["text"], "ok");
+}
+
 #[tokio::test]
 async fn invalid_channel_or_driver_never_publishes_a_job() {
     let (ctx, _) = context();

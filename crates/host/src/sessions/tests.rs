@@ -5693,6 +5693,9 @@ done
 }
 
 mod coordination {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    mod managed;
+
     use super::*;
     use crate::comms::env::RoomWatchFilter;
     use crate::config::PersistenceConfig;
