@@ -1,0 +1,241 @@
+import { randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
+import { isAbsolute, resolve } from "node:path";
+import type { ReplRequest, ReplToolResponse, ToolInfo } from "./client.ts";
+
+// Unlike CantClient, this has no raw request, endpoint override, worker or spawn path.
+export interface JanetClient {
+	readonly cwd: string;
+	readonly closed: AbortSignal;
+	negotiate(signal: AbortSignal): Promise<ToolInfo>;
+	attach(signal: AbortSignal): Promise<void>;
+	repl(request: ReplRequest, signal: AbortSignal): Promise<ReplToolResponse>;
+	close(): void;
+}
+
+const MAX_FRAME = 2 * 1024 * 1024;
+const MAX_SOURCE = 256 * 1024;
+const TIMEOUT = 5_000;
+const OPERANDS: Record<ReplRequest["op"], string[]> = {
+	eval: ["code", "inputs"],
+	inspect: ["name", "origin", "offset", "limit"],
+	search: ["query", "origin", "offset", "limit"],
+	describe: ["name"],
+	history: ["id", "offset", "limit"],
+	reset: [],
+	close: [],
+};
+const OPS = Object.keys(OPERANDS);
+
+type Fields = Record<string, unknown>;
+function check(ok: unknown): asserts ok {
+	if (!ok) throw new Error("Invalid managed Janet configuration or frame.");
+}
+
+function fields(value: unknown): Fields {
+	check(value && typeof value === "object" && !Array.isArray(value));
+	return value as Fields;
+}
+
+function nonblank(value: unknown): value is string {
+	return typeof value === "string" && value.trim().length > 0;
+}
+
+function integer(value: unknown, min: number): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= min;
+}
+
+function exact(value: unknown, expected: string[]): boolean {
+	return Array.isArray(value) && value.length === expected.length && expected.every((v, i) => value[i] === v);
+}
+
+function pong(reply: Fields) {
+	check(reply.type === "pong" && exact(reply.languages, ["janet"]) && nonblank(reply.version) && integer(reply.pid, 1));
+	check(Array.isArray(reply.drivers) && reply.drivers.every(driver => nonblank(driver) && driver !== "pi"));
+	return { pid: reply.pid, version: reply.version };
+}
+
+function toolInfo(reply: Fields): ToolInfo {
+	check(reply.type === "tool_info" && reply.name === "repl" && nonblank(reply.description));
+	const schema = fields(reply.input_schema);
+	check(schema.type === "object" && schema.additionalProperties === false && exact(schema.required, ["op"]));
+	const props = fields(schema.properties);
+	const op = fields(props.op), language = fields(props.language);
+	check(op.type === "string" && exact(op.enum, OPS) && language.type === "string" && exact(language.enum, ["janet"]));
+	const code = fields(props.code), inputs = fields(props.inputs);
+	check(code.type === "string" && code.maxLength === MAX_SOURCE && nonblank(code.description));
+	check(inputs.type === "object" && fields(inputs.additionalProperties).type === "string" && nonblank(inputs.description));
+	// Pass wording to the local schema, never server-provided routing fields.
+	return {
+		name: reply.name,
+		description: reply.description,
+		inputSchema: { properties: {
+			code: { description: code.description },
+			inputs: { description: inputs.description },
+		} },
+	};
+}
+
+function replReply(reply: Fields): ReplToolResponse {
+	const { type, text, isError, workspaceId, generation, submissionId, status, rawValue } = reply;
+	check(type === "repl" && typeof text === "string" && typeof isError === "boolean" && nonblank(workspaceId));
+	check(integer(generation, 0) && (submissionId === undefined || integer(submissionId, 1)) && nonblank(status));
+	return { text, isError, workspaceId, generation, submissionId, status, rawValue };
+}
+
+// Snapshot once, before any await. Neither tool input nor a toJSON method can
+// supply a workspace selector, an environment or an alternate operation.
+function operation(request: ReplRequest): Fields {
+	const body = Object.fromEntries(Object.entries(fields(request)));
+	const { op, code, inputs, name, query, origin, id, offset, limit } = body;
+	check(typeof op === "string" && OPS.includes(op));
+	const allowed = OPERANDS[op as ReplRequest["op"]];
+	check(Object.keys(body).every(key => key === "op" || allowed.includes(key)));
+	if (op === "eval") check(typeof code === "string" && Buffer.byteLength(code) <= MAX_SOURCE);
+	if (inputs !== undefined) {
+		const copy = Object.fromEntries(Object.entries(fields(inputs)));
+		check(Object.values(copy).every(v => typeof v === "string") && Buffer.byteLength(JSON.stringify(copy)) <= MAX_SOURCE);
+		body.inputs = copy;
+	}
+	if (op === "describe" || name !== undefined) check(typeof name === "string" && [...name].length <= 1024);
+	if (query !== undefined) check(typeof query === "string" && [...query].length <= 4096);
+	if (origin !== undefined) check(origin === "user" || origin === "all");
+	if (id !== undefined) check(integer(id, 1));
+	if (offset !== undefined) check(integer(offset, 0));
+	if (limit !== undefined) check(integer(limit, 1) && limit <= 50);
+	return body;
+}
+
+// Exactly one outstanding reply per socket. The empty adapter has no legal
+// inbound traffic after its ACK. Cancellation never retries a partial write.
+function connect(path: string, closed: AbortSignal, retire: () => void) {
+	const socket = createConnection(path);
+	const decoder = new TextDecoder("utf-8", { fatal: true });
+	let pending: { resolve: (reply: Fields) => void; reject: () => void } | undefined;
+	let bytes = 0, text = "";
+	let timer: NodeJS.Timeout | undefined;
+	let disposed = false;
+
+	function dispose() {
+		disposed = true;
+		closed.removeEventListener("abort", dispose);
+		clearTimeout(timer);
+		socket.destroy();
+		pending?.reject();
+		pending = undefined;
+	}
+	closed.addEventListener("abort", dispose, { once: true });
+	const lost = () => { if (!disposed) retire(); };
+	socket.on("error", lost).on("end", lost).on("close", lost);
+	socket.on("data", (chunk: Buffer) => {
+		try {
+			bytes += chunk.length;
+			const lf = chunk.indexOf(10);
+			check(pending && bytes <= MAX_FRAME && (lf < 0 || lf === chunk.length - 1));
+			text += decoder.decode(chunk, { stream: lf < 0 });
+			if (lf < 0) {
+				timer ??= setTimeout(retire, TIMEOUT);
+				return;
+			}
+			const reply = fields(JSON.parse(text));
+			clearTimeout(timer);
+			timer = undefined;
+			bytes = 0;
+			text = "";
+			pending.resolve(reply);
+			pending = undefined;
+		} catch {
+			retire();
+		}
+	});
+
+	function send(payload: Fields): Promise<Fields> {
+		const line = `${JSON.stringify(payload)}\n`;
+		check(!pending && !closed.aborted && Buffer.byteLength(line) <= MAX_FRAME);
+		return new Promise((resolve, reject) => {
+			pending = { resolve, reject };
+			// Includes connection time. No timer while waiting for guest work.
+			timer = setTimeout(retire, TIMEOUT);
+			socket.write(line, error => {
+				if (error) lost();
+				else if (pending?.resolve === resolve && !bytes) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+			});
+		});
+	}
+	return { send, dispose };
+}
+
+function canonical(path: string | undefined, max: number): path is string {
+	return !!path && isAbsolute(path) && resolve(path) === path && !path.includes("\0") && Buffer.byteLength(path) <= max;
+}
+
+export function takeJanet(env: NodeJS.ProcessEnv, cwd: string): JanetClient | undefined {
+	if (!Object.hasOwn(env, "CANT_REPL_LAUNCH")) return undefined;
+	const launch = env.CANT_REPL_LAUNCH;
+	delete env.CANT_REPL_LAUNCH;
+	const { CANT_WORKER_SESSION_ID: sessionId, CANT_SOCKET: path } = env;
+	check(launch && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(launch));
+	check(env.CANT_WORKER === "1" && env.CANT_WORKER_TURNS === "managed");
+	check(nonblank(sessionId) && sessionId === sessionId.trim() && !sessionId.includes("\0") && Buffer.byteLength(sessionId) <= 512);
+	// Linux sockaddr_un must fit including the terminator; never let Node truncate it.
+	check(canonical(path, 107) && path !== "/" && canonical(cwd, 4096));
+	const key = { sessionId, cwd, language: "janet", workerDriver: "pi" };
+	const lifetime = new AbortController();
+	const closed = lifetime.signal;
+	const close = () => lifetime.abort();
+	type Phase = "new" | "negotiated" | "attached";
+	let phase: Phase | "busy" = "new";
+
+	const run = async <T>(expected: Phase, signal: AbortSignal, action: (send: ReturnType<typeof connect>["send"]) => Promise<T>): Promise<T> => {
+		let deadline: NodeJS.Timeout | undefined;
+		try {
+			check(phase === expected && !closed.aborted && !signal.aborted);
+			phase = "busy";
+			signal.addEventListener("abort", close, { once: true });
+			if (expected !== "attached") deadline = setTimeout(close, TIMEOUT);
+			const wire = connect(path, closed, close);
+			const result = await action(async payload => {
+				const reply = await wire.send(payload);
+				check(!closed.aborted && !JSON.stringify(reply).includes(launch));
+				return reply;
+			});
+			check(!closed.aborted);
+			if (expected !== "negotiated") wire.dispose();
+			phase = expected === "new" ? "negotiated" : "attached";
+			return result;
+		} catch {
+			close();
+			throw new Error("Managed Janet connection failed or retired.");
+		} finally {
+			clearTimeout(deadline);
+			signal.removeEventListener("abort", close);
+		}
+	};
+
+	const client: JanetClient = {
+		cwd, closed, close,
+		negotiate: signal => run("new", signal, async send => {
+			const before = pong(await send({ type: "ping" }));
+			const info = toolInfo(await send({ type: "tool_info", language: "janet", disabled_namespaces: [] }));
+			const after = pong(await send({ type: "ping" }));
+			check(before.pid === after.pid && before.version === after.version);
+			return info;
+		}),
+		attach: signal => run("negotiated", signal, async send => {
+			const adapterId = `pi_${randomUUID()}`;
+			const ack = await send({
+				type: "attach_managed_v1", session_id: sessionId, launch, adapter_id: adapterId,
+				scope: "session", private_room_aware: false, capabilities: [],
+			});
+			check(ack.type === "adapter_attached" && ack.adapter_id === adapterId);
+			check(ack.rejected_capabilities === undefined || exact(ack.rejected_capabilities, []));
+		}),
+		repl: (request, signal) => run("attached", signal, async send => replReply(await send({
+			type: "repl_managed_v1", launch, key, request: operation(request),
+		}))),
+	};
+	return Object.freeze(client);
+}

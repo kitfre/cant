@@ -240,6 +240,35 @@ fn legacy_only_until_enabled_then_exact_live_writer_under_both_locks() {
 }
 
 #[tokio::test]
+async fn legacy_pi_worker_registration_requires_unstamped_mode_even_for_external_ids() {
+    timeout(Duration::from_secs(5), async {
+        let repl = Arc::new(ReplManager::for_test());
+        let worker = |scope, driver: &str| Request::AttachAdapter {
+            session_id: "external".into(),
+            adapter_id: ADAPTER.into(),
+            scope,
+            private_room_aware: false,
+            capabilities: vec![],
+            worker_driver: Some(driver.into()),
+        };
+        let legacy = Wire::attach(&repl, worker(AdapterScope::Session, "pi")).await;
+        assert!(repl.adapters().driver_adapter("pi").is_some());
+        legacy.eof().await;
+        repl.sessions().enable_janet_launches();
+        for scope in [AdapterScope::Session, AdapterScope::Global] {
+            for driver in ["pi", " \tpi\n"] {
+                Wire::new(&repl).reject(worker(scope, driver)).await;
+                assert!(repl.adapters().driver_adapter(driver).is_none());
+            }
+            Wire::attach(&repl, worker(scope, "demo")).await.eof().await;
+        }
+        repl.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn equal_labels_do_not_cross_launch_socket_or_legacy_global_boundaries() {
     timeout(Duration::from_secs(15), async {
         let w = World::new(false, false);

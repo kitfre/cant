@@ -6830,19 +6830,26 @@ done
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let mut mgr = w.boot();
         Arc::get_mut(&mut mgr).unwrap().launch.codex.program = dir.join("missing").into();
-        // The fixture relays the environment to the test before answering get_state.
+        // Withhold get_commands after get_state has succeeded: the launch
+        // must still be unusable even with a confirmed Pi conversation.
         let script = r#"set -eu
 read -r init
 [ -z "${CANT_ROOM_CHANNEL+x}" ]
+[ "$3" = --session ]
+printf '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"conversation","version":"fixture"}}\n' "$4"
+read -r commands
+case "$commands" in *get_commands*) ;; *) exit 1;; esac
 printf '%s\n' "$CANT_WORKER_SESSION_ID" "$CANT_SOCKET" "$CANT_REPL_LAUNCH" > observation.tmp
 mv observation.tmp observation
 while [ ! -f ready ]; do sleep 0.01; done
 rm ready
-echo '{"id":"init-1","type":"response","success":true,"data":{"version":"fixture"}}'
+echo '{"id":"commands-2","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"cant-janet-v1","description":"Cant managed Janet v1","source":"extension","sourceInfo":{"path":"/workspace/demo/index.ts","source":"local","scope":"temporary","origin":"top-level"}}]}}'
+read -r prompt || exit 0
+echo '{"id":"prompt-3","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}'
 cat >/dev/null"#;
         Arc::get_mut(&mut mgr).unwrap().launch.pi = pi_rpc::PiLaunchConfig {
             program: "/bin/sh".into(),
-            prefix_args: vec!["-c".into(), script.into()],
+            prefix_args: vec!["-c".into(), script.into(), "fixture".into()],
         };
         mgr.store.as_ref().unwrap().enable_janet().unwrap();
         mgr.enable_janet_launches();
@@ -6855,8 +6862,8 @@ cat >/dev/null"#;
         let socket = dir.join("fixture.sock");
         mgr.daemon_socket.set(socket.clone()).unwrap();
         let mut events = mgr.subscribe_events();
-        let sid = mgr.start_session(opts).await.unwrap().id;
-        let handshake = async || {
+        let sid = mgr.start_session(opts.clone()).await.unwrap().id;
+        let handshake = async |sid: &str| {
             let path = dir.join("observation");
             timeout(Duration::from_secs(5), async {
                 while !path.exists() {
@@ -6868,15 +6875,15 @@ cat >/dev/null"#;
             let message = fs::read_to_string(&path).unwrap();
             fs::remove_file(path).unwrap();
             let mut fields = message.lines();
-            assert_eq!(fields.next(), Some(sid.as_str()));
+            assert_eq!(fields.next(), Some(sid));
             assert_eq!(fields.next(), socket.to_str());
             let launch = ReplLaunchId(fields.next().unwrap().into());
             assert_eq!(Uuid::parse_str(&launch.0).unwrap().get_version_num(), 4);
-            assert!(w.managed(&mgr, &sid, &launch).is_err());
+            assert!(w.managed(&mgr, sid, &launch).is_err());
             fs::write(dir.join("ready"), "").unwrap();
             launch
         };
-        let first = handshake().await;
+        let first = handshake(&sid).await;
         let summary = wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
         assert!(!serde_json::to_string(&summary).unwrap().contains(&first.0));
         let old = w.managed(&mgr, &sid, &first).unwrap();
@@ -6899,7 +6906,7 @@ cat >/dev/null"#;
         assert!(old.is_revoked());
         assert!(w.managed(&mgr, &sid, &first).is_err());
         mgr.wake_session(&sid, false).await.unwrap();
-        let second = handshake().await;
+        let second = handshake(&sid).await;
         wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
         assert_ne!(first, second);
         assert_eq!(handle(), original);
@@ -6907,6 +6914,18 @@ cat >/dev/null"#;
         let active = w.managed(&mgr, &sid, &second).unwrap();
         mgr.stop_session(&sid).unwrap();
         assert!(active.is_revoked());
+
+        // An input gate that handled the prompt must not leave an idle,
+        // reusable runtime behind or manufacture an empty successful turn.
+        let refused = mgr.start_session(opts).await.unwrap().id;
+        let launch = handshake(&refused).await;
+        wait_for_status(&mut events, &refused, SessionStatus::Idle).await;
+        let active = w.managed(&mgr, &refused, &launch).unwrap();
+        mgr.prompt(&refused, "ordinary input".into()).await.unwrap();
+        let failed = wait_for_status(&mut events, &refused, SessionStatus::Error).await;
+        assert!(failed.last_error.unwrap().contains("prompt did not start"));
+        assert!(active.is_revoked());
+        assert!(w.managed(&mgr, &refused, &launch).is_err());
         w.close(mgr);
     }
 

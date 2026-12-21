@@ -1,0 +1,258 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
+import type { ReplRequest } from "./client.ts";
+import { takeJanet } from "./janet-client.ts";
+
+const launch = "12345678-1234-4123-a456-123456789abc";
+const sessionId = "sess_demo";
+const cwd = "/workspace/demo";
+const signal = new AbortController().signal;
+const pong = { type: "pong", languages: ["janet"], pid: 42, version: "demo", drivers: [] };
+const properties = {
+	op: { type: "string", enum: ["eval", "inspect", "search", "describe", "history", "reset", "close"] },
+	language: { type: "string", enum: ["janet"] },
+	code: { type: "string", maxLength: 262144, description: "Janet forms" },
+	inputs: { type: "object", additionalProperties: { type: "string" }, description: "Literal strings" },
+	sessionId: { type: "string" }, cwd: { type: "string" },
+};
+const info = {
+	type: "tool_info", name: "repl", description: "Janet REPL",
+	input_schema: { type: "object", additionalProperties: false, required: ["op"], properties },
+};
+const response = { type: "repl", text: "résultat\u2028ok", isError: false, workspaceId: "workspace", generation: 0, status: "ok" };
+
+function environment(path: string): NodeJS.ProcessEnv {
+	return {
+		CANT_WORKER: "1", CANT_WORKER_TURNS: "managed", CANT_SOCKET: path,
+		CANT_WORKER_SESSION_ID: sessionId, CANT_REPL_LAUNCH: launch,
+		CANT_FORWARD_ENV: "CANT_REPL_LAUNCH,CANT_ROOM_CHANNEL", CANT_ROOM_CHANNEL: "ignored-room",
+	};
+}
+
+const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+
+// The fake peer never sends anything implicitly: tests control each barrier.
+async function fixture(t: TestContext) {
+	const dir = mkdtempSync(join(tmpdir(), "cj-"));
+	const path = join(dir, "peer");
+	const sockets = new Set<Socket>();
+	const inbox = new PassThrough({ objectMode: true });
+	const frames = inbox[Symbol.asyncIterator]();
+	const seen: string[] = [];
+	const server = createServer(socket => {
+		sockets.add(socket);
+		socket.on("error", () => {}).on("close", () => sockets.delete(socket));
+		socket.setEncoding("utf8");
+		let buffer = "";
+		socket.on("data", chunk => {
+			buffer += chunk;
+			const lines = buffer.split("\n");
+			buffer = lines.pop()!;
+			for (const text of lines) {
+				const message = JSON.parse(text);
+				seen.push(message.type);
+				inbox.write({ socket, message });
+			}
+		});
+	});
+	server.listen(path);
+	await once(server, "listening");
+	const env = environment(path);
+	const client = takeJanet(env, cwd)!;
+	t.after(async () => {
+		client.close();
+		for (const socket of sockets) socket.destroy();
+		inbox.destroy();
+		await new Promise<void>(done => server.close(() => done()));
+		rmSync(dir, { recursive: true, force: true });
+	});
+	assert(!Object.hasOwn(env, "CANT_REPL_LAUNCH"));
+	Object.assign(env, { CANT_SOCKET: "/wrong", CANT_WORKER_SESSION_ID: "wrong", CANT_REPL_LAUNCH: "wrong" });
+	async function next(type: string) {
+		const { socket, message }: { socket: Socket; message: Record<string, unknown> } = (await frames.next()).value;
+		assert.equal(message.type, type);
+		return { socket, message };
+	}
+	async function negotiate() {
+		const result = client.negotiate(signal);
+		const first = await next("ping");
+		assert.deepEqual(first.message, { type: "ping" });
+		first.socket.write(line(pong));
+		const tool = await next("tool_info");
+		assert.equal(tool.socket, first.socket);
+		assert.deepEqual(tool.message, { type: "tool_info", language: "janet", disabled_namespaces: [] });
+		tool.socket.write(line(info));
+		const last = await next("ping");
+		assert.equal(last.socket, first.socket);
+		last.socket.write(line(pong));
+		const schema = await result;
+		assert.deepEqual(schema.inputSchema.properties, {
+			code: { description: properties.code.description }, inputs: { description: properties.inputs.description },
+		});
+	}
+	async function attach() {
+		await negotiate();
+		const done = client.attach(signal);
+		const { socket, message } = await next("attach_managed_v1");
+		assert.equal(typeof message.adapter_id, "string");
+		assert.deepEqual(message, {
+			type: "attach_managed_v1", session_id: sessionId, adapter_id: message.adapter_id,
+			launch, scope: "session", private_room_aware: false, capabilities: [],
+		});
+		const ack = { type: "adapter_attached", adapter_id: message.adapter_id };
+		return { socket, ack, done };
+	}
+	return { client, next, seen, attach, negotiate };
+}
+
+test("only absence selects legacy; malformed stamps are consumed synchronously", () => {
+	assert.equal(takeJanet({ CANT_WORKER: "1" }, cwd), undefined);
+	for (const invalid of [
+		{ CANT_REPL_LAUNCH: "" }, { CANT_REPL_LAUNCH: "bad" }, { CANT_REPL_LAUNCH: launch.replace("4123", "1123") },
+		{ CANT_WORKER_SESSION_ID: " " }, { CANT_WORKER_SESSION_ID: " visitor" }, { CANT_WORKER_TURNS: "" },
+		{ CANT_WORKER: "0" }, { CANT_SOCKET: "" }, { CANT_SOCKET: "peer" }, { CANT_SOCKET: "/a/../b" },
+		{ CANT_SOCKET: "/" + "x".repeat(107) }, { CANT_SOCKET: "/a\0b" },
+	]) {
+		const env = { ...environment("/demo.sock"), ...invalid };
+		assert.throws(() => takeJanet(env, cwd), /Invalid managed Janet/);
+		assert(!Object.hasOwn(env, "CANT_REPL_LAUNCH"));
+	}
+	assert.throws(() => takeJanet(environment("/demo.sock"), "relative"));
+});
+
+test("bounded startup, private metadata, all operations stamped, split UTF-8 and absent optionals", async t => {
+	const { client, next, seen, attach } = await fixture(t);
+	assert.equal(client.cwd, cwd);
+	assert(!JSON.stringify(client).includes(launch));
+	const { socket, ack, done } = await attach();
+	socket.write(line(ack));
+	await done;
+	const requests: ReplRequest[] = [
+		{ op: "eval", code: "(get inputs \"name\")", inputs: { name: "É", buildID: "A" } },
+		{ op: "inspect", name: "a", origin: "user" }, { op: "search", query: "λ", origin: "all" },
+		{ op: "describe", name: "files/read" }, { op: "history", id: 1, offset: 0, limit: 50 }, { op: "reset" }, { op: "close" },
+	];
+	for (const request of requests) {
+		const pending = client.repl(request, signal);
+		const call = await next("repl_managed_v1");
+		assert.notEqual(call.socket, socket);
+		assert.deepEqual(call.message, {
+			type: "repl_managed_v1", launch, key: { sessionId, cwd, language: "janet", workerDriver: "pi" }, request,
+		});
+		const bytes = Buffer.from(line({ ...response, rawValue: false }));
+		const cut = bytes.indexOf("é") + 1;
+		call.socket.write(bytes.subarray(0, cut));
+		await new Promise<void>(resolve => setImmediate(resolve));
+		call.socket.write(bytes.subarray(cut));
+		const reply = await pending;
+		assert.equal(reply.text, response.text);
+		assert.equal(reply.rawValue, false);
+	}
+	client.close();
+	assert(client.closed.aborted);
+	assert.deepEqual(seen, ["ping", "tool_info", "ping", "attach_managed_v1", ...requests.map(() => "repl_managed_v1")]);
+});
+
+test("bad guest, unsafe driver, wrong schema or changed daemon cannot negotiate or retry", async t => {
+	const wrongCode = { ...properties.code, type: "number" };
+	for (const replies of [
+		[{ ...pong, languages: ["steel"] }], [{ ...pong, drivers: ["pi"] }],
+		[pong, { ...info, input_schema: { ...info.input_schema, properties: { ...properties, code: wrongCode } } }],
+		[pong, info, { ...pong, pid: 7 }],
+	]) {
+		const { client, next, seen } = await fixture(t);
+		const failed = assert.rejects(client.negotiate(signal));
+		for (const reply of replies) (await next(reply.type === "pong" ? "ping" : "tool_info")).socket.write(line(reply));
+		await failed;
+		assert(client.closed.aborted);
+		await assert.rejects(client.negotiate(signal));
+		assert.equal(seen.length, replies.length);
+	}
+});
+
+test("reject early invoke, wrong or partial ACK, malformed, invalid UTF-8 and oversize", async t => {
+	for (const invalid of [
+		line({ type: "invoke_capability" }), line({ type: "adapter_attached", adapter_id: "other" }),
+		"rejected", "duplicate", "{\n", Buffer.from([0xff, 10]), Buffer.alloc(2 * 1024 * 1024 + 1, 32),
+	]) {
+		const { attach, client, seen } = await fixture(t);
+		const { socket, ack, done } = await attach();
+		const failed = assert.rejects(done);
+		socket.write(invalid === "rejected" ? line({ ...ack, rejected_capabilities: [{}] }) :
+			invalid === "duplicate" ? line(ack) + line(ack) : invalid);
+		await failed;
+		await assert.rejects(client.repl({ op: "reset" }, signal));
+		assert.equal(seen.length, 4);
+	}
+});
+
+test("a single probe deadline, late ACK and no deadline on guest work", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const probing = await fixture(t);
+	const expired = assert.rejects(probing.client.negotiate(signal));
+	const ping = await probing.next("ping");
+	t.mock.timers.tick(4900);
+	ping.socket.write(line(pong));
+	await probing.next("tool_info");
+	t.mock.timers.tick(101);
+	await expired;
+	const waiting = await fixture(t);
+	const late = await waiting.attach();
+	const failed = assert.rejects(late.done);
+	t.mock.timers.tick(5001);
+	late.socket.write(line(late.ack));
+	await failed;
+	assert(waiting.client.closed.aborted);
+
+	const { client, attach, next } = await fixture(t);
+	const { socket, ack, done } = await attach();
+	socket.write(line({ ...ack, rejected_capabilities: [] }));
+	await done;
+	const result = client.repl({ op: "eval", code: "42" }, signal);
+	const call = await next("repl_managed_v1");
+	t.mock.timers.tick(60_000);
+	call.socket.write(line({ ...response, submissionId: 1 }));
+	assert.equal((await result).submissionId, 1);
+});
+
+test("abort, adapter loss, callback or hostile reply retires every socket without replay or echoes", async t => {
+	for (const fault of ["abort", "lost", "callback", "error", "wrong", "echo"]) {
+		const { client, attach, next, seen } = await fixture(t);
+		const { socket, ack, done } = await attach();
+		socket.write(line(ack));
+		await done;
+		const ctrl = new AbortController();
+		const rejected = assert.rejects(client.repl({ op: "reset" }, ctrl.signal), {
+			message: "Managed Janet connection failed or retired.",
+		});
+		const call = await next("repl_managed_v1");
+		switch (fault) {
+			case "abort": ctrl.abort(launch); break;
+			case "lost": socket.destroy(); break;
+			case "callback": socket.write(line({ type: "invoke_capability", tool_name: "demo" })); break;
+			case "error": call.socket.write(line({ type: "error", message: "CANT_REPL_LAUNCH cant-janet-v1" })); break;
+			case "wrong": call.socket.write(line({ ...response, isError: "no" })); break;
+			case "echo": call.socket.write(line({ ...response, text: launch })); break;
+		}
+		await rejected;
+		assert(client.closed.aborted);
+		await assert.rejects(client.repl({ op: "reset" }, signal));
+		assert.equal(seen.length, 5);
+	}
+});
+
+test("selectors in untrusted operation arguments never cross the wire", async t => {
+	const { client, attach, seen } = await fixture(t);
+	const { socket, ack, done } = await attach();
+	socket.write(line(ack));
+	await done;
+	const args = { op: "reset", sessionId: "other", env: environment("/other"), toJSON: () => ({ op: "close" }) } as const;
+	await assert.rejects(client.repl(args, signal), /failed or retired/);
+	assert.equal(seen.length, 4);
+});

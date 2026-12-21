@@ -1978,7 +1978,15 @@ impl<'a> AdapterConnection<'a> {
                 worker_driver,
             } if unstamped_adapter_frame(frame) => {
                 #[cfg(all(feature = "janet-images", target_os = "linux"))]
-                manager.sessions().check_legacy_adapter(&session_id).ok()?;
+                {
+                    let sessions = manager.sessions();
+                    sessions.check_legacy_adapter(&session_id).ok()?;
+                    if sessions.janet_launches_enabled()
+                        && worker_driver.as_deref().map(str::trim) == Some("pi")
+                    {
+                        return None;
+                    }
+                }
                 let (session, rejected) = manager.adapters().attach(
                     adapter_id,
                     session_id,

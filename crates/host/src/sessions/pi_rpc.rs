@@ -81,7 +81,58 @@ fn stage_session_skills(
     Ok(staged_root)
 }
 
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+
+// Pi suffixes colliding invocation names with :N. This is a readiness marker,
+// not authentication; only the separate live launch can authorize attachment.
+#[cfg(all(feature = "janet-images", target_os = "linux"))]
+fn has_janet_marker(commands: &Value) -> bool {
+    const MARKER: &str = "cant-janet-v1";
+    let Some(commands) = commands.as_array() else {
+        return false;
+    };
+    let mut found = false;
+    for command in commands {
+        let Some(name) = command["name"].as_str() else {
+            return false;
+        };
+        if name
+            .strip_prefix(MARKER)
+            .is_some_and(|suffix| suffix.starts_with(':'))
+        {
+            return false;
+        }
+        if name != MARKER {
+            continue;
+        }
+        let info = &command["sourceInfo"];
+        if found
+            || command["description"] != "Cant managed Janet v1"
+            || command["source"] != "extension"
+            || !info["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).is_absolute())
+            || !info["source"]
+                .as_str()
+                .is_some_and(|source| !source.trim().is_empty())
+            || !matches!(
+                info["scope"].as_str(),
+                Some("user" | "project" | "temporary")
+            )
+            || !matches!(info["origin"].as_str(), Some("package" | "top-level"))
+            || info.get("baseDir").is_some_and(|dir| !dir.is_string())
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 pub struct PiRpcProcess {
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    stamped: bool,
     pub(super) child: crate::pool::runtime::GroupChild,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -111,6 +162,24 @@ impl PiRpcProcess {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
     ) -> Result<Self, String> {
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if env.launch.is_some() {
+            use rustix::fs::{accessat, Access, AtFlags, CWD};
+            // Pi reports its physical cwd, but the launch is bound to the
+            // original spelling. Even Path equality ignores a trailing slash.
+            if !cwd.is_absolute()
+                || !cwd
+                    .canonicalize()
+                    .is_ok_and(|path| path.as_os_str() == cwd.as_os_str())
+                || !cwd.is_dir()
+                || accessat(CWD, cwd, Access::EXEC_OK, AtFlags::EACCESS).is_err()
+            {
+                return Err(
+                    "managed Pi requires an accessible, absolute, canonical working directory"
+                        .into(),
+                );
+            }
+        }
         let abs_cwd =
             std::path::absolute(cwd).map_err(|e| format!("resolving pi working directory: {e}"))?;
         let cwd_str = abs_cwd
@@ -191,6 +260,8 @@ impl PiRpcProcess {
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
             next_req_id: 1,
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            stamped: env.launch.is_some(),
             session_file,
             resumed_existing_file,
             context_window: None,
@@ -229,17 +300,101 @@ impl PiRpcProcess {
         }
     }
 
-    pub async fn initialize(
-        &mut self,
-        env: &InteractiveSpawnEnv,
-        stop: &CancellationToken,
-    ) -> Result<InitOutcome, String> {
+    // These exchanges finish before normal event streaming. A timeout, stop or
+    // cancel drops the whole exchange (including a blocked write); the caller
+    // tears down the process rather than reusing a possibly partial frame.
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    async fn stamped_request(&mut self, request: Value) -> Result<Value, String> {
+        let id = request["id"].clone();
+        let command = request["type"].clone();
+        self.send(request).await?;
+        loop {
+            let mut msg = self.read_raw_record().await?;
+            match msg["type"].as_str() {
+                Some("response") if msg["id"] == id => {
+                    if msg["command"] != command
+                        || msg["success"] != true
+                        || !msg["data"].is_object()
+                    {
+                        return Err(format!("managed Pi {command} failed"));
+                    }
+                    return Ok(msg["data"].take());
+                }
+                Some("agent_settled") => return Err("Pi settled before preflight".into()),
+                // Never discard turn data while waiting for the prompt ACK.
+                // Queue updates, notifications and other chatter can precede it.
+                Some(
+                    "message_start"
+                    | "message_update"
+                    | "message_end"
+                    | "tool_execution_start"
+                    | "tool_execution_update"
+                    | "tool_execution_end"
+                    | "turn_end"
+                    | "agent_end"
+                    | "auto_retry_start"
+                    | "auto_retry_end"
+                    | "auto_compaction_end"
+                    | "compaction_end"
+                    | "summarization_retry_scheduled"
+                    | "extension_error",
+                ) if command == "prompt" => {
+                    return Err("managed Pi sent turn data before prompt preflight".into());
+                }
+                Some("extension_ui_request")
+                    if matches!(
+                        msg["method"].as_str(),
+                        Some("select" | "confirm" | "input" | "editor")
+                    ) =>
+                {
+                    self.send_extension_ui_reply(msg, None).await?;
+                }
+                _ => {}
+            }
+            // Let stop and the shared deadline win even under continuous noise.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    async fn stamped_startup(&mut self, request: Value) -> Result<Value, String> {
+        let state = self.stamped_request(request).await?;
+        let file = self.session_file.as_deref().and_then(Path::to_str);
+        if file.is_none()
+            || state["sessionFile"].as_str() != file
+            || !state["sessionId"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err("Pi did not confirm the managed session".into());
+        }
+        let id = format!("commands-{}", self.next_req_id);
+        self.next_req_id += 1;
+        let data = self
+            .stamped_request(json!({"id":id,"type":"get_commands"}))
+            .await?;
+        if !has_janet_marker(&data["commands"]) {
+            return Err("Missing or ambiguous managed Janet extension".into());
+        }
+        Ok(state)
+    }
+
+    async fn initial_state(&mut self, stop: &CancellationToken) -> Result<Value, String> {
         let req_id = format!("init-{}", self.next_req_id);
         self.next_req_id += 1;
-        self.send(json!({"id": req_id, "type": "get_state"}))
-            .await?;
+        let request = json!({"id": req_id, "type": "get_state"});
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.stamped {
+            return tokio::select! {
+                biased;
+                _ = stop.cancelled() => Err("session stopped".into()),
+                _ = tokio::time::sleep(PREFLIGHT_TIMEOUT) => Err("managed Pi startup timed out".into()),
+                result = self.stamped_startup(request) => result,
+            };
+        }
+        self.send(request).await?;
         loop {
-            let msg = tokio::select! {
+            let mut msg = tokio::select! {
                 biased;
                 _ = stop.cancelled() => return Err("session stopped".into()),
                 res = self.read_raw_record() => res?,
@@ -249,50 +404,57 @@ impl PiRpcProcess {
                     let err = msg["error"].as_str().unwrap_or("pi RPC get_state failed");
                     return Err(format!("pi RPC initialize: {err}"));
                 }
-                let reported_file = msg["data"]["sessionFile"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from);
-                if env.strict_native
-                    && (reported_file != self.session_file
-                        || msg["data"]["messageCount"].as_u64().unwrap_or(0) == 0)
-                {
-                    return Err("Pi did not confirm the managed fork and its history".into());
-                }
-                self.context_window =
-                    json_u64_field(&msg["data"]["model"], &["contextWindow", "context_window"])
-                        .filter(|&w| w > 0);
-                let observed_model = extract_pi_observed_model(&msg["data"]["model"]);
-                self.observed_model = observed_model.clone();
-                self.supports_session_stats =
-                    msg["data"].get("model").is_some_and(Value::is_object)
-                        || msg["data"]
-                            .get("sessionId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty());
-                let reported_file = reported_file.or_else(|| self.session_file.clone());
-                let driver_handle =
-                    reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
-                let driver_version = msg["data"]["version"]
-                    .as_str()
-                    .or_else(|| msg["data"]["piVersion"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let auto_compaction_enabled = msg["data"]["autoCompactionEnabled"]
-                    .as_bool()
-                    .or_else(|| msg["data"]["auto_compaction_enabled"].as_bool());
-                return Ok(InitOutcome {
-                    driver_handle,
-                    resumed_natively: self.resumed_existing_file,
-                    observed_model,
-                    observed_context_window: self.context_window,
-                    driver_version,
-                    auto_compaction_enabled,
-                    ..Default::default()
-                });
+                return Ok(msg["data"].take());
             }
         }
+    }
+
+    pub async fn initialize(
+        &mut self,
+        env: &InteractiveSpawnEnv,
+        stop: &CancellationToken,
+    ) -> Result<InitOutcome, String> {
+        let data = self.initial_state(stop).await?;
+        let reported_file = data["sessionFile"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        if env.strict_native
+            && (reported_file != self.session_file
+                || data["messageCount"].as_u64().unwrap_or(0) == 0)
+        {
+            return Err("Pi did not confirm the managed fork and its history".into());
+        }
+        self.context_window =
+            json_u64_field(&data["model"], &["contextWindow", "context_window"]).filter(|&w| w > 0);
+        let observed_model = extract_pi_observed_model(&data["model"]);
+        self.observed_model = observed_model.clone();
+        self.supports_session_stats = data.get("model").is_some_and(Value::is_object)
+            || data
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        let reported_file = reported_file.or_else(|| self.session_file.clone());
+        let driver_handle =
+            reported_file.map(|session_file| DriverSessionHandle::Pi { session_file });
+        let driver_version = data["version"]
+            .as_str()
+            .or_else(|| data["piVersion"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let auto_compaction_enabled = data["autoCompactionEnabled"]
+            .as_bool()
+            .or_else(|| data["auto_compaction_enabled"].as_bool());
+        Ok(InitOutcome {
+            driver_handle,
+            resumed_natively: self.resumed_existing_file,
+            observed_model,
+            observed_context_window: self.context_window,
+            driver_version,
+            auto_compaction_enabled,
+            ..Default::default()
+        })
     }
 
     async fn send_extension_ui_reply(
@@ -335,12 +497,29 @@ impl PiRpcProcess {
         let req_id = format!("prompt-{}", self.next_req_id);
         self.next_req_id += 1;
 
-        self.send(json!({
-            "id": req_id,
-            "type": "prompt",
-            "message": prompt,
-        }))
-        .await?;
+        let request = json!({"id": req_id, "type": "prompt", "message": prompt});
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if self.stamped {
+            // Extension commands run before the RPC input gate. A successful
+            // `handled` reply likewise means no agent run was started.
+            if prompt.trim_start().starts_with('/') {
+                return Err("managed Pi requires an ordinary prompt".into());
+            }
+            let data = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err("session stopped".into()),
+                Some(()) = cancel_rx.recv() => return Err("managed Pi preflight cancelled".into()),
+                _ = tokio::time::sleep(PREFLIGHT_TIMEOUT) => return Err("managed Pi preflight timed out".into()),
+                result = self.stamped_request(request) => result?,
+            };
+            if data["disposition"] != "started" {
+                return Err("managed Pi prompt did not start".into());
+            }
+        } else {
+            self.send(request).await?;
+        }
+        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+        self.send(request).await?;
 
         let mut state = PiTurnState {
             assistant_text: String::new(),
@@ -375,6 +554,11 @@ impl PiRpcProcess {
                     match rec["type"].as_str() {
                         Some("response") => {
                             if rec["id"].as_str() == Some(req_id.as_str()) {
+                                #[cfg(all(feature = "janet-images", target_os = "linux"))]
+                                if self.stamped {
+                                    return Err("duplicate managed Pi prompt response".into());
+                                }
+
                                 if rec["success"] == false {
                                     if let Some(ev) = state.thoughts.finalize() {
                                         on_event(ev);
@@ -1115,6 +1299,9 @@ fn extract_pi_tool_result(result: &Value) -> Option<String> {
     }
     None
 }
+
+#[cfg(all(test, feature = "janet-images", target_os = "linux"))]
+mod managed;
 
 #[cfg(test)]
 mod tests {
