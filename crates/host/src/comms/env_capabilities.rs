@@ -1,7 +1,7 @@
 //! Guest capabilities for shared room environments (`room/*`).
 
 use super::env::{CasExpectation, RoomGetOutcome, RoomSetOpts, RoomWatchFilter};
-use super::CommsHub;
+use super::{CommsHub, EnvChannel};
 use crate::capability::{
     opt_str, req_str, Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError,
     CapabilityMeta,
@@ -66,6 +66,39 @@ fn op_label(op: RoomChangeOp) -> &'static str {
     }
 }
 
+fn publish(
+    ctx: &CallContext,
+    args: &Value,
+    tool: &str,
+    name: &str,
+    kind: RoomBindingKind,
+) -> Result<Value, CapabilityError> {
+    let opts = RoomSetOpts {
+        name: name.into(),
+        kind,
+        doc: opt_str(args, "doc").map(str::to_string),
+        shared: args.get("shared").and_then(Value::as_bool).unwrap_or(false),
+        expectation: CasExpectation::from_based_on(opt_u64(args, "basedOn", tool)?),
+    };
+    let (channel_id, binding, change) = ctx
+        .comms
+        .try_room_env_set(&ctx.session_id, resolve_channel(ctx, args).as_deref(), opts)
+        .map_err(|error| match error {
+            super::env::SetError::Conflict(message) if ctx.sessions.language.id == "janet" => {
+                CapabilityError::exec("RoomRevisionConflict", message)
+            }
+            other => CapabilityError::exec("RoomEnvError", other),
+        })?;
+    Ok(json!({
+        "channelId": channel_id,
+        "key": binding.key,
+        "rev": binding.rev,
+        "shape": binding.shape,
+        "op": op_label(change.op),
+        "diff": change.diff,
+    }))
+}
+
 struct RoomSet {
     meta: CapabilityMeta,
 }
@@ -79,34 +112,13 @@ impl Capability for RoomSet {
         let value = args.get("value").cloned().ok_or_else(|| {
             CapabilityError::invalid_args("room/set", "Missing required argument 'value'.")
         })?;
-        let doc = opt_str(&args, "doc").map(str::to_string);
-        let shared = args.get("shared").and_then(Value::as_bool).unwrap_or(false);
-        let based_on = opt_u64(&args, "basedOn", "room/set")?;
-        let channel = resolve_channel(ctx, &args);
-
-        let (channel_id, binding, change) = ctx
-            .comms
-            .room_env_set(
-                &ctx.session_id,
-                channel.as_deref(),
-                RoomSetOpts {
-                    name: name.to_string(),
-                    kind: RoomBindingKind::Value { value },
-                    doc,
-                    shared,
-                    expectation: CasExpectation::from_based_on(based_on),
-                },
-            )
-            .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
-
-        Ok(json!({
-            "channelId": channel_id,
-            "key": binding.key,
-            "rev": binding.rev,
-            "shape": binding.shape,
-            "op": op_label(change.op),
-            "diff": change.diff,
-        }))
+        publish(
+            ctx,
+            &args,
+            "room/set",
+            name,
+            RoomBindingKind::Value { value },
+        )
     }
 }
 
@@ -122,38 +134,17 @@ impl Capability for RoomSetFn {
         let name = req_str(&args, "name", "room/set-fn")?;
         let source = req_str(&args, "source", "room/set-fn")?.to_string();
         let params = opt_str_list(&args, "params", "room/set-fn")?;
-        let doc = opt_str(&args, "doc").map(str::to_string);
-        let shared = args.get("shared").and_then(Value::as_bool).unwrap_or(false);
-        let based_on = opt_u64(&args, "basedOn", "room/set-fn")?;
-        let channel = resolve_channel(ctx, &args);
-
-        let (channel_id, binding, change) = ctx
-            .comms
-            .room_env_set(
-                &ctx.session_id,
-                channel.as_deref(),
-                RoomSetOpts {
-                    name: name.to_string(),
-                    kind: RoomBindingKind::Fn {
-                        language: ctx.sessions.language.id.into(),
-                        source,
-                        params,
-                    },
-                    doc,
-                    shared,
-                    expectation: CasExpectation::from_based_on(based_on),
-                },
-            )
-            .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
-
-        Ok(json!({
-            "channelId": channel_id,
-            "key": binding.key,
-            "rev": binding.rev,
-            "shape": binding.shape,
-            "op": op_label(change.op),
-            "diff": change.diff,
-        }))
+        publish(
+            ctx,
+            &args,
+            "room/set-fn",
+            name,
+            RoomBindingKind::Fn {
+                language: ctx.sessions.language.id.into(),
+                source,
+                params,
+            },
+        )
     }
 }
 
@@ -169,16 +160,26 @@ impl Capability for RoomGet {
         let key = req_str(&args, "key", "room/get")?;
         let meta_only = args.get("meta").and_then(Value::as_bool).unwrap_or(false);
         let default_value = args.as_object().and_then(|m| m.get("default")).cloned();
-        let channel = resolve_channel(ctx, &args);
+        let resolved;
+        let channel = match args.get("publicOnly") {
+            Some(Value::Bool(true)) => {
+                EnvChannel::PublicOnly(args.get("channel").and_then(Value::as_str))
+            }
+            None | Some(Value::Bool(false)) => {
+                resolved = resolve_channel(ctx, &args);
+                EnvChannel::Resolve(resolved.as_deref())
+            }
+            _ => {
+                return Err(CapabilityError::invalid_args(
+                    "room/get",
+                    "'publicOnly' must be a boolean.",
+                ))
+            }
+        };
 
         let (_channel_id, outcome) = ctx
             .comms
-            .room_env_get(
-                &ctx.session_id,
-                channel.as_deref(),
-                key,
-                ctx.sessions.language.id,
-            )
+            .read_room_env(&ctx.session_id, channel, key, ctx.sessions.language.id)
             .map_err(|e| CapabilityError::exec("RoomEnvError", e))?;
 
         let binding = match outcome {
@@ -578,6 +579,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                     "key": { "type": "string", "description": "Qualified 'ns/name' or bare 'name' (checks your namespace, then 'room/')." },
                     "default": { "description": "Optional fallback value returned when the binding does not exist (instead of erroring)." },
                     "meta": { "type": "boolean", "description": "Return full binding metadata envelope instead of raw value." },
+                    "publicOnly": { "type": "boolean", "description": "Require the exact channel ID of an open, unarchived public room. A default cannot bypass this check." },
                     "channel": { "type": "string" }
                 }
             }),

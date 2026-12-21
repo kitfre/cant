@@ -3268,6 +3268,11 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}…", &text[..end]), true)
 }
 
+enum EnvChannel<'a> {
+    Resolve(Option<&'a str>),
+    PublicOnly(Option<&'a str>),
+}
+
 impl CommsHub {
     fn resolve_env_channel_locked(
         inner: &CommsInner,
@@ -3315,6 +3320,16 @@ impl CommsHub {
         channel: Option<&str>,
         opts: env::RoomSetOpts,
     ) -> Result<(String, RoomBinding, RoomEnvChange), String> {
+        self.try_room_env_set(caller_id, channel, opts)
+            .map_err(Into::into)
+    }
+
+    fn try_room_env_set(
+        &self,
+        caller_id: &str,
+        channel: Option<&str>,
+        opts: env::RoomSetOpts,
+    ) -> Result<(String, RoomBinding, RoomEnvChange), env::SetError> {
         let mut inner = self.inner.lock().unwrap();
         let (ch, binding, change) =
             self.room_env_set_locked(&mut inner, Some(caller_id), channel, opts)?;
@@ -3339,7 +3354,7 @@ impl CommsHub {
         session_id: Option<&str>,
         channel: Option<&str>,
         opts: env::RoomSetOpts,
-    ) -> Result<(&'a ChannelRecord, RoomBinding, RoomEnvChange), String> {
+    ) -> Result<(&'a ChannelRecord, RoomBinding, RoomEnvChange), env::SetError> {
         let caller_id = session_id.unwrap_or("human");
         let ch_id = Self::resolve_env_channel_locked(inner, caller_id, channel)?;
         let handle = inner.peers.get(caller_id).map_or(caller_id, |p| &p.handle);
@@ -3354,10 +3369,10 @@ impl CommsHub {
             ch.ensure_access(None)?;
         }
         if ch.closed {
-            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+            return Err(format!("Channel '{}' is closed.", ch.display_label()).into());
         }
         let mut env = ch.env.clone();
-        let (binding, change) = env.set(caller_id, handle, opts, now_ms())?;
+        let (binding, change) = env.try_set(caller_id, handle, opts, now_ms())?;
         self.publish_env_changes(
             inner,
             &ch_id,
@@ -3521,20 +3536,45 @@ impl CommsHub {
         key: &str,
         active: &str,
     ) -> Result<(String, env::RoomGetOutcome), String> {
+        self.read_room_env(caller_id, EnvChannel::Resolve(channel), key, active)
+    }
+
+    fn read_room_env(
+        &self,
+        caller_id: &str,
+        channel: EnvChannel<'_>,
+        key: &str,
+        active: &str,
+    ) -> Result<(String, env::RoomGetOutcome), String> {
         let mut inner = self.inner.lock().unwrap();
-        let ch_id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
         let handle = inner
             .peers
             .get(caller_id)
-            .map(|p| p.handle.clone())
-            .unwrap_or_else(|| caller_id.to_string());
-        let ch = inner
-            .channels
-            .get_mut(&ch_id)
-            .ok_or_else(|| format!("Unknown channel '{ch_id}'."))?;
-        ch.ensure_access(Some(caller_id))?;
+            .map_or_else(|| caller_id.to_owned(), |p| p.handle.clone());
+        let ch = match channel {
+            EnvChannel::Resolve(channel) => {
+                let id = Self::resolve_env_channel_locked(&inner, caller_id, channel)?;
+                let ch = inner
+                    .channels
+                    .get_mut(&id)
+                    .ok_or_else(|| format!("Unknown channel '{id}'."))?;
+                ch.ensure_access(Some(caller_id))?;
+                ch
+            }
+            // Validate the exact listed room and read it under the same lock.
+            // Refusal is never a missing binding, even with a default.
+            EnvChannel::PublicOnly(id) => id
+                .and_then(|id| inner.channels.get_mut(id))
+                .filter(|ch| {
+                    ch.is_open_room()
+                        && ch.archived_at.is_none()
+                        && ch.visibility == ChannelVisibility::Public
+                        && ch.can_access(Some(caller_id))
+                })
+                .ok_or("Expected the exact ID of an accessible, open, unarchived public room.")?,
+        };
         let outcome = ch.env.get(caller_id, &handle, key, active)?;
-        Ok((ch_id, outcome))
+        Ok((ch.id.clone(), outcome))
     }
 
     fn env_owner_active(

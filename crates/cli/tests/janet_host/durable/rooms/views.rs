@@ -295,5 +295,88 @@ impl Wire {
         )
         .await;
         assert_eq!(self.snapshot(channel).await.rev, foreign.revision);
+        self.room_guards(id, channel).await;
+    }
+
+    async fn room_guards(&self, id: &str, private: &str) {
+        let docs = "(doc room/get) (doc room/put) (doc room/publish-fn)";
+        let help = self.repl(self.attached(id, eval(docs))).await;
+        assert!(!help.is_error, "{}", help.text);
+        let text = clean(&help.text);
+        assert_eq!(text.matches("RoomRevisionConflict").count(), 2);
+        assert!(text.contains(r#":channel "ch-demo" :public-only true"#));
+
+        // The saved function revision is now stale. Even a protected failure must
+        // retain its exact binding and must not advance the room's revision.
+        let before = self.snapshot(private).await;
+        for (call, binding, name) in [
+            (
+                r#"(room/put "room/report" {} :based-on 0)"#,
+                "room/put",
+                "RoomRevisionConflict",
+            ),
+            (
+                r#"(room/publish-fn "room/show-id" `(fn [x] x)` :based-on (get saved :rev))"#,
+                "room/publish-fn",
+                "RoomRevisionConflict",
+            ),
+            (
+                r#"(room/put "room/bad/key" {} :based-on 0)"#,
+                "room/put",
+                "RoomEnvError",
+            ),
+        ] {
+            let code = format!(
+                "(let [[ok err] (protect {call})] [ok (get err :binding) (get err :name)])"
+            );
+            let reply = self.repl(self.attached(id, eval(&code))).await;
+            assert_eq!(
+                envelope(&reply)["preview"],
+                format!(r#"(false "{binding}" "{name}")"#)
+            );
+        }
+        let after = self.snapshot(private).await;
+        assert_eq!((after.rev, after.bindings), (before.rev, before.bindings));
+
+        let Response::ChannelOpened { channel, .. } = self
+            .rpc(Request::ChannelOpen {
+                session_id: Some(VIEWER.into()),
+                handle: Some("demo".into()),
+                cwd: Some(self.key.cwd.clone()),
+                name: Some("reports".into()),
+                topic: None,
+                message: None,
+                group: None,
+                workspaces: vec![],
+                prompts: None,
+            })
+            .await
+        else {
+            panic!("public room")
+        };
+        let code = format!(
+            r#"(def published (room/put "room/report"
+          {{"buildID" "A7" "details" {{"basedOn" false "note" cant/null}}}}
+          :channel "{}" :based-on 0))
+        (def public (room/get "room/report" :channel (get published :channel-id) :public-only true))
+        [(get public "buildID") (get-in public ["details" "basedOn"])
+         (= cant/null (get-in public ["details" "note"]))
+         (get (room/get "room/report" :public-only false) "buildID")]"#,
+            channel.id
+        );
+        let reply = self.repl(self.attached(id, eval(&code))).await;
+        assert_eq!(envelope(&reply)["preview"], r#"("A7" false true "B8")"#);
+
+        // Membership permits ordinary reads here, but not public-only reads.
+        let denied = format!(
+            r#"(room/get "room/report" :channel "{private}" :public-only true :default false)"#
+        );
+        let reply = self.repl(self.attached(id, eval(&denied))).await;
+        assert!(
+            reply.is_error && reply.text.contains("RoomEnvError"),
+            "{}",
+            reply.text
+        );
+        assert!(!serde_json::to_string(&reply).unwrap().contains("B8"));
     }
 }

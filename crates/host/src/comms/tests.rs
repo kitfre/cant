@@ -1793,6 +1793,223 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
 }
 
 #[tokio::test]
+async fn room_env_public_only_checks_the_exact_room_at_read_time() {
+    let hub = Arc::new(CommsHub::new());
+    let cwd = Path::new("/workspace/demo");
+    let open = || {
+        hub.open_channel(
+            "author",
+            cwd,
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id
+    };
+    let id = open();
+    let mut reader = test_ctx(hub.clone(), "reader", "/workspace/demo");
+    reader.env.insert("CANT_ROOM_CHANNEL".into(), id.clone());
+    let get = reader
+        .catalog
+        .get_by_api_path(&["room".into(), "get".into()])
+        .unwrap();
+    assert_eq!(
+        get.meta().params_schema["properties"]["publicOnly"]["type"],
+        "boolean"
+    );
+    let write = |key: &str| {
+        hub.room_env_set(
+            "author",
+            Some(&id),
+            env::RoomSetOpts {
+                name: key.into(),
+                kind: cant_protocol::daemon::RoomBindingKind::Value {
+                    value: json!("sample"),
+                },
+                doc: None,
+                shared: true,
+                expectation: env::CasExpectation::Any,
+            },
+        )
+        .unwrap()
+    };
+    write("visible");
+    let read = json!({"key":"visible","publicOnly":true,"channel":id,"default":false});
+    // A public room does not require membership. Only a missing binding gets the default.
+    assert_eq!(get.call(&reader, read.clone()).await.unwrap(), "sample");
+    let mut missing = read.clone();
+    missing["key"] = json!("missing");
+    assert_eq!(get.call(&reader, missing.clone()).await.unwrap(), false);
+    for flag in [json!(null), json!(1), json!("true")] {
+        let err = get
+            .call(
+                &reader,
+                json!({"key":"visible","channel":id,"publicOnly":flag}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.name(), "ToolArgumentError");
+    }
+    let denied = async |ctx: &CallContext, args| {
+        let err = get.call(ctx, args).await.unwrap_err();
+        assert_eq!(err.name(), "RoomEnvError");
+        assert_eq!(
+            err.message(),
+            "Expected the exact ID of an accessible, open, unarchived public room."
+        );
+    };
+    denied(
+        &reader,
+        json!({"key":"visible","publicOnly":true,"default":false}),
+    )
+    .await;
+    for channel in [
+        json!("#garden"),
+        json!("garden"),
+        json!(format!(" {id}")),
+        json!(""),
+        json!(null),
+        json!(4),
+        json!("ch-999"),
+    ] {
+        denied(
+            &reader,
+            json!({"key":"visible","publicOnly":true,"channel":channel,"default":false}),
+        )
+        .await;
+    }
+    hub.join_channel("reader", cwd, &id).unwrap();
+    let direct = hub
+        .send_to_target("author", cwd, None, "reader", "hello".into())
+        .unwrap()
+        .channel_id;
+    denied(
+        &reader,
+        json!({"key":"visible","publicOnly":true,"channel":direct,"default":false}),
+    )
+    .await;
+    let visibility = |value: &str| {
+        hub.update_channel(
+            None,
+            None,
+            serde_json::from_value(json!({"channel":id,"visibility":value})).unwrap(),
+            |_| 0,
+        )
+        .unwrap()
+    };
+    assert!(hub
+        .list_channels(Some("reader"), false)
+        .iter()
+        .any(|ch| ch.id == id && ch.visibility == ChannelVisibility::Public));
+    visibility("private");
+    write("hidden");
+    denied(
+        &reader,
+        json!({"key":"hidden","meta":true,"channel":id,"publicOnly":true,"default":false}),
+    )
+    .await;
+    denied(&reader, missing).await;
+    denied(
+        &test_ctx(hub.clone(), "visitor", "/workspace/demo"),
+        read.clone(),
+    )
+    .await;
+    write("hidden");
+    write("visible");
+    let delta = hub.take_env_delta_for_channel("reader", &id).unwrap();
+    assert!(delta.contains("! stale-read: room/visible"));
+    assert!(!delta.contains("! stale-read: room/hidden"));
+    for args in [
+        json!({"key":"hidden"}),
+        json!({"key":"hidden","channel":"#garden","publicOnly":false}),
+    ] {
+        assert_eq!(get.call(&reader, args).await.unwrap(), "sample");
+    }
+    visibility("public");
+    hub.archive_channel(None, &id, true).unwrap();
+    denied(&reader, read.clone()).await;
+    hub.archive_channel(None, &id, false).unwrap();
+    hub.close_channel("author", &id, None).unwrap();
+    assert_ne!(open(), id);
+    denied(&reader, read).await;
+}
+
+#[tokio::test]
+async fn room_env_only_janet_revision_mismatches_are_typed_conflicts() {
+    use crate::language::{Language, MountPolicy, STEEL, TEST_MONTY};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        enabled: true,
+        data_dir: Some(dir.path().into()),
+        ..Default::default()
+    };
+    let store = Arc::new(StateStore::open(&cfg).unwrap().0);
+    let hub = Arc::new(CommsHub::with_store(store.clone()));
+    let room = hub
+        .open_private_room("author", "writer", dir.path(), None, Default::default())
+        .unwrap();
+    let mut ctx = test_ctx(hub.clone(), "author", dir.path().to_str().unwrap());
+    let cap = |method: &str| {
+        ctx.catalog
+            .get_by_api_path(&["room".into(), method.into()])
+            .unwrap()
+    };
+    let (set, set_fn) = (cap("set"), cap("setFn"));
+    let write = |rev: u64| json!({"name":"room/item","value":rev,"basedOn":rev});
+    set.call(&ctx, write(0)).await.unwrap();
+    set.call(&ctx, write(1)).await.unwrap();
+    let snapshot = || hub.room_env_snapshot(Some("author"), &room.id).unwrap();
+    let before = snapshot();
+    let updates = hub.subscribe_env_updates();
+    let janet = Language {
+        id: "janet",
+        name: "Janet",
+        program_format: "janet",
+        mounts: MountPolicy::Frozen,
+    };
+    for language in [STEEL, TEST_MONTY, janet] {
+        Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
+        let expected = if language.id == "janet" {
+            "RoomRevisionConflict"
+        } else {
+            "RoomEnvError"
+        };
+        for rev in [0, 1] {
+            let err = set.call(&ctx, write(rev)).await.unwrap_err();
+            assert_eq!(err.name(), expected);
+            let other = set_fn
+                .call(
+                    &ctx,
+                    json!({"name":"room/item","source":"sample","basedOn":rev}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(other.name(), expected);
+            assert_eq!(other.message(), err.message());
+        }
+    }
+    let err = set
+        .call(&ctx, json!({"name":"room/bad/key","value":0,"basedOn":1}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.name(), "RoomEnvError");
+    // Even conflict-shaped storage prose is an ordinary failure, never a retry signal.
+    store.flush();
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_write BEFORE INSERT ON room_env_bindings
+        BEGIN SELECT RAISE(ABORT, 'Conflict writing ''room/item'': expected r2, current is r3. Re-read before overwriting.'); END;").unwrap();
+    let err = set.call(&ctx, write(2)).await.unwrap_err();
+    assert_eq!(err.name(), "RoomEnvError");
+    assert!(err.message().contains("Conflict writing 'room/item'"));
+    assert!(updates.is_empty());
+    assert_eq!(snapshot(), before);
+    store.shutdown();
+}
+
+#[tokio::test]
 async fn room_env_capabilities_emit_updates_track_deltas_and_fire_watches() {
     let hub = Arc::new(CommsHub::new());
     hub.touch_peer(

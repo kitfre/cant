@@ -168,20 +168,30 @@ fn workflow_help_tracks_the_active_subset() {
             .filter(|m| {
                 matches!(
                     m.public_name().as_str(),
-                    "room.get" | "room.set" | "background.start" | "jobs.tail"
+                    "room.get" | "room.set" | "room.setFn" | "background.start" | "jobs.tail"
                 )
             })
             .collect(),
     );
     let overview = plan.tool_description();
     let bindings = validate_snapshot(&snapshot(plan.as_ref())).unwrap();
-    assert_eq!(bindings.len(), 4);
+    assert_eq!(bindings.len(), 5);
     for b in bindings {
         assert!(overview.contains(b.signature()));
         let doc = b.doc();
         match b.name() {
-            "room/get" => assert!(doc.contains("RoomEnvError unless you pass :default")),
-            "room/put" => assert!(doc.contains(":based-on 0") && doc.contains("unconditional")),
+            "room/get" => {
+                assert!(b.signature().contains("[:public-only boolean]"));
+                assert!(doc.contains("RoomEnvError unless you pass :default"));
+                assert!(doc.contains("exact ID") && doc.contains("even with :default"));
+                assert!(doc.contains(r#":channel "ch-demo" :public-only true"#));
+            }
+            "room/put" | "room/publish-fn" => {
+                assert!(doc.contains(":based-on 0") && doc.contains("unconditional"));
+                assert!(doc.contains("RoomRevisionConflict before writing"));
+                assert!(doc.contains("RoomEnvError") && doc.contains("ambiguous failure"));
+                assert!(doc.contains(&format!("Example: ({} ", b.name())));
+            }
             "jobs/start" => {
                 assert!(b.signature().contains(":notify :active|:passive|:off"));
                 assert!(
@@ -276,6 +286,24 @@ fn room_get_preserves_explicit_fallback_and_open_metadata() {
     let key = || Json(json!("room/report"));
     assert_eq!(wire(&get, &[key()]), json!({"key":"room/report"}));
     assert!(get.encode(&[key(), kw("default"), Nil]).is_err());
+    for flag in [true, false] {
+        assert_eq!(
+            wire(
+                &get,
+                &[
+                    key(),
+                    kw("channel"),
+                    Json(json!("ch-demo")),
+                    kw("public-only"),
+                    Json(json!(flag))
+                ]
+            ),
+            json!({"key":"room/report","channel":"ch-demo","publicOnly":flag})
+        );
+    }
+    for bad in [Nil, Json(Value::Null), Json(json!("true")), Json(json!(1))] {
+        assert!(get.encode(&[key(), kw("public-only"), bad]).is_err());
+    }
     for default in [json!(false), Value::Null] {
         assert_eq!(
             wire(&get, &[key(), kw("default"), Json(default.clone())]),

@@ -76,10 +76,10 @@ pub(super) fn document(
     }
     match wire.as_str() {
         "room.set" | "room.setFn" => doc.push_str(
-            "\n:based-on 0 requires absence; a positive revision must match. Omit for an unconditional write. Conflicts raise RoomEnvError.",
+            "\n:based-on 0 requires absence; a positive revision must match. Omit for an unconditional write. Only a revision mismatch raises RoomRevisionConflict before writing. Other room errors raise RoomEnvError. Never retry an ambiguous failure.",
         ),
         "room.get" => doc.push_str(
-            "\nMissing binding: RoomEnvError unless you pass :default. JSON keeps string keys, even with :meta true.",
+            "\nMissing binding: RoomEnvError unless you pass :default. JSON keeps string keys, even with :meta true.\n:public-only true requires an explicit :channel with the exact ID of an open, unarchived public room. Otherwise RoomEnvError, even with :default.",
         ),
         "background.start" => doc.push_str(
             "\n:notify defaults to :active. :passive queues without waking; :off or explicit cancellation suppresses notice. The receipt's :notify is a string.",
@@ -91,7 +91,9 @@ pub(super) fn document(
         "files.read" => r#"(get (files/read "README.md" :limit 80) :text)"#,
         "room.set" => r#"(room/put "room/report" {"buildID" "A7"} :based-on 0)"#,
         "room.setFn" => r#"(room/publish-fn "room/id" `(fn [x] x)` :based-on 0)"#,
-        "room.get" => r#"(get (room/get "room/report") "buildID")"#,
+        "room.get" => {
+            r#"(get (room/get "room/report" :channel "ch-demo" :public-only true) "buildID")"#
+        }
         "background.start" => {
             r#"(def test-run (jobs/start ["cargo" "test" "-q"] :notify :active))"#
         }

@@ -279,6 +279,28 @@ pub enum CasExpectation {
     Rev(u64),
 }
 
+/// Only a failed precondition is known to precede the write. In particular,
+/// a storage error must never be treated as a revision conflict.
+#[derive(Debug)]
+pub(super) enum SetError {
+    Conflict(String),
+    Other(String),
+}
+
+impl From<String> for SetError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<SetError> for String {
+    fn from(error: SetError) -> Self {
+        match error {
+            SetError::Conflict(message) | SetError::Other(message) => message,
+        }
+    }
+}
+
 impl CasExpectation {
     /// Steel's optional `#:based-on` uses zero as the sentinel for a new binding.
     pub(super) fn from_based_on(based_on: Option<u64>) -> Self {
@@ -289,22 +311,26 @@ impl CasExpectation {
         }
     }
 
-    fn check(self, key: &str, current: Option<u64>) -> Result<(), String> {
+    fn check(self, key: &str, current: Option<u64>) -> Result<(), SetError> {
         let expected = match self {
             Self::Any => return Ok(()),
             Self::Absent => None,
-            Self::Rev(0) => return Err("expected_rev must be positive or null for absence.".into()),
+            Self::Rev(0) => {
+                return Err(SetError::Other(
+                    "expected_rev must be positive or null for absence.".into(),
+                ))
+            }
             Self::Rev(rev) => Some(rev),
         };
         if expected == current {
             return Ok(());
         }
         let describe = |rev: Option<u64>| rev.map_or_else(|| "absent".into(), |r| format!("r{r}"));
-        Err(format!(
+        Err(SetError::Conflict(format!(
             "Conflict writing '{key}': expected {}, current is {}. Re-read before overwriting.",
             describe(expected),
             describe(current)
-        ))
+        )))
     }
 }
 
@@ -509,6 +535,17 @@ impl RoomEnv {
         opts: RoomSetOpts,
         now_ms: u64,
     ) -> Result<(RoomBinding, RoomEnvChange), String> {
+        self.try_set(writer_sid, writer_handle, opts, now_ms)
+            .map_err(Into::into)
+    }
+
+    pub(super) fn try_set(
+        &mut self,
+        writer_sid: &str,
+        writer_handle: &str,
+        opts: RoomSetOpts,
+        now_ms: u64,
+    ) -> Result<(RoomBinding, RoomEnvChange), SetError> {
         let RoomSetOpts {
             name: raw_name,
             kind,
