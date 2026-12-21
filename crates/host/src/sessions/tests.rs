@@ -610,7 +610,7 @@ async fn second_signal_stops_active_acp_without_repeating_cancel() {
         r#"{HANDSHAKE}
 read -r prompt
 while IFS= read -r notification; do
-    echo "$notification" >> cancellations
+    printf '%s\n' "$notification" >> cancellations
 done
 echo closed > eof"#
     ));
@@ -5781,7 +5781,7 @@ mod coordination {
         WHEN NEW.cause NOT LIKE 'prompt:%' BEGIN SELECT RAISE(IGNORE); END;";
     const REPLY: &str = r#"
 while read -r line; do
-    echo "$line" >> received
+    printf '%s\n' "$line" >> received
     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ack"}}}}'
     echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
@@ -12815,7 +12815,7 @@ exec sleep 30
             r#"{HANDSHAKE}
 echo "spawn" >> {spawn_log:?}
 while IFS= read -r line; do
-  echo "$line" >> {prompt_log:?}
+  printf '%s\n' "$line" >> {prompt_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
@@ -13034,7 +13034,7 @@ while IFS= read -r line; do
   req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"type":"prompt"'*)
-      echo "$line" >> {prompts_log:?}
+      printf '%s\n' "$line" >> {prompts_log:?}
       echo "{{\"id\":\"$req_id\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{{\"disposition\":\"started\"}}}}"
       echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"pi turn done"}}}}'
       echo '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop","usage":{{"input":85000,"output":1000,"cacheRead":0,"cacheWrite":0,"totalTokens":86000}}}}}}'
@@ -13150,7 +13150,7 @@ done
         let agy_fixture = MockAcpFixture::new(&format!(
             r#"{HANDSHAKE}
 while IFS= read -r line; do
-  echo "$line" >> {prompts_log:?}
+  printf '%s\n' "$line" >> {prompts_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"room ack"}}}}}}}}'
@@ -13348,7 +13348,7 @@ done
       echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[]}}}}"
       ;;
     *'"method":"session/prompt"'*)
-      echo "$line" >> {prompt_log:?}
+      printf '%s\n' "$line" >> {prompt_log:?}
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
       echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-imported","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
       echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-imported","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"imported ack"}}}}}}}}'
@@ -13558,7 +13558,7 @@ done
       echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[]}}}}"
       ;;
     *'"method":"session/prompt"'*)
-      echo "$line" >> {prompt_log:?}
+      printf '%s\n' "$line" >> {prompt_log:?}
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
       echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-branch-native","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"seed ok"}}}}}}}}'
       echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
@@ -13727,7 +13727,7 @@ done
         let agy_fixture = MockAcpFixture::new(&format!(
             r#"{HANDSHAKE}
 while IFS= read -r line; do
-  echo "$line" >> {prompt_log:?}
+  printf '%s\n' "$line" >> {prompt_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":85000,"size":100000}}}}}}'
@@ -14019,7 +14019,7 @@ sleep 0.35
         let agy_fixture = MockAcpFixture::new(&format!(
             r#"{HANDSHAKE}
 while IFS= read -r line; do
-  echo "$line" >> {prompt_log:?}
+  printf '%s\n' "$line" >> {prompt_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"replied"}}}}}}}}'
@@ -14135,7 +14135,7 @@ done
         let agy_fixture = MockAcpFixture::new(&format!(
             r#"{HANDSHAKE}
 while IFS= read -r line; do
-  echo "$line" >> {prompt_log:?}
+  printf '%s\n' "$line" >> {prompt_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
@@ -14397,7 +14397,7 @@ done
         let agy_fixture = MockAcpFixture::new(&format!(
             r#"{HANDSHAKE}
 while IFS= read -r line; do
-  echo "$line" >> {prompt_log:?}
+  printf '%s\n' "$line" >> {prompt_log:?}
   id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
   if [ -n "$id" ]; then
     echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"ack"}}}}}}}}'

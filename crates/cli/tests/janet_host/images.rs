@@ -29,7 +29,7 @@ struct Worker {
     child: Child,
     _dir: tempfile::TempDir,
     stdio: UnixStream,
-    side: UnixStream,
+    side: Option<UnixStream>,
 }
 
 impl Drop for Worker {
@@ -147,7 +147,7 @@ impl Worker {
                 child,
                 _dir: dir,
                 stdio,
-                side,
+                side: Some(side),
             },
             exe,
         )
@@ -173,9 +173,13 @@ impl Worker {
             assert!(digest(running) == expected);
         }
         let _ = pinned;
-        let offer: Offer = Transfer::new(&worker.side, deadline).receive().unwrap();
+        let offer: Offer = Transfer::new(worker.side(), deadline).receive().unwrap();
         assert!(offer.version == VERSION && offer.executable == expected);
         (worker, offer)
+    }
+
+    fn side(&self) -> &UnixStream {
+        self.side.as_ref().expect("side channel closed")
     }
 }
 
@@ -208,7 +212,7 @@ impl Parent {
         let launch = NEXT.fetch_add(1, Ordering::Relaxed);
         let deadline = Instant::now() + STARTUP;
         let (worker, offer) = Worker::offered(deadline);
-        let mut wire = Transfer::new(&worker.side, deadline);
+        let mut wire = Transfer::new(worker.side(), deadline);
         let (start, frontier, body, rows) = match boot {
             Boot::Fresh(rows) => (Start::Fresh, Frontier::default(), Vec::new(), rows),
             Boot::Restore(image) => {
@@ -238,7 +242,7 @@ impl Parent {
         .unwrap();
         wire.write_all(&bytes).unwrap();
         wire.write_all(&body).unwrap();
-        worker.side.shutdown(Shutdown::Write).unwrap();
+        worker.side().shutdown(Shutdown::Write).unwrap();
         let ack: Accepted = wire.receive().unwrap();
         assert!(ack.launch == launch && ack.frontier == frontier && ack.mounts == mounts);
         Self {
@@ -267,7 +271,7 @@ impl Parent {
         writeln!(wire.get_mut(), "{request}").unwrap();
         assert_eq!(frame(&mut wire)["type"], "fatal"); // no ToolCall
         expect_eof(wire);
-        expect_eof(Transfer::new(&self.worker.side, deadline)); // no Report
+        expect_eof(Transfer::new(self.worker.side(), deadline)); // no Report
     }
 
     fn execute(&mut self, mut request: Value, effect: Option<&str>) -> Value {
@@ -291,7 +295,7 @@ impl Parent {
         let done = frame(&mut io);
         assert!(done["type"] == "complete" && done["runId"] == run_id && done["ok"].is_boolean());
         assert!(io.buffer().is_empty());
-        let mut wire = Transfer::new(&self.worker.side, deadline);
+        let mut wire = Transfer::new(self.worker.side(), deadline);
         let report: Report = wire.receive().unwrap();
         let submission = request["program"]["repl"]["submissionId"]
             .as_u64()
@@ -426,7 +430,7 @@ fn refusal_keeps_the_completion_and_the_live_worker() {
 
 #[test]
 fn lost_save_does_not_replay_an_accepted_call() {
-    let parent = Parent::open(Boot::Fresh(vec![]));
+    let mut parent = Parent::open(Boot::Fresh(vec![]));
     let mut run = numbered(workflow(r#"(room/get "room/once") 7"#), 1);
     run["runId"] = "r1".into();
     let mut io = BufReader::new(Transfer::new(
@@ -436,7 +440,10 @@ fn lost_save_does_not_replay_an_accepted_call() {
     writeln!(io.get_mut(), "{run}").unwrap();
     let call = frame(&mut io);
     assert!(call["type"] == "tool_call" && call["callId"] == "1" && call["runId"] == "r1");
-    parent.worker.side.shutdown(Shutdown::Read).unwrap();
+    // Close the parent side descriptor so the worker's save fails on every
+    // Unix platform (on macOS/BSD, SHUT_RD is local-only and does not
+    // disconnect the peer socket).
+    drop(parent.worker.side.take());
     let mut reply = answer(json!("accepted"));
     reply["runId"] = "r1".into();
     writeln!(io.get_mut(), "{reply}").unwrap();
@@ -465,7 +472,7 @@ fn ordinary_stdio_never_admits_images() {
     assert_eq!(frame(&mut io)["value"]["preview"], "8");
     writeln!(io.get_mut(), "{fake}").unwrap();
     assert_eq!(frame(&mut io)["type"], "fatal");
-    expect_eof(Transfer::new(&worker.side, deadline));
+    expect_eof(Transfer::new(worker.side(), deadline));
 }
 
 #[test]
@@ -486,7 +493,7 @@ fn admission_rejects_wrong_identity() {
         } else {
             offer.stamp[0] ^= 1;
         }
-        Transfer::new(&w.side, deadline)
+        Transfer::new(w.side(), deadline)
             .send(&Admission {
                 launch: 1,
                 offer,

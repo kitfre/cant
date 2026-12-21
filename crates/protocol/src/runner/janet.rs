@@ -121,9 +121,25 @@ impl<'a> Transfer<'a> {
     }
 }
 
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(86_400);
+
+fn ignore_shutdown_timeout(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        // On macOS/iOS (XNU), sosetoptlock rejects SO_RCVTIMEO/SO_SNDTIMEO with
+        // EINVAL once both directions are shut down (e.g. after peer close),
+        // even when buffered bytes or EOF are waiting. Subsequent read/write
+        // cannot block in that state.
+        Err(err) if cfg!(target_vendor = "apple") && err.kind() == io::ErrorKind::InvalidInput => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 impl Read for Transfer<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        let timeout = self.remaining()?.min(MAX_SOCKET_TIMEOUT);
+        ignore_shutdown_timeout(self.socket.set_read_timeout(Some(timeout)))?;
         let n = self.socket.read(buf)?;
         self.remaining()?;
         Ok(n)
@@ -132,7 +148,8 @@ impl Read for Transfer<'_> {
 
 impl Write for Transfer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        let timeout = self.remaining()?.min(MAX_SOCKET_TIMEOUT);
+        ignore_shutdown_timeout(self.socket.set_write_timeout(Some(timeout)))?;
         let n = self.socket.write(buf)?;
         self.remaining()?;
         Ok(n)
@@ -173,4 +190,23 @@ fn maximum_admission_and_ack_fit_the_header_budget() {
     for header in [serde_json::to_vec(&admission), serde_json::to_vec(&ack)] {
         assert!(header.unwrap().len() + 2 <= MAX_HEADER);
     }
+}
+
+#[test]
+fn transfer_drains_buffered_bytes_and_observes_eof_or_epipe_after_peer_close() {
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    tx.write_all(b"hi").unwrap();
+    drop(tx);
+    let mut wire = Transfer::new(&rx, Instant::now() + Duration::from_secs(2));
+    let mut buf = [0; 2];
+    wire.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+    assert_eq!(
+        wire.read_exact(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        wire.write_all(b"x").unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
 }

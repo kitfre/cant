@@ -158,7 +158,20 @@ fn spawn(case: Case, root: &Path, role: &str) {
         let pid = child.id() as libc::pid_t;
         // SAFETY: never target the caller's group, a shared group, or a reaped PID.
         unsafe {
-            assert!(pid > 1 && libc::getpgid(pid) == pid && libc::getpgrp() != pid);
+            assert!(pid > 1 && libc::getpgrp() != pid);
+            let pgid = libc::getpgid(pid);
+            #[cfg(target_os = "linux")]
+            assert_eq!(pgid, pid);
+            #[cfg(not(target_os = "linux"))]
+            // On macOS (XNU), getpgid() uses proc_find(), which excludes un-reaped
+            // zombies held by WNOWAIT and returns ESRCH; killpg() still targets the pgrp.
+            if pgid != pid {
+                let err = io::Error::last_os_error();
+                assert!(
+                    pgid < 0 && err.raw_os_error() == Some(libc::ESRCH),
+                    "unexpected getpgid({pid}) = {pgid}: {err}"
+                );
+            }
             if libc::killpg(pid, libc::SIGKILL) != 0 {
                 assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
             }

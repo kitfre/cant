@@ -107,7 +107,7 @@ fn admission_freezes_the_first_execute_even_when_empty() {
 fn reject_fresh(mounts: MountId, length: usize, payload: Option<&[u8]>) {
     let deadline = Instant::now() + STARTUP;
     let (worker, offer) = Worker::offered(deadline);
-    let mut wire = Transfer::new(&worker.side, deadline);
+    let mut wire = Transfer::new(worker.side(), deadline);
     wire.send(&Admission {
         launch: 1,
         offer,
@@ -119,7 +119,7 @@ fn reject_fresh(mounts: MountId, length: usize, payload: Option<&[u8]>) {
     // Header-only cases must fail without waiting for input or EOF.
     if let Some(bytes) = payload {
         wire.write_all(bytes).unwrap();
-        worker.side.shutdown(Shutdown::Write).unwrap();
+        worker.side().shutdown(Shutdown::Write).unwrap();
     }
     let failed = frame(&mut BufReader::new(Transfer::new(&worker.stdio, deadline)));
     assert_eq!(failed["type"], "fatal");

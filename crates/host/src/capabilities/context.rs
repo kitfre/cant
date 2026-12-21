@@ -1533,7 +1533,7 @@ while IFS= read -r line; do
       echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-branch-1","configOptions":[]}}}}'
       ;;
     *'"method":"session/prompt"'*)
-      echo "$line" >> {prompt_log:?}
+      printf '%s\n' "$line" >> {prompt_log:?}
       id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
       echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-branch-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"branched reply"}}}}}}}}'
       echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
