@@ -4,9 +4,34 @@ use super::*;
 use crate::comms::coordination::{Lane, Offer};
 use std::collections::BTreeMap;
 
+#[derive(Clone, Debug)]
+pub(super) enum BootCandidate {
+    Child(InterruptedChild),
+    SelfTurn(InterruptedSelf),
+}
+
+impl BootCandidate {
+    #[cfg(test)]
+    pub(super) fn seq(&self) -> u64 {
+        match self {
+            Self::Child(c) => c.seq,
+            Self::SelfTurn(s) => s.seq,
+        }
+    }
+}
+
+enum RecoveryTarget {
+    Room {
+        room: String,
+        self_sessions: Vec<InterruptedSelf>,
+        children: Vec<InterruptedChild>,
+    },
+    Standalone(InterruptedSelf),
+}
+
 enum ScanBatch {
     Recovery {
-        batch: Vec<(String, Vec<InterruptedChild>)>,
+        batch: Vec<RecoveryTarget>,
         stop: CancellationToken,
     },
     Wakes {
@@ -17,8 +42,15 @@ enum ScanBatch {
 
 #[derive(Default)]
 pub(super) struct BootRecovery {
-    rooms: BTreeMap<String, Vec<InterruptedChild>>,
+    rooms: BTreeMap<String, (Vec<InterruptedSelf>, Vec<InterruptedChild>)>,
+    standalone: BTreeMap<String, InterruptedSelf>,
     stop: CancellationToken,
+}
+
+impl BootRecovery {
+    fn is_empty(&self) -> bool {
+        self.rooms.is_empty() && self.standalone.is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +109,7 @@ impl SessionRuntime {
     }
     pub(super) fn ensure_available(&self) -> Result<(), String> {
         if self.recovering() {
-            Err("Steward recovery busy; retry after it finishes".into())
+            Err("Session recovery busy; retry after it finishes".into())
         } else {
             Ok(())
         }
@@ -132,9 +164,8 @@ impl<'a> WakeIntent<'a> {
                     && mgr.comms.authorized_notice(key, s)
             }
             Self::Recovery(key) => {
-                s.role == AgentRole::Steward
-                    && entry.runtime.generation == 0
-                    && (s.status == SessionStatus::Hibernated
+                entry.runtime.generation == 0
+                    && ((s.role == AgentRole::Steward && s.status == SessionStatus::Hibernated)
                         || (s.status == SessionStatus::Interrupted
                             && matches!(entry.runtime.turn, TurnState::Interrupted { .. })))
                     && mgr.comms.authorized_notice(key, s)
@@ -163,15 +194,40 @@ impl SessionsInner {
         })
     }
 
+    fn still_self_interrupted_at_stage(&self, id: &str, seq: u64, room: Option<&str>) -> bool {
+        self.sessions.get(id).is_some_and(|e| {
+            e.summary.channel_id.as_deref() == room
+                && e.summary.status == SessionStatus::Interrupted
+                && matches!(e.runtime.turn, TurnState::Interrupted { seq: s, .. } if s == seq)
+        })
+    }
+
+    fn self_turn_valid_at_claim(&self, id: &str, seq: u64, room: Option<&str>) -> bool {
+        self.sessions.get(id).is_some_and(|e| {
+            e.summary.channel_id.as_deref() == room
+                && matches!(
+                    e.runtime.turn,
+                    TurnState::RecoveryOnly { parked, .. } if parked.seq == seq
+                )
+        })
+    }
+
     fn recovery_prompt(
         &self,
         key: &NoticeKey,
         label: &str,
+        self_seq: Option<u64>,
         children: &[InterruptedChild],
         members: &std::collections::BTreeSet<String>,
-        parked: bool,
         language: crate::language::Language,
     ) -> Option<String> {
+        let parked = self
+            .sessions
+            .get(&key.recipient)
+            .is_some_and(|e| e.runtime.recovering());
+        let self_valid = self_seq.is_some_and(|seq| {
+            self.self_turn_valid_at_claim(&key.recipient, seq, key.room.as_deref())
+        });
         let mut count = 0;
         let mut list = Vec::new();
         let name = |id: &str| {
@@ -184,50 +240,96 @@ impl SessionsInner {
                 .take(64)
                 .collect::<String>()
         };
-        for child in children {
-            if !members.contains(&child.id)
-                || !members.contains(&child.parent)
-                || !self.still_interrupted(child, key.room.as_deref()?)
-            {
-                continue;
+        if let Some(room) = key.room.as_deref() {
+            for child in children {
+                if !members.contains(&child.id)
+                    || !members.contains(&child.parent)
+                    || !self.still_interrupted(child, room)
+                {
+                    continue;
+                }
+                if count < 8 {
+                    list.push(format!(
+                        "@{} (owner @{}, turn {})",
+                        name(&child.id),
+                        name(&child.parent),
+                        child.seq
+                    ));
+                }
+                count += 1;
             }
-            if count < 8 {
-                list.push(format!(
-                    "@{} (owner @{}, turn {})",
-                    name(&child.id),
-                    name(&child.parent),
-                    child.seq
-                ));
-            }
-            count += 1;
         }
-        if count == 0 {
+        if count == 0 && !self_valid {
             return None;
         }
-        if count > list.len() {
-            list.push(format!("+{} omitted", count - list.len()));
-        }
-        let parked = if parked {
-            " Your prior turn is parked, not retried."
+        let header = if label.is_empty() {
+            "[daemon-recovered]".to_string()
         } else {
-            ""
+            format!(
+                "[daemon-recovered {}]",
+                label.chars().take(80).collect::<String>()
+            )
         };
         let (sessions, workspaces, prompt) = match language.prompt_syntax() {
             PromptSyntax::Janet => ("sessions/list", "workspaces/list", "sessions/prompt"),
             PromptSyntax::Monty => ("sessions.list", "workspaces.list", "sessions.prompt"),
             PromptSyntax::Neutral => ("session status", "workspace status", "session prompt"),
         };
-        Some(format!(
-            "[daemon-recovered {}] Interrupted peers: {}.{parked} \
-             Inspect {sessions}, relevant <peer>/status, room/digest and {workspaces}. \
-             Check completed side effects and slot state first. Only send a fresh scoped \
-             {prompt} to your own peer where safe and authorized; restore a missing \
-             watch before delegation. Other owners' peers and pooled workspaces are review-only. \
-             Do not replay, approve, land or discard by default. Surface uncertainty or a \
-             promised result deliberately; no routine chat.",
-            label.chars().take(80).collect::<String>(),
-            list.join(", ")
-        ))
+        if count > 0 {
+            if count > list.len() {
+                list.push(format!("+{} omitted", count - list.len()));
+            }
+            let prior = if self_valid {
+                format!(
+                    " Your prior turn (turn {}) was interrupted by a daemon restart and is not automatically replayed.",
+                    self_seq.unwrap()
+                )
+            } else if parked {
+                " Your prior turn was interrupted by a daemon restart and is not automatically replayed.".into()
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "{header} Interrupted peers: {}.{prior} \
+                 Inspect {sessions}, relevant <peer>/status, room/digest and {workspaces}. \
+                 Check completed side effects and slot state first. Only send a fresh scoped \
+                 {prompt} to your own peer where safe and authorized; restore a missing \
+                 watch before delegation. Other owners' peers and pooled workspaces are review-only. \
+                 Do not replay, approve, land or discard by default. Surface uncertainty or a \
+                 promised result deliberately; no routine chat.",
+                list.join(", ")
+            ));
+        }
+        let seq = self_seq.expect("validated self_seq");
+        if key.room.is_some() {
+            let is_steward = self
+                .sessions
+                .get(&key.recipient)
+                .is_some_and(|e| e.summary.role == AgentRole::Steward);
+            if is_steward {
+                Some(format!(
+                    "{header} Your prior turn (turn {seq}) was interrupted by a daemon restart \
+                     and is not automatically replayed. Inspect current workspace, {sessions}, \
+                     {workspaces} and room state before taking side-effecting actions, then \
+                     continue cleanly. Do not blindly replay prior tool calls; surface uncertainty \
+                     or a promised result deliberately; no routine chat."
+                ))
+            } else {
+                Some(format!(
+                    "{header} Your prior turn (turn {seq}) was interrupted by a daemon restart \
+                     and is not automatically replayed. Inspect current workspace and room state \
+                     before taking side-effecting actions, then continue cleanly. Do not blindly \
+                     replay prior tool calls; no routine chat."
+                ))
+            }
+        } else {
+            Some(format!(
+                "{header} Your prior turn (turn {seq}) was interrupted by a daemon restart \
+                 and is not automatically replayed. Inspect current workspace and state before \
+                 taking side-effecting actions, then continue cleanly. Do not blindly replay prior \
+                 tool calls."
+            ))
+        }
     }
 }
 
@@ -424,14 +526,25 @@ impl SessionManager {
         );
         // Recovery owns the generation-zero fence. Schedule it first, but
         // only out of the same launch budget as ordinary inbox wakes.
-        if !inner.recovery.rooms.is_empty() {
+        if !inner.recovery.is_empty() {
             if capacity == 0 {
                 return None;
             }
             let stop = inner.recovery.stop.clone();
-            let batch: Vec<_> = (0..capacity)
-                .filter_map(|_| inner.recovery.rooms.pop_first())
-                .collect();
+            let mut batch = Vec::with_capacity(capacity);
+            while batch.len() < capacity {
+                if let Some((room, (self_sessions, children))) = inner.recovery.rooms.pop_first() {
+                    batch.push(RecoveryTarget::Room {
+                        room,
+                        self_sessions,
+                        children,
+                    });
+                } else if let Some((_, target)) = inner.recovery.standalone.pop_first() {
+                    batch.push(RecoveryTarget::Standalone(target));
+                } else {
+                    break;
+                }
+            }
             return Some(ScanBatch::Recovery { batch, stop });
         }
         let mut selected = HashSet::new();
@@ -488,10 +601,22 @@ impl SessionManager {
         };
         match batch {
             ScanBatch::Recovery { batch, stop } => {
-                for (room, children) in batch {
-                    self.recover_room_async(&room, children, &stop).await;
+                for target in batch {
+                    match target {
+                        RecoveryTarget::Room {
+                            room,
+                            self_sessions,
+                            children,
+                        } => {
+                            self.recover_room_async(&room, self_sessions, children, &stop)
+                                .await;
+                        }
+                        RecoveryTarget::Standalone(target) => {
+                            self.recover_standalone_async(target, &stop).await;
+                        }
+                    }
                 }
-                // Also advance if every room was stale or failed synchronously.
+                // Also advance if every target was stale or failed synchronously.
                 self.comms.coordination_ready.notify_one();
             }
             ScanBatch::Wakes { wakes, full } => {
@@ -519,9 +644,29 @@ impl SessionManager {
         };
         match batch {
             ScanBatch::Recovery { batch, stop } => {
-                for (room, children) in batch {
-                    if let Some(key) = self.stage_room_recovery(&guard, &room, children, &stop) {
-                        self.auto_wake(&guard, &key, WakeIntent::Recovery(&key));
+                for target in batch {
+                    match target {
+                        RecoveryTarget::Room {
+                            room,
+                            self_sessions,
+                            children,
+                        } => {
+                            for key in self.stage_room_recovery(
+                                &guard,
+                                &room,
+                                self_sessions,
+                                children,
+                                &stop,
+                            ) {
+                                self.auto_wake(&guard, &key, WakeIntent::Recovery(&key));
+                            }
+                        }
+                        RecoveryTarget::Standalone(target) => {
+                            if let Some(key) = self.stage_standalone_recovery(&guard, target, &stop)
+                            {
+                                self.auto_wake(&guard, &key, WakeIntent::Recovery(&key));
+                            }
+                        }
                     }
                 }
                 self.comms.coordination_ready.notify_one();
@@ -758,7 +903,11 @@ impl SessionManager {
             text: redact(text),
             timestamp_ms: now_ms(),
         });
-        let status = if entry.runtime.recovering() {
+        let recovery_resolved =
+            entry.runtime.recovering() && metrics.is_some() && !quota && error.is_none();
+        let status = if recovery_resolved {
+            SessionStatus::Idle
+        } else if entry.runtime.recovering() {
             SessionStatus::Interrupted
         } else if metrics.is_some() {
             SessionStatus::Idle
@@ -773,6 +922,7 @@ impl SessionManager {
                     turn_seq: stamp.seq,
                     epoch: store.daemon_epoch_id().into(),
                     status,
+                    clear_interrupted: recovery_resolved,
                     error: error.clone(),
                     context_usage,
                 }];
@@ -800,6 +950,9 @@ impl SessionManager {
             None => commit(None)?,
         }
         let entry = inner.sessions.get_mut(id).unwrap();
+        if recovery_resolved {
+            entry.summary.interrupted_turn_seq = None;
+        }
         if let Some(turn) = assistant {
             self.record_turn_context_frame(
                 &entry.summary.id,
@@ -813,7 +966,9 @@ impl SessionManager {
             entry.turns.push(turn);
             SessionEntry::trim_history(&mut entry.turns, entry.summary.interrupted_turn_seq);
         }
-        if let TurnState::RecoveryOnly { phase, .. } = &mut entry.runtime.turn {
+        if recovery_resolved {
+            entry.runtime.turn = TurnState::Idle;
+        } else if let TurnState::RecoveryOnly { phase, .. } = &mut entry.runtime.turn {
             *phase = RecoveryPhase::Starting;
         } else {
             entry.runtime.turn = TurnState::Idle;
@@ -823,8 +978,8 @@ impl SessionManager {
             entry.pending_rotation = None;
         }
         entry.summary.last_error = error;
-        // Error and recovery-only writers publish their terminal state only
-        // after generation-checked detach, never a transient reusable Idle.
+        // Error and unresolved recovery-only writers publish their terminal state
+        // only after generation-checked detach, never a transient reusable Idle.
         if let Some(metrics) = metrics {
             entry.summary.last_turn_metrics = Some(metrics.clone());
             self.emit(
@@ -849,6 +1004,13 @@ impl SessionManager {
         // A job that settled after the turn's last eval: wake once, not never.
         if entry.awaits_jobs() && self.jobs.has_active_notice(id) {
             self.stage_jobs_wake(entry);
+        }
+        // Promote any notices held during RecoveryOnly once the session is Idle.
+        if recovery_resolved {
+            if guard.running() {
+                self.reserve_admitted(&mut inner);
+            }
+            self.comms.coordination_ready.notify_one();
         }
         Ok(())
     }
@@ -976,9 +1138,14 @@ impl SessionManager {
                         let delta = delta.map(|d| format!("{d}\n\n")).unwrap_or_default();
                         format!("{delta}{report}")
                     }),
-                    Coordination::Recovered { children } => {
-                        inner.recovery_prompt(key, label, children, members, parked, self.language)
-                    }
+                    Coordination::Recovered { self_seq, children } => inner.recovery_prompt(
+                        key,
+                        label,
+                        *self_seq,
+                        children,
+                        members,
+                        self.language,
+                    ),
                     Coordination::Jobs | Coordination::LostJobs => {
                         // A new live batch can share a still-unclaimed loss receipt.
                         return self.jobs.claim_active(id, |batch| {
@@ -1018,13 +1185,24 @@ impl SessionManager {
         let candidates = std::mem::take(&mut *self.boot_candidates.lock().unwrap());
         let mut inner = self.inner.lock().unwrap();
         inner.recovery.stop = stop;
-        for child in candidates {
-            if let Some(room) = inner
-                .sessions
-                .get(&child.id)
-                .and_then(|e| e.summary.channel_id.clone())
-            {
-                inner.recovery.rooms.entry(room).or_default().push(child);
+        for candidate in candidates {
+            match candidate {
+                BootCandidate::Child(child) => {
+                    if let Some(room) = inner
+                        .sessions
+                        .get(&child.id)
+                        .and_then(|e| e.summary.channel_id.clone())
+                    {
+                        inner.recovery.rooms.entry(room).or_default().1.push(child);
+                    }
+                }
+                BootCandidate::SelfTurn(target) => {
+                    if let Some(room) = target.room.clone() {
+                        inner.recovery.rooms.entry(room).or_default().0.push(target);
+                    } else {
+                        inner.recovery.standalone.insert(target.id.clone(), target);
+                    }
+                }
             }
         }
         drop(inner);
@@ -1037,11 +1215,12 @@ impl SessionManager {
         &self,
         guard: &std::sync::MutexGuard<'_, Phase>,
         room: &str,
+        mut self_sessions: Vec<InterruptedSelf>,
         mut children: Vec<InterruptedChild>,
         stop: &CancellationToken,
-    ) -> Option<NoticeKey> {
+    ) -> Vec<NoticeKey> {
         if stop.is_cancelled() || !guard.running() {
-            return None;
+            return Vec::new();
         }
         let inner = self.inner.lock().unwrap();
         children.retain(|c| {
@@ -1058,19 +1237,88 @@ impl SessionManager {
             }
         });
         children.sort_by(|a, b| a.id.cmp(&b.id));
-        let parent = children
+        self_sessions.retain(|s| {
+            inner.still_self_interrupted_at_stage(&s.id, s.seq, Some(room)) && {
+                let e = &inner.sessions[&s.id];
+                e.runtime.generation == 0
+                    && !e.runtime.auto_paused
+                    && self.comms.authorized_members(room, &[&s.id])
+            }
+        });
+        self_sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        self_sessions.dedup_by(|a, b| a.id == b.id);
+
+        let mut plans: Vec<(String, Option<u64>, Vec<InterruptedChild>)> = Vec::new();
+        if let Some(parent) = children
             .iter()
             .map(|c| &c.parent)
             .min_by_key(|id| (inner.sessions[*id].created_at, *id))
-            .cloned()?;
-        let staged = self.comms.stage_recovery(room, &parent, children, |c| {
-            inner.still_interrupted(c, room)
-        });
+            .cloned()
+        {
+            let self_seq = self_sessions
+                .iter()
+                .position(|s| s.id == parent)
+                .map(|idx| self_sessions.remove(idx).seq);
+            plans.push((parent, self_seq, children));
+        }
+        for target in self_sessions {
+            plans.push((target.id, Some(target.seq), Vec::new()));
+        }
+
+        let mut keys = Vec::new();
+        let mut errors = Vec::new();
+        for (recipient, self_seq, kids) in plans {
+            let staged = self.comms.stage_recovery(
+                Some(room),
+                &recipient,
+                self_seq,
+                kids,
+                |seq| inner.still_self_interrupted_at_stage(&recipient, seq, Some(room)),
+                |c| inner.still_interrupted(c, room),
+            );
+            match staged {
+                Ok(Some(key)) if !stop.is_cancelled() => keys.push(key),
+                Err(err) => errors.push((recipient, err)),
+                _ => {}
+            }
+        }
+        drop(inner);
+        for (recipient, err) in errors {
+            self.report_coordination_error(&recipient, err);
+        }
+        keys
+    }
+
+    fn stage_standalone_recovery(
+        &self,
+        guard: &std::sync::MutexGuard<'_, Phase>,
+        target: InterruptedSelf,
+        stop: &CancellationToken,
+    ) -> Option<NoticeKey> {
+        if stop.is_cancelled() || !guard.running() {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap();
+        let eligible = inner.still_self_interrupted_at_stage(&target.id, target.seq, None) && {
+            let e = &inner.sessions[&target.id];
+            e.runtime.generation == 0 && !e.runtime.auto_paused
+        };
+        if !eligible {
+            return None;
+        }
+        let staged = self.comms.stage_recovery(
+            None,
+            &target.id,
+            Some(target.seq),
+            Vec::new(),
+            |seq| inner.still_self_interrupted_at_stage(&target.id, seq, None),
+            |_| false,
+        );
         drop(inner);
         match staged {
             Ok(Some(key)) if !stop.is_cancelled() => Some(key),
             Err(err) => {
-                self.report_coordination_error(&parent, err);
+                self.report_coordination_error(&target.id, err);
                 None
             }
             _ => None,
@@ -1080,14 +1328,31 @@ impl SessionManager {
     async fn recover_room_async(
         self: &Arc<Self>,
         room: &str,
+        self_sessions: Vec<InterruptedSelf>,
         children: Vec<InterruptedChild>,
+        stop: &CancellationToken,
+    ) {
+        let keys = {
+            let Ok(guard) = self.admit() else {
+                return;
+            };
+            self.stage_room_recovery(&guard, room, self_sessions, children, stop)
+        };
+        for key in keys {
+            self.auto_wake_async(&key, WakeIntent::Recovery(&key)).await;
+        }
+    }
+
+    async fn recover_standalone_async(
+        self: &Arc<Self>,
+        target: InterruptedSelf,
         stop: &CancellationToken,
     ) {
         let key = {
             let Ok(guard) = self.admit() else {
                 return;
             };
-            self.stage_room_recovery(&guard, room, children, stop)
+            self.stage_standalone_recovery(&guard, target, stop)
         };
         if let Some(key) = key {
             self.auto_wake_async(&key, WakeIntent::Recovery(&key)).await;

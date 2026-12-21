@@ -21,7 +21,7 @@ use self::gc::{compute_stats, run_gc, GcReport, StorageStats};
 pub(crate) use self::restarts::RestartEvent;
 pub use self::schema::DbOpenError;
 use self::schema::{open_in_memory, open_or_recover_disk, DbLockGuard, DEFAULT_DB_LOCK_TIMEOUT};
-use crate::comms::coordination::{Coordination, InterruptedChild, NoticeKey, Pending};
+use crate::comms::coordination::{Coordination, NoticeKey, Pending, RecoveryFence};
 use crate::config::PersistenceConfig;
 use crate::now_ms;
 use crate::sessions::TurnAudience;
@@ -192,7 +192,7 @@ pub enum StoreOp {
         session_id: String,
         public_only: bool,
     },
-    FenceRecovery(String, Vec<InterruptedChild>),
+    FenceRecovery(RecoveryFence),
     PutNotice(NoticeKey, Box<Pending>),
     DisarmWatch(NoticeKey),
     DeleteNotice(NoticeKey, u64),
@@ -265,6 +265,7 @@ pub enum StoreOp {
         turn_seq: u64,
         epoch: String,
         status: SessionStatus,
+        clear_interrupted: bool,
         error: Option<String>,
         context_usage: Option<ContextUsage>,
     },
@@ -1361,20 +1362,45 @@ fn apply_op(
                 .map_err(|e| e.to_string())?;
             require_one(n, "disarm watch")?;
         }
-        StoreOp::FenceRecovery(room, children) => {
+        StoreOp::FenceRecovery(fence) => {
             // All or nothing: stale snapshots cannot spend a recovery attempt.
-            for child in children {
-                let n = conn
-                    .execute(
+            if let Some((id, seq)) = &fence.recipient {
+                let n = match &fence.room {
+                    Some(room) => conn.execute(
                         "UPDATE sessions SET recovery_attempted_seq = ?2
                         WHERE id = ?1 AND interrupted_turn_seq = ?2 AND channel_id = ?3
-                        AND parent_session_id = ?4 AND status = 'interrupted' AND role = 'peer'
-                        AND recovery_attempted_seq IS NOT ?2",
-                        params![child.id, child.seq, room, child.parent],
-                    )
-                    .map_err(|e| e.to_string())?;
+                        AND status = 'interrupted' AND recovery_attempted_seq IS NOT ?2",
+                        params![id, seq, room],
+                    ),
+                    None => conn.execute(
+                        "UPDATE sessions SET recovery_attempted_seq = ?2
+                        WHERE id = ?1 AND interrupted_turn_seq = ?2 AND channel_id IS NULL
+                        AND status = 'interrupted' AND recovery_attempted_seq IS NOT ?2",
+                        params![id, seq],
+                    ),
+                }
+                .map_err(|e| e.to_string())?;
                 if n != 1 {
                     return Err("Recovery snapshot changed".into());
+                }
+            }
+            if !fence.children.is_empty() {
+                let Some(room) = &fence.room else {
+                    return Err("Child recovery requires a room".into());
+                };
+                for child in &fence.children {
+                    let n = conn
+                        .execute(
+                            "UPDATE sessions SET recovery_attempted_seq = ?2
+                            WHERE id = ?1 AND interrupted_turn_seq = ?2 AND channel_id = ?3
+                            AND parent_session_id = ?4 AND status = 'interrupted' AND role = 'peer'
+                            AND recovery_attempted_seq IS NOT ?2",
+                            params![child.id, child.seq, room, child.parent],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if n != 1 {
+                        return Err("Recovery snapshot changed".into());
+                    }
                 }
             }
         }
@@ -1900,6 +1926,7 @@ fn apply_op(
             turn_seq,
             epoch,
             status,
+            clear_interrupted,
             error,
             context_usage,
         } => {
@@ -1907,9 +1934,11 @@ fn apply_op(
                 .as_ref()
                 .and_then(|u| serde_json::to_string(u).ok());
             let n = conn.execute(
-                "UPDATE sessions SET in_flight_turn_seq=NULL, updated_at=?2, status=?3, last_error=?4, context_usage_json=?7
+                "UPDATE sessions SET in_flight_turn_seq=NULL,
+                    interrupted_turn_seq=CASE WHEN ?8 THEN NULL ELSE interrupted_turn_seq END,
+                    updated_at=?2, status=?3, last_error=?4, context_usage_json=?7
                  WHERE id=?1 AND in_flight_turn_seq=?5 AND daemon_epoch_id=?6 AND status!='stopped'",
-                params![session_id,now_ms() as i64,status_to_str(*status),error,turn_seq,epoch,context_usage_json],
+                params![session_id,now_ms() as i64,status_to_str(*status),error,turn_seq,epoch,context_usage_json,*clear_interrupted],
             ).map_err(|e| e.to_string())?;
             require_one(n, "release turn claim")?;
         }

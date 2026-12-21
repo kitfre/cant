@@ -7,8 +7,12 @@ pub mod codex_app;
 pub(crate) mod compaction;
 mod compute;
 mod coordination;
-use crate::comms::coordination::{ChildHandoff, Coordination, InterruptedChild, NoticeKey};
-use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent};
+use crate::comms::coordination::{
+    ChildHandoff, Coordination, InterruptedChild, InterruptedSelf, NoticeKey,
+};
+use coordination::{
+    BootCandidate, InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent,
+};
 mod documents;
 mod drain;
 mod janet;
@@ -687,7 +691,7 @@ pub struct SessionManager {
     pub(crate) launch: InteractiveLaunchConfig,
     event_tx: broadcast::Sender<(String, DaemonEvent)>,
     router_started: AtomicBool,
-    boot_candidates: Mutex<Vec<InterruptedChild>>,
+    boot_candidates: Mutex<Vec<BootCandidate>>,
     shutting_down: AtomicBool,
     #[cfg(test)]
     pub(crate) panic_before_supervisor: AtomicBool,
@@ -854,23 +858,6 @@ impl SessionManager {
                                 eprintln!("cant session membership restore error for {sid}: {e}");
                             }
                         }
-                        if summary.role == AgentRole::Peer
-                            && ps.interrupted_audience != TurnAudience::Direct
-                            && summary.status == SessionStatus::Interrupted
-                        {
-                            if let (Some(seq), Some(parent)) = (
-                                ps.row.interrupted_turn_seq,
-                                summary.parent_session_id.clone(),
-                            ) {
-                                if ps.recovery_attempted_seq != Some(seq) {
-                                    candidates.push(InterruptedChild {
-                                        id: sid.clone(),
-                                        seq,
-                                        parent,
-                                    });
-                                }
-                            }
-                        }
                         let mut turns = ps.turns;
                         SessionEntry::trim_history(&mut turns, ps.row.interrupted_turn_seq);
                         let seed_pending = ps.row.checkpoint_seed_pending
@@ -889,6 +876,37 @@ impl SessionManager {
                             .last_error
                             .as_deref()
                             .is_some_and(|error| error.starts_with(coordination::QUOTA_PAUSE));
+                        if !auto_paused && hydrated_summary.status == SessionStatus::Interrupted {
+                            if let Some(seq) = ps.row.interrupted_turn_seq {
+                                if ps.recovery_attempted_seq != Some(seq) {
+                                    if hydrated_summary.role == AgentRole::Peer
+                                        && hydrated_summary.parent_session_id.is_some()
+                                    {
+                                        if ps.interrupted_audience != TurnAudience::Direct
+                                            && hydrated_summary.channel_id.is_some()
+                                        {
+                                            if let Some(parent) =
+                                                hydrated_summary.parent_session_id.clone()
+                                            {
+                                                candidates.push(BootCandidate::Child(
+                                                    InterruptedChild {
+                                                        id: sid.clone(),
+                                                        seq,
+                                                        parent,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        candidates.push(BootCandidate::SelfTurn(InterruptedSelf {
+                                            id: sid.clone(),
+                                            seq,
+                                            room: hydrated_summary.channel_id.clone(),
+                                        }));
+                                    }
+                                }
+                            }
+                        }
                         sessions_inner.order.push(sid.clone());
                         sessions_inner.sessions.insert(
                             sid,
@@ -3773,7 +3791,7 @@ impl SessionManager {
                                 );
                                 return;
                             }
-                            if matches!(claim, Some((_, NoticeKind::RecoveryOnly))) {
+                            if mgr.is_recovering(&session_id) {
                                 break;
                             }
                             turns_on_handle = turns_on_handle.saturating_add(1);

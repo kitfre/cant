@@ -5885,8 +5885,24 @@ done
         }
         fn stage_recovery(&self, mgr: &SessionManager) -> NoticeKey {
             let candidates = std::mem::take(&mut *mgr.boot_candidates.lock().unwrap());
+            let mut self_seq = None;
+            let mut children = Vec::new();
+            for c in candidates {
+                match c {
+                    BootCandidate::Child(child) => children.push(child),
+                    BootCandidate::SelfTurn(s) if s.id == CHIEF => self_seq = Some(s.seq),
+                    BootCandidate::SelfTurn(_) => {}
+                }
+            }
             mgr.comms
-                .stage_recovery(&self.room, CHIEF, candidates, |_| true)
+                .stage_recovery(
+                    Some(&self.room),
+                    CHIEF,
+                    self_seq,
+                    children,
+                    |_| true,
+                    |_| true,
+                )
                 .unwrap()
                 .unwrap()
         }
@@ -6331,18 +6347,10 @@ done
             mgr.start_channel_router();
             mgr.start_boot_recovery(CancellationToken::new());
             wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
-            wait_for_status(
-                &mut rx,
-                CHIEF,
-                if parked {
-                    SessionStatus::Interrupted
-                } else {
-                    SessionStatus::Idle
-                },
-            )
-            .await;
+            wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
             let (summary, history) = mgr.session_history(CHIEF).unwrap();
-            assert_eq!(summary.interrupted_turn_seq, parked.then_some(1));
+            assert_eq!(summary.interrupted_turn_seq, None);
+            assert_eq!(history.len(), usize::from(parked) + 2);
             let prompt = &history[usize::from(parked)].text;
             assert!(
                 prompt.contains("[daemon-recovered #orchard]")
@@ -6350,6 +6358,11 @@ done
                     && prompt.contains("@fern")
                     && prompt.contains("<peer>/status, room/digest")
             );
+            assert_eq!(
+                prompt.contains("Your prior turn (turn 1) was interrupted by a daemon restart"),
+                parked
+            );
+            assert!(!prompt.contains("parked"));
             for (slash, dotted) in [
                 ("sessions/list", "sessions.list"),
                 ("workspaces/list", "workspaces.list"),
@@ -6372,26 +6385,272 @@ done
             let mgr = w.boot_with_language(language);
             assert!(mgr.boot_candidates.lock().unwrap().is_empty());
             assert!(w.pending(&mgr).is_empty());
-            if parked {
-                let mut rx = mgr.subscribe_events();
-                mgr.wake_session(CHIEF, true).await.unwrap();
-                wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
-                wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
-                assert_eq!(
-                    mgr.session_history(CHIEF).unwrap().1[3].text,
-                    "original task"
-                );
-                assert_eq!(
-                    mgr.comms
-                        .peek_channel(Some("cli"), &w.room, 10)
-                        .unwrap()
-                        .1
-                        .len(),
-                    1
-                );
-            }
+            assert_eq!(
+                mgr.session_history(CHIEF).unwrap().0.interrupted_turn_seq,
+                None
+            );
             w.close(mgr);
         }
+    }
+
+    #[tokio::test]
+    async fn boot_auto_bumps_interrupted_steward_without_children_to_idle() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        let mut rx = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.start_boot_recovery(CancellationToken::new());
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
+
+        let (summary, history) = mgr.session_history(CHIEF).unwrap();
+        assert_eq!(summary.status, SessionStatus::Idle);
+        assert_eq!(summary.interrupted_turn_seq, None);
+        assert_eq!(history.len(), 3);
+        assert!(history[1].text.contains("[daemon-recovered #orchard]"));
+        assert!(history[1].text.contains("turn 1"));
+        assert!(history[1].text.contains("not automatically replayed"));
+        assert!(!history[1].text.contains("parked"));
+        assert!(!fs::read_to_string(w.fixture.dir.path().join("received"))
+            .unwrap()
+            .contains("original task"));
+        for child in [CHILD, "sess_fern"] {
+            assert_eq!(
+                mgr.inner.lock().unwrap().sessions[child].runtime.generation,
+                0
+            );
+        }
+
+        // Follow-up room message and watch work immediately without InterruptedHold.
+        w.watch(&mgr, true);
+        let sent = post(&mgr, &w.room, "@chief follow up").unwrap();
+        let receipt = sent.deliveries.iter().find(|r| r.peer == CHIEF).unwrap();
+        assert_eq!(
+            receipt.delivery,
+            DeliveryOutcome::Managed(TurnDisposition::Persisted)
+        );
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
+        w.hit(&mgr);
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
+
+        w.close(mgr);
+        // Second daemon restart must not re-bump the already-recovered turn.
+        let mgr = w.boot();
+        assert!(mgr.boot_candidates.lock().unwrap().is_empty());
+        assert!(w.pending(&mgr).is_empty());
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn boot_auto_bumps_standalone_root_session_to_idle_and_is_idempotent() {
+        let w = World::new(false, false);
+        let conn = w.db();
+        let cwd = w.fixture.dir.path().to_str().unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,parent_session_id,
+                status,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
+             VALUES ('sess_solo',NULL,'agy',?1,'peer','solo',NULL,'running',1,1,1,1)",
+            [cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
+             VALUES ('sess_solo',1,'user','solo original task',1,0)",
+            [],
+        )
+        .unwrap();
+
+        let mgr = w.boot();
+        // Stage a follow-up prompt before recovery runs; it must drain after clean recovery.
+        mgr.prompt("sess_solo", "queued solo follow-up".into())
+            .await
+            .unwrap();
+        let mut rx = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.start_boot_recovery(CancellationToken::new());
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Running).await;
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Idle).await;
+        // Queued follow-up prompt drains automatically once Idle.
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Running).await;
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Idle).await;
+
+        let (summary, history) = mgr.session_history("sess_solo").unwrap();
+        assert_eq!(summary.status, SessionStatus::Idle);
+        assert_eq!(summary.interrupted_turn_seq, None);
+        assert!(history[1].text.contains("[daemon-recovered]"));
+        assert!(history[1].text.contains("turn 1"));
+        assert!(history[1].text.contains("not automatically replayed"));
+        assert_eq!(history[3].text, "queued solo follow-up");
+        assert!(!fs::read_to_string(w.fixture.dir.path().join("received"))
+            .unwrap()
+            .contains("solo original task"));
+        assert_eq!(
+            mgr.inner.lock().unwrap().sessions[CHIEF].runtime.generation,
+            0
+        );
+
+        w.close(mgr);
+        // Second boot: no duplicate bump.
+        let mgr = w.boot();
+        assert!(mgr.boot_candidates.lock().unwrap().is_empty());
+        assert!(mgr.comms.pending_notices().is_empty());
+        w.close(mgr);
+
+        // A *new* interruption on a later turn seq IS eligible for a single recovery.
+        conn.execute(
+            "UPDATE sessions SET status='running', in_flight_turn_seq=6, next_turn_seq=6 WHERE id='sess_solo'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms,room_reply)
+             VALUES ('sess_solo',6,'user','later task',2,0)",
+            [],
+        )
+        .unwrap();
+        let mgr = w.boot();
+        assert_eq!(mgr.boot_candidates.lock().unwrap().len(), 1);
+        assert_eq!(mgr.boot_candidates.lock().unwrap()[0].seq(), 6);
+        let mut rx = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.start_boot_recovery(CancellationToken::new());
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Running).await;
+        wait_for_status(&mut rx, "sess_solo", SessionStatus::Idle).await;
+        let (summary, history) = mgr.session_history("sess_solo").unwrap();
+        assert_eq!(summary.interrupted_turn_seq, None);
+        assert!(history.iter().any(|t| t.text.contains("turn 6")));
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn boot_recovery_never_bumps_non_interrupted_cancelled_stopped_error_or_auto_paused() {
+        let w = World::new(false, false);
+        let conn = w.db();
+        let cwd = w.fixture.dir.path().to_str().unwrap();
+        // Stopped, Error, auto_paused-interrupted, and Idle standalone sessions.
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
+             VALUES ('sess_stopped',NULL,'agy',?1,'peer','stopped','stopped',1,1,1,1)",
+            [cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
+             VALUES ('sess_err',NULL,'agy',?1,'peer','err','error','boom',1,1,1,1)",
+            [cwd],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,last_error,created_at,updated_at,next_turn_seq,in_flight_turn_seq)
+             VALUES ('sess_quota',NULL,'agy',?1,'peer','quota','running',?2,1,1,1,1)",
+            (cwd, crate::sessions::coordination::QUOTA_PAUSE),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq)
+             VALUES ('sess_idle',NULL,'agy',?1,'peer','idle','idle',1,1,0)",
+            [cwd],
+        )
+        .unwrap();
+        // Manually SessionCancel a running turn on a standalone session, then reboot.
+        conn.execute(
+            "INSERT INTO sessions(id,channel_id,driver,cwd,role,handle,status,created_at,updated_at,next_turn_seq)
+             VALUES ('sess_cancel',NULL,'agy',?1,'peer','cancel','hibernated',1,1,0)",
+            [cwd],
+        )
+        .unwrap();
+        let mgr = w.boot();
+        fs::write(
+            &w.fixture.script,
+            format!(
+                r#"{HANDSHAKE}
+read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+read -r cancel_line
+printf '%s\n' "$cancel_line" >> cancellations
+echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"cancelled\"}}}}"
+"#
+            ),
+        )
+        .unwrap();
+        let mut rx = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.prompt("sess_cancel", "cancel me".into()).await.unwrap();
+        wait_for_status(&mut rx, "sess_cancel", SessionStatus::Running).await;
+        mgr.cancel_turn("sess_cancel").unwrap();
+        let cancelled = wait_for_status(&mut rx, "sess_cancel", SessionStatus::Idle).await;
+        assert_eq!(cancelled.interrupted_turn_seq, None);
+        w.close(mgr);
+
+        // Reboot and run boot recovery: none of these sessions may be bumped.
+        let mgr = w.boot();
+        assert!(mgr.boot_candidates.lock().unwrap().is_empty());
+        mgr.start_channel_router();
+        mgr.start_boot_recovery(CancellationToken::new());
+        mgr.scan_pending();
+        let inner = mgr.inner.lock().unwrap();
+        for sid in [
+            CHIEF,
+            CHILD,
+            "sess_fern",
+            "sess_stopped",
+            "sess_err",
+            "sess_quota",
+            "sess_idle",
+            "sess_cancel",
+        ] {
+            assert_eq!(
+                inner.sessions[sid].runtime.generation, 0,
+                "session {sid} should not be bumped"
+            );
+        }
+        drop(inner);
+        w.close(mgr);
+    }
+
+    #[tokio::test]
+    async fn boot_recovery_failure_and_quota_pause_preserve_interrupted_and_do_not_loop() {
+        let w = World::new(true, false);
+        let mgr = w.boot();
+        // Return a quota-exhausted response during recovery turn.
+        fs::write(
+            &w.fixture.script,
+            format!(
+                r#"{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Error: quota exceeded"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+done
+"#
+            ),
+        )
+        .unwrap();
+        let mut rx = mgr.subscribe_events();
+        mgr.start_channel_router();
+        mgr.start_boot_recovery(CancellationToken::new());
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+        let summary = wait_for_status(&mut rx, CHIEF, SessionStatus::Interrupted).await;
+        assert_eq!(summary.interrupted_turn_seq, Some(1));
+        assert!(summary
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(crate::sessions::coordination::QUOTA_PAUSE)));
+        w.close(mgr);
+
+        // Next daemon restart must NOT crash-loop or re-bump turn 1.
+        let mgr = w.boot();
+        assert!(mgr.boot_candidates.lock().unwrap().is_empty());
+        assert!(w.pending(&mgr).is_empty());
+        mgr.start_boot_recovery(CancellationToken::new());
+        mgr.scan_pending();
+        assert_eq!(
+            mgr.inner.lock().unwrap().sessions[CHIEF].runtime.generation,
+            0
+        );
+        w.close(mgr);
     }
 
     #[tokio::test]
@@ -6610,7 +6869,16 @@ done
         )
         .unwrap();
         let mgr = w.boot();
-        let candidates = mgr.boot_candidates.lock().unwrap().clone();
+        let candidates: Vec<_> = mgr
+            .boot_candidates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| match c {
+                BootCandidate::Child(child) => Some(child.clone()),
+                BootCandidate::SelfTurn(_) => None,
+            })
+            .collect();
         let mut rx = mgr.subscribe_events();
         mgr.start_channel_router();
         mgr.start_boot_recovery(CancellationToken::new());
@@ -6624,7 +6892,7 @@ done
         // A second attempt with the same captured rows cannot insert another notice.
         assert!(mgr
             .comms
-            .stage_recovery(&w.room, CHIEF, candidates, |_| true)
+            .stage_recovery(Some(&w.room), CHIEF, None, candidates, |_| true, |_| true)
             .is_err());
         assert!(w.pending(&mgr).is_empty());
         w.close(mgr);
@@ -6638,7 +6906,7 @@ done
         )
         .unwrap();
         let mgr = w.boot();
-        assert_eq!(mgr.boot_candidates.lock().unwrap()[0].seq, 3);
+        assert_eq!(mgr.boot_candidates.lock().unwrap()[0].seq(), 3);
         w.close(mgr);
     }
 
@@ -9101,15 +9369,21 @@ exec sleep 10"#;
         let capacity = SESSION_INBOX_CAPACITY as u64;
         for count in [1, capacity + 1] {
             let w = World::new(true, true);
+            let normal = fs::read(&w.fixture.script).unwrap();
+            fs::write(&w.fixture.script, format!("{HANDSHAKE}\nexec sleep 30")).unwrap();
             let mgr = w.boot();
             let mut events = mgr.subscribe_events();
             let key = w.stage_recovery(&mgr);
             mgr.wake_session_locked(&mgr.gate(), CHIEF, WakeIntent::Recovery(&key))
                 .unwrap();
+            wait_for_status(&mut events, CHIEF, SessionStatus::Running).await;
             for n in 1..=count {
                 post(&mgr, &w.room, &format!("@chief held {n}")).unwrap();
             }
+            // Cancelling recovery restores parked Interrupted state, keeping holds deferred.
+            mgr.cancel_turn(CHIEF).unwrap();
             wait_for_status(&mut events, CHIEF, SessionStatus::Interrupted).await;
+            fs::write(&w.fixture.script, &normal).unwrap();
             assert!(!stored(&mgr, &w.room)
                 .row
                 .notified_cursors
@@ -10018,7 +10292,7 @@ exec sleep 10"#;
         w.stage_recovery(&mgr);
         mgr.comms.leave_channel(CHILD, &w.room).unwrap();
         let pending = w.pending(&mgr);
-        let Coordination::Recovered { children } = &pending[0].1 else {
+        let Coordination::Recovered { children, .. } = &pending[0].1 else {
             panic!("expected recovery")
         };
         assert_eq!(children.len(), 1);
@@ -10070,13 +10344,27 @@ exec sleep 10"#;
         mgr.wake_session_locked(&mgr.gate(), CHIEF, WakeIntent::Recovery(&key))
             .unwrap();
         post(&mgr, &w.room, "@chief second").unwrap();
-        wait_for_status(&mut rx, CHIEF, SessionStatus::Interrupted).await;
+        // Clean recovery transitions to Idle and promotes held inputs in FIFO order.
+        for _ in 0..3 {
+            wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+            wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
+        }
         post(&mgr, &w.room, "@chief third").unwrap();
-        mgr.scan_pending();
-        assert_eq!(w.pending(&mgr).len(), 3);
-        let summary = mgr.session_history(CHIEF).unwrap().0;
-        assert_eq!(summary.interrupted_turn_seq, Some(1));
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Running).await;
+        wait_for_status(&mut rx, CHIEF, SessionStatus::Idle).await;
+        assert!(w.pending(&mgr).is_empty());
+        let (summary, turns) = mgr.session_history(CHIEF).unwrap();
+        assert_eq!(summary.interrupted_turn_seq, None);
         assert!(summary.last_error.is_none());
+        let addressed: Vec<_> = turns
+            .iter()
+            .filter(|t| t.role == "user" && t.text.contains("@chief "))
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(addressed.len(), 3);
+        assert!(addressed[0].ends_with("@chief first"));
+        assert!(addressed[1].ends_with("@chief second"));
+        assert!(addressed[2].ends_with("@chief third"));
         w.close(mgr);
     }
 

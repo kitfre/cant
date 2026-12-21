@@ -24,6 +24,20 @@ pub struct InterruptedChild {
     pub(crate) parent: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptedSelf {
+    pub(crate) id: String,
+    pub(crate) seq: u64,
+    pub(crate) room: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecoveryFence {
+    pub(crate) room: Option<String>,
+    pub(crate) recipient: Option<(String, u64)>,
+    pub(crate) children: Vec<InterruptedChild>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChildReport {
     pub(crate) turn_seq: u64,
@@ -123,6 +137,9 @@ pub enum Coordination {
         watch_rev: Option<u64>,
     },
     Recovered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        self_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         children: Vec<InterruptedChild>,
     },
     /// Background jobs settled while the recipient was idle. Rendered from the
@@ -339,9 +356,9 @@ impl ChannelRecord {
             }
             match &mut p.notice {
                 Coordination::ChildEnded { child_id, .. } => child_id != sid,
-                Coordination::Recovered { children } => {
+                Coordination::Recovered { self_seq, children } => {
                     children.retain(|c| c.id != sid && c.parent != sid);
-                    !children.is_empty()
+                    self_seq.is_some() || !children.is_empty()
                 }
                 Coordination::Watch { .. }
                 | Coordination::Direct { .. }
@@ -410,12 +427,18 @@ impl CommsInner {
             return home.is_none()
                 && self.headless.get(key).is_some_and(|p| {
                     matches!(
-                        p.notice,
+                        &p.notice,
                         Coordination::Prompt {
                             audience: TurnAudience::Coordination,
                             ..
                         } | Coordination::Jobs
                             | Coordination::LostJobs
+                    ) || matches!(
+                        &p.notice,
+                        Coordination::Recovered {
+                            self_seq: Some(_),
+                            children,
+                        } if children.is_empty()
                     )
                 });
         };
@@ -447,11 +470,14 @@ impl CommsInner {
                     && ch.active_member(child_id)
                     && ch.can_access(Some(&key.recipient))
             }
-            Coordination::Recovered { children } => {
+            Coordination::Recovered { self_seq, children } => {
                 home == Some(room)
-                    && children
-                        .iter()
-                        .any(|c| ch.active_member(&c.id) && ch.active_member(&c.parent))
+                    && (children.is_empty()
+                        || session.role == cant_protocol::daemon::AgentRole::Steward)
+                    && (self_seq.is_some()
+                        || children
+                            .iter()
+                            .any(|c| ch.active_member(&c.id) && ch.active_member(&c.parent)))
             }
         }
     }
@@ -793,13 +819,57 @@ impl CommsHub {
 
     pub(crate) fn stage_recovery(
         &self,
-        room: &str,
+        room: Option<&str>,
         recipient: &str,
+        mut self_seq: Option<u64>,
         mut children: Vec<InterruptedChild>,
-        still_interrupted: impl Fn(&InterruptedChild) -> bool,
+        still_self: impl Fn(u64) -> bool,
+        still_child: impl Fn(&InterruptedChild) -> bool,
     ) -> Result<Option<NoticeKey>, String> {
         let mut inner = self.inner.lock().unwrap();
         let order = inner.last_order + 1;
+        if let Some(seq) = self_seq {
+            if !still_self(seq) {
+                return Ok(None);
+            }
+        }
+        let Some(room) = room else {
+            if !children.is_empty() || self_seq.is_none() {
+                return Ok(None);
+            }
+            let fence = RecoveryFence {
+                room: None,
+                recipient: self_seq.map(|seq| (recipient.into(), seq)),
+                children: Vec::new(),
+            };
+            let mut ops = vec![StoreOp::FenceRecovery(fence)];
+            for (key, pending) in &inner.headless {
+                if key.recipient == recipient
+                    && matches!(pending.notice, Coordination::Recovered { .. })
+                {
+                    ops.push(StoreOp::DeleteNotice(
+                        key.clone(),
+                        pending.notice.revision(),
+                    ));
+                }
+            }
+            let notice = Coordination::Recovered {
+                self_seq,
+                children: Vec::new(),
+            };
+            let key = notice.key(None, recipient);
+            let pending = Pending::new(notice, order);
+            if let Some(store) = &self.store {
+                ops.push(pending.put(&key));
+                store.commit(StoreOp::Atomic(ops))?;
+            }
+            inner.headless.retain(|k, p| {
+                !(k.recipient == recipient && matches!(p.notice, Coordination::Recovered { .. }))
+            });
+            inner.headless.insert(key.clone(), pending);
+            inner.last_order = order;
+            return Ok(Some(key));
+        };
         let Some(ch) = inner
             .channels
             .get_mut(room)
@@ -808,17 +878,43 @@ impl CommsHub {
             return Ok(None);
         };
         let eligible = |c: &InterruptedChild| {
-            ch.active_member(&c.id) && ch.active_member(&c.parent) && still_interrupted(c)
+            ch.active_member(&c.id) && ch.active_member(&c.parent) && still_child(c)
         };
-        if children.is_empty() || !children.iter().all(&eligible) {
+        if (self_seq.is_none() && children.is_empty()) || !children.iter().all(&eligible) {
             return Ok(None);
         }
         // Fence only fresh interruptions. Fold valid, unclaimed summaries from
         // previous boots into the same turn without spending another attempt.
-        let mut ops = vec![StoreOp::FenceRecovery(room.into(), children.clone())];
+        let fence = RecoveryFence {
+            room: Some(room.into()),
+            recipient: self_seq.map(|seq| (recipient.into(), seq)),
+            children: children.clone(),
+        };
+        let mut ops = vec![StoreOp::FenceRecovery(fence)];
+        let replacing_children = !children.is_empty();
+        let mut superseded = Vec::new();
         for (key, pending) in &ch.pending {
-            if let Coordination::Recovered { children: old } = &pending.notice {
-                children.extend(old.iter().filter(|c| eligible(c)).cloned());
+            let Coordination::Recovered {
+                self_seq: old_self,
+                children: old_children,
+            } = &pending.notice
+            else {
+                continue;
+            };
+            let same_recipient = key.recipient == recipient;
+            let fold_other_children = !same_recipient
+                && replacing_children
+                && old_self.is_none()
+                && !old_children.is_empty();
+            if !same_recipient && !fold_other_children {
+                continue;
+            }
+            if same_recipient && self_seq.is_none() {
+                self_seq = (*old_self).filter(|seq| still_self(*seq));
+            }
+            if same_recipient || fold_other_children {
+                children.extend(old_children.iter().filter(|c| eligible(c)).cloned());
+                superseded.push(key.clone());
                 ops.push(StoreOp::DeleteNotice(
                     key.clone(),
                     pending.notice.revision(),
@@ -827,15 +923,16 @@ impl CommsHub {
         }
         children.sort_by(|a, b| a.id.cmp(&b.id));
         children.dedup_by(|a, b| a.id == b.id);
-        let notice = Coordination::Recovered { children };
+        let notice = Coordination::Recovered { self_seq, children };
         let key = notice.key(Some(room), recipient);
         let pending = Pending::new(notice, order);
         if let Some(store) = &self.store {
             ops.push(pending.put(&key));
             store.commit(StoreOp::Atomic(ops))?;
         }
-        ch.pending
-            .retain(|_, p| !matches!(p.notice, Coordination::Recovered { .. }));
+        for old_key in superseded {
+            ch.pending.remove(&old_key);
+        }
         ch.pending.insert(key.clone(), pending);
         inner.last_order = order;
         Ok(Some(key))
