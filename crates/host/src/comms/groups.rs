@@ -129,6 +129,7 @@ impl CommsInner {
                         && ch.group == old.group
                         && ch.is_open_room()
                         && ch.archived_at.is_none()
+                        && !ch.ephemeral
                 })
                 .min_by_key(|ch| (ch.created_at, &ch.id));
             if let Some(ch) = successor {

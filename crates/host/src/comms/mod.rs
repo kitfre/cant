@@ -1177,16 +1177,19 @@ impl CommsHub {
     }
 
     /// Called with the sessions lock held.
-    /// Never follow aliases or discard non-ephemeral rooms.
+    /// Never follow aliases or discard non-ephemeral, archived, or closed rooms.
     pub(crate) fn delete_ephemeral(&self, viewer: &str, id: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let room = inner
             .channels
             .get(id)
-            .filter(|ch| ch.kind == ChannelKind::Room && ch.can_access(Some(viewer)))
+            .filter(|ch| ch.is_open_room() && ch.can_access(Some(viewer)))
             .ok_or("Unknown or inaccessible channel.")?;
         if !room.ephemeral {
             return Err("Only ephemeral channels can be discarded.".into());
+        }
+        if room.archived_at.is_some() {
+            return Err("Archived channels must be deleted via archive confirmation.".into());
         }
         if let Some(store) = &self.store {
             store.delete_channel(id)?;
@@ -3617,6 +3620,9 @@ impl CommsHub {
         }
         let ch = inner.channels.get_mut(room).unwrap();
         ch.env = env;
+        if let Some(ts) = changes.iter().map(|c| c.timestamp_ms).max() {
+            ch.updated_at = ch.updated_at.max(ts);
+        }
         ch.claimed_watches
             .retain(|(key, _), _| !changes.iter().any(|c| c.key == *key));
         ch.pending.retain(|k, _| !retired.contains(k));

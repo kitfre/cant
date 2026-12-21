@@ -5410,6 +5410,230 @@ async fn ephemeral_channel_discard_and_live_gc_clean_sessions_and_protect_busy_a
 }
 
 #[tokio::test]
+async fn ephemeral_channel_hub_vacation_archive_guard_and_env_sliding_ttl() {
+    let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
+    let db = tempfile::tempdir().unwrap();
+    let cfg = crate::config::PersistenceConfig {
+        data_dir: Some(db.path().into()),
+        ephemeral_room_ttl_hours: 1,
+        ..Default::default()
+    };
+    let (mgr, viewer) = boot_with_local_operator(&fixture, &cfg);
+    let hub = &mgr.comms;
+    let dir = fixture.dir.path();
+
+    // 1. Hub vacation / demotion must NEVER promote an ephemeral room to group hub.
+    let hub_room = hub
+        .open_channel(
+            &viewer,
+            dir,
+            OpenChannelOpts {
+                name: Some("alpha-hub".into()),
+                group: Some("Alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(hub_room.hub);
+
+    let eph_in_group = hub
+        .open_channel(
+            &viewer,
+            dir,
+            OpenChannelOpts {
+                name: Some("alpha-scratch".into()),
+                group: Some("Alpha".into()),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(eph_in_group.ephemeral);
+    assert!(!eph_in_group.hub);
+
+    // Demoting the sole persistent room in the group must fail instead of promoting the ephemeral room.
+    let demote_err = mgr
+        .update_channel(
+            None,
+            ChannelUpdate {
+                channel: hub_room.id.clone(),
+                group: None,
+                name: None,
+                topic: None,
+                visibility: None,
+                pinned: None,
+                hub: Some(false),
+                ephemeral: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        demote_err.contains("Cannot demote"),
+        "unexpected demote error: {demote_err}"
+    );
+    assert!(!hub.channel_summary(None, &eph_in_group.id).unwrap().hub);
+
+    // Archiving the hub vacates the seat without promoting the ephemeral room.
+    hub.archive_channel(Some(&viewer), &hub_room.id, true)
+        .unwrap();
+    assert!(!hub.channel_summary(None, &hub_room.id).unwrap().hub);
+    assert!(!hub.channel_summary(None, &eph_in_group.id).unwrap().hub);
+
+    // Restore hub, add a newer persistent room, then vacate again: the newer persistent room
+    // (NOT the older ephemeral room) must become hub.
+    hub.archive_channel(Some(&viewer), &hub_room.id, false)
+        .unwrap();
+    assert!(hub.channel_summary(None, &hub_room.id).unwrap().hub);
+    let second_persistent = hub
+        .open_channel(
+            &viewer,
+            dir,
+            OpenChannelOpts {
+                name: Some("alpha-second".into()),
+                group: Some("Alpha".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    assert!(!second_persistent.hub);
+    hub.archive_channel(Some(&viewer), &hub_room.id, true)
+        .unwrap();
+    assert!(!hub.channel_summary(None, &eph_in_group.id).unwrap().hub);
+    assert!(
+        hub.channel_summary(None, &second_persistent.id)
+            .unwrap()
+            .hub
+    );
+
+    // 2. delete_ephemeral rejects archived and closed ephemeral rooms so archive confirmation is never bypassed.
+    let archived_eph = hub
+        .create_private_room(
+            &viewer,
+            "local",
+            dir,
+            crate::comms::PrivateRoomOpts {
+                name: Some("arch-eph".into()),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let archived_at = hub
+        .archive_channel(Some(&viewer), &archived_eph.id, true)
+        .unwrap()
+        .archived_at
+        .unwrap();
+    let arch_err = mgr
+        .delete_ephemeral_channel(&viewer, &archived_eph.id)
+        .unwrap_err();
+    assert!(
+        arch_err.contains("Archived channels"),
+        "expected archive guard error, got: {arch_err}"
+    );
+    assert!(hub.channel_summary(None, &archived_eph.id).is_some());
+    // Archived ephemeral rooms can still be deleted via ChannelDelete confirmation.
+    mgr.delete_channel(&viewer, &archived_eph.id, "arch-eph", archived_at)
+        .unwrap();
+    assert!(hub.channel_summary(None, &archived_eph.id).is_none());
+
+    let closed_eph = hub
+        .create_private_room(
+            &viewer,
+            "local",
+            dir,
+            crate::comms::PrivateRoomOpts {
+                name: Some("closed-eph".into()),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.close_channel(&viewer, &closed_eph.id, None).unwrap();
+    assert!(mgr
+        .delete_ephemeral_channel(&viewer, &closed_eph.id)
+        .is_err());
+
+    // 3. Room Env writes (`publish_env_changes`) advance in-memory `updated_at`, sliding `expires_at_ms`
+    //    and deferring live ephemeral GC.
+    let env_eph = hub
+        .create_private_room(
+            &viewer,
+            "local",
+            dir,
+            crate::comms::PrivateRoomOpts {
+                name: Some("env-slide".into()),
+                ephemeral: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let store = mgr.store.as_ref().unwrap();
+    store.flush();
+    mgr.shutdown_all();
+    store.shutdown();
+
+    // Backdate `env_eph` past the 1h TTL in SQLite and reboot so in-memory `updated_at == 1`.
+    {
+        let conn = rusqlite::Connection::open(db.path().join("cant.db")).unwrap();
+        conn.execute(
+            "UPDATE channels SET updated_at = 1 WHERE id = ?1",
+            rusqlite::params![&env_eph.id],
+        )
+        .unwrap();
+    }
+    let (mgr2, viewer2) = boot_with_local_operator(&fixture, &cfg);
+    let hub2 = &mgr2.comms;
+    let before = hub2.channel_summary(Some(&viewer2), &env_eph.id).unwrap();
+    assert_eq!(before.expires_at_ms, Some(1 + 60 * 60 * 1000));
+    assert!(mgr2
+        .prune_expired_ephemeral_channels_now(true)
+        .unwrap()
+        .contains(&env_eph.id));
+
+    // Perform a room-env write; in-memory `updated_at` and `expires_at_ms` must advance, deferring GC.
+    hub2.room_env_set(
+        &viewer2,
+        Some(&env_eph.id),
+        crate::comms::env::RoomSetOpts {
+            name: "keepalive".into(),
+            kind: cant_protocol::daemon::RoomBindingKind::Value { value: json!(true) },
+            shared: true,
+            expectation: CasExpectation::Any,
+            doc: None,
+        },
+    )
+    .unwrap();
+    let after_set = hub2.channel_summary(Some(&viewer2), &env_eph.id).unwrap();
+    assert!(
+        after_set.expires_at_ms.unwrap() > before.expires_at_ms.unwrap(),
+        "room_env_set must slide expires_at_ms forward: before={:?}, after={:?}",
+        before.expires_at_ms,
+        after_set.expires_at_ms
+    );
+    assert!(
+        !mgr2
+            .prune_expired_ephemeral_channels_now(false)
+            .unwrap()
+            .contains(&env_eph.id),
+        "live ephemeral GC must be deferred after room-env write"
+    );
+    assert!(hub2.channel_summary(Some(&viewer2), &env_eph.id).is_some());
+
+    // Delete the room-env key and verify `expires_at_ms` never moves backward.
+    hub2.room_env_del(&viewer2, Some(&env_eph.id), "keepalive", |_| None)
+        .unwrap();
+    let after_del = hub2.channel_summary(Some(&viewer2), &env_eph.id).unwrap();
+    assert!(after_del.expires_at_ms.unwrap() >= after_set.expires_at_ms.unwrap());
+
+    mgr2.shutdown_all();
+    mgr2.store.as_ref().unwrap().shutdown();
+}
+
+#[tokio::test]
 async fn set_runtime_validates_against_catalog_normalizes_and_honors_force_trapdoor() {
     use super::catalog::{parse_codex_models_cache, parse_pi_list_models};
     use super::pi_rpc::PiLaunchConfig;
