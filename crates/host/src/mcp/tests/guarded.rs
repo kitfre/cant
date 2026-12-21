@@ -41,28 +41,28 @@ async fn running_probe_never_starts_or_reselects_a_daemon() {
     let (_dir, path, sock) = listener();
     timeout(WAIT, async {
         let absent = path.with_extension("absent");
-        let pin = GuestPin::new(Some(GuestId::Steel));
+        let pin = GuestPin::new(Some(GuestId::Monty));
         assert!(pin
             .resolve_running(&absent)
             .await
             .unwrap_err()
             .contains("not running"));
-        assert!(interactive_jobs(&absent, GuestId::Steel, "demo")
+        assert!(interactive_jobs(&absent, GuestId::Monty, "demo")
             .await
             .unwrap_err()
             .contains("not running"));
-        for reply in [pong(&["steel", "monty"]), json!({"type":"ok"})] {
+        for reply in [pong(&["janet", "monty"]), json!({"type":"ok"})] {
             let (request, result) =
                 tokio::join!(exchange(&sock, reply), pin.resolve_running(&path));
             assert_eq!(request, json!({"type":"ping"}));
             assert!(result.is_err());
         }
-        let ((), result) = tokio::join!(denied(&sock, "steel"), pin.resolve_running(&path));
-        assert_eq!(result.unwrap(), GuestId::Steel);
-        assert_eq!(pin.resolve_running(&path).await.unwrap(), GuestId::Steel);
-        let other = GuestPin::new(Some(GuestId::Monty));
-        let ((), result) = tokio::join!(denied(&sock, "steel"), other.resolve_running(&path));
-        assert!(result.unwrap_err().contains("steel, not monty"));
+        let ((), result) = tokio::join!(denied(&sock, "monty"), pin.resolve_running(&path));
+        assert_eq!(result.unwrap(), GuestId::Monty);
+        assert_eq!(pin.resolve_running(&path).await.unwrap(), GuestId::Monty);
+        let other = GuestPin::new(Some(GuestId::Janet));
+        let ((), result) = tokio::join!(denied(&sock, "monty"), other.resolve_running(&path));
+        assert!(result.unwrap_err().contains("monty, not janet"));
         let janet = "janet".parse::<GuestId>().ok();
         let pin = GuestPin::new(janet);
         let ((), result) = tokio::join!(denied(&sock, "janet"), pin.resolve_running(&path));
@@ -82,28 +82,25 @@ async fn interactive_jobs_sends_sid_only_on_the_verified_legacy_stream() {
                 .unwrap_err()
                 .contains("unavailable"));
         }
-        for replacement in ["janet", "monty"] {
-            let ((), result) = tokio::join!(
-                denied(&sock, replacement),
-                interactive_jobs(&path, GuestId::Steel, "demo")
+        let ((), result) = tokio::join!(
+            denied(&sock, "janet"),
+            interactive_jobs(&path, GuestId::Monty, "demo")
+        );
+        assert!(!result.unwrap_err().contains("MCP"));
+        let guest = GuestId::Monty;
+        let server = async {
+            let mut io = ping(&sock, guest.as_str()).await;
+            assert_eq!(
+                read(&mut io).await,
+                json!({"type":"list_jobs","session_id":"demo-42"})
             );
-            assert!(!result.unwrap_err().contains("MCP"));
-        }
-        for guest in [GuestId::Steel, GuestId::Monty] {
-            let server = async {
-                let mut io = ping(&sock, guest.as_str()).await;
-                assert_eq!(
-                    read(&mut io).await,
-                    json!({"type":"list_jobs","session_id":"demo-42"})
-                );
-                write_json_line(io.get_mut(), &json!({"type":"jobs","jobs":[]}))
-                    .await
-                    .unwrap();
-                eof(io).await;
-            };
-            let ((), response) = tokio::join!(server, interactive_jobs(&path, guest, "demo-42"));
-            assert!(matches!(response, Ok(DaemonResponse::Jobs { jobs }) if jobs.is_empty()));
-        }
+            write_json_line(io.get_mut(), &json!({"type":"jobs","jobs":[]}))
+                .await
+                .unwrap();
+            eof(io).await;
+        };
+        let ((), response) = tokio::join!(server, interactive_jobs(&path, guest, "demo-42"));
+        assert!(matches!(response, Ok(DaemonResponse::Jobs { jobs }) if jobs.is_empty()));
     })
     .await
     .unwrap();
@@ -117,18 +114,18 @@ async fn interactive_jobs_sends_sid_only_on_the_verified_legacy_stream() {
 async fn running_probe_and_list_jobs_bound_stalled_replies() {
     let (_a, path, sock) = listener();
     let (_b, jobs_path, jobs_sock) = listener();
-    let pin = GuestPin::new(Some(GuestId::Steel));
+    let pin = GuestPin::new(Some(GuestId::Monty));
     timeout(DISCOVERY_TIMEOUT + WAIT, async {
         let (probe, jobs, (), ()) = tokio::join!(
             pin.resolve_running(&path),
-            interactive_jobs(&jobs_path, GuestId::Steel, "demo"),
+            interactive_jobs(&jobs_path, GuestId::Monty, "demo"),
             async {
                 let mut io = BufReader::new(sock.accept().await.unwrap().0);
                 assert_eq!(read(&mut io).await["type"], "ping");
                 eof(io).await;
             },
             async {
-                let mut io = ping(&jobs_sock, "steel").await;
+                let mut io = ping(&jobs_sock, "monty").await;
                 assert_eq!(read(&mut io).await["type"], "list_jobs");
                 eof(io).await;
             }
@@ -186,21 +183,19 @@ async fn auxiliary_calls_check_explicit_pin_but_do_not_select_a_guest() {
     let msg = call("jobs", json!({"op":"cancel","id":"job"}));
     let opts = McpOptions::default();
     timeout(WAIT, async {
-        for guest in ["steel", "monty"] {
-            let (reply, ()) = tokio::join!(request(&path, &opts, &msg), async {
-                let mut io = ping(&sock, guest).await;
-                assert_eq!(read(&mut io).await["type"], "cancel_job");
-                write_json_line(io.get_mut(), &json!({"type":"ok"}))
-                    .await
-                    .unwrap();
-            });
-            assert_eq!(reply["result"]["isError"], false);
-        }
+        let (reply, ()) = tokio::join!(request(&path, &opts, &msg), async {
+            let mut io = ping(&sock, "monty").await;
+            assert_eq!(read(&mut io).await["type"], "cancel_job");
+            write_json_line(io.get_mut(), &json!({"type":"ok"}))
+                .await
+                .unwrap();
+        });
+        assert_eq!(reply["result"]["isError"], false);
         let pinned = McpOptions {
-            target: McpTarget::select(GuestId::Steel, Some(GuestId::Monty), None).unwrap(),
+            target: McpTarget::select(GuestId::Monty, Some(GuestId::Monty), None).unwrap(),
             ..opts
         };
-        let (reply, ()) = tokio::join!(request(&path, &pinned, &msg), denied(&sock, "steel"));
+        let (reply, ()) = tokio::join!(request(&path, &pinned, &msg), denied(&sock, "janet"));
         assert_eq!(reply["result"]["isError"], true);
     })
     .await
@@ -227,7 +222,7 @@ async fn subscription_rechecks_after_drain_and_cancel_stops_preflight() {
                     stop.clone()
                 ),
                 async {
-                    let mut io = ping(&sock, "steel").await;
+                    let mut io = ping(&sock, "monty").await;
                     assert_eq!(read(&mut io).await["type"], "drain_notices");
                     write_json_line(io.get_mut(), &json!({"type":"notices","notices":[]}))
                         .await
@@ -278,19 +273,12 @@ async fn cancellation_cannot_reach_a_replacement_janet_listener() {
         .contains("Could not confirm"));
 }
 
-#[cfg(not(all(target_os = "linux", feature = "janet-images")))]
-#[test]
-fn session_never_falls_back_on_a_legacy_build() {
-    assert!(McpTarget::select(GuestId::Steel, None, Some("demo".into())).is_err());
-}
-
-#[cfg(all(target_os = "linux", feature = "janet-images"))]
 mod direct {
     use super::*;
 
     fn options() -> McpOptions {
         McpOptions {
-            target: McpTarget::select(GuestId::Steel, None, Some("demo".into())).unwrap(),
+            target: McpTarget::select(GuestId::Monty, None, Some("demo".into())).unwrap(),
             disabled_namespaces: vec!["files.write".into()],
             ..Default::default()
         }
@@ -341,7 +329,7 @@ mod direct {
         );
         assert!(McpTarget::select(GuestId::Janet, Some(GuestId::Janet), None).is_err());
         assert!(
-            McpTarget::select(GuestId::Janet, Some(GuestId::Steel), Some("demo".into())).is_err()
+            McpTarget::select(GuestId::Janet, Some(GuestId::Monty), Some("demo".into())).is_err()
         );
         assert!(matches!(
             McpTarget::select(GuestId::Janet, None, None).unwrap().0,
@@ -351,7 +339,7 @@ mod direct {
             }
         ));
         assert!(
-            McpTarget::select(GuestId::Steel, Some(GuestId::Janet), Some("demo".into())).is_ok()
+            McpTarget::select(GuestId::Monty, Some(GuestId::Janet), Some("demo".into())).is_ok()
         );
     }
 
@@ -470,7 +458,7 @@ mod direct {
             call("jobs", json!({})),
             call("background", json!({})),
             call("repl", json!({"op":"close"})),
-            call("repl", json!({"op":"reset","language":"steel"})),
+            call("repl", json!({"op":"reset","language":"monty"})),
         ];
         for key in [
             "sessionId",
@@ -541,8 +529,8 @@ mod direct {
             for bad in [
                 malformed,
                 worker,
-                pong(&["steel"]),
-                pong(&["janet", "steel"]),
+                pong(&["monty"]),
+                pong(&["janet", "monty"]),
             ] {
                 let opts = options();
                 let (err, ()) = tokio::join!(request(&path, &opts, &list), async {

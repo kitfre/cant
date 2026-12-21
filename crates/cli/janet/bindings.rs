@@ -20,7 +20,6 @@ pub struct Registry {
 }
 
 impl Registry {
-    #[cfg(target_os = "linux")]
     pub fn reseed(&mut self, vm: &mut Vm, last: u32) -> io::Result<()> {
         // Even an empty first projection must replace the prototype. Only the
         // high-water mark travels; no descriptor is live across workers.
@@ -32,7 +31,6 @@ impl Registry {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn high_water(&self) -> u32 {
         self.last
     }

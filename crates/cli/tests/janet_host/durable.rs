@@ -46,6 +46,7 @@ impl Disk {
         let dir = root.join("state");
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let cfg = PersistenceConfig {
             enabled: true,
             data_dir: Some(dir.clone()),

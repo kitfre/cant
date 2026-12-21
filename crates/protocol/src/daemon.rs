@@ -140,10 +140,8 @@ where
         .collect()
 }
 
-pub const STEEL: &str = "steel";
-
 pub(crate) fn default_language() -> String {
-    STEEL.to_string()
+    "janet".to_string()
 }
 
 fn default_worker_driver() -> String {
@@ -161,7 +159,7 @@ pub struct ExternalCapabilitySpec {
     #[serde(default)]
     pub result_schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steel_positional: Option<Vec<String>>,
+    pub positional: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1806,7 +1804,7 @@ pub struct CompletionNotice {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    /// Steel expression that reads the full log, e.g. `(jobs/tail "<id>")`.
+    /// Janet expression that reads the full log, e.g. `(jobs/tail "<id>")`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_hint: Option<String>,
     /// Short VCS revision of the job's cwd at start, when cheaply available.

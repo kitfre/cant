@@ -1,6 +1,6 @@
 # Cant for Codex
 
-This plugin connects Codex CLI to the [Cant workbench](../../README.md). The daemon selects the REPL language: Steel (Scheme) by default or Monty (a Python subset).
+This plugin connects Codex CLI to the [Cant workbench](../../README.md). The daemon selects the REPL language: Janet by default or Monty (a Python subset).
 
 - **`repl` MCP tool** (`cant mcp --disable agents --driver codex` over stdio) with persistent per-thread workspaces (`codex-<thread-id>`). Delegation stays on Codex's native subagents — each subagent thread automatically gets its own isolated Cant REPL workspace.
 - **Custom Codex TUI statusline** (`ui://cant/statusline`) showing model, context usage, cwd, live Cant workspace generation (`repl gN`), and Pi-style running jobs badge (`▶ N jobs`).
@@ -23,7 +23,7 @@ Start a new Codex session with `cant` still on `PATH`:
 
 1. **Approve the bundled hooks once:** open `/hooks` in Codex CLI and trust the Cant plugin hooks. (To run in hybrid mode where `Bash` and `apply_patch` remain allowed, set `CANT_STRICT=0` or `"strict": false` in `~/.config/cant/config.json`.)
 2. **Enable the Cant statusline:** open `/experimental` and enable **Custom status line** (or set `tui_extensions_statusline = true` under `[features]` in `~/.codex/config.toml`), restart Codex, then open `/statusline` → **Choose a status line provider** → **Cant**.
-3. **Verify:** ask Codex to evaluate `(+ 2 3)` for Steel or `2 + 3` for Monty in `repl`. Expect `5`. The footer shows the workspace generation and running jobs.
+3. **Verify:** ask Codex to evaluate `(+ 2 3)` for Janet or `2 + 3` for Monty in `repl`. Expect `5`. The footer shows the workspace generation and running jobs.
 
 After [switching languages](../../README.md#switching-languages), restart Codex and its MCP server. Refresh the cached plugin from the current checkout after upgrades. An already running bridge is pinned to its original language, not the latest config file.
 
@@ -61,7 +61,7 @@ Use `cant jobs tail "$id"` to inspect output after setting `id` to a listed job 
 
 The plugin disables Cant delegates. To run a real worker separately, sign in with `codex login` and use the terminal CLI for your active language (this sends a model request):
 
-- Steel: `cant repl --language steel --driver codex '(agents/run "Reply with the word pong.")'`
+- Janet: `cant repl --language janet --driver codex '(agents/run "Reply with the word pong.")'`
 - Monty: `cant repl --language monty --driver codex 'agents.run("Reply with the word pong.")'`
 
 Workers run ephemeral turns without the outer Cant plugin. They use read-only sandboxing, disable shell tools and subagents, and reject explicit Cant capability lists (including `[]`) rather than treating them as prompt instructions. If the effective config contains another enabled MCP registration, the worker refuses to start a thread; use a worker configuration without external MCP servers. This policy is for the worker, not the outer Codex session.

@@ -4,7 +4,7 @@ import { createConnection, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-export type GuestId = "steel" | "monty";
+export type GuestId = "janet" | "monty";
 
 export interface ToolInfo {
 	name: string;
@@ -130,7 +130,7 @@ export interface ExternalCapabilitySpec {
 	description: string;
 	paramsSchema?: unknown;
 	resultSchema?: unknown;
-	steelPositional?: string[];
+	positional?: string[];
 }
 
 export interface ExternalWorkerSpec {
@@ -188,8 +188,8 @@ export function resolveCantBinary(env = process.env): string {
 
 function guestId(languages: unknown, socket: string, expected?: string): GuestId {
 	const id = Array.isArray(languages) && languages.length === 1 ? languages[0] : undefined;
-	if ((id !== "steel" && id !== "monty") || (expected !== undefined && expected !== id)) {
-		throw new Error(`Cant socket ${socket}: expected ${expected ?? "one guest (steel or monty)"}, got ${JSON.stringify(languages)}. Check daemon configuration and /reload Pi.`);
+	if ((id !== "janet" && id !== "monty") || (expected !== undefined && expected !== id)) {
+		throw new Error(`Cant socket ${socket}: expected ${expected ?? "one guest (janet or monty)"}, got ${JSON.stringify(languages)}. Check daemon configuration and /reload Pi.`);
 	}
 	return id;
 }

@@ -10,35 +10,24 @@ name = "cant"
 path = "src/main.rs"
 
 [[bin]]
-name = "cant-steel-runner"
-path = "steel/main.rs"
-
-[[bin]]
 name = "cant-monty-runner"
 path = "monty/main.rs"
 
 [[bin]]
 name = "cant-janet-runner"
 path = "janet/main.rs"
-required-features = ["janet"]
 
 [[test]]
 name = "janet_host"
 path = "tests/janet_host.rs"
-required-features = ["janet"]
-
-[features]
-janet = ["dep:cant-lang-janet", "dep:cant-janet-vm", "dep:sha2", "cant-protocol/janet-images", "cant-host/janet-images"]
 
 [dependencies]
 cant-host = { path = "../host" }
-cant-janet-vm = { path = "../janet-vm", optional = true }
-cant-lang-janet = { path = "../lang-janet", optional = true }
+cant-janet-vm = { path = "../janet-vm" }
+cant-lang-janet = { path = "../lang-janet" }
 cant-lang-monty = { path = "../lang-monty" }
-cant-lang-steel = { path = "../lang-steel" }
 cant-protocol = { path = "../protocol" }
 clap = { workspace = true }
-csv = "1"
 libc = { workspace = true }
 monty = "=1.7.0"
 monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
@@ -47,11 +36,9 @@ ruff_python_ast = "=0.0.21"
 ruff_python_parser = "=0.0.21"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = { workspace = true, optional = true }
-steel-core = { version = "=0.8.3", default-features = false, features = ["std", "sandbox"] }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-sha2 = { workspace = true }
 tempfile = { workspace = true }

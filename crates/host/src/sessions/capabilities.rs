@@ -1,4 +1,4 @@
-//! Steel capabilities for `sessions/*` and Steward controls.
+//! REPL capabilities for `sessions/*` and Steward controls.
 
 use super::{RemovalCaller, SessionAdmission, StartSessionOpts};
 use crate::capability::{

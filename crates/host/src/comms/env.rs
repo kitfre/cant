@@ -302,7 +302,7 @@ impl From<SetError> for String {
 }
 
 impl CasExpectation {
-    /// Steel's optional `#:based-on` uses zero as the sentinel for a new binding.
+    /// Optional `:based-on` uses zero as the sentinel for a new binding.
     pub(super) fn from_based_on(based_on: Option<u64>) -> Self {
         match based_on {
             None => Self::Any,
@@ -1291,7 +1291,7 @@ mod tests {
             }
         };
         let function = RoomBindingKind::Fn {
-            language: "steel".into(),
+            language: "janet".into(),
             source: source.into(),
             params: vec![],
         };
@@ -1314,17 +1314,17 @@ mod tests {
         publish(&other.id, "elsewhere", value.clone(), true);
         publish(id, "bad!", value.clone(), true);
         let first = publish(id, "rows", value.clone(), true);
-        let lookup = |who| hub.room_computation(who, id, &pin, Some("room/rows"), "steel");
+        let lookup = |who| hub.room_computation(who, id, &pin, Some("room/rows"), "janet");
         for data in [None, Some("room/rows")] {
             let denied = hub
                 .room_computation("owner", id, &pin, data, "monty")
                 .unwrap_err();
-            assert!(denied.contains("requires steel"));
+            assert!(denied.contains("requires janet"));
             assert!(!denied.contains(source));
         }
         let (code, snapshot) = lookup("owner").unwrap();
         let snapshot = snapshot.unwrap();
-        // Only the selected binding revision must be representable in Steel.
+        // Only the selected binding revision must be representable in Janet.
         hub.inner
             .lock()
             .unwrap()
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(snapshot.kind, value);
         assert_eq!(lookup("owner").unwrap().1.unwrap().rev, next.revision);
         assert!(hub
-            .room_computation("owner", id, &pin, None, "steel")
+            .room_computation("owner", id, &pin, None, "janet")
             .unwrap()
             .1
             .is_none());
@@ -1361,13 +1361,13 @@ mod tests {
             &private.key,
         ] {
             assert!(
-                hub.room_computation("owner", id, &pin, Some(key), "steel")
+                hub.room_computation("owner", id, &pin, Some(key), "janet")
                     .is_err(),
                 "{key}"
             );
         }
         assert!(hub
-            .room_computation("owner", id, &invalid, None, "steel")
+            .room_computation("owner", id, &invalid, None, "janet")
             .is_err());
         assert!(hub.inner.lock().unwrap().channels[id]
             .env
@@ -1439,13 +1439,13 @@ mod tests {
         assert!(err.contains("Cannot write to 'dev/sites'"));
 
         // Bare read falls back to room/scope
-        let RoomGetOutcome::Found(got) = env.get("s-cli", "cli", "scope", "steel").unwrap() else {
+        let RoomGetOutcome::Found(got) = env.get("s-cli", "cli", "scope", "janet").unwrap() else {
             panic!("expected room/scope to be found");
         };
         assert_eq!(got.key, "room/scope");
 
         // Bare read for someone else's personal binding gives helpful hint
-        let RoomGetOutcome::Missing(hint) = env.get("s-cli", "cli", "sites", "steel").unwrap()
+        let RoomGetOutcome::Missing(hint) = env.get("s-cli", "cli", "sites", "janet").unwrap()
         else {
             panic!("expected missing outcome with hint");
         };
@@ -1632,7 +1632,7 @@ mod tests {
         assert!(env.take_delta("s-cli", "#workbench").is_none());
 
         // Peer reads room/scope@r1
-        env.get("s-cli", "cli", "room/scope", "steel").unwrap();
+        env.get("s-cli", "cli", "room/scope", "janet").unwrap();
 
         // Human updates room/scope to r2
         env.set(
@@ -1662,7 +1662,7 @@ mod tests {
         assert!(env.take_delta("s-cli", "#workbench").is_none());
 
         // Re-reading clears staleness; subsequent update warns with new base rev
-        env.get("s-cli", "cli", "room/scope", "steel").unwrap();
+        env.get("s-cli", "cli", "room/scope", "janet").unwrap();
         env.delete(
             "s-alice",
             "alice",

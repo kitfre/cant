@@ -81,12 +81,10 @@ fn stage_session_skills(
     Ok(staged_root)
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Pi suffixes colliding invocation names with :N. This is a readiness marker,
 // not authentication; only the separate live launch can authorize attachment.
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 fn has_janet_marker(commands: &Value) -> bool {
     const MARKER: &str = "cant-janet-v1";
     let Some(commands) = commands.as_array() else {
@@ -131,7 +129,6 @@ fn has_janet_marker(commands: &Value) -> bool {
 }
 
 pub struct PiRpcProcess {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     stamped: bool,
     pub(super) child: crate::pool::runtime::GroupChild,
     stdin: Option<ChildStdin>,
@@ -162,7 +159,6 @@ impl PiRpcProcess {
         cwd: &Path,
         env: &InteractiveSpawnEnv,
     ) -> Result<Self, String> {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if env.launch.is_some() {
             use rustix::fs::{accessat, Access, AtFlags, CWD};
             // Pi reports its physical cwd, but the launch is bound to the
@@ -260,7 +256,6 @@ impl PiRpcProcess {
             stderr_task: Some(stderr_task),
             frame: Vec::new(),
             next_req_id: 1,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             stamped: env.launch.is_some(),
             session_file,
             resumed_existing_file,
@@ -303,7 +298,6 @@ impl PiRpcProcess {
     // These exchanges finish before normal event streaming. A timeout, stop or
     // cancel drops the whole exchange (including a blocked write); the caller
     // tears down the process rather than reusing a possibly partial frame.
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     async fn stamped_request(&mut self, request: Value) -> Result<Value, String> {
         let id = request["id"].clone();
         let command = request["type"].clone();
@@ -356,7 +350,6 @@ impl PiRpcProcess {
         }
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     async fn stamped_startup(&mut self, request: Value) -> Result<Value, String> {
         let state = self.stamped_request(request).await?;
         let file = self.session_file.as_deref().and_then(Path::to_str);
@@ -383,7 +376,6 @@ impl PiRpcProcess {
         let req_id = format!("init-{}", self.next_req_id);
         self.next_req_id += 1;
         let request = json!({"id": req_id, "type": "get_state"});
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.stamped {
             return tokio::select! {
                 biased;
@@ -498,7 +490,6 @@ impl PiRpcProcess {
         self.next_req_id += 1;
 
         let request = json!({"id": req_id, "type": "prompt", "message": prompt});
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.stamped {
             // Extension commands run before the RPC input gate. A successful
             // `handled` reply likewise means no agent run was started.
@@ -518,8 +509,6 @@ impl PiRpcProcess {
         } else {
             self.send(request).await?;
         }
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        self.send(request).await?;
 
         let mut state = PiTurnState {
             assistant_text: String::new(),
@@ -554,7 +543,6 @@ impl PiRpcProcess {
                     match rec["type"].as_str() {
                         Some("response") => {
                             if rec["id"].as_str() == Some(req_id.as_str()) {
-                                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                                 if self.stamped {
                                     return Err("duplicate managed Pi prompt response".into());
                                 }
@@ -1300,7 +1288,7 @@ fn extract_pi_tool_result(result: &Value) -> Option<String> {
     None
 }
 
-#[cfg(all(test, feature = "janet-images", target_os = "linux"))]
+#[cfg(test)]
 mod managed;
 
 #[cfg(test)]
@@ -1359,7 +1347,7 @@ mod tests {
     #[test]
     fn pi_passes_no_skills_only_when_suppressing_and_stages_validated_snapshots() {
         let mut cmd = Command::new("pi");
-        let pkg_dir = std::path::PathBuf::from("/workspace/demo/skills/steel");
+        let pkg_dir = std::path::PathBuf::from("/workspace/demo/skills/janet");
         let launch = SessionSkillLaunch {
             suppress_pi_discovery: true,
             pi_skills: vec![
@@ -1438,7 +1426,6 @@ mod tests {
         let guide_md = "---\nname: demo-guide\ndescription: Read the guide.\n---\n# Guide\n";
         let table_md = "---\nname: demo-table\ndescription: Read the table.\n---\n# Table\n";
         let env = InteractiveSpawnEnv {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             launch: None,
             daemon_socket: None,
             slot_env: Default::default(),

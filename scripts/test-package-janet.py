@@ -222,7 +222,7 @@ class Profile:
     @contextmanager
     def daemon(self, lang):
         cfg = json.loads(self.config.read_bytes()) if self.config.exists() else {}
-        check(self.server is None and cfg.get("language", "steel") == lang, "wrong fixture selector")
+        check(self.server is None and cfg.get("language", "janet") == lang, "wrong fixture selector")
         with listening(self.socket) as wait, process([self.cant, "daemon"], self.cwd, self.env,
                                                      output=sp.DEVNULL) as child:
             wait(child.pid)
@@ -249,14 +249,13 @@ def copy(source, dest, expected):
 def smoke(p, hashes):
     (p.cwd / "note").write_text("callback-ok")
     for lang, source in [
-        ("steel", '(get (files/read "note") (quote text))'),
-        ("monty", 'files.read("note").text'),
         ("janet", '(get (files/read "note") :text)'),
+        ("monty", 'files.read("note").text'),
     ]:
-        if lang != "steel":
+        if lang != "janet":
             p.config.write_text(json.dumps({"language": lang}))
         with p.daemon(lang) as pid:
-            other = "steel" if lang == "janet" else "janet"
+            other = "monty" if lang == "janet" else "janet"
             refused = p.call("repl", "--language", other, "42", expect=1)
             check(not refused.stdout and f"uses {lang}, not {other}" in refused.stderr,
                   "wrong language assertion")
@@ -270,7 +269,7 @@ def smoke(p, hashes):
                 sibling = p.cant.with_name(worker)
                 sibling.rename(saved := sibling.with_suffix(".original"))
                 try:
-                    copy(p.cant.with_name("cant-steel-runner"), sibling, hashes["cant-steel-runner"])
+                    copy(p.cant.with_name("cant-monty-runner"), sibling, hashes["cant-monty-runner"])
                     for count, sid in [(2, "changed"), (3, "missing")]:
                         if sid == "missing":
                             sibling.unlink()
@@ -304,7 +303,7 @@ def refusals(root, cant, sha, unbound):
                 worker.rename(sibling)
             try:
                 if case == "mixed":
-                    shutil.copy(cant.with_name("cant-steel-runner"), worker)
+                    shutil.copy(cant.with_name("cant-monty-runner"), worker)
                 elif case in ("changed", "mode"):
                     shutil.copy(sibling, worker)
                     if case == "mode":

@@ -123,7 +123,7 @@ async fn sole_flag_one_request_to_eof_and_exact_input_limits() {
     req.state = json!([]);
     compute(&req, None).await;
     req.state = json!({});
-    req.language = "steel".into();
+    req.language = "monty".into();
     compute(&req, None).await;
 }
 

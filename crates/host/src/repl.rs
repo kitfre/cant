@@ -2,7 +2,6 @@
 
 mod catalog;
 mod display;
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 mod janet;
 use crate::adapter::AdapterHub;
 use crate::capability::{
@@ -79,7 +78,6 @@ pub struct WorkspaceMeta {
     language: &'static str,
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     managed: Option<(ReplLaunchId, crate::store::janet::ScopeGuard)>,
 }
 
@@ -94,7 +92,6 @@ impl WorkspaceMeta {
         }
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub(crate) fn managed_caller(
         &self,
     ) -> Option<(&ReplLaunchId, &crate::store::janet::ScopeGuard)> {
@@ -166,7 +163,6 @@ struct ReplWorkspace {
     outputs: Arc<crate::capabilities::output::OutputStore>,
     pins: Arc<crate::capabilities::workspace::Pins>,
     executor: Option<RunnerExecutor>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     durable: Option<janet::Durable>,
     installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
@@ -180,14 +176,12 @@ struct ReplWorkspace {
 
 enum Turn {
     Standard(Snapshot),
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     Janet(Option<Box<Plan>>),
 }
 
 struct Plan {
     catalog: CallCatalog,
     contracts: GenerationContracts,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     reservations: Option<Vec<u8>>,
 }
 
@@ -241,7 +235,6 @@ impl ReplWorkspace {
             outputs: Default::default(),
             pins: Default::default(),
             executor: None,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             durable: None,
             installed_catalog: None,
             generation: 1,
@@ -284,14 +277,7 @@ impl ReplWorkspace {
     }
 
     fn durable(&self) -> bool {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
-        {
-            self.durable.is_some()
-        }
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        {
-            false
-        }
+        self.durable.is_some()
     }
 
     async fn clear_workspace(&mut self) -> (u64, u64) {
@@ -444,13 +430,11 @@ impl ReplWorkspace {
     ) -> ReplToolResponse {
         // Keep the original admission epoch for every operation, even those
         // which never acquire a runner or dispatch ticket (notably History).
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.durable.as_ref().is_some_and(|d| d.scope.is_revoked()) {
             return self.error_reply(None, "WorkspaceExpired", janet::STALE, None);
         }
         match request {
             ReplRequest::Reset | ReplRequest::Close => {
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                 if let Some(d) = &self.durable {
                     if self.store.forget(&d.scope).await.is_err() {
                         return self.error_reply(
@@ -470,7 +454,6 @@ impl ReplWorkspace {
                     self.record_restart(RestartReason::Reset, self.usage);
                 }
                 let (from, to) = self.clear_workspace().await;
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                 {
                     self.durable = None;
                 }
@@ -500,21 +483,17 @@ impl ReplWorkspace {
                 Ok((catalog, contracts)) => Plan {
                     catalog,
                     contracts,
-                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
                     reservations: None,
                 },
                 Err(loss) => return self.lost(loss).await,
             },
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Turn::Janet(Some(plan)) => *plan,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Turn::Janet(None) => return self.janet_loss(WorkspaceLoss::Cancelled),
         };
         self.execute(request, plan, env).await
     }
 
     async fn lost(&mut self, loss: WorkspaceLoss) -> ReplToolResponse {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.durable.is_some() {
             return self.janet_loss(loss);
         }
@@ -578,13 +557,10 @@ impl ReplWorkspace {
         contracts: &mut GenerationContracts,
     ) -> CallCatalog {
         let legacy = || self.adapters.scoped_registrations(Some(&self.session_id));
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let registrations = self
             .meta
             .managed_caller()
             .map_or_else(legacy, |(id, _)| self.adapters.managed_registrations(id));
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        let registrations = legacy();
         CallCatalog::plan(
             &self.catalog,
             self.language.as_ref(),
@@ -668,7 +644,6 @@ impl ReplWorkspace {
         Dispatch {
             ctx,
             exact_tools,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             scope: self.durable.as_ref().map(|d| d.scope.clone()),
         }
     }
@@ -682,7 +657,6 @@ impl ReplWorkspace {
         let Plan {
             mut catalog,
             contracts,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             reservations,
         } = plan;
         let mut source = String::new();
@@ -797,7 +771,6 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let attempt = if self.durable.is_some() {
             let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
@@ -826,7 +799,6 @@ impl ReplWorkspace {
         let started = Instant::now();
         let mut executor = self.executor.take().unwrap();
         let exec_res = match prepared {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Ok(run) if attempt.is_some() => {
                 attempt
                     .unwrap()
@@ -840,7 +812,6 @@ impl ReplWorkspace {
             self.meta.contracts.lock().unwrap().sealed = true;
         }
         self.executor = Some(executor);
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.durable.as_ref().is_some_and(janet::Durable::lost) {
             self.executor = None;
         }
@@ -905,7 +876,6 @@ impl ReplWorkspace {
             "repl · {} · g{}{sub} · {status}",
             self.workspace_id, self.generation
         );
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(d) = &self.durable {
             return header + &d.notice();
         }
@@ -1151,12 +1121,10 @@ pub(crate) enum ReplTarget<'a> {
 struct SlotKey {
     sid: String,
     cwd: String,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     partition: crate::store::janet::Partition,
 }
 type Slots = Mutex<HashMap<SlotKey, WorkspaceSlot>>;
 struct WorkspaceSlot {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     watch: Option<janet::Watch>,
     meta: Arc<WorkspaceMeta>,
     workspace: Arc<Mutex<ReplWorkspace>>,
@@ -1164,7 +1132,6 @@ struct WorkspaceSlot {
 
 impl WorkspaceSlot {
     fn visible(&self) -> bool {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(watch) = &self.watch {
             return watch.published;
         }
@@ -1183,7 +1150,6 @@ pub struct ReplManager {
     comms: Arc<CommsHub>,
     sessions: Arc<SessionManager>,
     workspaces: Arc<Slots>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     checkpoints: bool,
 }
 
@@ -1192,6 +1158,19 @@ impl ReplManager {
     pub(crate) fn for_test() -> Self {
         Self::with_store(
             Arc::new(crate::language::StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(
+                crate::jobs::driver::WorkerDriverRegistry::new(),
+            ))),
+            Arc::new(StateStore::in_memory()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_monty() -> Self {
+        Self::with_store(
+            Arc::new(crate::language::StubMontyLang),
             Arc::new(CapabilityCatalog::new()),
             Arc::new(AdapterHub::new()),
             Arc::new(JobManager::new(Arc::new(
@@ -1244,7 +1223,6 @@ impl ReplManager {
             comms,
             sessions,
             workspaces: Default::default(),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             checkpoints: false,
         }
     }
@@ -1269,7 +1247,6 @@ impl ReplManager {
             self.sessions.launch.clone(),
         )
         .with_pool_config(self.pool_config.clone());
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let manager = if self.checkpoints {
             manager.with_janet_checkpoints()?
         } else {
@@ -1358,10 +1335,7 @@ impl ReplManager {
         if key.env.contains_key("CANT_REPL_LAUNCH") {
             return Err("REPL launch must not be forwarded in the workspace environment.".into());
         }
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let checkpoints = self.checkpoints;
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        let checkpoints = false;
         let attached = match target {
             ReplTarget::Attached(id) => Some(id),
             ReplTarget::Room(_route) if !checkpoints => {
@@ -1384,13 +1358,11 @@ impl ReplManager {
             pool_sid.as_deref().unwrap_or(&key.session_id),
             Path::new(&key.cwd),
         )?;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let intent = if self.checkpoints {
             janet::Intent::capture(&self.sessions, &request)?
         } else {
             None
         };
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let selection = if self.checkpoints {
             Some(
                 self.select_janet(&mut key, pool_sid.as_deref(), &_writer, target)
@@ -1399,12 +1371,10 @@ impl ReplManager {
         } else {
             None
         };
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let scope = selection.as_ref().map(|s| &s.scope);
         let map_key = SlotKey {
             sid: sid.clone(),
             cwd: key.cwd.clone(),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             partition: scope.map_or(crate::store::janet::Partition::Unbound, |s| {
                 s.partition().clone()
             }),
@@ -1415,7 +1385,6 @@ impl ReplManager {
         let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             if let Some(owner) = scope {
                 if owner.is_revoked() {
                     return Err(janet::STALE.into());
@@ -1440,10 +1409,8 @@ impl ReplManager {
                     .entry(map_key.clone())
                     .or_insert_with(|| {
                         let ws = ReplWorkspace::new(key, self);
-                        #[cfg(all(feature = "janet-images", target_os = "linux"))]
                         let mut ws = ws;
                         WorkspaceSlot {
-                            #[cfg(all(feature = "janet-images", target_os = "linux"))]
                             watch: selection.as_ref().map(|selected| {
                                 janet::Watch::install(
                                     selected,
@@ -1460,7 +1427,6 @@ impl ReplManager {
                     .clone()
             }
         };
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(previous) = selection.as_ref().and_then(|s| s.original.as_ref()) {
             if !Arc::ptr_eq(previous, &workspace) {
                 return Err(janet::STALE.into());
@@ -1471,7 +1437,6 @@ impl ReplManager {
             ReplRequest::Eval { code, .. } => Some(code.clone()),
             _ => None,
         };
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let admitted = if let Some(owner) = scope {
             let pending = janet::Pending {
                 slots: &self.workspaces,
@@ -1490,9 +1455,6 @@ impl ReplManager {
             self.comms.touch_peer(&sid, &cwd_path, harness);
         }
         let _active_guard = (!is_close).then(|| self.comms.acquire_active(&sid));
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        let (mut ws, turn) = (workspace.lock().await, Turn::Standard(reply));
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let (mut ws, turn) = match admitted {
             Some(admitted) => admitted,
             None => (workspace.lock().await, Turn::Standard(reply)),
@@ -1505,29 +1467,20 @@ impl ReplManager {
             ws.disabled_namespaces = disabled_namespaces;
             ws.worker_driver = driver;
         }
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if scope.is_some_and(|s| s.is_revoked()) {
             return Err(janet::STALE.into());
         }
         let admission = ReplAdmission::Plain(&sid);
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let admission = scope.map_or(admission, ReplAdmission::Janet);
         let receipt = on_admitted(admission, &request);
         let frame_sid = pool_sid.unwrap_or_else(|| sid.clone());
         let register = !is_close;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let register = register
             && scope.is_none_or(|s| s.is_managed() && !matches!(request, ReplRequest::Reset));
         if register {
-            self.sessions.register_pins(
-                &frame_sid,
-                &ws.pins,
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
-                scope,
-            );
+            self.sessions.register_pins(&frame_sid, &ws.pins, scope);
         }
         let mut resp = ws.run_scoped(request, turn, incoming_env).await;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(owner) = scope {
             if owner.is_revoked() {
                 janet::retire(&self.workspaces, &map_key, owner).await;
@@ -1595,7 +1548,6 @@ impl ReplManager {
                     .map(|batch| crate::jobs::format_completions(&batch));
                 [self.comms.take_env_delta_for_session(&sid), settled]
             };
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             let suffix = if let Some(owner) = scope {
                 self.store.send_janet_frame(owner, frame);
                 let suffix = self.sessions.janet_suffix(owner, &sid, &frame_sid);
@@ -1606,8 +1558,6 @@ impl ReplManager {
             } else {
                 ordinary(frame)
             };
-            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-            let suffix = ordinary(frame);
             for block in suffix.into_iter().flatten() {
                 if !resp.text.is_empty() {
                     resp.text.push_str("\n\n");
@@ -1627,7 +1577,6 @@ impl ReplManager {
         let map_key = SlotKey {
             sid: key.session_id.clone(),
             cwd: key.cwd.clone(),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             partition: crate::store::janet::Partition::Unbound,
         };
         self.workspaces
@@ -1656,10 +1605,7 @@ impl ReplManager {
         let lang = self.language();
         // Discovery has neither an authenticated launch nor a checkpoint.
         // Never consult a SID's providers, reply route or reservations here.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let external = !self.checkpoints;
-        #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-        let external = true;
         let mut contracts = Vec::new();
         let mut reply = Default::default();
         if let Some(id) = session_id.filter(|_| external) {
@@ -1682,7 +1628,6 @@ impl ReplManager {
             vec![]
         };
         let rows = self.sessions.preludes.snapshot()?;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.checkpoints {
             GenerationContracts::check_builtins(&self.catalog, lang, &rows)?;
         }
@@ -1817,7 +1762,6 @@ impl ReplManager {
 mod tests {
     use super::*;
     use crate::runner_process::RunnerCommand;
-    use cant_protocol::daemon::STEEL;
     use std::time::Duration;
 
     fn fixture() -> ReplWorkspace {
@@ -1826,7 +1770,7 @@ mod tests {
             WorkspaceKey {
                 session_id: "demo".into(),
                 cwd: "/workspace/demo".into(),
-                language: "steel".into(),
+                language: "janet".into(),
                 disabled_namespaces: vec![],
                 worker_driver: "demo".into(),
                 env: BTreeMap::new(),
@@ -1836,7 +1780,7 @@ mod tests {
     }
 
     fn runner(script: &str) -> RunnerExecutor {
-        let setup = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"scheme","submissionIds":true}}'
+        let setup = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"janet","submissionIds":true}}'
             IFS= read -r frame || exit 1"#;
         RunnerExecutor::new(RunnerCommand {
             executable: "/bin/sh".into(),
@@ -1857,7 +1801,7 @@ mod tests {
             let key = WorkspaceKey {
                 session_id: sid.into(),
                 cwd: cwd.to_string_lossy().into_owned(),
-                language: STEEL.into(),
+                language: "janet".into(),
                 disabled_namespaces: vec![],
                 worker_driver: "agy".into(),
                 env: BTreeMap::new(),
@@ -1874,7 +1818,7 @@ mod tests {
             .unwrap();
             let ws = self.workspace_mutex_for_test(&key).await.unwrap();
             ws.lock().await.executor = Some(runner(
-                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"42"}}'
+                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"janet","preview":"42"}}'
                 read -r frame"#,
             ));
             let reply = self.run(key, eval("42")).await.unwrap();
@@ -1914,7 +1858,7 @@ mod tests {
                         description: "Demo".into(),
                         params_schema: json!({}),
                         result_schema: json!({}),
-                        steel_positional: None,
+                        positional: None,
                     }],
                     tx,
                 );
@@ -2003,7 +1947,7 @@ mod tests {
             description: "Run the demo".into(),
             params_schema: json!({}),
             result_schema: json!({}),
-            steel_positional: None,
+            positional: None,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let attach = |id: &str, scope| {
@@ -2116,12 +2060,12 @@ mod tests {
         ws.executor = Some(runner(
             r#"
             case "$frame" in *'"submissionId":1'*) ;; *) exit 1;; esac
-            echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"abc","truncated":true,"resultHint":"Try (result 1)"}}'
+            echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"janet","preview":"abc","truncated":true,"resultHint":"Try (results/get 1)"}}'
             read -r frame
             exit 1"#,
         ));
         let ok = ws.run(eval("(define bloom (input 'text))")).await;
-        assert!(ok.text.contains("Try (result 1)"), "{}", ok.text);
+        assert!(ok.text.contains("Try (results/get 1)"), "{}", ok.text);
         assert!(!ok.text.contains("retain the value in a definition"));
         let pins = ws.pins.clone();
         let lost = ws.run(eval("bloom")).await;
@@ -2305,7 +2249,7 @@ mod tests {
         let key = WorkspaceKey {
             session_id: "visitor".into(),
             cwd: "/workspace/demo".into(),
-            language: "steel".into(),
+            language: "janet".into(),
             disabled_namespaces: vec![],
             worker_driver: "agy".into(),
             env: BTreeMap::new(),
@@ -2337,7 +2281,7 @@ mod tests {
         let key = WorkspaceKey {
             session_id: "sess-busy".into(),
             cwd: "/tmp/repo".into(),
-            language: "steel".into(),
+            language: "janet".into(),
             disabled_namespaces: vec![],
             worker_driver: "agy".into(),
             env: BTreeMap::new(),
@@ -2385,7 +2329,7 @@ mod tests {
             description: String::new(),
             params_schema: json!({}),
             result_schema: json!({}),
-            steel_positional: None,
+            positional: None,
         };
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let (_, rejected) = ws.adapters.attach(
@@ -2429,7 +2373,7 @@ mod tests {
     async fn managed_target_and_forwarded_stamp_never_downgrade_to_plain() {
         let mgr = ReplManager::for_test();
         let mut key: WorkspaceKey = serde_json::from_value(json!({
-            "sessionId": "demo", "cwd": "/workspace/demo", "language": STEEL
+            "sessionId": "demo", "cwd": "/workspace/demo", "language": "janet"
         }))
         .unwrap();
         let launch = ReplLaunchId(Uuid::new_v4().to_string());
@@ -2455,9 +2399,9 @@ mod tests {
         .unwrap();
         assert!(mgr.tool_info(&key.language, &[], None).await.is_err());
         assert!(mgr.run(key.clone(), eval("1")).await.is_err());
-        key.language = STEEL.into();
+        key.language = "janet".into();
         let (_, schema) = mgr.tool_info(&key.language, &[], None).await.unwrap();
-        assert_eq!(schema["properties"]["language"]["enum"], json!(["steel"]));
+        assert_eq!(schema["properties"]["language"]["enum"], json!(["janet"]));
         assert!(mgr.list_workspaces().await.is_empty());
 
         let history = ReplRequest::History {
@@ -2498,7 +2442,7 @@ mod tests {
             r#"
             echo '{"type":"complete","runId":"r1","ok":true,"value":1,"usage":{"evaluations":5,"maxEvaluations":10000,"sourceBytes":256,"maxSources":1073741824}}'
             read -r second || exit 1
-            echo '{"type":"fatal","error":{"name":"SteelRunnerError","message":"budget"},"budget":{"kind":"evaluations","evaluations":10000,"maxEvaluations":10000,"sourceBytes":512,"maxSources":1073741824}}'
+            echo '{"type":"fatal","error":{"name":"RunnerError","message":"budget"},"budget":{"kind":"evaluations","evaluations":10000,"maxEvaluations":10000,"sourceBytes":512,"maxSources":1073741824}}'
             "#,
         ));
 
@@ -2534,7 +2478,7 @@ mod tests {
         // Second recycle via source budget + explicit Reset both accumulate monotonically.
         ws.executor = Some(runner(
             r#"
-            echo '{"type":"fatal","error":{"name":"SteelRunnerError","message":"src"},"budget":{"kind":"sources","evaluations":3,"maxEvaluations":10000,"sourceBytes":1073741824,"maxSources":1073741824}}'
+            echo '{"type":"fatal","error":{"name":"RunnerError","message":"src"},"budget":{"kind":"sources","evaluations":3,"maxEvaluations":10000,"sourceBytes":1073741824,"maxSources":1073741824}}'
             "#,
         ));
         let lost2 = ws.run(eval("3")).await;
@@ -2589,7 +2533,7 @@ mod tests {
         let key = WorkspaceKey {
             session_id: "sess_repl_frame".into(),
             cwd: "/workspace/demo".into(),
-            language: "steel".into(),
+            language: "janet".into(),
             disabled_namespaces: vec![],
             worker_driver: "agy".into(),
             env: BTreeMap::new(),
@@ -2609,7 +2553,7 @@ mod tests {
             let ws_mutex = mgr.workspace_mutex_for_test(&key).await.unwrap();
             let mut ws = ws_mutex.lock().await;
             ws.executor = Some(runner(
-                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"scheme","preview":"42","type":"number","truncated":false},"console":[]}'
+                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"janet","preview":"42","type":"number","truncated":false},"console":[]}'
                    read -r _next"#,
             ));
         }

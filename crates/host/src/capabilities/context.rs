@@ -1,4 +1,4 @@
-//! Steel `ctx/*` capabilities for append-only durable frames, observation-masked slicing,
+//! REPL `ctx/*` capabilities for append-only durable frames, observation-masked slicing,
 //! immutable checkpoints, deferred rotation, and checkpoint-seeded branching.
 
 use crate::capability::{
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Default and hard cap per `(ctx/frame id)` body chunk so responses stay safely inside
-/// the Steel runner protocol payload budget; callers can page via `#:offset` / `#:limit`.
+/// the runner protocol payload budget; callers can page via `:offset` / `:limit`.
 const MAX_FRAME_FETCH_BYTES: usize = 64 * 1024;
 /// Strict ceiling on final JSON-encoded capability reply bytes (1920 KiB, leaving 128 KiB
 /// headroom under the 2 MiB runner wire frame limit for the JSON-RPC envelope).

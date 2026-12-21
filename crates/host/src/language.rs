@@ -6,15 +6,6 @@ use crate::runner_process::RunnerCommand;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
-/// How the provider handles a changed prelude snapshot within one generation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum MountPolicy {
-    /// The runner transactionally replaces definitions before executing.
-    Live,
-    /// Stop before submission and require a fresh VM.
-    Frozen,
-}
-
 /// A fresh VM must be able to reserve every mounted global in its ledger.
 pub(crate) const MAX_MOUNT_GLOBALS: usize = 4096;
 
@@ -58,7 +49,6 @@ pub struct Language {
     pub id: &'static str,
     pub name: &'static str,
     pub program_format: &'static str,
-    pub mounts: MountPolicy,
 }
 
 impl Language {
@@ -72,7 +62,6 @@ impl Language {
 
     pub(crate) fn prompt_syntax(self) -> PromptSyntax {
         match self.id {
-            cant_protocol::daemon::STEEL => PromptSyntax::Steel,
             "monty" => PromptSyntax::Monty,
             "janet" => PromptSyntax::Janet,
             _ => PromptSyntax::Neutral,
@@ -81,7 +70,6 @@ impl Language {
 
     pub(crate) fn recovery_guidance(self) -> String {
         let (frame, log) = match self.prompt_syntax() {
-            PromptSyntax::Steel => ("(ctx/frame id)", "(ctx/log)"),
             PromptSyntax::Monty => ("ctx.frame(frame_id)", "ctx.log()"),
             PromptSyntax::Janet => ("(ctx/frame \"<id>\")", "(ctx/log)"),
             PromptSyntax::Neutral => ("the frame reader", "the context log"),
@@ -98,7 +86,6 @@ impl Language {
 /// or the guest that produced an earlier turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptSyntax {
-    Steel,
     Monty,
     Janet,
     Neutral,
@@ -107,7 +94,7 @@ pub(crate) enum PromptSyntax {
 impl PromptSyntax {
     pub(crate) fn channel_send(self) -> &'static str {
         match self {
-            Self::Steel | Self::Janet => "channels/send",
+            Self::Janet => "channels/send",
             Self::Monty => "channels.send",
             Self::Neutral => "channel messaging",
         }
@@ -115,7 +102,6 @@ impl PromptSyntax {
 
     pub(crate) fn skill_calls(self) -> (&'static str, &'static str) {
         match self {
-            Self::Steel => ("`(skills/read \"<name>\")`", "`(skills/list)`"),
             Self::Monty => ("`skills.read(\"<name>\")`", "`skills.list()`"),
             Self::Janet => (
                 "`(get (skills/read \"<name>\") :markdown)`",
@@ -128,11 +114,10 @@ impl PromptSyntax {
 
 /// Default for standalone host clients. A REPL takes this identity from
 /// its provider instead, including when it reopens a persisted session.
-pub const STEEL: Language = Language {
-    id: cant_protocol::daemon::STEEL,
-    name: "Steel",
-    program_format: "scheme",
-    mounts: MountPolicy::Live,
+pub const JANET: Language = Language {
+    id: "janet",
+    name: "Janet",
+    program_format: "janet",
 };
 
 pub trait GuestLanguage: Send + Sync {
@@ -189,23 +174,45 @@ pub trait BindingPlan: Send + Sync {
 }
 
 #[cfg(test)]
-pub(crate) const TEST_JANET: Language = Language {
-    id: "janet",
-    name: "Janet",
-    program_format: "janet",
-    mounts: MountPolicy::Frozen,
-};
+pub(crate) const TEST_JANET: Language = JANET;
 
 #[cfg(test)]
 pub(crate) const TEST_MONTY: Language = Language {
     id: "monty",
     name: "Monty",
     program_format: "python",
-    mounts: MountPolicy::Frozen,
 };
 
 #[cfg(test)]
 pub(crate) struct StubLang;
+
+#[cfg(test)]
+pub(crate) struct StubMontyLang;
+
+#[cfg(test)]
+impl GuestLanguage for StubMontyLang {
+    fn identity(&self) -> Language {
+        TEST_MONTY
+    }
+    fn runner_command(&self) -> Result<RunnerCommand, String> {
+        Err("stub".into())
+    }
+    fn binding_key(&self, path: &[String]) -> String {
+        path.join(".")
+    }
+    fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan> {
+        StubLang.project(metas)
+    }
+    fn source_description(&self) -> &'static str {
+        "code"
+    }
+    fn inputs_description(&self) -> &'static str {
+        "inputs"
+    }
+    fn format_metadata(&self, value: &Value) -> String {
+        value.to_string()
+    }
+}
 
 #[cfg(test)]
 impl StubLang {
@@ -217,7 +224,7 @@ impl StubLang {
 #[cfg(test)]
 impl GuestLanguage for StubLang {
     fn identity(&self) -> Language {
-        STEEL
+        TEST_JANET
     }
     fn runner_command(&self) -> Result<RunnerCommand, String> {
         Err("stub".into())

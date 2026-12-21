@@ -3,7 +3,7 @@ mod bindings;
 mod bridge;
 mod metadata;
 mod mounts;
-#[path = "../steel/process_setup.rs"]
+#[path = "../process_setup.rs"]
 mod process_setup;
 mod records;
 mod sdk;

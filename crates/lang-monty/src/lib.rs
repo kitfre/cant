@@ -13,7 +13,7 @@ pub use cant_host::capability::semantic::{
 };
 
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};
+use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
 use cant_host::runner_process::RunnerCommand;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
@@ -27,7 +27,6 @@ impl GuestLanguage for MontyLanguage {
             id: "monty",
             name: "Monty",
             program_format: "python",
-            mounts: MountPolicy::Frozen,
         }
     }
 

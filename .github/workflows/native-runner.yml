@@ -20,4 +20,4 @@ jobs:
         run: test "$(uname -m)" = arm64
       - run: cargo test --workspace --locked
       - run: python3 scripts/test-native-runner.py
-      - run: cargo test --locked -p cant --features janet --bin cant-janet-runner --test janet_host
+      - run: cargo test --locked -p cant --bin cant-janet-runner --test janet_host

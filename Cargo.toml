@@ -1,12 +1,11 @@
 [workspace]
 resolver = "2"
-exclude = ["crates/janet-vm"]
 members = [
     "crates/protocol",
     "crates/host",
+    "crates/janet-vm",
     "crates/lang-janet",
     "crates/lang-monty",
-    "crates/lang-steel",
     "crates/cli",
 ]
 
@@ -35,6 +34,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
+
+[profile.dev.package.sha2]
+opt-level = 2
 
 [profile.release]
 strip = true

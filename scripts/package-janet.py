@@ -27,9 +27,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "cant-janet-runner"
-BINS = (WORKER, "cant-steel-runner", "cant-monty-runner", "cant")
+BINS = (WORKER, "cant-monty-runner", "cant")
 # Include the worker's shared process setup and mount encoder, not unrelated host code.
-RUNTIME = ("crates/cli/janet", "crates/cli/steel/process_setup.rs", "crates/janet-vm",
+RUNTIME = ("crates/cli/janet", "crates/cli/process_setup.rs", "crates/janet-vm",
            "crates/lang-janet", "crates/host/src/sessions/preludes.rs", "crates/protocol/src/runner.rs",
            "crates/protocol/src/runner", "third-party/janet", "Cargo.lock")
 LINEAGE = {"janet_producers", "janet_runner_commit", "previous_package_sha256"}
@@ -167,7 +167,7 @@ def check_paths(source, env, target):
         for name in ("config", "config.toml"):
             require(not os.path.lexists(parent / ".cargo" / name), "ambient Cargo config")
     meta = json.loads(run(source, env, "cargo", "metadata", "--locked", "--offline",
-                          "--features", "cant/janet", "--filter-platform", target, "--format-version=1"))
+                          "--filter-platform", target, "--format-version=1"))
     registry_src = Path(env["CARGO_HOME"]) / "registry/src"
     for package in meta["packages"]:
         root = source if package["source"] is None else registry_src
@@ -215,7 +215,7 @@ def build(source, env, jobs, arch, prior, producers):
             if producers:
                 build_env["CANT_BUILD_JANET_PRODUCERS"] = ",".join(producers)
         run(source, build_env, "cargo", "rustc", "--locked", "--offline", "--release", "-p", "cant",
-            "--features", "janet", "--bin", name, "--jobs", str(jobs), "--", "-Clinker=/usr/bin/cc",
+            "--bin", name, "--jobs", str(jobs), "--", "-Clinker=/usr/bin/cc",
             "-Clink-arg=-fuse-ld=bfd", f"-Clink-arg=-Wl,-Map={link_map}")
         real_dir(release)
         binary = release / name
@@ -306,7 +306,7 @@ def verify(candidate: Path, expect: str) -> dict:
     manifest = json.loads(raw)
     require(raw == manifest_bytes(manifest), "noncanonical build receipt")
     require(isinstance(manifest, dict) and manifest.get("profile") == "release" and
-            manifest.get("features") == ["janet"] and
+            manifest.get("features") == [] and
             manifest.get("binaries") == {n: hashes[f"bin/{n}"] for n in BINS} and
             manifest.get("janet_sha256") == hashes[f"bin/{WORKER}"], "inconsistent package manifest")
     check_manifest(manifest)
@@ -388,7 +388,7 @@ def package(args):
                         janet_producers=producers, janet_runner_commit=origin,
                         previous_package_sha256=args.expect_previous,
                         target=target, toolchain=dict(versions, rustc=compiler[0]), profile="release",
-                        features=["janet"], janet_sha256=hashes[WORKER], binaries=hashes)
+                        features=[], janet_sha256=hashes[WORKER], binaries=hashes)
         stage = work / "package"
         expected = assemble(stage, source, release, manifest)
         publish(stage, args.out)

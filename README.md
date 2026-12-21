@@ -4,7 +4,7 @@
 
 Cant is a local workbench for coding agents. Search a repository, keep the matches in a live REPL, then filter them on the next turn without rereading the files. Run jobs in the background and share selected data with other sessions on the same machine.
 
-Use the CLI, stdio MCP server, or adapters for [Pi](#pi), [Antigravity](#antigravity) and [Codex](adapters/codex/). A daemon runs one guest: **Steel** (Scheme, the default), **Monty** (a Python subset), or [**Janet**](#janet-on-linux) in an opt-in Linux build. Available operations depend on the client and policy.
+Use the CLI, stdio MCP server, or adapters for [Pi](#pi), [Antigravity](#antigravity) and [Codex](adapters/codex/). A daemon runs one guest: **Janet** (the default, across Linux and macOS) or **Monty** (a Python subset). Available operations depend on the client and policy.
 
 ## Install
 
@@ -14,7 +14,7 @@ On Linux or macOS with Rust 1.98 or newer:
 cargo install --locked --git https://github.com/kitfre/cant.git cant
 ```
 
-From a checkout, use `cargo install --locked --path crates/cli` instead. For a local build, run `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`. Keep `cant`, `cant-steel-runner` and `cant-monty-runner` together from the same build. No Python installation or container service is needed to evaluate code.
+From a checkout, use `cargo install --locked --path crates/cli` instead. For a local build, run `cargo build --release --locked` and put `"$PWD/target/release"` first on `PATH`. Keep `cant`, `cant-janet-runner` and `cant-monty-runner` together from the same build. No Python installation or container service is needed to evaluate code.
 
 Use only [trusted projects and agents](#security--notes): host operations run with your permissions.
 
@@ -23,8 +23,8 @@ Use only [trusted projects and agents](#security--notes): host operations run wi
 On a fresh install, `cant repl` starts the daemon when needed. These two commands share the default CLI session in the current directory:
 
 ```sh
-cant repl --language steel '(define timings (list 11 5 8)) (apply + timings)'
-cant repl --language steel '(filter (lambda (ms) (> ms 7)) timings)'
+cant repl --language janet '(def timings [11 5 8]) (+ ;timings)'
+cant repl --language janet '(filter |(> $ 7) timings)'
 ```
 
 Expect `24`, then the two measurements `11` and `8`. To try Python **without changing your normal daemon**, run this in a terminal:
@@ -48,24 +48,24 @@ The Python example returns the same values. For an interactive session, insert `
 
 ## Switching languages
 
-1. Choose the daemon and save anything you need from its live sessions. Finish jobs first. To change your normal daemon, **merge** `"language": "monty"` into the top-level [config](#config) object. Standard builds accept `steel` and `monty`, lowercase. Omission selects Steel on startup. `python` and `scheme` are program formats, not selectors.
+1. Choose the daemon and save anything you need from its live sessions. Finish jobs first. To change your normal daemon, **merge** `"language": "monty"` into the top-level [config](#config) object. Builds accept `janet` and `monty`, lowercase. Omission selects Janet on startup (`steel` was removed and is rejected). `python` is a program format, not a selector.
 2. From a terminal with the intended binary and environment, run `cant restart --drain 30`. This replaces the daemon on that socket, waiting up to 30 seconds for admitted turns. Work still running can be interrupted. Editing config alone doesn't switch a running daemon.
-3. Check `cant ping` for `"languages": ["monty"]`, then verify with `cant repl --language monty '2 + 3'` (expect `5`). `cant repl --language steel` now rejects the mismatch. `cant mcp --language steel` checks when the bridge first needs the REPL, not necessarily at process startup. The flag asserts a language; it never changes one. For Steel and Monty, clients without a flag use the sole language reported by the daemon, not the driver, source syntax or edited config. Offline `cant skills render --language …` selects documentation only.
+3. Check `cant ping` for `"languages": ["monty"]`, then verify with `cant repl --language monty '2 + 3'` (expect `5`). `cant repl --language janet` now rejects the mismatch. The flag asserts a language; it never changes one. Offline `cant skills render --language …` selects documentation only.
 4. Reopen interactive terminals, restart MCP bridges and their clients, and reload Pi (`/reload`, or restart Pi for environment changes). Refresh cached plugins after upgrades. Clients pin the language for their lifetime. Wait for fresh tool help; don't resend old source on a timeout or mismatch. In a managed room, refresh [skills and processes](#skills-catalog--cross-harness-delivery) too.
 
-**Roll back** by setting `"language": "steel"`, restarting and refreshing clients the same way, then checking `cant repl --language steel '(+ 2 3)'`. Use the **new binaries** in both directions. The v22 database migration scopes installed helpers by language; changing the selector does not downgrade the database.
+**Roll back** by setting `"language": "janet"`, restarting and refreshing clients the same way, then checking `cant repl --language janet '(+ 2 3)'`. Use the **new binaries** in both directions.
 
-**Troubleshooting:** Check `command -v cant` in the launching environment. Use an absolute executable path if another installation shadows it. The daemon looks for runners beside itself unless `CANT_STEEL_RUNNER` or `CANT_MONTY_RUNNER` overrides the corresponding path. An invalid `language` is an error, not a fallback to Steel. Correct the config and stale overrides; reinstall missing or mismatched runners together. A reachable socket alone doesn't prove evaluation works. If a restart is slow, check `cant status` and the expected socket before issuing another command. Don't switch interpreters to recover a failed request.
+**Troubleshooting:** Check `command -v cant` in the launching environment. Use an absolute executable path if another installation shadows it. The daemon locates its sibling `cant-janet-runner` or `cant-monty-runner` beside `cant` (`CANT_MONTY_RUNNER` overrides Monty). An invalid `language` is an error, never a silent fallback. Correct the config and stale overrides; reinstall missing or mismatched runners together. A reachable socket alone doesn't prove evaluation works. If a restart is slow, check `cant status` and the expected socket before issuing another command. Don't switch interpreters to recover a failed request.
 
 **Custom clients:** require exactly one supported ID in `Ping`'s `languages` reply. Carry it explicitly on workspace keys, including for inspection, reset and close. If the route changes, reconnect and obtain fresh help rather than guessing a language or replaying a request.
 
 Use `--socket PATH` or `CANT_SOCKET` to target a daemon. A different socket alone does **not** isolate durable state. For parallel trials give each daemon its own absolute `CANT_CONFIG`, `CANT_SOCKET` and `CANT_DATA_DIR`, as in the demo. The working files and user permissions are still shared.
 
-## Janet on Linux
+## Janet
 
 Janet can restore compatible definitions after a restart without replaying your code. Try `cant repl --language janet '(doc files/read)'` and `(doc "files/")` on a running Janet daemon. See the [Janet guide](skills/repl/references/janet/index.md) for examples.
 
-- **Build:** Use [the package builder](scripts/package-janet.py) with an approved clean checkout and prefetched registry in an offline sandbox. It embeds the final worker digest in `cant`; `cargo build --features janet` alone does not. Retain the printed digest separately and run [package acceptance](scripts/test-package-janet.py) before installing all four binaries together. Keep the license notices.
+- **Build:** Plain `cargo install --locked --path crates/cli` pins the sibling `cant-janet-runner` at runtime (via sealed memfd on Linux). For release packaging with a compile-time SHA-256 digest pin, use [the package builder](scripts/package-janet.py) with an approved clean checkout and prefetched registry in an offline sandbox, retain the printed digest separately, and run [package acceptance](scripts/test-package-janet.py) before installing all three binaries together. Keep the license notices.
 - **Upgrade without replay:** Keep the installed release’s full package directory and its independently recorded digest. For a compatible update, mount that directory read-only at `/previous`. Pass `--upgrade-from /previous --expect-previous DIGEST` to the builder and `--expect-previous DIGEST` to candidate acceptance. This carries forward the exact Janet runner and authorizes earlier releases in that package’s lineage (up to 64) as checkpoint producers. Acceptance saves a definition with the old host, restores and updates it with the new one, then restarts again. Keep the new package and receipt for the next update. A fresh build does **not** import old workspaces. If compatibility checks fail, keep the old installation and backup; never reset just to try an upgrade.
 - **Switch:** Finish work first. With Cant stopped, back up the entire private state directory including its key. Use a pre-existing, owned `0700` directory (absolute `CANT_DATA_DIR`), merge `"language":"janet"` into config, start the packaged daemon, and verify `cant ping` and the example above. A CLI language flag asserts the guest, not a switch. To roll back, restore the previous selector on the **new** binaries, not an older reader of the v23 database.
 - **Clients:** Use managed interactive Pi, [Antigravity over MCP](#antigravity), or direct stdio `cant mcp --session demo` with `"language":"janet"` on every `repl` call. Standalone Pi, Pi one-shot workers, reverse Pi tools and the bundled Codex adapter do not support Janet. Reconnect after switching; never retry an ambiguous effect.
@@ -75,11 +75,11 @@ Janet can restore compatible definitions after a restart without replaying your 
 
 From this checkout's root, run just the block for the active language. Find the install section, then read its heading using the saved line number on the next turn:
 
-**Steel**
+**Janet**
 
 ```sh
-cant repl --language steel '(define hits (get (files/grep "^## Install$" #:path "README.md") "matches")) (length hits)'
-cant repl --language steel '(get (files/read "README.md" #:offset (get (car hits) "line") #:limit 1) "text")'
+cant repl --language janet '(def hits (get (files/grep "^## Install$" :path "README.md") :matches)) (length hits)'
+cant repl --language janet '(get (files/read "README.md" :offset (get (get hits 0) :line) :limit 1) :text)'
 ```
 
 **Monty**
@@ -91,28 +91,28 @@ len(scan.matches)'
 cant repl --language monty 'files.read("README.md", offset=scan.matches[0].line, limit=1).text'
 ```
 
-Expect `1`, then the line `## Install`. For a `repl` **tool** call, pass literal strings in `inputs` instead of interpolating them into source. Use the first request in Steel or the second in Monty; both return `5`:
+Expect `1`, then the line `## Install`. For a `repl` **tool** call, pass literal strings in `inputs` instead of interpolating them into source. Use the first request in Janet or the second in Monty; both return `5`:
 
 ```json
-{"op":"eval","code":"(string-length (input 'label))","inputs":{"label":"north"}}
+{"op":"eval","code":"(length (get inputs \"label\"))","inputs":{"label":"north"}}
 ```
 
 ```json
 {"op":"eval","code":"len(inputs['label'])","inputs":{"label":"north"}}
 ```
 
-Inputs last one submission. `cant repl --op search --query files` finds operations; describe a name with `cant repl --op describe --name files/read` (Steel) or `cant repl --op describe --name files.read` (Monty). Use `cant repl --op inspect --origin user` for your own bindings. Examples of the live tool's signatures:
+Inputs last one submission. `cant repl --op search --query files` finds operations; describe a name with `cant repl --op describe --name files/read` (Janet) or `cant repl --op describe --name files.read` (Monty). Use `cant repl --op inspect --origin user` for your own bindings. Examples of the live tool's signatures:
 
-| Task | Steel | Monty |
+| Task | Janet | Monty |
 | --- | --- | --- |
-| Inspect a command result | `(get (system/exec "git" '("status" "--short")) 'exitCode)` | `system.run(["git", "status", "--short"]).exit_code` |
-| List active jobs | `(jobs/list #:active-only #t)` | `jobs.list(active_only=True)` |
+| Inspect a command result | `(get (system/run ["git" "status" "--short"]) :exit-code)` | `system.run(["git", "status", "--short"]).exit_code` |
+| List active jobs | `(jobs/list :active-only true)` | `jobs.list(active_only=True)` |
 | Find local peers | `(peers/list)` | `peers.list()` |
-| List recent results | `(results)` | `results.list()` |
-| Revisit submission 3 | `(result 3)` | `results.get(3)` |
-| Recall the last result | `(last-result)` | `results.last()` |
+| List recent results | `(results/list)` | `results.list()` |
+| Revisit submission 3 | `(results/get 3)` | `results.get(3)` |
+| Recall the last result | `(results/last)` | `results.last()` |
 
-[Steel](skills/repl/references/steel/index.md) uses slash/kebab-case names and includes [data helpers](skills/repl/references/steel/data.md) and [source views](skills/repl/references/steel/files.md).
+[Janet](skills/repl/references/janet/index.md) uses slash/kebab-case names and keyword options.
 
 [Monty](skills/repl/references/monty/index.md) prebinds enabled namespaces like `files` and supports explicit imports from `cant`. Use dotted names and keyword options (`in_` for Python's `in`). Known results are frozen records: after `page = files.read("README.md", limit=1)`, read `page.total_lines` and check `page.next_offset` for `None`. Open dictionaries keep their exact keys. Use `cant.to_wire(page)` for the original JSON shape, including `totalLines`. Attribute reads never invoke an operation. See [capability bindings](docs/capability-bindings.md) for errors, discovery and `cant sdk stubs`.
 
@@ -165,20 +165,20 @@ See the [Codex plugin](adapters/codex/) for installation, hook approval, statusl
 
 ## Background work and rooms
 
-Use `cant jobs` to inspect ongoing work. Where enabled, start a build with `(background/start "cargo" '("check"))` or `build = jobs.start(["cargo", "check"])` (Monty). The receipt is a snapshot; use `jobs.output(build.id)` after completion. For delegates the `driver` and `model` options apply to that worker only. Use completion notifications instead of polling.
+Use `cant jobs` to inspect ongoing work. Where enabled, start a build with `(jobs/start ["cargo" "check"])` (Janet) or `build = jobs.start(["cargo", "check"])` (Monty). The receipt is a snapshot; use `jobs.output(build.id)` after completion. For delegates the `driver` and `model` options apply to that worker only. Use completion notifications instead of polling.
 
-Sessions on the same daemon can discover peers, open channels and coordinate in rooms. Named public rooms are discoverable by other local peers. See the [Steel](skills/repl/references/steel/channels.md) or [Monty](skills/repl/references/monty/channels.md) channel guide and the [workspace pool guide](docs/workspace-pool.md) for separate checkouts.
+Sessions on the same daemon can discover peers, open channels and coordinate in rooms. Named public rooms are discoverable by other local peers. See the [Janet](skills/repl/references/janet/channels.md) or [Monty](skills/repl/references/monty/channels.md) channel guide and the [workspace pool guide](docs/workspace-pool.md) for separate checkouts.
 
-A room can hold shared JSON values and source-backed functions. Plain data remains data across a language switch. A function belongs to the guest that published it (legacy entries are Steel). Switching doesn't translate it or authorize running it under another guest. To use a different implementation, review and publish matching source deliberately.
+A room can hold shared JSON values and source-backed functions. Plain data remains data across a language switch. A function belongs to the guest that published it. Switching doesn't translate it or authorize running it under another guest. To use a different implementation, review and publish matching source deliberately.
 
-Clients can explicitly invoke a **room computation** pinned to a shared function's key and exact revision. Use a self-contained function expression such as `(lambda (state) (get state 'label))` in Steel or `lambda state: state["label"]` in Monty. Each call uses a fresh runner with matching mounts, not live bindings, history or host operations. The client supplies a JSON object; only Cant may inject `state.data` from a shared value. Limits are 64 KiB of input and 512 KiB of JSON output. See [Steel](skills/repl/references/steel/room-env.md) or [Monty](skills/repl/references/monty/room-env.md) for publication and revision checks.
+Clients can explicitly invoke a **room computation** pinned to a shared function's key and exact revision. Use a self-contained function expression such as `(fn [state] (get state :label))` in Janet or `lambda state: state["label"]` in Monty. Each call uses a fresh runner with matching mounts, not live bindings, history or host operations. The client supplies a JSON object; only Cant may inject `state.data` from a shared value. Limits are 64 KiB of input and 512 KiB of JSON output. See [Janet](skills/repl/references/janet/room-env.md) or [Monty](skills/repl/references/monty/room-env.md) for publication and revision checks.
 
 ## Client-mounted helpers and previews
 
 A trusted local client can install helpers over the daemon socket. Send only the version matching the active guest. For example, these requests define the same card format:
 
 ```json
-{"type":"mount_prelude","name":"demo.card","language":"steel","preview_kinds":["demo.card/v1"],"source":"(define (demo/card label) (obj (kind \"demo.card/v1\") (text label)))","exports":[{"name":"demo/card","signature":"(demo/card label)","doc":"Build a labeled card."}]}
+{"type":"mount_prelude","name":"demo.card","language":"janet","preview_kinds":["demo.card/v1"],"source":"(defn demo/card [label] {\"kind\" \"demo.card/v1\" \"text\" label})","exports":[{"name":"demo/card","signature":"(demo/card label)","doc":"Build a labeled card."}]}
 ```
 
 ```json
@@ -188,16 +188,16 @@ A trusted local client can install helpers over the daemon socket. Send only the
 The host hashes the language, preview kinds, source and exports, and checks changed source in a fresh runner without host capabilities before saving. This check isn't proof of purity. `prelude_mounted` includes `name`, `sha256` and `updated`. An unchanged mount skips validation and writing. `{"type":"list_preludes"}` lists the active set including source; `{"type":"unmount_prelude","name":"demo.card"}` removes the active guest's mount, not the other guest's copy.
 
 - Keep definition names distinct. Monty exports use a single root per mount and two or three dotted components. Define `demo.card` as `_demo__card` or `demo.panel.draw` as `_demo__panel__draw`, with the public path in both export name and signature. Use plain top-level functions with literal defaults, no decorators or parameter annotations. Private helpers start with `_`, without `__`; `_host`, `_cap_…` and `_cant_…` are reserved. The optional return tag declares a `data:Name` or `preview:Name` wrapper for a dictionary.
-- Republish older unqualified Monty mounts with qualified exports; existing rows stay inert. A changed Monty mount set requires a fresh workspace generation. Steel can update helpers on the next request, but existing closures may retain older definitions. Switching a name between a mounted export and an adapter requires a fresh generation. Cant reports `catalog_changed` before executing the request; nothing is replayed.
+- Republish older unqualified Monty mounts with qualified exports; existing rows stay inert. A changed mount set requires a fresh workspace generation. Switching a name between a mounted export and an adapter requires a fresh generation. Cant reports `catalog_changed` before executing the request; nothing is replayed.
 - Mount names match `[a-z][a-z0-9._-]{0,63}`. Limits: 64 KiB of source, 8 preview kinds and 128 documented exports per mount; 32 mounts and 512 KiB of encoded JSON per active set. Use `search` and `describe` to discover exports. Don't assume client helpers exist on a standalone daemon.
 
-A successful top-level Steel record or Monty preview role can carry a structured JSON preview independent of display truncation. The `kind` must be registered; for Monty it must belong to that role’s mount. A plain Python dictionary does not qualify. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created. To try the examples, return `(demo/card "North")` or `demo.card("North")` directly after mounting. The client should receive a `demo.card/v1` view in the matching `scheme` or `python` result.
+A successful top-level Janet table/struct or Monty preview role can carry a structured JSON preview independent of display truncation. The `kind` must be registered; for Monty it must belong to that role’s mount. A plain Python dictionary does not qualify. Printed text, nested records and non-JSON results never opt in. The client owns schema validation and rendering. A live, directly room-bound session also caches these previews in memory: 512 KiB per preview, six per room across sessions, 32 overall, at most 1.5 MiB of documents per response. Unmounting hides snapshots of unregistered kinds; registering the kind again reveals any that have not been evicted. No room post or Room Env binding is created. To try the examples, return `(demo/card "North")` or `demo.card("North")` directly after mounting. The client should receive a `demo.card/v1` view in the matching `janet` or `python` result.
 
 The trusted local viewer can request `{"type":"session_previews","session_id":"kea-demo","channel_id":"ch-1"}` (example local user `demo`). The response carries the exact `channel_id` and `entries` newest first, each with the originating `session_id`, `call_id`, per-session `revision` and `view`. The same-user management socket is the trust boundary, not authentication by session ID.
 
 ## Published room documents
 
-A preview stays private until someone explicitly publishes it through a client. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can list metadata and read a saved value (`room/documents` and `room/document` in Steel; `room.documents` and `room.document` in Monty). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
+A preview stays private until someone explicitly publishes it through a client. Published documents live separately from Room Env bindings. They are loaded on demand, not sent in room events, deltas or prompts. Explicit members of an open, unarchived room can list metadata and read a saved value (`room/documents` and `room/document` in Janet; `room.documents` and `room.document` in Monty). Public visibility or an inherited room hint alone is not membership. There is no agent write capability.
 
 The trusted local client uses the same identity and exact room ID checks as previews. For example:
 
@@ -219,13 +219,13 @@ A room client can advertise up to 16 `reply_capabilities` on `channel_send` and 
 
 Matching runners can add adapter and reply functions without restarting the workspace. Reordering, reconnecting, changing descriptions or result schemas, and removing operations preserve definitions, results and captured output. A saved name isn't proof of availability. Check `capabilities/describe` or `capabilities.describe` for the compatible catalog; it does not guarantee a live route. If an adapter registration changes before dispatch, the call fails rather than switching clients or retrying. Calls already dispatched are not revoked. A full adapter queue returns `AdapterBusyError` immediately, without sending the call.
 
-Within one generation, each path reserves its tool and normalized guest name, owner (session adapter, global adapter or reply), input schema and argument hints. In Steel a compatible return can revive a saved procedure. In Monty a saved method stays invalid after an observed removal or adapter replacement, even if the same signature returns. Check discovery and fetch the current method. If two new adapter paths normalize to the same guest name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. Disabled namespaces still apply on every request.
+Within one generation, each path reserves its tool and normalized guest name, owner (session adapter, global adapter or reply), input schema and argument hints. A saved method stays invalid after an observed removal or adapter replacement, even if the same signature returns. Check discovery and fetch the current method. If two new adapter paths normalize to the same guest name, neither is installed until the ambiguity clears. Conflicts are withheld from discovery and calls; use fresh names and paths for incompatible operations. Disabled namespaces still apply on every request.
 
 Exact tool names take precedence over dotted or slash path fallbacks, independent of registration order. If an exact target is disabled or incompatible, its competing external path is withheld too. External paths beginning with the literal `tools.` namespace are withheld because that prefix already addresses dotted bindings.
 
 The entire runner request (including projected bindings, preludes, source and inputs) must fit in 2 MiB. Oversize requests fail before submission without consuming an ID, reserving names or resetting the workspace. If even an empty evaluation would exceed the limit, `tool_info` returns an error instead of advertising that projection.
 
-The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Changing the built-in catalog restarts the workspace before submission. Changing only its visibility restarts Steel, but Monty refreshes its namespaces in place. Nothing is replayed.
+The generation limit is 4096 paths including built-ins and retired procedures, with 4 MiB for serialized external call contracts. At most 64 are reply operations (tool names up to 1024 bytes, input schema plus positional hints up to 16 KiB each). Changing the built-in catalog restarts the workspace before submission. Changing only its visibility refreshes namespaces in place. Nothing is replayed.
 
 ## Skills catalog & cross-harness delivery
 
@@ -256,24 +256,24 @@ Cross-harness delivery is honest about driver capabilities:
 
 ## Pure sub-LM calls (`llm/ask` & `llm/map`)
 
-Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks outside its main chat window. These calls send data to the selected model provider. Signatures below are Steel; in Monty use `llm.ask(prompt, input=data)` and `llm.map(prompt, items, concurrency=4)`.
+Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`, or `codex`) can classify, extract, or map/reduce chunks outside its main chat window. These calls send data to the selected model provider. Signatures below are Janet; in Monty use `llm.ask(prompt, input=data)` and `llm.map(prompt, items, concurrency=4)`.
 
-- `(llm/ask prompt [#:input data] [#:driver driver] [#:model model] [#:schema json-schema] [#:timeout-seconds secs])` — single pure turn returning `{ok, value, text, structured, model, durationMs, usage, error?}` (`value` holds the structured result when `#:schema` is passed, else `text`).
-- `(llm/map prompt items [#:driver driver] [#:model model] [#:schema json-schema] [#:concurrency n] [#:max-items n] [#:timeout-seconds secs])` — bounded concurrent map (default concurrency `4`, hard max `8`; default `max-items` `64`, hard max `128`; `128 KiB` per serialized item; `32 KiB` prompt; `5..=300s` timeout) preserving input order with per-item error isolation.
-- **Selection:** `#:driver` (`"agy"` or `"pi"`) overrides `llm.defaultDriver` (default `"agy"`), independent of `workerDriver`. `#:model` wins on either driver. Otherwise `llm.defaultModel` applies only to the configured driver; switching drivers uses that driver's built-in default. There is no failover.
-- **AGY** defaults to `gemini-helium-low`. Run `agy models` under your Google-account OAuth login for other slugs. `llm.binary` and `$CANT_AGY_BIN` select only the AGY executable. `#:schema` uses AGY's `structured_output`.
-- **Pi** defaults to `openai-codex/gpt-6-luna`. Use an exact built-in `provider/model` (up to 128 bytes; each `/`-separated segment must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, so `:suffix` IDs are unsupported) with a current Pi OAuth login; no fuzzy matching, API keys, custom providers or credential refresh. Pi requests disable catalog fallbacks, reject reported model substitutions and omit commentary from the answer. If a login is missing or needs refresh, renew it in Pi. Example: `(llm/ask "Return only the sum" #:driver "pi" #:input "2 + 3")`.
-- **Pi `#:schema`** uses native strict JSON Schema on `openai-codex` Responses models only. Use an inline object schema (max `32 KiB`), with `additionalProperties: false` and every property listed in `required` on every object. Use typed properties, `items` for arrays and nested `anyOf` for alternatives; no references. Use strings for integers outside JavaScript's safe range. Unsupported providers and invalid root shapes raise upfront, even for empty maps. Pi's installed `pi-schema` checks each answer locally without coercion; missing validation support, schema compilation failures and malformed or mismatched answers yield `error.kind = "schema"`. No prompt or tool fallback.
+- `(llm/ask prompt [:input data] [:driver driver] [:model model] [:schema json-schema] [:timeout-seconds secs])` — single pure turn returning `{:ok :value :text :structured :model :duration-ms :usage :error}` (`:value` holds the structured result when `:schema` is passed, else `:text`).
+- `(llm/map prompt items [:driver driver] [:model model] [:schema json-schema] [:concurrency n] [:max-items n] [:timeout-seconds secs])` — bounded concurrent map (default concurrency `4`, hard max `8`; default `max-items` `64`, hard max `128`; `128 KiB` per serialized item; `32 KiB` prompt; `5..=300s` timeout) preserving input order with per-item error isolation.
+- **Selection:** `:driver` (`"agy"` or `"pi"`) overrides `llm.defaultDriver` (default `"agy"`), independent of `workerDriver`. `:model` wins on either driver. Otherwise `llm.defaultModel` applies only to the configured driver; switching drivers uses that driver's built-in default. There is no failover.
+- **AGY** defaults to `gemini-helium-low`. Run `agy models` under your Google-account OAuth login for other slugs. `llm.binary` and `$CANT_AGY_BIN` select only the AGY executable. `:schema` uses AGY's `structured_output`.
+- **Pi** defaults to `openai-codex/gpt-6-luna`. Use an exact built-in `provider/model` (up to 128 bytes; each `/`-separated segment must match `[A-Za-z0-9][A-Za-z0-9_.-]*`, so `:suffix` IDs are unsupported) with a current Pi OAuth login; no fuzzy matching, API keys, custom providers or credential refresh. Pi requests disable catalog fallbacks, reject reported model substitutions and omit commentary from the answer. If a login is missing or needs refresh, renew it in Pi. Example: `(llm/ask "Return only the sum" :driver "pi" :input "2 + 3")`.
+- **Pi `:schema`** uses native strict JSON Schema on `openai-codex` Responses models only. Use an inline object schema (max `32 KiB`), with `additionalProperties: false` and every property listed in `required` on every object. Use typed properties, `items` for arrays and nested `anyOf` for alternatives; no references. Use strings for integers outside JavaScript's safe range. Unsupported providers and invalid root shapes raise upfront, even for empty maps. Pi's installed `pi-schema` checks each answer locally without coercion; missing validation support, schema compilation failures and malformed or mismatched answers yield `error.kind = "schema"`. No prompt or tool fallback.
 - **Pi installation:** requires a trusted Node >=22.19 on the daemon's `PATH` and a managed or npm Pi installation with the `ModelRuntime` SDK (tested with Pi 1.10.0). Cant locates that SDK via the absolute `$CANT_PI_BIN` or `pi` on `PATH`; point directly at the launcher, not a shim. Login location: `$PI_CODING_AGENT_DIR/auth.json` (absolute profile directory) or `~/.pi/agent/auth.json`. These paths come from the daemon, not call arguments.
 - **Runner protocol ceilings:** Runner-to-host tool requests are capped at `2 MiB` aggregate per call (`DEFAULT_MAX_PROTOCOL_BYTES`), and `llm/*` replies are budgeted to `1920 KiB` aggregate (dropping duplicate `text` before converting excess rows to bounded `error.kind = "size"` entries so successful siblings are never lost).
 - **Isolation:** each turn has an empty temporary `HOME` / `XDG_*` profile and private working directory. `agy --no-server` stages only cached OAuth credentials, a tool-less agent and deny-all settings, with slash commands disabled. Pi uses one SDK completion, **not** a CLI or agent session. Its Node child has a cleared environment, read permission for installed modules and the login file, no filesystem writes or child processes, and no settings, extensions, context files, tools, MCP or session persistence. Both receive prompts over stdin, run in supervised process groups killed on exit/timeout/cancellation, and set `CANT_SUB_LLM=1` to block nested Cant calls. This is profile isolation, not an OS sandbox against arbitrary same-user processes.
 
-```scheme
-(define ticket-shape
-  (obj (type "object") (properties (obj (ticket (obj (type "integer")))))
-       (required '("ticket")) (additionalProperties #f)))
-(llm/ask "Extract the ticket number" #:input "Ticket 427" #:driver "pi" #:schema ticket-shape)
-(llm/map "Extract the ticket number" '("Ticket 427" "Ticket 512") #:driver "pi" #:schema ticket-shape)
+```janet
+(def ticket-shape
+  {"type" "object" "properties" {"ticket" {"type" "integer"}}
+   "required" ["ticket"] "additionalProperties" false})
+(llm/ask "Extract the ticket number" :input "Ticket 427" :driver "pi" :schema ticket-shape)
+(llm/map "Extract the ticket number" ["Ticket 427" "Ticket 512"] :driver "pi" :schema ticket-shape)
 ```
 
 ## Durable context frames, checkpoints & auto-rotation (`ctx/*`)
@@ -281,15 +281,15 @@ Cant exposes a depth-1 pure sub-LM namespace (`llm`) so any harness (`agy`, `pi`
 Cant records an append-only durable frame log in SQLite (`context_frames` and `context_checkpoints`, spilling large bodies to `blobs/` and redacting pool/handle credentials) across all three interactive harnesses (`agy`, `pi`, `codex`):
 
 - **Passive capture:** `user` and `assistant` turns plus session-scoped `repl_eval` executions (with bounded 256 KiB bodies and per-session retention GC that preserves pinned frames and checkpoint-cited frames) are recorded automatically.
-- **Context operations** (Steel signatures below; Monty examples: `ctx.log(limit=10)`, `ctx.frame(frame_id)`, `ctx.checkpoint(brief="Review tests", rotate=False)`):
-  - `(ctx/log [#:since cp] [#:kind kind] [#:limit n] [#:pinned #t/#f])` — cheap metadata inventory (never dumps raw bodies).
-  - `(ctx/frame id [#:offset n] [#:limit n])` — lossless full-body fetch with UTF-8 byte paging (`nextOffset`).
+- **Context operations** (Janet signatures below; Monty examples: `ctx.log(limit=10)`, `ctx.frame(frame_id)`, `ctx.checkpoint(brief="Review tests", rotate=False)`):
+  - `(ctx/log [:since cp] [:kind kind] [:limit n] [:pinned true|false])` — cheap metadata inventory (never dumps raw bodies).
+  - `(ctx/frame id [:offset n] [:limit n])` — lossless full-body fetch with UTF-8 byte paging (`:next-offset`).
   - `(ctx/pin id)` / `(ctx/unpin id)` — protect owned frames from observation masking and retention GC.
-  - `(ctx/fold ids #:as summary)` — append a lossless `fold` frame citing `ids` (originals stay readable via `ctx/frame`).
-  - `(ctx/slice [#:since cp] [#:kinds '(...)] [#:frames '(...)] [#:recent n] [#:max-tokens n])` — deterministic observation-masked projection (`full` / `stub` / `fold` breakdown and `seedText`).
-  - `(ctx/checkpoint! [#:brief text] [#:since cp] [#:recent n] [#:max-tokens n] [#:rotate #t])` (alias of `ctx/checkpoint`) — create an immutable checkpoint capturing frames, `workspace/pins`, and room digest revision, optionally scheduling deferred idle-boundary session rotation.
-  - `(ctx/checkpoints [#:limit n])` / `(ctx/inspect cp-id [#:offset n] [#:limit n] [#:order "pinned_first"|"recent"|"chronological"])` — list and inspect structured checkpoint breakdowns (owner-scoped, paged; pinned-first newest-first by default with `pinnedCount`).
-  - `(ctx/branch cp-id [#:handle name] [#:driver ...] [#:model ...] [#:cwd ...] [#:workspace (obj (baseRef ...) (task ...))] [#:prompt ...])` — spawn a new peer seeded with an owned snapshot of your checkpoint (`#:workspace` derives the repo from `cwd`).
+  - `(ctx/fold ids :as summary)` — append a lossless `fold` frame citing `ids` (originals stay readable via `ctx/frame`).
+  - `(ctx/slice [:since cp] [:kinds [...]] [:frames [...]] [:recent n] [:max-tokens n])` — deterministic observation-masked projection (`:full` / `:stub` / `:fold` breakdown and `:seed-text`).
+  - `(ctx/checkpoint [:brief text] [:since cp] [:recent n] [:max-tokens n] [:rotate true])` — create an immutable checkpoint capturing frames, `workspace/pins`, and room digest revision, optionally scheduling deferred idle-boundary session rotation.
+  - `(ctx/checkpoints [:limit n])` / `(ctx/inspect cp-id [:offset n] [:limit n] [:order :pinned_first|:recent|:chronological])` — list and inspect structured checkpoint breakdowns (owner-scoped, paged; pinned-first newest-first by default with `:pinned-count`).
+  - `(ctx/branch cp-id [:handle name] [:driver ...] [:model ...] [:cwd ...] [:workspace {"baseRef" ... "task" ...}] [:prompt ...])` — spawn a new peer seeded with an owned snapshot of your checkpoint (`:workspace` derives the repo from `cwd`).
 - **Deferred idle-boundary rotation & configurable per-harness auto-rotation:** configured via `context` in `config.json` (`autoRotatePercent` default `80`, `drivers` per-driver override map e.g. `{"agy": 80, "pi": 85, "codex": null}`, `recentFullFrames` default `8`, `maxSeedTokens` default `12000`). Auto-rotation triggers strictly on `Exact` context usage (never `Estimated`) at clean turn end with an anti-loop guard, stops the old native handle while preserving room membership, watches, cursors, and turn history, allocates a brand-new unused Pi JSONL file on Pi rotation, and injects the checkpoint's `projected_seed` once on the next wake.
 
 ## Security & notes
@@ -306,7 +306,7 @@ Config lookup: `$CANT_CONFIG`, then `$XDG_CONFIG_HOME/cant/config.json` if set, 
 
 ```json
 {
-  "language": "steel",
+  "language": "janet",
   "disabledNamespaces": [],
   "workerDriver": "agy",
   "workerModel": null,

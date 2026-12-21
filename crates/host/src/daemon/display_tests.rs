@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     capability::CapabilityMeta,
-    language::{BindingPlan, GuestLanguage, Language, StubLang, STEEL, TEST_MONTY},
+    language::{BindingPlan, GuestLanguage, Language, StubLang, TEST_JANET, TEST_MONTY},
     runner_process::RunnerCommand,
     sessions::SessionManager,
 };
@@ -34,7 +34,7 @@ fn reply() -> ReplToolResponse {
 fn only_complete_numbered_monty_evaluations_can_annotate_the_activity() {
     let display = |r: &ReplToolResponse| activity_display(TEST_MONTY, true, r);
     assert!(display(&reply()).is_some());
-    assert!(activity_display(STEEL, true, &reply()).is_none());
+    assert!(activity_display(TEST_JANET, true, &reply()).is_none());
     assert!(activity_display(TEST_MONTY, false, &reply()).is_none());
     for bad in [
         ReplToolResponse {

@@ -9,8 +9,13 @@ use std::time::Duration;
 struct TestDir(PathBuf);
 impl TestDir {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("cant-{name}-{}", std::process::id()));
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let path = root.join(format!("cant-{name}-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
+        let data = path.join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)
     }
 }
@@ -47,7 +52,7 @@ fn request(socket: &Path, kind: &str) -> (Value, BufReader<UnixStream>) {
 }
 fn exchange(socket: &Path, message: Value) -> (Value, BufReader<UnixStream>) {
     let stream = UnixStream::connect(socket).unwrap();
-    // REPL requests may cold-start a debug Steel runner on slower CI hosts.
+    // REPL requests may cold-start a debug runner on slower CI hosts.
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
@@ -87,8 +92,10 @@ fn repl_ignores_non_unicode_environment_entries() {
 
 #[test]
 fn attach_preserves_active_policy_and_bindings_from_a_subdirectory() {
-    for (language, define) in [("steel", "(define answer 42)"), ("monty", "answer = 42")] {
-        let dir = TestDir::new(&format!("attach-{language}"));
+    // Monty supports implicit subdirectory --attach; Janet requires explicit --workspace-id.
+    {
+        let language = "monty";
+        let dir = TestDir::new("attach-monty");
         let socket = dir.0.join("cant.sock");
         let root = dir.0.join("demo");
         let nested = root.join("src");
@@ -100,7 +107,6 @@ fn attach_preserves_active_policy_and_bindings_from_a_subdirectory() {
         .unwrap();
         let run = |cwd: &Path, args: &[&str], ok| {
             let out = cli_command(&socket)
-                .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
                 .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
                 .current_dir(cwd)
                 .args(args)
@@ -127,7 +133,7 @@ fn attach_preserves_active_policy_and_bindings_from_a_subdirectory() {
                 true,
             )
         };
-        owner(define);
+        owner("answer = 42");
         let vars = run(&nested, &["repl", "--attach", "--op", "inspect"], true);
         assert!(vars.contains("answer"), "{vars}");
         run(
@@ -152,6 +158,60 @@ fn attach_preserves_active_policy_and_bindings_from_a_subdirectory() {
         .0;
         assert_eq!(stale["type"], "error", "{stale}");
         assert!(owner("answer").contains("42"));
+        cli(&socket, "shutdown");
+    }
+    {
+        let dir = TestDir::new("attach-janet");
+        let socket = dir.0.join("cant.sock");
+        let root = dir.0.join("demo");
+        let nested = root.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let run = |cwd: &Path, args: &[&str], ok| {
+            let out = cli_command(&socket)
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), ok, "janet {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let seeded = run(
+            &root,
+            &["repl", "--session", "demo", "(def answer 42)"],
+            true,
+        );
+        assert!(seeded.contains("42"), "{seeded}");
+        // Janet --attach requires --workspace-id.
+        run(&nested, &["repl", "--attach", "--op", "inspect"], false);
+        let ws = exchange(&socket, json!({"type":"list_workspaces"})).0;
+        let ws_id = ws["workspaces"][0]["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let vars = run(
+            &nested,
+            &[
+                "repl",
+                "--attach",
+                "--workspace-id",
+                &ws_id,
+                "--op",
+                "inspect",
+            ],
+            true,
+        );
+        assert!(vars.contains("answer"), "{vars}");
+        let stale = exchange(
+            &socket,
+            json!({
+                "type":"repl_attached", "workspace_id":"old-workspace",
+                "key":{"sessionId":"demo", "cwd":root, "language":"janet"},
+                "request":{"op":"reset"}
+            }),
+        )
+        .0;
+        assert_eq!(stale["type"], "error", "{stale}");
+        assert!(run(&root, &["repl", "--session", "demo", "answer"], true).contains("42"));
         cli(&socket, "shutdown");
     }
 }
@@ -277,13 +337,32 @@ fn mock_pi(dir: &TestDir) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let pi = dir.0.join("pi");
     std::fs::write(&pi, r#"#!/bin/sh
+sess=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--session" ] && [ "$#" -gt 1 ]; then sess="$2"; shift 2; else shift; fi
+done
+if [ -n "${CANT_REPL_LAUNCH:-}" ] && [ -n "${CANT_WORKER_SESSION_ID:-}" ]; then
+    printf '%s' "$CANT_REPL_LAUNCH" > "launch.$CANT_WORKER_SESSION_ID"
+fi
 read -r init || exit 1
-echo '{"type":"response","id":"init-1","success":true,"data":{}}'
-while IFS= read -r prompt; do
-    echo '{"type":"extension_ui_request","method":"confirm","id":"ready"}'
-    read -r confirmation || exit 1
-    echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Completed"}}'
-    echo '{"type":"agent_settled"}'
+printf '{"type":"response","id":"init-1","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"mock-pi-1"}}\n' "$sess"
+while IFS= read -r line; do
+    case "$line" in
+        *'"type":"get_commands"'*)
+            cid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            printf '{"type":"response","id":"%s","command":"get_commands","success":true,"data":{"commands":[{"name":"cant-janet-v1","description":"Cant managed Janet v1","source":"extension","sourceInfo":{"path":"/workspace/demo/ext.ts","source":"cant","scope":"temporary","origin":"package"}}]}}\n' "$cid"
+            ;;
+        *'"type":"prompt"'*)
+            pid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            if [ -n "$pid" ]; then
+                printf '{"type":"response","id":"%s","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$pid"
+            fi
+            echo '{"type":"extension_ui_request","method":"confirm","id":"ready"}'
+            read -r confirmation || exit 1
+            echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Completed"}}'
+            echo '{"type":"agent_settled"}'
+            ;;
+    esac
 done
 echo closed > eof
 "#).unwrap();
@@ -296,7 +375,6 @@ fn blocked_turn(dir: &TestDir) -> (PathBuf, Value, Value, Value, BufReader<UnixS
     let pi = mock_pi(dir);
     assert!(cli_command(&socket)
         .env("CANT_PI_BIN", pi)
-        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
         .arg("ping")
         .output()
         .unwrap()
@@ -354,19 +432,19 @@ fn wait_for_ping(socket: &Path) -> Value {
 }
 
 #[test]
-fn idle_restart_waits_for_steel_reply_and_preserves_relative_data_dir() {
+fn idle_restart_waits_for_repl_reply_and_preserves_relative_data_dir() {
     let dir = TestDir::new("idle-restart");
     let socket = dir.0.join("cant.sock");
     std::fs::write(
         dir.0.join("config.toml"),
-        r#"{"persistence":{"dataDir":"state"}}"#,
+        r#"{"language":"monty","persistence":{"dataDir":"state"}}"#,
     )
     .unwrap();
     let mut daemon = cli_command(&socket)
         .current_dir(&dir.0)
         .env_remove("CANT_DATA_DIR")
         .env("CANT_PI_BIN", mock_pi(&dir))
-        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
+        .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
         .arg("daemon")
         .spawn()
         .unwrap();
@@ -375,15 +453,16 @@ fn idle_restart_waits_for_steel_reply_and_preserves_relative_data_dir() {
     let started = exchange(&socket, json!({"type":"session_start", "driver":"pi", "cwd":dir.0, "handle":"lead", "role":"steward"})).0;
     let sid = started["session"]["id"].as_str().unwrap();
     // Deliberately exceed the ordinary 250ms shutdown acknowledgement barrier.
-    let reply = eval_for(
+    let reply = exchange(
         &socket,
-        sid,
-        r#"
-        (daemon/restart)
-        (get (system/exec "sleep" (list "0.6")) 'ok)
-    "#,
-    );
-    assert_eval(reply, 1, "#t");
+        json!({
+            "type": "repl",
+            "key": {"sessionId": sid, "cwd": dir.0, "language": "monty", "disabledNamespaces": ["ignored"]},
+            "request": {"op": "eval", "code": "daemon.restart()\nsystem.run(['sleep', '0.6']).ok"},
+        }),
+    )
+    .0;
+    assert_eval(reply, 1, "True");
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while daemon.try_wait().unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline);
@@ -397,7 +476,7 @@ fn idle_restart_waits_for_steel_reply_and_preserves_relative_data_dir() {
 }
 
 #[test]
-fn steward_controls_via_steel_and_rpc_restart_only_the_test_daemon() {
+fn steward_controls_via_janet_and_rpc_restart_only_the_test_daemon() {
     let dir = TestDir::new("steward-controls");
     let (socket, room, peer, first, mut events) = blocked_turn(&dir);
     let rpc = |m| exchange(&socket, m).0;
@@ -419,30 +498,33 @@ fn steward_controls_via_steel_and_rpc_restart_only_the_test_daemon() {
         "ok"
     );
     let lead = next_permission(&mut events);
-    let steel = |code| eval_for(&socket, sid, code);
+    let janet = |code| eval_managed(&socket, sid, code);
     for (code, expected) in [
         (
-            r#"(capabilities/list #:namespace "client")"#,
+            r#"(capabilities/list :namespace "client")"#,
             "client/signal",
         ),
         (
-            r#"(capabilities/search "restart" #:namespace "daemon")"#,
+            r#"(capabilities/search "restart" :namespace "daemon")"#,
             "daemon/restart",
         ),
-        ("(capabilities/describe 'daemon/restart)", "#:drain-timeout"),
+        (
+            r#"(capabilities/describe "daemon/restart")"#,
+            "drain-timeout",
+        ),
     ] {
-        let reply = steel(code);
+        let reply = janet(code);
         assert!(
             reply["text"].as_str().unwrap().contains(expected),
             "{reply}"
         );
     }
     assert_eval(
-        steel(
-            r#"(equal? (get (client/signal "web" "refresh" #:reason "  assets\n updated ") 'target) "web")"#,
+        janet(
+            r#"(= (get (client/signal "web" "refresh" :reason "  assets\n updated ") :target) "web")"#,
         ),
         1,
-        "#t",
+        "true",
     );
     loop {
         let event = read_frame(&mut events);
@@ -457,11 +539,11 @@ fn steward_controls_via_steel_and_rpc_restart_only_the_test_daemon() {
     }
     assert_eq!(rpc(signal(sid))["type"], "client_signaled");
     assert_eval(
-        steel(
-            r#"(not (get (daemon/restart #:reason "update" #:drain-timeout 30) 'alreadyScheduled))"#,
+        janet(
+            r#"(not (get (daemon/restart :reason "update" :drain-timeout 30) :already-scheduled))"#,
         ),
         1,
-        "#t",
+        "true",
     );
     assert_eq!(
         rpc(restart(sid)),
@@ -526,19 +608,9 @@ fn drain_keeps_permissions_and_accepted_queue_live_but_rejects_fresh_work() {
             "{error}"
         );
     }
-    for code in [
-        "(sessions/start \"pi\" \".\")",
-        "(background/start \"true\")",
-        "(channels/send \"#demo\" \"late\")",
-    ] {
-        let error = eval_for(&socket, sid.as_str().unwrap(), code);
-        assert!(
-            error["text"]
-                .as_str()
-                .is_some_and(|m| m.contains("draining")),
-            "{error}"
-        );
-    }
+    // Under Janet, draining rejects new REPL admissions outright at scope capture.
+    let error = eval_managed(&socket, sid.as_str().unwrap(), "(+ 1 1)");
+    assert_eq!(error["type"], "error", "{error}");
     let mut restart = cli_command(&socket)
         .args(["restart", "--drain", "60"])
         .stdout(std::process::Stdio::null())
@@ -627,12 +699,12 @@ fn drain_expiry_and_force_interrupt_only_the_claimed_turn() {
 }
 
 #[test]
-fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
+fn channels_update_accepts_janet_keywords_and_keeps_the_caller_scoped() {
     let dir = TestDir::new("room-patch");
     let socket = dir.0.join("cant.sock");
     cli(&socket, "ping");
     let run = |code| eval_for(&socket, "cli-demo", code);
-    assert_eq!(run(r#"(channels/open #:name "garden")"#)["status"], "ok");
+    assert_eq!(run(r#"(channels/open :name "garden")"#)["status"], "ok");
     let (ack, mut updates) = exchange(
         &socket,
         json!({
@@ -642,69 +714,69 @@ fn channels_update_accepts_steel_keywords_and_keeps_the_caller_scoped() {
     assert_eq!(ack["type"], "ok");
     assert_eval(
         run(r##"
-            (define updated (channels/update "#garden" #:name "grove" #:topic "planting"
-                                             #:visibility "private" #:pinned #t))
-            (and (get updated 'pinned) (equal? (get updated 'topic) "planting")
-                 (equal? (get updated 'visibility) "private"))
+            (def updated (channels/update "#garden" :name "grove" :topic "planting"
+                                          :visibility :private :pinned true))
+            (and (get updated :pinned) (= (get updated :topic) "planting")
+                 (= (get updated :visibility) "private"))
         "##),
         1,
-        "#t",
+        "true",
     );
     // The outsider's next event must be for a different public room.
-    assert_eq!(run(r#"(channels/open #:name "meadow")"#)["status"], "ok");
+    assert_eq!(run(r#"(channels/open :name "meadow")"#)["status"], "ok");
     assert_eq!(read_frame(&mut updates)["channel"]["name"], "meadow");
     assert_eval(
         run(
-            r##"(get (channels/update "#grove" #:topic "" #:visibility "public" #:pinned #f) 'pinned)"##,
+            r##"(get (channels/update "#grove" :topic "" :visibility :public :pinned false) :pinned)"##,
         ),
         1,
-        "#f",
+        "false",
     );
     assert_eq!(read_frame(&mut updates)["channel"]["name"], "grove");
     assert_eq!(
-        eval(&socket, r##"(channels/update "#grove" #:pinned #t)"##)["status"],
+        eval(&socket, r##"(channels/update "#grove" :pinned true)"##)["status"],
         "error"
     );
 }
 
 #[test]
-fn topic_rooms_accept_steel_group_and_atomic_mount_edits() {
+fn topic_rooms_accept_janet_group_and_atomic_mount_edits() {
     let dir = TestDir::new("topic-room");
     let socket = dir.0.join("cant.sock");
     cli(&socket, "ping");
     let run = |code| eval_for(&socket, "cli-demo", code);
     let code = format!(
         r##"
-        (define topic (get (channels/open #:name "notes" #:visibility "private" #:group "Drafts" #:workspaces (list)) 'channel))
-        (define grouped (channels/update "#notes" #:group "Garden"))
-        (channels/open #:name "flowers" #:group "Garden")
-        (define promoted (channels/update "#flowers" #:hub #t))
-        (define demoted (channels/update "#flowers" #:hub #f))
-        (define changed (channels/set-workspaces "#notes" (list {:?} (obj (path {:?}) (label "Ideas"))) #:expected-rev 0))
-        (and (get topic 'hub) (get grouped 'hub) (get promoted 'hub) (not (get demoted 'hub))
-             (equal? (get topic 'visibility) "private") (equal? (get topic 'group) "Drafts")
-             (equal? (get grouped 'group) "Garden") (= (get changed 'workspacesRev) 1)
-             (equal? (get (cadr (get changed 'workspaces)) 'label) "Ideas"))
+        (def topic (get (channels/open :name "notes" :visibility :private :group "Drafts" :workspaces []) :channel))
+        (def grouped (channels/update "#notes" :group "Garden"))
+        (channels/open :name "flowers" :group "Garden")
+        (def promoted (channels/update "#flowers" :hub true))
+        (def demoted (channels/update "#flowers" :hub false))
+        (def changed (channels/set-workspaces "#notes" [{:?} {{"path" {:?} "label" "Ideas"}}] :expected-rev 0))
+        (and (get topic :hub) (get grouped :hub) (get promoted :hub) (not (get demoted :hub))
+             (= (get topic :visibility) "private") (= (get topic :group) "Drafts")
+             (= (get grouped :group) "Garden") (= (get changed :workspaces-rev) 1)
+             (= (get (get (get changed :workspaces) 1) :label) "Ideas"))
     "##,
         dir.0,
         dir.0.join("ideas")
     );
     std::fs::create_dir(dir.0.join("ideas")).unwrap();
-    assert_eval(run(&code), 1, "#t");
+    assert_eval(run(&code), 1, "true");
     assert_eq!(
-        run(r##"(channels/set-workspaces "#notes" (list) #:expected-rev 0)"##)["status"],
+        run(r##"(channels/set-workspaces "#notes" [] :expected-rev 0)"##)["status"],
         "error"
     );
     assert_eval(
         run(r##"
-        (define ungrouped (channels/update "#notes" #:group json-null))
-        (channels/set-workspaces "#notes" (list) #:expected-rev 1)
+        (def ungrouped (channels/update "#notes" :group cant/null))
+        (channels/set-workspaces "#notes" [] :expected-rev 1)
         (channels/archive "#notes")
-        (define restored (channels/restore "#notes"))
-        (and (not (get ungrouped 'hub)) (not (hash-contains? ungrouped "group")) (= (get restored 'workspacesRev) 2))
+        (def restored (channels/restore "#notes"))
+        (and (not (get ungrouped :hub)) (nil? (get ungrouped :group)) (= (get restored :workspaces-rev) 2))
     "##),
         1,
-        "#t",
+        "true",
     );
 }
 
@@ -1034,8 +1106,8 @@ fn pool_git(repo: &Path, args: &str) {
 }
 
 #[test]
-fn workspace_pool_steel_keywords_and_durable_config() {
-    let dir = TestDir::new("steel-pool");
+fn workspace_pool_janet_keywords_and_durable_config() {
+    let dir = TestDir::new("janet-pool");
     let socket = dir.0.join("cant.sock");
     let root = dir.0.canonicalize().unwrap();
     let repo = root.join("demo");
@@ -1077,23 +1149,22 @@ read -r done
     let channel = &room["channel"]["id"];
     let started = rpc(json!({"type":"session_start","driver":"pi","channel":channel,"cwd":repo}));
     assert_eq!(started["type"], "session_started", "{started}");
-    let sid = &started["session"]["id"];
     let workspaces = || rpc(json!({"type":"list_workspaces"}))["workspaces"].clone();
     assert_eq!(workspaces(), json!([]));
     let restricted = |code: String, env: Value| {
         rpc(
-            json!({"type":"repl","key":{"sessionId":sid,"cwd":repo,"disabledNamespaces":["workspaces.acquire"],"env":env},"request":{"op":"eval","code":code}}),
+            json!({"type":"repl","key":{"sessionId":"cli-pool","cwd":repo,"disabledNamespaces":["workspaces.acquire"],"env":env},"request":{"op":"eval","code":code}}),
         )
     };
     let src = json!(repo);
     assert_eval(
-        restricted("(length (get (workspaces/list) 'repos))".into(), json!({})),
+        restricted("(length (get (workspaces/list) :repos))".into(), json!({})),
         1,
         "1",
     );
     let active = workspaces();
-    assert_eq!(active[0]["sessionId"], *sid);
-    assert_eq!(active[0]["language"], "steel");
+    assert_eq!(active[0]["sessionId"], "cli-pool");
+    assert_eq!(active[0]["language"], "janet");
     assert_eq!(active[0]["active"], true);
     assert_eq!(
         restricted(format!("(workspaces/acquire {src})"), json!({}))["status"],
@@ -1101,20 +1172,20 @@ read -r done
     );
     assert_eq!(
         restricted(
-            format!(r#"(sessions/start "pi" {src} #:workspace (obj (task "demo")))"#),
+            format!(r#"(sessions/start "pi" {src} :workspace {{"task" "demo"}})"#),
             json!({})
         )["status"],
         "error"
     );
     let list = rpc(json!({"type":"workspace_pool","request":{"op":"list"}}));
     assert_eq!(list["reply"]["snapshot"]["repos"][0]["slots"], json!([]));
-    let check = r#"(get (system/exec "/bin/sh" '("-c" "printf %s $CANT_TEST_VALUE")) 'stdout)"#;
+    let check = r#"(get (system/run ["/bin/sh" "-c" "printf %s $CANT_TEST_VALUE"]) :stdout)"#;
     assert_eval(
         restricted(check.into(), json!({"CANT_TEST_VALUE":"sample"})),
         1,
-        "sample",
+        "\"sample\"",
     );
-    assert_eval(restricted(check.into(), json!({})), 1, "");
+    assert_eval(restricted(check.into(), json!({})), 1, "\"\"");
     let secret = "cant_lease_0123456789abcdef0123456789abcdef";
     for code in [
         format!(r#"(print "{secret}") "{secret}""#),
@@ -1131,16 +1202,16 @@ read -r done
         &socket,
         "cli-demo",
         r#"
-        (define source (get (car (get (workspaces/list) 'repos)) 'repo))
-        (define grant (workspaces/acquire source #:task "demo" #:base-ref "trunk" #:ttl-ms 60000))
-        (define slot (get grant 'slotId))
-        (define token (get grant 'leaseId))
-        (workspaces/renew slot #:lease-id token #:ttl-ms 120000)
-        (workspaces/release slot #:lease-id token)
-        (equal? (get-in (workspaces/refresh slot) '(state kind)) "idle")
+        (def source (get (get (get (workspaces/list) :repos) 0) :repo))
+        (def grant (workspaces/acquire source :task "demo" :base-ref "trunk" :ttl-ms 60000))
+        (def slot (get grant :slot-id))
+        (def token (get grant :lease-id))
+        (workspaces/renew slot :lease-id token :ttl-ms 120000)
+        (workspaces/release slot :lease-id token)
+        (= (get-in (workspaces/refresh slot) [:state :kind]) "idle")
     "#,
     );
-    assert_eval(reply, 1, "#t");
+    assert_eval(reply, 1, "true");
     cli(&socket, "shutdown");
 }
 
@@ -1154,404 +1225,19 @@ fn eval_for(socket: &Path, session: &str, code: &str) -> Value {
         "request": {"op": "eval", "code": code},
     })).0
 }
-
-fn compute_daemon(name: &str) -> (TestDir, PathBuf, PathBuf) {
-    let dir = TestDir::new(name);
-    let scratch = dir.0.join("scratch");
-    std::fs::create_dir(&scratch).unwrap();
-    let socket = dir.0.join("cant.sock");
-    assert!(Command::new(env!("CARGO_BIN_EXE_cant"))
-        .env("USER", "demo")
-        .env("TMPDIR", &scratch)
-        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
-        .env("CANT_DATA_DIR", dir.0.join("data"))
-        .env("CANT_CONFIG", dir.0.join("config.toml"))
-        .env("TOKIO_WORKER_THREADS", "2")
-        .arg("--socket")
-        .arg(&socket)
-        .arg("ping")
-        .output()
-        .unwrap()
-        .status
-        .success());
-    (dir, socket, scratch)
-}
-
-#[test]
-fn failed_live_mount_is_recoverable_in_the_same_generation() {
-    let (_dir, socket, _) = compute_daemon("mount-recover");
-    let rpc = |msg| exchange(&socket, msg).0;
-    assert_eval(
-        eval(
-            &socket,
-            r#"(define saved 40) (define (get x y) (error "shadowed")) saved"#,
-        ),
-        1,
-        "40",
-    );
-    let mounted = rpc(json!({"type":"mount_prelude","name":"demo",
-        "source":"(define demo/partial 1) (define demo/value (get (obj (n 2)) 'n))"}));
-    assert_eq!(mounted["updated"], true, "{mounted}");
-    let failed = eval(&socket, "(define saved 0)");
-    assert_eq!(failed["generation"], 1, "{failed}");
-    assert_eq!(failed["isError"], true, "{failed}");
-    assert_eq!(
-        rpc(json!({"type":"unmount_prelude","name":"demo"}))["type"],
-        "ok"
-    );
-    assert_eval(eval(&socket, "(print saved) (+ saved 2)"), 1, "42");
-    assert_eq!(eval(&socket, "demo/partial")["isError"], true);
-    cli(&socket, "shutdown");
-}
-
-#[test]
-fn steel_exports_precede_adapters_and_incompatible_changes_stop_before_submission() {
-    let (_dir, socket, _) = compute_daemon("mount-adapter");
-    let rpc = |msg| exchange(&socket, msg).0;
-    let mount = || {
-        let reply = rpc(json!({"type":"mount_prelude", "name":"demo",
-            "source":"(define (fixture/echo n) (+ n 2))",
-            "exports":[{"name":"fixture/echo","signature":"(fixture/echo n)"}]}));
-        assert_eq!(reply["updated"], true, "{reply}");
-    };
-    let unmount = || {
-        assert_eq!(
-            rpc(json!({"type":"unmount_prelude", "name":"demo"}))["type"],
-            "ok"
-        )
-    };
-    let connect = || attach(&socket, "session-a", "demo", json!([fixture_cap("echo")]));
-    let run = |code| eval(&socket, code);
-    let lost = |generation| {
-        let reply = run("(error \"must not execute\")");
-        assert_eq!(reply["status"], "lost", "{reply}");
-        assert_eq!(reply["generation"], generation);
-        assert!(reply.get("submissionId").is_none());
-        assert!(reply["text"].as_str().unwrap().contains("catalog_changed"));
-    };
-    let mounted =
-        r#"(and (equal? (capabilities/describe "fixture/echo") json-null) (fixture/echo 40))"#;
-    mount();
-    let mut adapter = connect();
-    assert_eval(run(mounted), 1, "42");
-    unmount();
-    lost(2);
-    answer_once(&mut adapter, "fixture/echo", || {
-        assert_eval(run("(fixture/echo 41)"), 2, "42")
-    });
-    mount();
-    lost(3);
-    detach(adapter);
-    assert_eval(run(mounted), 3, "42");
-    let adapter = connect();
-    assert_eval(run(mounted), 3, "42");
-    detach(adapter);
-    unmount();
-    assert_eval(run("(+ 1 1)"), 3, "2");
-    let adapter = connect();
-    lost(4);
-    detach(adapter);
-    cli(&socket, "shutdown");
-}
-
-#[test]
-fn mount_rejects_private_collisions_and_reserved_repl_names() {
-    let (_dir, socket, _) = compute_daemon("mount-conflicts");
-    let rpc = |msg| exchange(&socket, msg).0;
-    assert_eq!(
-        rpc(json!({"type":"mount_prelude", "name":"aa", "source":"(define demo/private 1)"}))
-            ["updated"],
-        true
-    );
-    for (name, source) in [
-        ("demo/private", "(define demo/private 2)"),
-        (
-            "demo/private",
-            "(define-syntax demo/private (syntax-rules () ((_) 3)))",
-        ),
-        ("result", "(define result 4)"),
-        (
-            "results",
-            "(define-syntax results (syntax-rules () ((_) 5)))",
-        ),
-        ("files/read", "(define files/read 6)"),
-    ] {
-        let reply = rpc(
-            json!({"type":"mount_prelude", "name":"bb", "source":source, "exports":[{"name":name, "signature":name}]}),
-        );
-        assert_eq!(reply["type"], "error", "{source}: {reply}");
-    }
-    assert_eq!(
-        rpc(json!({"type":"list_preludes"}))["preludes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eval(eval(&socket, "demo/private"), 1, "1");
-    cli(&socket, "shutdown");
-}
-
-#[test]
-fn mounted_preludes_are_checked_durable_and_sync_to_idle_workspaces() {
-    let (_dir, socket, _) = compute_daemon("mounted-prelude");
-    let rpc = |msg| exchange(&socket, msg).0;
-    let list = || rpc(json!({"type":"list_preludes"}))["preludes"].clone();
-    let mut mount = json!({"type":"mount_prelude", "name":"demo.card", "sha256":"client-supplied",
-        "preview_kinds":["demo.card/v1"],
-        "source":r#"(define (demo/card x) (obj (kind "demo.card/v1") (n (+ x 1))))"#,
-        "exports":[{"name":"demo/card","signature":"(demo/card x)","doc":"A number card."}]});
-    assert_eval(
-        eval(&socket, "(define saved-number 8) saved-number"),
-        1,
-        "8",
-    );
-    for patch in [
-        json!({"name":"bad name"}),
-        json!({"language":"lua"}),
-        json!({"preview_kinds":[""]}),
-        json!({"preview_kinds":vec!["tag";9]}),
-        json!({"exports":vec![json!({"name":"x","signature":"x"});129]}),
-        json!({"source":"x".repeat(65537)}),
-        json!({"source":"(define"}),
-        json!({"source":"(error \"bad\")"}),
-        json!({"source":"(files/read \"example.txt\")"}),
-    ] {
-        let mut invalid = mount.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .extend(patch.as_object().unwrap().clone());
-        assert_eq!(rpc(invalid)["type"], "error");
-    }
-    assert_eq!(list(), json!([]));
-    let first = rpc(mount.clone());
-    assert_eq!(first["type"], "prelude_mounted", "{first}");
-    assert_eq!(first["updated"], true);
-    assert_eq!(first["sha256"].as_str().unwrap().len(), 64);
-    let same = rpc(mount.clone());
-    assert_eq!(same["sha256"], first["sha256"]);
-    assert_eq!(same["updated"], false);
-    let call = || eval(&socket, "(demo/card saved-number)")["rawValue"]["view"]["n"].clone();
-    assert_eq!(call(), 9);
-    mount["source"] = json!(mount["source"].as_str().unwrap().replace("x 1", "x 2"));
-    let second = rpc(mount.clone());
-    assert_eq!(second["updated"], true);
-    assert_ne!(second["sha256"], first["sha256"]);
-    assert_eq!(call(), 10);
-    let durable = list();
-    mount["source"] = json!("(error \"reject update\")");
-    assert_eq!(rpc(mount)["type"], "error");
-    cli(&socket, "restart");
-    assert_eq!(list(), durable);
-    assert_eq!(eval(&socket, "(demo/card 1)")["rawValue"]["view"]["n"], 3);
-    assert_eq!(
-        rpc(json!({"type":"unmount_prelude", "name":"demo.card"}))["type"],
-        "ok"
-    );
-    assert_eq!(list(), json!([]));
-    assert_ne!(eval(&socket, "(demo/card 1)")["status"], "ok");
-    assert!(eval(&socket, r#"(obj (kind "demo.card/v1"))"#)["rawValue"]
-        .get("view")
-        .is_none());
-    cli(&socket, "shutdown");
-}
-
-#[test]
-fn room_compute_runs_only_a_pinned_shared_function_without_repl_authority() {
-    let (_dir, socket, scratch) = compute_daemon("room-compute");
-    let mounted = exchange(&socket, json!({"type":"mount_prelude", "name":"demo.card",
-        "source":r#"(define (demo/button label pin) (obj (kind "demo.card/v1") (type "button") (label label) (id "grow") (compute pin)))"#})).0;
-    assert_eq!(mounted["type"], "prelude_mounted", "{mounted}");
-    let setup = eval(
-        &socket,
-        r##"
-        (channels/open #:name "#garden")
-        (define private-value 42)
-        (room/share (grow state)
-          (demo/button (get state 'label) (get state 'binding)))
-        (room/share seed 7)
-        (room/def (personal state) state)
-        (room/share (leak state) private-value)
-        (room/share (history-read state) (result 1))
-        (room/share (room-read state) (room/get "room/seed"))
-        (room/share (spin state) (let loop () (loop)))
-        (room/share (large state) (make-string (get state 'n) #\x))
-    "##,
-    );
-    assert_eq!(setup["status"], "ok", "{setup}");
-    let rpc = |msg| exchange(&socket, msg).0;
-    let snapshot =
-        || rpc(json!({"type":"room_env_snapshot", "channel":"#garden"}))["snapshot"].clone();
-    let before = snapshot();
-    let id = &before["channelId"];
-    let pin = json!({"key":"room/grow", "revision":1});
-    let label = "Seed \"(error)\"";
-    let request = json!({"type":"room_compute", "channel_id":id, "session_id":"kea-demo",
-        "key":"room/grow", "revision":1, "state":{"label":label, "binding":pin}});
-    let expected = json!({"type":"room_compute", "channel_id":id, "key":"room/grow", "revision":1,
-        "value":{"kind":"demo.card/v1", "type":"button", "label":label, "id":"grow", "compute":pin}});
-    assert_eq!(rpc(request.clone()), expected);
-    for patch in [
-        json!({"session_id":"session-a"}),
-        json!({"channel_id":"#garden"}),
-        json!({"key":"grow"}),
-        json!({"key":"room/seed", "revision":2}),
-        json!({"key":"session-a/personal", "revision":3}),
-        json!({"revision":2}),
-        json!({"state":[]}),
-        json!({"state":{"label":label, "binding":pin, "data":null}}),
-        json!({"state":{"label":"x".repeat(65536)}}),
-        json!({"key":"room/leak", "revision":4}),
-        json!({"key":"room/history-read", "revision":5}),
-        json!({"key":"room/room-read", "revision":6}),
-    ] {
-        let mut invalid = request.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .extend(patch.as_object().unwrap().clone());
-        assert_eq!(rpc(invalid)["type"], "error");
-    }
-    let mut large = request.clone();
-    large["key"] = json!("room/large");
-    large["revision"] = json!(8);
-    large["state"] = json!({"n":512 * 1024 - 2});
-    assert_eq!(
-        rpc(large.clone())["value"].as_str().unwrap().len(),
-        512 * 1024 - 2
-    );
-    large["state"]["n"] = json!(512 * 1024 - 1);
-    assert_eq!(rpc(large)["type"], "error");
-    let mut spin = request.clone();
-    spin["key"] = json!("room/spin");
-    spin["revision"] = json!(7);
-    let mut data_spin = spin.clone();
-    data_spin["type"] = json!("room_compute_data");
-    data_spin["data"] = json!("room/seed");
-    let send = |frames: &str| {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        writeln!(stream, "{frames}").unwrap();
-        BufReader::new(stream)
-    };
-    // Wait for both runners' private scratch dirs before probing admission:
-    // a third concurrent request must not race to grab one of the two slots.
-    let runners = || std::fs::read_dir(&scratch).unwrap().count();
-    let baseline = runners();
-    let saturate = || {
-        let clients = [send(&data_spin.to_string()), send(&spin.to_string())];
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while runners() != baseline + 2 {
-            assert!(std::time::Instant::now() < deadline, "slots never filled");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(rpc(spin.clone())["message"], "Room computation busy.");
-        clients
-    };
-    let [mut cancelled, mut spinning] = saturate();
-    cancelled.get_mut().shutdown(Shutdown::Write).unwrap();
-    assert_eq!(cancelled.read_line(&mut String::new()).unwrap(), 0);
-    assert_eq!(runners(), baseline + 1);
-    // The slot is already reusable. Lookahead must not eat the next frame.
-    let mut pipeline = send(&format!("{request}\n{{\"type\":\"ping\"}}"));
-    for client in [&mut pipeline, &mut spinning] {
-        client
-            .get_mut()
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-    }
-    assert_eq!(read_frame(&mut pipeline), expected);
-    assert_eq!(read_frame(&mut pipeline)["type"], "pong");
-    assert_eq!(
-        read_frame(&mut spinning)["message"],
-        "Room computation timed out."
-    );
-    assert_eq!(snapshot(), before);
-    assert_eq!(eval(&socket, "(room/share (grow state) 9)")["status"], "ok");
-    assert_eq!(rpc(request.clone())["type"], "error");
-    let pending = saturate();
-    assert_eq!(rpc(json!({"type":"shutdown"}))["type"], "ok");
-    for mut client in pending {
-        assert_eq!(client.read_line(&mut String::new()).unwrap(), 0);
-    }
-}
-
-#[test]
-fn room_compute_data_binds_current_json_with_host_provenance_and_a_total_state_budget() {
-    let (_dir, socket, _) = compute_daemon("room-input");
-    let setup = eval(
-        &socket,
-        r##"
-        (channels/open #:name "#orchard")
-        (room/share (echo state) state)
-        (room/share (pretend state) (obj (data (obj (key "room/fake") (revision 99)))))
-    "##,
-    );
-    assert_eq!(setup["status"], "ok", "{setup}");
-    let rpc = |msg| exchange(&socket, msg).0;
-    let publish = |value: Value| {
-        rpc(json!({"type":"room_env_set", "channel":"#orchard", "name":"rows", "value":value}))
-            ["snapshot"]
-            .clone()
-    };
-    let rows = json!({"items":["(error \"not code\")",null,7,true]});
-    let before = publish(rows.clone());
-    let id = &before["channelId"];
-    let request = json!({"type":"room_compute_data", "channel_id":id, "session_id":"kea-demo",
-        "key":"room/echo", "revision":1, "state":{"label":""}, "data":"room/rows"});
-    let expected = json!({"type":"room_compute_data", "channel_id":id, "key":"room/echo", "revision":1,
-        "value":{"label":"", "data":{"key":"room/rows", "revision":3, "value":rows}},
-        "data":{"key":"room/rows", "revision":3}});
-    assert_eq!(rpc(request.clone()), expected);
-    let mut plain = request.clone();
-    plain["type"] = json!("room_compute");
-    plain.as_object_mut().unwrap().remove("data");
-    assert_eq!(rpc(plain)["value"], request["state"]);
-    let mut pretend = request.clone();
-    pretend["key"] = json!("room/pretend");
-    pretend["revision"] = json!(2);
-    let reply = rpc(pretend);
-    assert_eq!(reply["value"]["data"]["key"], "room/fake");
-    assert_eq!(reply["data"], expected["data"]);
-    for patch in [
-        json!({"state":{"data":null}}),
-        json!({"state":{"data":expected["value"]["data"]}}),
-        json!({"data":null}),
-        json!({"data":"rows"}),
-        json!({"data":"room/pretend"}),
-        json!({"channel_id":"#orchard"}),
-        json!({"session_id":"session-a"}),
-        json!({"revision":2}),
-    ] {
-        let mut invalid = request.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .extend(patch.as_object().unwrap().clone());
-        assert_eq!(rpc(invalid)["type"], "error", "{patch}");
-    }
-    let mut boundary = request.clone();
-    let remaining = 65536 - expected["value"].to_string().len();
-    boundary["state"]["label"] = json!("x".repeat(remaining));
-    assert_eq!(rpc(boundary.clone())["type"], "room_compute_data");
-    boundary["state"]["label"] = json!("x".repeat(remaining + 1));
-    assert_eq!(rpc(boundary)["type"], "error");
-    assert_eq!(
-        rpc(json!({"type":"room_env_snapshot", "channel":"#orchard"}))["snapshot"],
-        before
-    );
-    publish(Value::Null);
-    let updated = rpc(request.clone());
-    assert_eq!(updated["data"], json!({"key":"room/rows", "revision":4}));
-    assert_eq!(
-        updated["value"]["data"],
-        json!({"key":"room/rows", "revision":4, "value":null})
-    );
-    publish(json!("x".repeat(65536)));
-    assert_eq!(rpc(request)["type"], "error");
+fn eval_managed(socket: &Path, session: &str, code: &str) -> Value {
+    let dir = socket.parent().unwrap();
+    let launch = std::fs::read_to_string(dir.join(format!("launch.{session}"))).unwrap();
+    exchange(
+        socket,
+        json!({
+            "type": "repl_managed_v1",
+            "launch": launch.trim(),
+            "key": {"sessionId": session, "cwd": dir, "language": "janet"},
+            "request": {"op": "eval", "code": code},
+        }),
+    )
+    .0
 }
 
 fn attach(socket: &Path, session: &str, id: &str, capabilities: Value) -> BufReader<UnixStream> {
@@ -1576,359 +1262,12 @@ fn assert_eval(reply: Value, generation: u64, preview: &str) {
     assert_eq!(reply["rawValue"]["preview"], preview, "{reply}");
 }
 
-#[test]
-fn source_views_are_compact_parallel_and_retain_records() {
-    let dir = TestDir::new("source-views");
-    let socket = dir.0.join("cant.sock");
-    std::fs::create_dir(dir.0.join("src")).unwrap();
-    std::fs::write(dir.0.join("src/demo.rs"), "first\nα hit\nnext hit\nlast\n").unwrap();
-    cli(&socket, "ping");
-    let reply = eval(
-        &socket,
-        r#"(parallel-calls
-        (grep "hit" "src" "src/demo.rs" #:context 1)
-        (excerpt "src/demo.rs" 2 3)
-        (ls "src"))"#,
-    );
-    assert_eq!(reply["status"], "ok", "{reply}");
-    let preview = reply["rawValue"]["preview"].as_str().unwrap();
-    assert!(
-        preview.contains("1 · first\n    2 │ α hit\n    3 │ next hit\n    4 · last"),
-        "{preview}"
-    );
-    assert_eq!(preview.matches("α hit").count(), 2);
-    assert!(!preview.contains("(hash"));
-    assert!(preview.contains("ls src"));
-    assert_eval(
-        eval(
-            &socket,
-            r#"(define batch (last-result))
-        (list (pluck 'column (car batch)) (get (cadr batch) 'text)
-              (pluck 'name (get (caddr batch) 'entries)))"#,
-        ),
-        1,
-        r#"((3 6) "α hit\nnext hit" ("demo.rs"))"#,
-    );
-    let capped = eval(&socket, r#"(grep "hit" "src" #:limit 1)"#);
-    assert!(capped["rawValue"]["preview"]
-        .as_str()
-        .unwrap()
-        .contains("limit reached"));
-    assert_eval(
-        eval(&socket, r#"(get (car (last-result)) 'limitReached)"#),
-        1,
-        "#t",
-    );
-    assert_eq!(
-        eval(&socket, r#"(excerpt "src/demo.rs" 3 2)"#)["status"],
-        "error"
-    );
-    assert_eval(eval(&socket, r#"(grep "absent" "src")"#), 1, "()");
-    // Searching the whole file must not grant replacement coverage. The
-    // excerpt and direct file API share the same versioned read ledger.
-    assert_eval(
-        eval(&socket, r#"(get (cadr batch) 'coverageComplete)"#),
-        1,
-        "#f",
-    );
-    assert_eval(
-        eval(
-            &socket,
-            r#"(get (excerpt "src/demo.rs" 1 1) 'coverageComplete)"#,
-        ),
-        1,
-        "#f",
-    );
-    assert_eval(
-        eval(
-            &socket,
-            r#"(get (files/read "src/demo.rs" #:offset 4) 'coverageComplete)"#,
-        ),
-        1,
-        "#t",
-    );
-    assert_eval(
-        eval(
-            &socket,
-            r#"(get (files/grep "hit" #:path "src" #:limit 1) 'limitReached)"#,
-        ),
-        1,
-        "#t",
-    );
-}
-
-#[test]
-fn dense_grep_context_returns_a_usable_prefix_in_steel() {
-    let dir = TestDir::new("dense-grep");
-    let socket = dir.0.join("cant.sock");
-    // Overlapping context exhausts Steel's JSON node budget before the byte or hit limit.
-    std::fs::write(dir.0.join("dense"), "x\n".repeat(2000)).unwrap();
-    cli(&socket, "ping");
-    assert_eval(
-        eval(
-            &socket,
-            r#"(let ([hit (car (grep "x" "dense" #:context 20 #:limit 3000))])
-                (list (get hit 'limitReached) (length (get hit 'after))))"#,
-        ),
-        1,
-        "(#t 20)",
-    );
-}
-
-#[test]
-fn captured_rows_can_be_grouped_after_the_inline_preview_was_truncated() {
-    let dir = TestDir::new("capture");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let reply = eval(
-        &socket,
-        r#"(system/exec "printf" '("team,score\na,3\na,4\nb,0\n") #:capture #t #:max-output-bytes 3)"#,
-    );
-    assert_eq!(reply["rawValue"]["retained"], true, "{reply}");
-    let id = reply["submissionId"].as_u64().unwrap();
-    let summary = eval(
-        &socket,
-        &format!(
-            r#"
-        (define reply (result {id}))
-        (define log-id (get-in reply '(stdoutArtifact id)))
-        (define rows (csv/parse (get (output/tail log-id) 'text)))
-        (define counts (->> rows (filter (lambda (r) (> (string->number (get r 'score)) 0)))
-                                 (group-by 'team) (map-values length)))
-        (list (get reply 'stdoutTruncated) (get counts 'a) (get counts 'b 0))"#
-        ),
-    );
-    assert_eval(summary, 1, "(#t 2 0)");
-}
-
-#[test]
-fn recovery_is_explicit_and_snapshots_never_execute_source() {
-    let dir = TestDir::new("recovery");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let run = |code| eval(&socket, code);
-    let pin = run(r#"(workspace/pin "draft" (obj (rows '(3 1 2)) (source "(error 42)")))"#);
-    assert_eq!(pin["status"], "ok", "{pin}");
-    let save = r#"(workspace/save "snapshot.json" (workspace/pins))"#;
-    let reply = run(save);
-    assert_eq!(reply["status"], "ok", "{reply}");
-    assert_eq!(run(save)["status"], "error");
-    let reset = exchange(&socket, json!({
-        "type":"repl", "key":{"sessionId":"session-a", "cwd":dir.0, "disabledNamespaces":["ignored"]},
-        "request":{"op":"reset"}
-    })).0;
-    assert_eq!(reset["status"], "ok");
-    assert_eval(run("(get (workspace/pins) 'draft #f)"), 2, "#f");
-    assert_eval(
-        run(r#"(get-in (workspace/load "snapshot.json") '(draft source))"#),
-        2,
-        "(error 42)",
-    );
-}
-
-#[test]
-fn unrelated_adapter_lifecycle_preserves_workspace() {
-    let dir = TestDir::new("catalog-unrelated");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    assert_eval(eval(&socket, "(define retained 41) retained"), 1, "41");
-    let other = attach(&socket, "session-b", "adapter-b", json!([]));
-    assert_eval(eval(&socket, "retained"), 1, "41");
-    detach(other);
-    assert_eval(eval(&socket, "retained"), 1, "41");
-}
-
-#[test]
-fn reply_capabilities_follow_each_turn_without_resetting_steel() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = TestDir::new("reply-caps");
-    let socket = dir.0.join("cant.sock");
-    let pi = dir.0.join("pi");
-    // Each confirmation holds the originating turn open while we drive its REPL.
-    std::fs::write(
-        &pi,
-        r#"#!/bin/sh
-read -r init || exit 1
-echo '{"type":"response","id":"init-1","success":true,"data":{}}'
-while IFS= read -r prompt; do
-    echo '{"type":"extension_ui_request","method":"confirm","id":"ready"}'
-    read -r confirmation || exit 1
-    echo '{"type":"agent_settled"}'
-done
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(cli_command(&socket)
-        .env("CANT_PI_BIN", pi)
-        .env("CANT_STEEL_RUNNER", env!("CARGO_BIN_EXE_cant-steel-runner"))
-        .arg("ping")
-        .output()
-        .unwrap()
-        .status
-        .success());
-
-    let rpc = |message| exchange(&socket, message).0;
-    let room = rpc(json!({"type":"channel_open", "name":"demo", "cwd":dir.0}));
-    assert_eq!(room["type"], "channel_opened", "{room}");
-    let channel = &room["channel"]["id"];
-    let started = rpc(json!({"type":"session_start", "driver":"pi", "cwd":dir.0,
-        "channel":channel, "handle":"helper"}));
-    assert_eq!(started["type"], "session_started", "{started}");
-    let session = started["session"]["id"].as_str().unwrap();
-    let run = |code: &str| eval_for(&socket, session, code);
-    let adapter = attach(&socket, session, "adapter", json!([fixture_cap("adapter")]));
-    assert_eval(
-        run("(define from-adapter fixture/adapter) (define retained 41) retained"),
-        1,
-        "41",
-    );
-    detach(adapter);
-
-    let (_, mut events) = request(&socket, "subscribe");
-    let mut turn = |caps: Value, tools: &[&str], check: &dyn Fn()| {
-        let tool = tools[0];
-        let (sent, mut client) = exchange(
-            &socket,
-            json!({
-                "type": "channel_send", "target": channel,
-                "body": "@helper test", "reply_capabilities": caps,
-            }),
-        );
-        assert_eq!(sent["type"], "channel_sent", "{sent}");
-        let ready = loop {
-            let event = read_frame(&mut events);
-            if event["event"] == "session_permission_requested" {
-                break event;
-            }
-        };
-        let probe = format!("(and (procedure? {tool}) retained)");
-        assert_eval(run(&probe), 1, "41");
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut ids = std::collections::HashSet::new();
-                for &tool in tools {
-                    let call = read_frame(&mut client);
-                    assert!(ids.insert(call["call_id"].as_str().unwrap().to_owned()));
-                    assert_eq!(call["type"], "invoke_capability", "{call}");
-                    assert_eq!(call["caller_session_id"], session);
-                    assert_eq!(call["tool_name"], tool);
-                    assert_eq!(call["args"], json!({"value":41}));
-                    let result = json!({
-                        "type": "adapter_result", "call_id": call["call_id"],
-                        "ok": true, "value": 42,
-                    });
-                    writeln!(client.get_mut(), "{result}").unwrap();
-                }
-            });
-            check();
-        });
-        let done = rpc(json!({
-            "type": "session_permission_respond", "session_id": session,
-            "request_id": ready["request"]["requestId"], "option_id": "allow",
-        }));
-        assert_eq!(done["type"], "ok", "{done}");
-        // An idle socket closes with its turn, not five minutes later.
-        assert!(client.fill_buf().unwrap().is_empty());
-    };
-    let cap = |name: &str, description: &str| {
-        let mut cap = fixture_cap(name);
-        cap["description"] = json!(description);
-        cap
-    };
-    let advertises_echo = || {
-        let info = rpc(json!({"type":"tool_info", "session_id":session}));
-        info["description"]
-            .as_str()
-            .unwrap()
-            .contains("fixture/echo")
-    };
-    let echo = cap("echo", "Echo a value.");
-    let other = cap("other", "Another operation.");
-    let added = cap("added", "New operation.");
-    turn(
-        json!([echo, other, fixture_cap("adapter")]),
-        &["fixture/echo", "fixture/other", "fixture/echo"],
-        &|| {
-            assert!(advertises_echo());
-            assert_denied(run("(from-adapter 41)"));
-            let code = "(define again (let ([saved fixture/echo]) (lambda () (saved retained))))
-                    (and (equal? (capabilities/describe 'fixture/adapter) json-null)
-                         (+ (fixture/echo retained) (fixture/other retained)))";
-            assert_eval(run(code), 1, "84");
-            assert_eval(run("(again)"), 1, "42");
-        },
-    );
-    let mut reworded = cap("echo", "Reworded.");
-    reworded["resultSchema"] = json!({});
-    let revised = json!([other, reworded, added]);
-    turn(revised, &["fixture/echo"], &|| {
-        assert_eval(
-            run(r#"(define added fixture/added)
-            (and (equal? (get (capabilities/describe 'fixture/echo) 'description) "Reworded.") (again))"#),
-            1,
-            "42",
-        );
-    });
-    turn(json!([added]), &["fixture/added"], &|| {
-        let denied = run("(again)");
-        assert_eq!(denied["status"], "error", "{denied}");
-        assert_eq!(denied["generation"], 1);
-        let text = denied["text"].as_str().unwrap();
-        assert!(text.contains("CapabilityNotFoundError"), "{text}");
-        // Denied operations do not affect the live reply socket.
-        assert_eval(run("(added retained)"), 1, "42");
-    });
-    let mut positional = echo.clone();
-    positional["steelPositional"] = json!([]);
-    let mut schema = echo.clone();
-    schema["paramsSchema"]["properties"]["value"]["enum"] = json!([1, 2]);
-    // A different path with the same normalized Steel name cannot take over.
-    let alias = cap("Echo", "Different path.");
-    for changed in [positional, schema, alias] {
-        turn(json!([changed, added]), &["fixture/added"], &|| {
-            assert!(!advertises_echo());
-            let denied = run("(again)");
-            assert_eq!(denied["status"], "error", "{denied}");
-            assert_eval(
-                run("(and (equal? (capabilities/describe 'fixture/echo) json-null) (added retained))"),
-                1,
-                "42",
-            );
-        });
-    }
-    let adapter = attach(&socket, session, "adapter", json!([echo]));
-    assert!(!advertises_echo());
-    assert_denied(run("(again)"));
-    detach(adapter);
-    turn(json!([echo]), &["fixture/echo"], &|| {
-        assert!(advertises_echo());
-        assert_eval(
-            run("(car (parallel-calls (fixture/echo (result 1))))"),
-            1,
-            "42",
-        );
-    });
-    cli(&socket, "shutdown");
-}
-
 fn fixture_cap(name: &str) -> Value {
     json!({
         "toolName":format!("fixture/{name}"), "apiPath":["fixture",name], "description":"Fixture.",
         "paramsSchema":{"type":"object","properties":{"value":{"type":"integer"}}},
-        "steelPositional":["value"], "resultSchema":{"type":"integer"}
+        "positional":["value"], "resultSchema":{"type":"integer"}
     })
-}
-
-fn assert_denied(reply: Value) {
-    assert_eq!(reply["status"], "error", "{reply}");
-    assert_eq!(reply["generation"], 1);
-    let text = reply["text"].as_str().unwrap();
-    assert!(
-        text.contains("CapabilityNotFoundError") || text.contains("CapabilityDisabledError"),
-        "{text}"
-    );
 }
 
 fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnce()) {
@@ -1946,125 +1285,6 @@ fn answer_once(client: &mut BufReader<UnixStream>, tool: &str, check: impl FnOnc
     });
 }
 
-#[test]
-fn open_schema_uses_one_dotted_argument_and_keeps_exact_tool_routes() {
-    let dir = TestDir::new("catalog-open");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let mut cap = fixture_cap("openObject");
-    cap["paramsSchema"]["additionalProperties"] = json!(true);
-    let mut client = attach(&socket, "session-a", "open", json!([cap]));
-    assert_eval(
-        eval(
-            &socket,
-            r#"(and (not (bound? 'fixture/open-object))
-        (get (capabilities/describe "fixture/openObject") 'signature))"#,
-        ),
-        1,
-        "(tools.fixture.openObject argument)",
-    );
-    for code in [
-        "(tools.fixture.openObject (obj (value 41)))",
-        r#"(tool-call "fixture/openObject" (obj (value 41)))"#,
-        r#"(get (tool-raw "fixture/openObject" (obj (value 41))) 'details)"#,
-    ] {
-        answer_once(&mut client, "fixture/openObject", || {
-            assert_eval(eval(&socket, code), 1, "42")
-        });
-    }
-    detach(client);
-}
-
-#[test]
-fn adapter_exact_tools_precede_paths_in_both_orders_and_across_policy_changes() {
-    let dir = TestDir::new("catalog-precedence");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let mut exact = fixture_cap("echo");
-    exact["apiPath"] = json!(["local", "run"]);
-    let mut fallback = fixture_cap("echo");
-    fallback["toolName"] = json!("fallback");
-    let tool = r#"(tool-call "fixture/echo" (obj (value 41)))"#;
-    let raw = r#"(get (tool-raw "fixture/echo" (obj (value 41))) 'details)"#;
-    for (session, caps) in [
-        ("forward", json!([exact, fallback])),
-        ("reverse", json!([fallback, exact])),
-    ] {
-        let mut client = attach(&socket, session, session, caps);
-        let run = |code: &str| eval_for(&socket, session, code);
-        assert_eval(
-            run(
-                r#"(and (not (bound? 'fixture/echo)) (get (capabilities/describe "fixture/echo") 'apiPath))"#,
-            ),
-            1,
-            "local.run",
-        );
-        for code in [tool, raw] {
-            answer_once(&mut client, "fixture/echo", || {
-                assert_eval(run(code), 1, "42")
-            });
-        }
-        detach(client);
-    }
-
-    let (ack, global) = exchange(
-        &socket,
-        json!({"type":"attach_adapter","adapter_id":"global","session_id":"provider",
-        "scope":"global", "capabilities":[fallback, fixture_cap("other")]}),
-    );
-    assert_eq!(ack["type"], "adapter_attached");
-    let mut hidden = exact.clone();
-    hidden["apiPath"] = json!(["ignored", "run"]);
-    let mut builtin_alias = fixture_cap("read");
-    builtin_alias["toolName"] = json!("files/read");
-    builtin_alias["apiPath"] = json!(["ignored", "read"]);
-    let local = attach(
-        &socket,
-        "session-a",
-        "local",
-        json!([hidden, builtin_alias]),
-    );
-    let run = |code: &str| eval(&socket, code);
-    let denied = || {
-        for code in [tool, raw] {
-            assert_denied(run(code));
-        }
-        assert_eval(
-            run(
-                r#"(and (procedure? fixture/other) (equal? (capabilities/describe "fixture/echo") json-null))"#,
-            ),
-            1,
-            "#t",
-        );
-        let info = exchange(
-            &socket,
-            json!({"type":"tool_info","session_id":"session-a","disabled_namespaces":["ignored"]}),
-        )
-        .0;
-        let description = info["description"].as_str().unwrap();
-        assert!(
-            description.contains("fixture/other")
-                && !description.contains("fixture/echo")
-                && !description.contains("local/run")
-        );
-    };
-    denied(); // the disabled exact route must not promote the global fallback
-              // A hidden exact name can't fall through to a builtin path either.
-    assert_denied(run(r#"(tool-raw "files/read" (obj))"#));
-    assert_eval(run("(procedure? files/read)"), 1, "#t");
-    detach(local);
-    assert_eval(
-        run("(define saved fixture/echo) (procedure? saved)"),
-        1,
-        "#t",
-    );
-    let local = attach(&socket, "session-a", "local", json!([exact]));
-    denied(); // existing path reservation blocks the new exact route, too
-    assert_denied(run("(saved 41)"));
-    detach(local);
-    detach(global);
-}
-
 fn global_adapter(socket: &Path, id: &str, capabilities: Value) -> BufReader<UnixStream> {
     let (ack, reader) = exchange(
         socket,
@@ -2073,130 +1293,6 @@ fn global_adapter(socket: &Path, id: &str, capabilities: Value) -> BufReader<Uni
     );
     assert_eq!(ack["type"], "adapter_attached", "{ack}");
     reader
-}
-
-#[test]
-fn losing_adapters_still_claim_both_exact_names_and_wire_paths() {
-    let dir = TestDir::new("catalog-losing-claims");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let cap =
-        |tool: &str, path: &[&str]| json!({"toolName":tool,"apiPath":path,"description":"Demo"});
-    let local = || {
-        attach(
-            &socket,
-            "session-a",
-            "local",
-            json!([cap("owner", &["ignored", "run"])]),
-        )
-    };
-    for local_first in [true, false] {
-        let early = local_first.then(local);
-        let losing = global_adapter(
-            &socket,
-            "first",
-            json!([
-                cap("fixture/echo", &["ignored", "run"]), // path loses, exact name still claimed
-                cap("owner", &["fixture", "other"]),      // tool loses, path still claimed
-            ]),
-        );
-        let fallback = global_adapter(
-            &socket,
-            "second",
-            json!([
-                cap("fallback", &["fixture", "echo"]),
-                cap("second", &["fixture", "other"]),
-            ]),
-        );
-        let owner = early.unwrap_or_else(local);
-        let run = |code| eval(&socket, code);
-        assert_eval(run("(capabilities/list #:namespace \"fixture\")"), 1, "()");
-        assert_denied(run(r#"(tool-call "fixture/echo" (obj))"#));
-        assert_denied(run(r#"(tool-raw "fixture/echo" (obj))"#));
-        assert_denied(run(r#"(tool-call "second" (obj))"#));
-        detach(fallback);
-        detach(losing);
-        detach(owner);
-    }
-}
-
-#[test]
-fn adapter_literal_tools_path_cannot_shadow_builtin_discovery() {
-    let dir = TestDir::new("catalog-tools");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let run = |code: &str| eval(&socket, code);
-    assert_eval(
-        run("(define key 'tools/files/read) (procedure? files/read)"),
-        1,
-        "#t",
-    );
-    let mut literal = fixture_cap("read");
-    literal["apiPath"] = json!(["tools", "files", "read"]);
-    literal["toolName"] = json!("tools/files/read");
-    let client = attach(&socket, "session-a", "literal", json!([literal]));
-    let check = || {
-        let unknown = run("(capabilities/describe key)");
-        assert_eq!(unknown["status"], "error");
-        assert!(unknown["text"]
-            .as_str()
-            .unwrap()
-            .contains("Unknown capability symbol tools/files/read"));
-        assert_eval(
-            run(
-                r#"(and (not (bound? key)) (not (bound? 'tools.tools.files.read))
-              (equal? (capabilities/describe "tools/files/read") json-null)
-              (get (capabilities/describe 'files/read) 'toolName))"#,
-            ),
-            1,
-            "read",
-        );
-    };
-    check();
-    assert_denied(run(r#"(tool-raw "tools/files/read" (obj))"#));
-    detach(client);
-    check();
-}
-
-#[test]
-fn oversized_adapter_projection_is_not_submitted_or_reserved() {
-    let dir = TestDir::new("catalog-frame");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let run = |code: &str| eval(&socket, code);
-    assert_eval(run("(define retained 41) retained"), 1, "41");
-    let fields: serde_json::Map<_, _> = (0..30)
-        .map(|i| (format!("value{i}"), json!({"type":"integer"})))
-        .collect();
-    let caps: Vec<_> = (0..1400)
-        .map(|i| {
-            json!({"apiPath":["fixture",format!("op{i}")], "toolName":format!("fixture/op{i}"),
-                   "description":"Demo", "paramsSchema":{"type":"object","properties":fields}})
-        })
-        .collect();
-    let client = attach(&socket, "session-a", "large", Value::Array(caps));
-    let info = exchange(
-        &socket,
-        json!({"type":"tool_info","session_id":"session-a"}),
-    )
-    .0;
-    assert_eq!(info["type"], "error");
-    assert!(info["message"].as_str().unwrap().contains("frame exceeds"));
-    let error = run("(define retained 0) (fixture/op0)");
-    assert_eq!(error["status"], "error", "{error}");
-    assert!(error["text"]
-        .as_str()
-        .unwrap()
-        .contains("ReplPreparationError"));
-    assert!(error.get("submissionId").is_none());
-    detach(client);
-    let after = run("(+ retained (result 1))");
-    assert_eq!(after["submissionId"], 2);
-    assert_eval(after, 1, "82");
-    // Different input schema: the rejected plan must not have pinned op0.
-    let small = attach(&socket, "session-a", "small", json!([fixture_cap("op0")]));
-    assert_eval(run("(procedure? fixture/op0)"), 1, "#t");
-    detach(small);
 }
 
 // Record persistent runner starts (but not prelude validation subprocesses).
@@ -2562,146 +1658,6 @@ fn monty_reply_methods_are_scoped_to_the_originating_turn() {
 }
 
 #[test]
-fn workspace_hot_swaps_adapters_and_rechecks_namespace_policy() {
-    let dir = TestDir::new("catalog-visible");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let echo = fixture_cap("echo");
-    let other = fixture_cap("other");
-    let original = attach(&socket, "session-a", "fixture", json!([echo, other]));
-    let run = |code: &str| eval(&socket, code);
-    let saved = run(r#"
-        (define saved fixture/echo)
-        (define dotted tools.fixture.echo)
-        (define (again) (saved 41))
-        (system/exec "printf" '("orchid") #:capture #t #:max-output-bytes 1)"#);
-    assert_eq!(saved["submissionId"], 1, "{saved}");
-    let mut revised = echo.clone();
-    revised["description"] = json!("Revised.");
-    revised["resultSchema"] = json!({"type":"number"});
-    let mut replacement = attach(
-        &socket,
-        "session-a",
-        "fixture",
-        json!([other, revised, fixture_cap("added"),
-        fixture_cap("bad-path"), {"toolName":"duplicate", "apiPath":["fixture","echo"], "description":"duplicate"}]),
-    );
-    detach(original); // A superseded socket must not detach its replacement.
-    let info = run(r#"
-        (define info (capabilities/describe 'fixture/echo))
-        (list (procedure? fixture/added) (get info 'description) (get-in info '(resultSchema type))
-              (get (output/tail (get-in (result 1) '(stdoutArtifact id))) 'text))"#);
-    assert_eq!(info["submissionId"], 2, "{info}");
-    assert_eval(info, 1, r#"(#t "Revised." "number" "orchid")"#);
-    answer_once(&mut replacement, "fixture/echo", || {
-        assert_eval(run("(again)"), 1, "42")
-    });
-    detach(replacement);
-
-    let mut swapped = attach(&socket, "session-a", "fixture", json!([other]));
-    let stale = [
-        "(again)",
-        "(dotted (obj (value 41)))",
-        "(parallel-calls (saved 41))",
-        "(tool-call \"fixture/echo\" (obj (value 41)))",
-        "(tool-raw \"tools.fixture.echo\" (obj (value 41)))",
-    ];
-    let hidden = "(equal? (capabilities/describe 'fixture/echo) json-null)";
-    assert_eval(run(hidden), 1, "#t");
-    for code in stale {
-        assert_denied(run(code));
-    }
-    answer_once(&mut swapped, "fixture/other", || {
-        assert_eval(run("(fixture/other 41)"), 1, "42")
-    });
-    detach(swapped);
-
-    let mut returned = attach(&socket, "session-a", "new", json!([echo]));
-    let disabled = |code: &str| {
-        exchange(&socket, json!({"type":"repl",
-        "key":{"sessionId":"session-a", "cwd":dir.0, "disabledNamespaces":["fixture", "ignored", "fixture"]},
-        "request":{"op":"eval", "code":code}})).0
-    };
-    assert_eval(disabled(hidden), 1, "#t");
-    for code in stale {
-        assert_denied(disabled(code));
-    }
-    answer_once(&mut returned, "fixture/echo", || {
-        assert_eval(run("(car (parallel-calls (saved 41)))"), 1, "42")
-    });
-    detach(returned);
-    let lost = exchange(&socket, json!({"type":"repl", "key":{"sessionId":"session-a", "cwd":dir.0,
-        "disabledNamespaces":["files"]}, "request":{"op":"eval","code":"(error \"must not execute\")"}})).0;
-    assert_eq!(lost["status"], "lost", "{lost}");
-    assert_eq!(lost["generation"], 2);
-    assert!(lost.get("submissionId").is_none());
-    assert!(lost["text"].as_str().unwrap().contains("catalog_changed"));
-}
-
-#[test]
-fn incompatible_adapters_cannot_take_over_absent_names_or_change_projection() {
-    let dir = TestDir::new("catalog-conflicts");
-    let socket = dir.0.join("cant.sock");
-    cli(&socket, "ping");
-    let run = |code: &str| eval(&socket, code);
-    let echo = fixture_cap("getState");
-    let alias = fixture_cap("get_state");
-    let ambiguous = attach(&socket, "session-a", "ambiguous", json!([echo, alias]));
-    assert_eval(run("(or (bound? 'fixture/get-state) (bound? 'tools.fixture.getState) (bound? 'tools.fixture.get_state))"), 1, "#f");
-    detach(ambiguous);
-    let original = attach(&socket, "session-a", "initial", json!([echo]));
-    assert_eval(
-        run("(define saved fixture/get-state) (procedure? saved)"),
-        1,
-        "#t",
-    );
-    detach(original);
-    assert_denied(run("(saved 41)"));
-    let mut changed_tool = echo.clone();
-    changed_tool["toolName"] = json!("new-name");
-    let mut changed_path = echo.clone();
-    changed_path["apiPath"] = json!(["fixture", "different"]);
-    let mut changed_schema = echo.clone();
-    changed_schema["paramsSchema"]["properties"]["value"]["type"] = json!("number");
-    let mut positional = echo.clone();
-    positional["steelPositional"] = json!([]);
-    for cap in [
-        changed_tool,
-        changed_path,
-        changed_schema,
-        positional,
-        alias.clone(),
-    ] {
-        let replacement = attach(&socket, "session-a", "change", json!([cap]));
-        let info = exchange(
-            &socket,
-            json!({"type":"tool_info", "session_id":"session-a"}),
-        )
-        .0;
-        assert!(
-            !info["description"].as_str().unwrap().contains("fixture/"),
-            "{info}"
-        );
-        assert_denied(run("(saved 41)"));
-        assert_eval(
-            run("(equal? (capabilities/describe 'fixture/get-state) json-null)"),
-            1,
-            "#t",
-        );
-        detach(replacement);
-    }
-    let mut both = attach(&socket, "session-a", "both", json!([alias, echo]));
-    answer_once(&mut both, "fixture/getState", || {
-        assert_eval(
-            run("(and (not (bound? 'tools.fixture.get_state)) (saved 41))"),
-            1,
-            "42",
-        )
-    });
-    detach(both);
-}
-
-#[test]
 fn spawned_daemon_does_not_inherit_flock_fd() {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
@@ -2792,11 +1748,11 @@ fn spawned_daemon_strips_ephemeral_env_and_detaches_cwd() {
     std::fs::remove_dir(&ephemeral_cwd).unwrap();
 
     // Evaluate with an empty WorkspaceKey::env so system/exec observes the daemon's own env.
-    let probe = r#"(get (system/exec "sh" '("-c" "printf '%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-UNSET}\" \"${BEAVER_RUN_ID-UNSET}\" \"${VIRTUAL_ENV-UNSET}\" \"${CANT_WORKER-UNSET}\" \"${CARGO_HOME-UNSET}\"")) 'stdout)"#;
+    let probe = r#"(get (system/run ["sh" "-c" "printf '%s|%s|%s|%s|%s' \"${CARGO_TARGET_DIR-UNSET}\" \"${BEAVER_RUN_ID-UNSET}\" \"${VIRTUAL_ENV-UNSET}\" \"${CANT_WORKER-UNSET}\" \"${CARGO_HOME-UNSET}\""]) :stdout)"#;
     assert_eval(
         eval(&socket, probe),
         1,
-        "UNSET|UNSET|UNSET|UNSET|/workspace/demo-cargo-home",
+        "\"UNSET|UNSET|UNSET|UNSET|/workspace/demo-cargo-home\"",
     );
     cli(&socket, "shutdown");
 }
@@ -2809,7 +1765,7 @@ fn spawned_daemon_handles_relative_socket_path() {
     let ping = Command::new(env!("CARGO_BIN_EXE_cant"))
         .current_dir(&dir.0)
         .env("TOKIO_WORKER_THREADS", "2")
-        .env("CANT_DATA_DIR", "./data")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
         .env("CANT_CONFIG", "./config.toml")
         .args(["--socket", "./cant.sock", "ping"])
         .output()
@@ -2825,7 +1781,7 @@ fn spawned_daemon_handles_relative_socket_path() {
     let shutdown = Command::new(env!("CARGO_BIN_EXE_cant"))
         .current_dir(&dir.0)
         .env("TOKIO_WORKER_THREADS", "2")
-        .env("CANT_DATA_DIR", "./data")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
         .env("CANT_CONFIG", "./config.toml")
         .args(["--socket", "./cant.sock", "shutdown"])
         .output()
@@ -2836,4 +1792,72 @@ fn spawned_daemon_handles_relative_socket_path() {
         String::from_utf8_lossy(&shutdown.stderr)
     );
     assert!(!abs_socket.exists());
+}
+
+#[test]
+fn plain_build_janet_daemon_evaluates_and_checkpoints_via_runtime_fd_pin() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("janet-runtime-pin");
+    let socket = dir.0.join("cant.sock");
+    let work = dir.0.join("work");
+    std::fs::create_dir(&work).unwrap();
+
+    // Plain cargo build has no baked CANT_BUILD_JANET_SHA256; cant must fd-pin
+    // its sibling cant-janet-runner, evaluate Janet, and restore across restart.
+    let seed = cli_command(&socket)
+        .current_dir(&work)
+        .args(["repl", "--session", "demo", "(def x 40) (+ x 2)"])
+        .output()
+        .unwrap();
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&seed.stdout).contains("⇒ 42"),
+        "{}",
+        String::from_utf8_lossy(&seed.stdout)
+    );
+
+    // Restart daemon and confirm persisted Janet checkpoint restores x = 40.
+    cli(&socket, "restart");
+    let restored = cli_command(&socket)
+        .current_dir(&work)
+        .args(["repl", "--session", "demo", "(+ x 2)"])
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&restored.stdout).contains("⇒ 42"),
+        "{}",
+        String::from_utf8_lossy(&restored.stdout)
+    );
+    cli(&socket, "shutdown");
+
+    // Copy cant into an isolated dir without sibling cant-janet-runner: must fail cleanly.
+    let isolated = dir.0.join("isolated-bin");
+    std::fs::create_dir(&isolated).unwrap();
+    let lone_cant = isolated.join("cant");
+    std::fs::copy(env!("CARGO_BIN_EXE_cant"), &lone_cant).unwrap();
+    std::fs::set_permissions(&lone_cant, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let missing = Command::new(&lone_cant)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", dir.0.join("data"))
+        .env("CANT_CONFIG", dir.0.join("config.toml"))
+        .arg("--socket")
+        .arg(dir.0.join("missing-runner.sock"))
+        .arg("daemon")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("cant-janet-runner"),
+        "expected missing sibling runner diagnostic, got: {stderr}"
+    );
 }

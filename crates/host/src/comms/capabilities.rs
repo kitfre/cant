@@ -1,4 +1,4 @@
-//! Steel capabilities for `peers/*` and `channels/*`.
+//! REPL capabilities for `peers/*` and `channels/*`.
 
 use super::{
     workspaces::Target, OpenChannelOpts, OpenMode, DEFAULT_WAIT_TIMEOUT_SECS, MAX_WAIT_TIMEOUT_SECS,

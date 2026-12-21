@@ -21,12 +21,14 @@ def exercise(cant, stage, language):
     runner = cant.with_name(f"cant-{language}-runner")
     assert runner.is_file(), f"Cargo must install {runner.name}"
     stage.mkdir()
+    data = stage / "data"
+    data.mkdir(mode=0o700)
     config = stage / "config.json"
-    if language == "monty":  # Leave Steel on the default.
+    if language == "monty":  # Leave Janet on the default.
         config.write_text('{"language":"monty"}')
     # No inherited daemon settings or runner overrides: exercise sibling discovery.
     env = dict(PATH=os.defpath, HOME=str(stage), CANT_SOCKET=str(stage / "cant.sock"),
-               CANT_CONFIG=str(config), CANT_DATA_DIR=str(stage / "data"))
+               CANT_CONFIG=str(config), CANT_DATA_DIR=str(data))
 
     def call(*args, expect=0):
         result = subprocess.run([cant, *args], cwd=stage, env=env, capture_output=True,
@@ -35,27 +37,35 @@ def exercise(cant, stage, language):
         return result.stdout + result.stderr if expect else result.stdout
 
     try:
+        code = "(+ 2 3)" if language == "janet" else "2 + 3"
         moved_runner = runner.with_suffix(".disabled")
         runner.rename(moved_runner)
         try:
-            code = "(+ 2 3)" if language == "steel" else "2 + 3"
-            assert "runner not found" in call("repl", code, expect=1)
+            if language == "janet":
+                missing = call("daemon", expect=1)
+                expected_err = "Cannot pin Janet runner"
+            else:
+                missing = call("repl", code, expect=1)
+                expected_err = "runner not found"
+            assert expected_err in missing, missing
         finally:
             moved_runner.rename(runner)
         assert "⇒ 5" in call("repl", code)
         (stage / "sentinel").write_text("host-callback-ok")
-        if language == "steel":
-            assert "host-callback-ok" in call("repl", '(get (files/read "sentinel") (quote text))')
+        if language == "janet":
+            assert "host-callback-ok" in call("repl", '(get (files/read "sentinel") :text)')
             call("repl", '(workspace/pin "count" 12)')
-            assert "lost" in call("repl", "(let loop () (loop))", expect=1)
-            assert "lost" in call("repl", "--op", "history")
             assert "⇒ 12" in call("repl", '(get (workspace/pins) "count")')
+            assert "lost" in call("repl", "(forever nil)", expect=1)
+            assert "lost" in call("repl", "--op", "history")
+            assert "reset" in call("repl", "(+ 3 4)", expect=1).lower()
+            call("repl", "--op", "reset")
             assert "⇒ 7" in call("repl", "(+ 3 4)")
         else:
             call("repl", 'saved = files.read("sentinel", limit=1).text')
             assert "SyntaxError" in call("repl", "if :", expect=1)
-            mismatch = call("repl", "--language", "steel", "saved = None", expect=1)
-            assert "steel" in mismatch.lower() and "monty" in mismatch.lower(), mismatch
+            mismatch = call("repl", "--language", "janet", "saved = None", expect=1)
+            assert "janet" in mismatch.lower() and "monty" in mismatch.lower(), mismatch
             assert "host-callback-ok" in call("repl", "--language", "monty", "saved")
     finally:
         call("shutdown")
@@ -64,7 +74,7 @@ def exercise(cant, stage, language):
 def main():
     # Keep the socket path short enough for sockaddr_un on macOS.
     with tempfile.TemporaryDirectory(prefix="cant-", dir="/tmp") as tmp:
-        stage = Path(tmp)
+        stage = Path(tmp).resolve()
         install = stage / "install"
         subprocess.run(
             ["cargo", "install", "--locked", "--path", str(ROOT / "crates/cli"),
@@ -73,9 +83,9 @@ def main():
         )
         cant = install / "bin/cant"
         assert cant.is_file(), "Cargo must install cant"
-        for language in ("steel", "monty"):
+        for language in ("janet", "monty"):
             exercise(cant, stage / language, language)
-    print("Cargo install: Steel and Monty siblings, host callbacks, recovery and language checks OK")
+    print("Cargo install: Janet and Monty siblings, host callbacks, recovery and language checks OK")
 
 
 if __name__ == "__main__":

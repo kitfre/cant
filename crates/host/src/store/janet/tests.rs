@@ -9,16 +9,23 @@ const OFFER: Offer = Offer {
 };
 const CWD: &str = "/workspace/demo";
 
-struct Disk(tempfile::TempDir);
+struct Disk {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
 impl Disk {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        Self(dir)
+        let path = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, path }
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.path
     }
     fn open(&self) -> StateStore {
         let cfg = PersistenceConfig {
-            data_dir: Some(self.0.path().into()),
+            data_dir: Some(self.path().into()),
             max_total_mb: 1,
             ..Default::default()
         };
@@ -26,7 +33,7 @@ impl Disk {
         StateStore::open(&cfg).unwrap().0
     }
     fn db(&self) -> Connection {
-        Connection::open(self.0.path().join("cant.db")).unwrap()
+        Connection::open(self.path().join("cant.db")).unwrap()
     }
 }
 fn scope(store: &StateStore, sid: &str) -> ScopeGuard {
@@ -200,13 +207,13 @@ async fn route_changes_retire_empty_and_live_but_only_access_loss_purges_cold() 
 #[tokio::test]
 async fn private_opt_in_and_authenticated_reopen_reject_swaps_tamper_and_lost_key() {
     let disk = Disk::new();
-    let key = disk.0.path().join("janet.key");
+    let key = disk.path().join("janet.key");
     assert!(StateStore::in_memory().enable_janet().is_err());
     let store = disk.open();
-    fs::set_permissions(disk.0.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(store.enable_janet().is_err());
     assert!(!key.exists());
-    fs::set_permissions(disk.0.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(disk.path(), fs::Permissions::from_mode(0o700)).unwrap();
     store.enable_janet().unwrap();
     assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     saved(&store, &scope(&store, "a")).await;

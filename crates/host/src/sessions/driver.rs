@@ -239,7 +239,6 @@ pub enum SetModelError {
 
 #[derive(Debug, Clone)]
 pub struct InteractiveSpawnEnv {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub launch: Option<cant_protocol::daemon::ReplLaunchId>,
     pub daemon_socket: Option<PathBuf>,
     pub slot_env: std::collections::BTreeMap<String, String>,
@@ -261,7 +260,6 @@ impl InteractiveSpawnEnv {
             .env_remove("CANT_AGY_CWD")
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(launch) = &self.launch {
             cmd.env("CANT_REPL_LAUNCH", &launch.0)
                 .env_remove("CANT_ROOM_CHANNEL");

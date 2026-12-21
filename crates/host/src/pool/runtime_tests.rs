@@ -781,7 +781,7 @@ async fn broken_runner_pipe_rolls_back_only_undelivered_results() {
         ),
     ] {
         let request = json!({"type":"tool_call","runId":"r1","callId":"c1","request":{"kind":"path","path":path.split('/').collect::<Vec<_>>(),"args":args}});
-        let script = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"scheme"}}'
+        let script = r#"echo '{"type":"ready","protocolVersion":1,"runner":{"id":"demo","programFormat":"janet"}}'
 read -r frame
 if [ "$2" = false ]; then exec 0<&-; fi
 printf '%s\n' "$1"
@@ -801,7 +801,7 @@ echo '{"type":"complete","runId":"r1","ok":false}'"#;
         .with_timeouts(Duration::from_secs(3), Duration::from_secs(8));
         let execution = RunnerExecution {
             program: Program {
-                format: "scheme".into(),
+                format: "janet".into(),
                 source: "demo".into(),
                 repl: None,
             },
@@ -1079,7 +1079,7 @@ async fn rpc(socket: &Path, args: Value) -> PoolReply {
 }
 
 #[tokio::test]
-async fn pool_socket_steel_parity_and_opt_in_snapshots() {
+async fn pool_socket_repl_parity_and_opt_in_snapshots() {
     let (f, r) = init("git");
     let (mgr, ctx) = manager(&f);
     let socket = f.dir.path().join("daemon.sock");
@@ -1108,8 +1108,8 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
         .unwrap()
         .unwrap()
         .contains("workspace_pool_updated"));
-    for steel_acquire in [false, true] {
-        let grant = if steel_acquire {
+    for repl_acquire in [false, true] {
+        let grant = if repl_acquire {
             serde_json::from_value(call(&ctx, "workspaces_acquire", json!({"repo":r})).await)
                 .unwrap()
         } else {
@@ -1153,7 +1153,7 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
         })
         .await
         .unwrap();
-        if !steel_acquire {
+        if !repl_acquire {
             // Don't read while updates accumulate. An existing watcher can skip
             // revisions and a reconnect must immediately see the latest one.
             let pool = mgr.sessions().pool().manager().unwrap();
@@ -1191,7 +1191,7 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
             .unwrap();
         }
         let mut args = json!({"slotId":grant.slot_id,"leaseId":grant.lease_id,"ttlMs":450000});
-        if steel_acquire {
+        if repl_acquire {
             args["op"] = json!("renew");
             assert!(matches!(
                 rpc(&socket, args).await,
@@ -1203,13 +1203,13 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
         put(
             &grant.path,
             "base",
-            if steel_acquire { "committed" } else { "edits" },
+            if repl_acquire { "committed" } else { "edits" },
         );
-        if steel_acquire {
+        if repl_acquire {
             cmd(&grant.path, "git commit -am change");
         }
         let mut args = json!({"slotId":grant.slot_id,"leaseId":grant.lease_id});
-        let slot: SlotSummary = if steel_acquire {
+        let slot: SlotSummary = if repl_acquire {
             args["op"] = json!("release");
             let PoolReply::Updated { slot } = rpc(&socket, args).await else {
                 panic!()
@@ -1220,7 +1220,7 @@ async fn pool_socket_steel_parity_and_opt_in_snapshots() {
         };
         let mut fence =
             json!({"slotId":grant.slot_id,"leaseId":grant.lease_id,"expectedVersion":slot.version});
-        if steel_acquire {
+        if repl_acquire {
             assert_eq!(
                 call(&ctx, "workspaces_land", fence).await["state"]["kind"],
                 "idle"

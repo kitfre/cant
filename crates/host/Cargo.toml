@@ -4,12 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-janet-images = ["cant-protocol/janet-images", "dep:ring"]
-
-[target.'cfg(target_os = "linux")'.dependencies]
-ring = { version = "0.17", optional = true }
-
 [dependencies]
 async-trait = { workspace = true }
 cant-protocol = { path = "../protocol" }
@@ -22,6 +16,7 @@ ignore = { workspace = true }
 libc = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
+ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }

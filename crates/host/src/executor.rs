@@ -15,7 +15,6 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub(crate) mod janet;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,7 +58,6 @@ pub enum ExecutorError {
 }
 
 struct RunningChild {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     link: Option<janet::Link>,
     process: RunnerProcess,
     stdin: ChildStdin,
@@ -71,7 +69,6 @@ struct RunningChild {
 }
 
 pub(crate) struct Dispatch {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub scope: Option<crate::store::janet::ScopeGuard>,
     pub ctx: CallContext,
     // Includes withheld winners. Exact tool lookup must not silently fall
@@ -288,7 +285,6 @@ impl RunnerExecutor {
             stdin,
             stdout: reader,
             usage: None,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             link: None,
         })
     }
@@ -327,7 +323,6 @@ impl RunnerExecutor {
             prepared,
             Dispatch {
                 ctx,
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                 scope: None,
                 exact_tools: Default::default(),
             },
@@ -358,13 +353,13 @@ impl RunnerExecutor {
                 child.identity.program_format, language.name
             )));
         }
-        // A frozen generation must see the same ordered snapshot, even when empty.
-        let mounts = (language.mounts == crate::language::MountPolicy::Frozen).then(|| {
+        // Every guest uses frozen mounts and must see the same ordered snapshot, even when empty.
+        let mounts = Some(
             preludes
                 .iter()
                 .map(|p| (p.name.clone(), p.sha256.clone()))
-                .collect()
-        });
+                .collect(),
+        );
         if child.frozen_mounts.is_some() && child.frozen_mounts != mounts {
             return Err(PrepareError::MountsChanged);
         }
@@ -423,7 +418,6 @@ impl RunnerExecutor {
         // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
         let mut calls = JoinSet::<(ParentMessage, PendingDelivery)>::new();
         let mut line = Vec::new();
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let mut sequence = child.link.as_ref().map(|_| janet::Sequence::default());
         budget
             .write_frame(&mut child.stdin, &frame, &console)
@@ -499,7 +493,6 @@ impl RunnerExecutor {
                             console: console.clone(),
                         }
                     })?;
-                    #[cfg(all(feature = "janet-images", target_os = "linux"))]
                     if sequence.as_mut().is_some_and(|seq| !seq.accept(&msg, &line, calls.is_empty())) {
                         return Err(ExecutorError::Runtime {
                             name: "ProtocolError".into(),
@@ -614,7 +607,7 @@ impl RunnerExecutor {
     }
 }
 
-// Steel's bridge runs no guest code while any host call is pending. Credit the
+// The runner bridge runs no guest code while any host call is pending. Credit the
 // union of those intervals once, never a fresh budget for each call or frame.
 struct RunBudget {
     guest: Instant,
@@ -745,7 +738,6 @@ async fn dispatch_host_call(
     if crate::capability::is_path_disabled(&capability.meta().api_path, &ctx.disabled_namespaces) {
         return Err(CapabilityError::Disabled(capability.meta().public_name()));
     }
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     if dispatch.scope.as_ref().is_some_and(|s| s.is_revoked()) {
         return Err(CapabilityError::Disabled("revoked workspace".into()));
     }

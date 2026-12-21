@@ -1,4 +1,4 @@
-//! One dispatcher for the local workbench and the scoped Steel surface.
+//! One dispatcher for the local workbench and the scoped REPL surface.
 use crate::{
     capability::{
         Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,

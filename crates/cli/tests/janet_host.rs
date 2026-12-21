@@ -36,10 +36,8 @@ use tokio::{
 
 #[path = "janet_host/compute.rs"]
 mod compute;
-#[cfg(target_os = "linux")]
 #[path = "janet_host/durable.rs"]
 mod durable;
-#[cfg(target_os = "linux")]
 #[path = "janet_host/images.rs"]
 mod images;
 #[path = "janet_host/mounts.rs"]
@@ -84,7 +82,7 @@ fn spec() -> ExternalCapabilitySpec {
         description: "Echo a demo object.".into(),
         params_schema: json!({"type":"object"}),
         result_schema: json!({}),
-        steel_positional: None,
+        positional: None,
     }
 }
 

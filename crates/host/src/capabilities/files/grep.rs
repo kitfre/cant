@@ -86,7 +86,7 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
     let mut matches = Vec::new();
     let mut limit_reached = false;
     let mut remaining = MAX_BATCH_RESULT_BYTES - br#"{"matches":[],"limitReached":false}"#.len();
-    // Many short context lines can hit the Steel JSON node limit before the
+    // Many short context lines can hit the guest JSON node limit before the
     // byte limit. Reserve the envelope and count the larger projected hit.
     let mut nodes = 65_536 - 3;
     let mut seen = HashSet::new();

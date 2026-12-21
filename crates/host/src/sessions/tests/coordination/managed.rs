@@ -16,7 +16,7 @@ const LOCAL: &str = "demo/local";
 const GLOBAL: &str = "demo/global";
 
 fn manager(w: &World) -> Arc<ReplManager> {
-    let dir = w.fixture.dir.path();
+    let dir = w.dir.as_path();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     Arc::new(ReplManager::for_janet_admission_test(World::open(
         &w.cfg, dir,
@@ -42,7 +42,7 @@ fn spec(tool: &str) -> ExternalCapabilitySpec {
         description: "Fixture operation".into(),
         params_schema: json!({"type":"object"}),
         result_schema: json!({"type":"object"}),
-        steel_positional: None,
+        positional: None,
     }
 }
 

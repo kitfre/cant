@@ -185,7 +185,7 @@ test("reverse calls require a live TUI provider or a currently callable MCP tool
 	bridge.dispose();
 });
 
-for (const language of ["monty", "steel"] as const) {
+for (const language of ["monty", "janet"] as const) {
 	test(`SDK worker: reject nonempty ${language} leases before SDK setup`, async (t) => {
 		const client = new CantClient({ expectedLanguage: language, autoSpawn: false });
 		const ping = t.mock.method(CantClient.prototype, "ping", async () => ({ languages: [language] }));

@@ -162,7 +162,7 @@ test("bounded startup, private metadata, all operations stamped, split UTF-8 and
 test("bad guest, unsafe driver, wrong schema or changed daemon cannot negotiate or retry", async t => {
 	const wrongCode = { ...properties.code, type: "number" };
 	for (const replies of [
-		[{ ...pong, languages: ["steel"] }], [{ ...pong, drivers: ["pi"] }],
+		[{ ...pong, languages: ["monty"] }], [{ ...pong, drivers: ["pi"] }],
 		[pong, { ...info, input_schema: { ...info.input_schema, properties: { ...properties, code: wrongCode } } }],
 		[pong, info, { ...pong, pid: 7 }],
 	]) {

@@ -6,7 +6,7 @@
 
 use crate::capability::is_path_disabled;
 use crate::comms::infer_harness;
-use crate::config::{GuestClass, GuestId};
+use crate::config::GuestId;
 use crate::daemon::{pong_guest, send_daemon_request_if_running, send_guest_request};
 use crate::jobs::unified::{
     background_tool_entry, format_job_tail, format_status_markdown, format_watched_notices,
@@ -48,10 +48,10 @@ impl GuestPin {
         }
     }
 
-    pub async fn resolve(&self, socket: &Path, class: GuestClass) -> Result<GuestId, String> {
+    pub async fn resolve(&self, socket: &Path, guest: GuestId) -> Result<GuestId, String> {
         self.resolve_with(
             socket,
-            send_guest_request(socket, class, &DaemonRequest::Ping),
+            send_guest_request(socket, guest, &DaemonRequest::Ping),
         )
         .await
     }
@@ -94,11 +94,8 @@ impl GuestPin {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "janet-images"))]
 mod agy;
-#[cfg(all(target_os = "linux", feature = "janet-images"))]
 mod janet;
-#[cfg(all(target_os = "linux", feature = "janet-images"))]
 pub use janet::Direct;
 mod legacy;
 use legacy::Endpoint;
@@ -112,7 +109,7 @@ pub async fn interactive_jobs(
     guest: GuestId,
     sid: &str,
 ) -> Result<DaemonResponse, String> {
-    if !matches!(guest, GuestId::Steel | GuestId::Monty) {
+    if guest != GuestId::Monty {
         return Err(":jobs is unavailable under Janet.".into());
     }
     let pin = GuestPin::new(Some(guest));
@@ -136,11 +133,7 @@ pub struct McpTarget(Route);
 
 #[derive(Debug, Clone)]
 enum Route {
-    Legacy {
-        pin: GuestPin,
-        autostart: bool,
-    },
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    Legacy { pin: GuestPin, autostart: bool },
     Janet(janet::Client),
 }
 
@@ -161,7 +154,6 @@ fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
 }
 
 impl McpTarget {
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
     pub fn agy() -> Result<Self, String> {
         Ok(Self(Route::Janet(janet::Client::agy()?)))
     }
@@ -173,18 +165,16 @@ impl McpTarget {
     ) -> Result<Self, String> {
         check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
         match (language, session) {
-            #[cfg(all(target_os = "linux", feature = "janet-images"))]
             (None | Some(GuestId::Janet), Some(sid)) => {
                 Ok(Self(Route::Janet(janet::Client::new(Direct::new(sid)?)?)))
             }
-            #[cfg(all(target_os = "linux", feature = "janet-images"))]
             (Some(GuestId::Janet), None) => Err("Janet MCP requires an explicit --session.".into()),
-            (_, Some(_)) => Err(
-                "MCP --session requires Janet support and conflicts with other languages.".into(),
-            ),
+            (Some(GuestId::Monty), Some(_)) => {
+                Err("MCP --session requires Janet and conflicts with Monty.".into())
+            }
             (expected, None) => Ok(Self(Route::Legacy {
                 pin: GuestPin::new(expected),
-                autostart: configured.class() == GuestClass::Legacy,
+                autostart: configured == GuestId::Monty,
             })),
         }
     }
@@ -206,7 +196,6 @@ impl McpOptions {
 
     fn tools(&self, repl: Value) -> Vec<Value> {
         let mut tools = vec![repl, jobs_tool_entry(&self.disabled_namespaces)];
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
         if matches!(&self.target.0, Route::Janet(_)) {
             let jobs = &mut tools[1];
             jobs["inputSchema"]["properties"]
@@ -267,7 +256,6 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match &options.target.0 {
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
         Route::Janet(client) if client.is_agy() => client.check_agy(&options.worker_driver)?,
         _ => check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?,
     }
@@ -323,7 +311,6 @@ where
             }
         };
 
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
         if matches!(&options.target.0, Route::Janet(client)
             if matches!(msg["method"].as_str(), Some("tools/call" | "tools/list"))
             && !janet::valid_envelope(trimmed, &msg, client.is_agy()))
@@ -446,7 +433,6 @@ async fn handle_mcp_request_with_cancel(
             pin,
             autostart: *autostart,
         },
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
         Route::Janet(client) => {
             return Some(match method {
                 "initialize" => initialize(id, &params, false),
@@ -1427,7 +1413,7 @@ mod tests {
         use crate::jobs::agents::{DelegateJob, WorkerStatus};
         use crate::jobs::{JobTiming, NotifyMode};
 
-        let manager = Arc::new(ReplManager::for_test());
+        let manager = Arc::new(ReplManager::for_test_monty());
         let jobs = Arc::clone(manager.jobs());
 
         // Seed jobs across two sessions.
@@ -1718,7 +1704,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_repl_strips_agy_ui_fields_before_deserializing_request() {
-        let manager = Arc::new(ReplManager::for_test());
+        let manager = Arc::new(ReplManager::for_test_monty());
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("cant-agy-ui.sock");
@@ -1749,7 +1735,7 @@ mod tests {
                     "arguments": {
                         "op": "history",
                         "sessionId": "sess-ui",
-                        "language": "steel",
+                        "language": "monty",
                         "cwd": "/tmp",
                         "toolSummary": "Check recent history",
                         "toolAction": "Checking history",
@@ -1788,11 +1774,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("cant.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        for ids in [&[][..], &["steel", "monty"], &["python"], &["steel"]] {
+        for ids in [&[][..], &["janet", "monty"], &["python"], &["janet"]] {
             let pin = GuestPin::new(Some(GuestId::Monty));
             let (request, pinned) = tokio::join!(
                 exchange(&listener, pong(ids)),
-                pin.resolve(&socket, GuestClass::Legacy)
+                pin.resolve(&socket, GuestId::Monty)
             );
             assert_eq!(request["type"], "ping");
             assert!(pinned.is_err(), "{ids:?}");
@@ -1829,7 +1815,7 @@ mod tests {
             let list = request(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/list"})).await;
             assert_eq!(list["result"]["tools"][0]["description"], "Monty");
             let mut call = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"repl", "arguments":{"op":"eval", "code":"1 + 1"}}});
-            for bad in [json!("steel"), json!(null), json!(42)] {
+            for bad in [json!("janet"), json!(null), json!(42)] {
                 call["params"]["arguments"]["language"] = bad;
                 let err = request(&call).await;
                 assert_eq!(err["result"]["isError"], true);
@@ -1943,7 +1929,7 @@ mod tests {
     async fn mcp_background_tool_run_watch_and_cancel() {
         use cant_protocol::daemon::HarnessKind;
 
-        let manager = Arc::new(ReplManager::for_test());
+        let manager = Arc::new(ReplManager::for_test_monty());
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("cant-bg-test.sock");

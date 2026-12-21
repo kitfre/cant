@@ -69,11 +69,10 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(tool, "cargo")
         self.assertTrue({"--offline", "--locked"}.issubset(args))
         if args[0] == "metadata":
-            self.assertIn("cant/janet", args)
+            self.assertNotIn("--features", args)
             self.assertEqual(args[args.index("--filter-platform") + 1], "x86_64-unknown-linux-gnu")
             return json.dumps({"packages": self.dependencies})
-        self.assertEqual(args[:8], ("rustc", "--locked", "--offline", "--release", "-p", "cant",
-                                   "--features", "janet"))
+        self.assertEqual(args[:6], ("rustc", "--locked", "--offline", "--release", "-p", "cant"))
         name = args[args.index("--bin") + 1]
         stamp = env.get("CANT_BUILD_JANET_PRODUCERS")
         self.calls.append((name, env.get("CANT_BUILD_JANET_SHA256"), stamp))
@@ -96,7 +95,7 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(manifest["janet_producers"], [])
         self.assertEqual(manifest["janet_runner_commit"], self.args.commit)
         self.assertIsNone(manifest["previous_package_sha256"])
-        self.assertEqual(self.calls, [("cant-janet-runner", None, None), ("cant-steel-runner", None, None),
+        self.assertEqual(self.calls, [("cant-janet-runner", None, None),
                                       ("cant-monty-runner", None, None), ("cant", pin, None)])
         with self.assertRaises(ValueError):
             pkg.verify(out, "0" * 64)
@@ -146,7 +145,7 @@ class PackageTest(unittest.TestCase):
             self.assertEqual(current["janet_runner_commit"], origin)
             self.assertEqual(current["previous_package_sha256"], self.args.expect_previous)
             self.assertEqual(current["janet_sha256"], prior["janet_sha256"])
-            self.assertEqual(self.calls, [("cant-steel-runner", None, None), ("cant-monty-runner", None, None),
+            self.assertEqual(self.calls, [("cant-monty-runner", None, None),
                                           ("cant", prior["janet_sha256"], ",".join(producers))])
             pkg.verify(self.args.upgrade_from, self.args.expect_previous)
             self.args.upgrade_from, self.args.expect_previous = out, expect

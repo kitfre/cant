@@ -4,7 +4,6 @@ use crate::{
     capability::CapabilityCatalog,
     language::{GuestLanguage, Language, MountNames, MAX_MOUNT_GLOBALS},
 };
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 use cant_protocol::runner::janet::{MountId, MAX_MOUNTS};
 use cant_protocol::runner::{MountedPrelude, PreludeCheck, MAX_PRELUDE_SOURCE_BYTES};
 use sha2::{Digest, Sha256};
@@ -53,7 +52,6 @@ impl Registry {
         self.active().map(|_| ())
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub(crate) fn matches(&self, rows: &[MountedPrelude]) -> bool {
         self.active
             .as_ref()
@@ -72,9 +70,9 @@ impl Registry {
             .unwrap()
             .push(MountedPrelude {
                 name: "demo".into(),
-                language: "steel".into(),
+                language: "janet".into(),
                 preview_kinds: vec![kind.into()],
-                source: "(define demo/value 1)".into(),
+                source: "(def demo/value 1)".into(),
                 exports: vec![],
                 sha256: String::new(),
             });
@@ -217,7 +215,6 @@ pub fn validate_mounts(language: Language, mounts: &[MountedPrelude]) -> Result<
 
 /// Encode an already validated snapshot for the private Janet image socket.
 /// Hash the exact ordered bytes sent to the worker, including an empty array.
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub fn encode_janet_mounts(rows: &[MountedPrelude]) -> Result<(MountId, Vec<u8>), String> {
     let mut bytes = vec![0; MAX_MOUNTS];
     let mut out = std::io::Cursor::new(&mut bytes[..]);
@@ -388,7 +385,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[test]
     fn janet_mount_bytes_are_domain_bound_and_bounded() {
         let (empty, bytes) = encode_janet_mounts(&[]).unwrap();
@@ -418,12 +414,12 @@ mod tests {
 
     #[test]
     fn runner_snapshot_binds_metadata_order_and_unique_names() {
-        use crate::language::STEEL;
+        use crate::language::TEST_JANET;
         let mount = |name: &str| {
             let mut p = MountedPrelude {
                 name: name.into(),
-                language: STEEL.id.into(),
-                source: format!("(define {name} 1)"),
+                language: TEST_JANET.id.into(),
+                source: format!("(def {name} 1)"),
                 preview_kinds: vec![],
                 exports: vec![export(name)],
                 sha256: String::new(),
@@ -432,16 +428,16 @@ mod tests {
             p
         };
         let mut pair = [mount("alpha"), mount("beta")];
-        validate_mounts(STEEL, &[]).unwrap();
-        validate_mounts(STEEL, &pair).unwrap();
+        validate_mounts(TEST_JANET, &[]).unwrap();
+        validate_mounts(TEST_JANET, &pair).unwrap();
         pair.reverse();
-        assert!(validate_mounts(STEEL, &pair).is_err());
+        assert!(validate_mounts(TEST_JANET, &pair).is_err());
         pair.reverse();
         pair[1].name = "alpha".into();
-        assert!(validate_mounts(STEEL, &pair).is_err());
+        assert!(validate_mounts(TEST_JANET, &pair).is_err());
         pair[1].name = "beta".into();
         pair[1].exports[0].doc = Some("Changed".into());
-        assert!(validate_mounts(STEEL, &pair).is_err());
+        assert!(validate_mounts(TEST_JANET, &pair).is_err());
     }
 
     #[tokio::test]
@@ -569,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn mounted_names_survive_guest_switch_and_unmount_independently() {
-        use crate::language::{STEEL, TEST_MONTY};
+        use crate::language::{TEST_JANET, TEST_MONTY};
         let dir = tempfile::tempdir().unwrap();
         let cfg = PersistenceConfig {
             enabled: true,
@@ -578,7 +574,7 @@ mod tests {
         };
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         for (lang, source, exports) in [
-            (STEEL, "(define n 1)", vec![]),
+            (TEST_JANET, "(def n 1)", vec![]),
             (
                 TEST_MONTY,
                 "def _demo__n(): return 2",
@@ -616,8 +612,8 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            Registry::new(Some(&store), STEEL).snapshot().unwrap()[0].source,
-            "(define n 1)"
+            Registry::new(Some(&store), TEST_JANET).snapshot().unwrap()[0].source,
+            "(def n 1)"
         );
         store.shutdown();
     }
@@ -721,16 +717,16 @@ mod tests {
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         let store = StateStore::open(&cfg).unwrap().0;
         for (name, binding) in [
-            ("a", "demo/a"),
-            ("b", "demo/b"),
-            ("c", "demo/a"),
-            ("d", "demo/d"),
+            ("a", "demo.a"),
+            ("b", "demo.b"),
+            ("c", "demo.a"),
+            ("d", "demo.d"),
         ] {
             let mut p = MountedPrelude {
                 name: name.into(),
-                language: "steel".into(),
+                language: "monty".into(),
                 preview_kinds: vec![],
-                source: format!("(define {binding} 1)"),
+                source: format!("def _{name}(): return 1"),
                 exports: vec![PreludeExport {
                     name: binding.into(),
                     signature: binding.into(),
@@ -738,7 +734,7 @@ mod tests {
                 }],
                 sha256: String::new(),
             };
-            p.sha256 = validate(&p, crate::language::STEEL).unwrap();
+            p.sha256 = validate(&p, crate::language::TEST_MONTY).unwrap();
             store.commit(StoreOp::MountPrelude(p)).unwrap();
         }
         store.shutdown();
@@ -752,13 +748,13 @@ mod tests {
         let store = StateStore::open(&cfg).unwrap().0;
         let other = Language {
             id: "other",
-            ..crate::language::STEEL
+            ..crate::language::TEST_MONTY
         };
         assert!(Registry::new(Some(&store), other)
             .snapshot()
             .unwrap()
             .is_empty());
-        let loaded = Registry::new(Some(&store), crate::language::STEEL)
+        let loaded = Registry::new(Some(&store), crate::language::TEST_MONTY)
             .snapshot()
             .unwrap();
         assert_eq!(

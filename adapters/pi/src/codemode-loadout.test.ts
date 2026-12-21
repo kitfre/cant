@@ -15,8 +15,8 @@ import { CantClient } from "./client.ts";
 import { createCantPiExtension, type CantMode } from "./index.ts";
 
 test("Pi codemode composes with Cant's refreshed description without changing active tools", async (t) => {
-	const cases: [CantMode, "on" | "only", string[], "steel" | "monty"][] = [
-		["strict", "on", ["repl", "codemode"], "steel"],
+	const cases: [CantMode, "on" | "only", string[], "janet" | "monty"][] = [
+		["strict", "on", ["repl", "codemode"], "janet"],
 		["strict", "on", ["codemode", "repl"], "monty"],
 		["strict", "only", ["repl", "codemode"], "monty"],
 		["off", "on", ["repl", "codemode"], "monty"],

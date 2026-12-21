@@ -380,7 +380,7 @@ mod tests {
             workspace: Some(WorkspaceSummary {
                 session_id: "codex-019b-thread-1".into(),
                 cwd: "/workspace/cant".into(),
-                language: "steel".into(),
+                language: "janet".into(),
                 workspace_id: "abcd1234-5678".into(),
                 generation: 3,
                 active: true,

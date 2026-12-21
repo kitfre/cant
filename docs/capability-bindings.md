@@ -8,8 +8,8 @@ parameter/result schemas and `arguments`. Don't write a second guest signature.
 - `Arguments::positional(&["prompt", "items"])` also permits those fields in that
   order. They still accept keywords. Only the schema determines requiredness.
 - `Arguments::fields(&["task"], &[("timeoutSec", "timeoutSeconds")])` gives a wire
-  field a preferred logical name. Steel accepts `#:timeout-seconds` and the
-  default `#:timeout-sec`; both encode `timeoutSec`.
+  field a preferred logical name. Janet accepts `:timeout-seconds` and
+  `:timeout-sec`; both encode `timeoutSec`.
 - `Arguments::Spread` sends a list, not an object.
 
 `CapabilityMeta::call_shape()` in `capability/arguments.rs` derives an ordered
@@ -28,16 +28,15 @@ receives the whole admitted catalog so it can resolve name collisions. Its
 help for that submission. Tool info builds its own plan using the same rules,
 including frame preflight. A plan contains metadata, not authority: dispatch
 still checks the live route. See [live changes](../README.md#live-capability-changes).
-The adapter edge retains `steelPositional` and the contract byte encoding;
+The adapter edge uses `positional` and the contract byte encoding;
 omission and an explicit empty array are distinct.
 
-Steel and Monty project the same `api_path` (`["files", "read"]`). For example,
-`(files/read "README.md" #:limit 1)` and `files.read("README.md", limit=1)` both send
+Janet and Monty project the same `api_path` (`["files", "read"]`). For example,
+`(files/read "README.md" :limit 1)` and `files.read("README.md", limit=1)` both send
 `{"path":"README.md","limit":1}`. On the wire, `totalLines` keeps its spelling.
 A display name is not a wire path, and an operation need not have the same
 name as its exact tool.
-Steel's slash/kebab spelling, dotted `tools.*` fallback, `x-steel-symbols`
-and macros are guest-specific.
+Janet's slash/kebab spelling and keyword arguments are guest-specific.
 
 ## Monty SDK
 
@@ -72,8 +71,8 @@ the actual guest runners.
 ## Adding a language
 
 A provider is compiled in, not loaded from a user script. Keep the interpreter
-out of the host process. Follow `crates/lang-steel` and `crates/lang-monty` for
-projection and `crates/cli/{steel,monty}` for the separate runner binaries.
+out of the host process. Follow `crates/lang-janet` and `crates/lang-monty` for
+projection and `crates/cli/{janet,monty}` for the separate runner binaries.
 
 1. Implement `GuestLanguage` from `crates/host/src/language.rs`: stable ID,
    display name, program format, runner command, collision key, projection and
@@ -101,6 +100,6 @@ projection and `crates/cli/{steel,monty}` for the separate runner binaries.
 Exercise the real catalog and runner: compare help to encoded arguments, check
 reserved names, opaque schemas and collisions, and test disabled paths, stale
 aliases, oversized frames, failed mounts and cross-language restarts. For a
-Steel-specific example, run the built-in and argument encoding tests with
-`cargo test --locked -p cant --bin cant-steel-runner bindings::`. See
+Janet-specific example, run the built-in and argument encoding tests with
+`cargo test --locked -p cant --bin cant-janet-runner`. See
 `crates/cli/tests/lifecycle.rs` for end-to-end policy and runner tests.

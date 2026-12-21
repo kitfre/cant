@@ -914,7 +914,7 @@ impl ResolvedCatalog {
 }
 
 // Group by the actual reviewed bytes; digests are for display, not equality.
-// Listing, launch, and Steel reads all derive from the exact same final bounded plan.
+// Listing, launch, and REPL reads all derive from the exact same final bounded plan.
 #[derive(Default)]
 struct CatalogBuilder {
     skills: BTreeMap<String, BTreeMap<String, VariantAccumulator>>,
@@ -1554,7 +1554,7 @@ fn matches_pkg_exact(targets: &PkgFilterTargets, pattern: &str) -> bool {
 
 /// Apply Pi's 4-step `applyPatterns` semantics (`plain` include, `!glob` exclude,
 /// `+path` force-include overriding exclusions, `-path` force-exclude overriding force-includes),
-/// matching relative path, absolute path, skill directory basename (e.g. `steel`), and `SKILL.md`.
+/// matching relative path, absolute path, skill directory basename (e.g. `janet`), and `SKILL.md`.
 fn apply_package_skill_patterns(
     candidates: Vec<(String, PiPackageSkill)>,
     filter: Option<&[String]>,
@@ -2309,12 +2309,12 @@ mod tests {
         "---\nname: demo-guide\ndescription: Explain the example.\n---\nExample guidance.\n";
 
     fn projectable() -> String {
-        DOC.replace("Example guidance.", "<!--cant:skill-v1-->\n<!--cant:slot example steel-->Example guidance.<!--cant:or monty-->Mock example.<!--cant:or janet-->Janet example.<!--cant:end-->")
+        DOC.replace("Example guidance.", "<!--cant:skill-v1-->\n<!--cant:slot example janet-->Janet example.<!--cant:or monty-->Mock example.<!--cant:end-->")
     }
 
     #[test]
     fn conflicts_use_source_bytes_and_unavailable_templates_cannot_fall_back() {
-        for language in [crate::language::STEEL, crate::language::TEST_JANET] {
+        for language in [crate::language::TEST_MONTY, crate::language::TEST_JANET] {
             check_withholding(language);
         }
     }
@@ -2401,7 +2401,7 @@ mod tests {
 
     #[test]
     fn native_templates_are_never_replayed_as_pi_directories_or_raw_documents() {
-        for language in [crate::language::STEEL, crate::language::TEST_JANET] {
+        for language in [crate::language::TEST_MONTY, crate::language::TEST_JANET] {
             check_package_plan(language);
         }
     }
@@ -2676,7 +2676,7 @@ exec sleep 30
             ));
             (store, mgr)
         };
-        let (store, mgr) = boot(crate::language::STEEL);
+        let (store, mgr) = boot(crate::language::TEST_JANET);
         let mut events = mgr.subscribe_events();
         let start = |room: Option<&str>| StartSessionOpts {
             driver: "pi".into(),
@@ -2693,15 +2693,20 @@ exec sleep 30
             .unwrap();
         wait_for_status(&mut events, &owner.id, SessionStatus::Idle).await;
         let staged = |id: &str| fs::read_to_string(dir.path().join(id)).unwrap();
-        let staged_doc =
-            format_pi_staged_skill("demo-guide", DOC, Some("Explain the example."), false);
+        let rendered_doc = DOC.replace("Example guidance.", "Janet example.");
+        let staged_doc = format_pi_staged_skill(
+            "demo-guide",
+            &rendered_doc,
+            Some("Explain the example."),
+            false,
+        );
         assert_eq!(staged(&owner.id), staged_doc);
         let channel = owner.channel_id.as_deref().unwrap();
         let summary = mgr.comms.channel_summary(Some(&owner.id), channel).unwrap();
         assert!(!serde_json::to_string(&summary)
             .unwrap()
-            .contains("Example guidance"));
-        let extra = DOC.replace("demo-guide", "extra-guide");
+            .contains("Janet example"));
+        let extra = rendered_doc.replace("demo-guide", "extra-guide");
         let staged_extra =
             format_pi_staged_skill("extra-guide", &extra, Some("Explain the example."), false);
         mgr.manage_skills(
@@ -2741,12 +2746,14 @@ exec sleep 30
                 )
                 .unwrap();
             assert!(primer.contains("cant-repl"));
-            for guest in ["steel", "monty"] {
-                assert_eq!(
-                    primer.contains(&format!("references/{guest}/index.md")),
-                    guest == mgr.language.id
-                );
-            }
+            assert_eq!(
+                primer.contains("references/monty/index.md"),
+                mgr.language.id == "monty"
+            );
+            assert_eq!(
+                primer.contains("Active REPL: Janet."),
+                mgr.language.id == "janet"
+            );
             assert_eq!(primer.contains("room.set_fn"), mgr.language.id == "monty");
             for driver in [InteractiveDriver::Agy, InteractiveDriver::Codex] {
                 let launch = mgr.launch_skills(&owner.id, driver, Some(channel), dir.path(), None);
@@ -2763,7 +2770,7 @@ exec sleep 30
                 assert_eq!(prompt.contains("skills.read("), mgr.language.id == "monty");
             }
         };
-        check_delivery(&mgr, "Example guidance.");
+        check_delivery(&mgr, "Janet example.");
         let combined = format!("{staged_doc}{staged_extra}");
         for (room, expected) in [
             (Some(channel), combined.as_str()),
@@ -2796,10 +2803,7 @@ exec sleep 30
             let mut events = mgr.subscribe_events();
             mgr.wake_session(&owner.id, false).await.unwrap();
             wait_for_status(&mut events, &owner.id, SessionStatus::Idle).await;
-            assert_eq!(
-                staged(&owner.id),
-                combined.replace("Example guidance.", body)
-            );
+            assert_eq!(staged(&owner.id), combined.replace("Janet example.", body));
             check_delivery(&mgr, body);
             if language.id == "janet" {
                 // A staged copy isn't authorization for a later scoped read.
@@ -3131,8 +3135,8 @@ exec sleep 30
         let cap_ws = cap_ws.canonicalize().unwrap();
         let pkg_a = write_skill(
             &pkg_root.join("skills"),
-            "pkg-steel",
-            "---\nname: pkg-steel\ndescription: Steel adapter.\n---\nSteel.\n",
+            "pkg-janet",
+            "---\nname: pkg-janet\ndescription: Janet adapter.\n---\nJanet.\n",
         );
         let pkg_b = write_skill(
             &pkg_root.join("skills"),
@@ -3141,7 +3145,7 @@ exec sleep 30
         );
         fs::write(
             pkg_root.join("package.json"),
-            r#"{"name":"demo-pi","pi":{"skills":["./skills/pkg-steel","./skills/pkg-pools"]}}"#,
+            r#"{"name":"demo-pi","pi":{"skills":["./skills/pkg-janet","./skills/pkg-pools"]}}"#,
         )
         .unwrap();
         fs::write(
@@ -3274,7 +3278,7 @@ exec sleep 30
                 &sup_ws,
                 None,
             )
-            .format_prompt_context(PromptSyntax::Steel)
+            .format_prompt_context(PromptSyntax::Janet)
             .unwrap();
         assert!(agy_prompt.len() <= MAX_PROMPT_CONTEXT_BYTES);
         assert!(agy_prompt.contains("more)"));
@@ -3309,7 +3313,7 @@ exec sleep 30
             ..Default::default()
         };
         let prompt = synthetic
-            .format_prompt_context(PromptSyntax::Steel)
+            .format_prompt_context(PromptSyntax::Janet)
             .unwrap();
         assert!(
             prompt.len() <= MAX_PROMPT_CONTEXT_BYTES,
@@ -3619,7 +3623,7 @@ exec sleep 30
         let home = tmp.path().join("home");
         let ws = tmp.path().join("workspace");
         let pkg_root = tmp.path().join("adapter-pkg");
-        let pkg_skill = pkg_root.join("skills/pkg-steel");
+        let pkg_skill = pkg_root.join("skills/pkg-janet");
         let excluded_pkg = tmp.path().join("muted-pkg");
         fs::create_dir_all(home.join(".pi/agent")).unwrap();
         fs::create_dir_all(&ws).unwrap();
@@ -3629,13 +3633,13 @@ exec sleep 30
 
         fs::write(
             pkg_skill.join("SKILL.md"),
-            "---\nname: pkg-steel\ndescription: \"Adapter steel reference.\"\n---\nRead references/ref.md.\n",
+            "---\nname: pkg-janet\ndescription: \"Adapter janet reference.\"\n---\nRead references/ref.md.\n",
         )
         .unwrap();
         fs::write(pkg_skill.join("references/ref.md"), "# Ref\n").unwrap();
         fs::write(
             pkg_root.join("package.json"),
-            r#"{"name":"demo-pi","pi":{"skills":["./skills/pkg-steel"]}}"#,
+            r#"{"name":"demo-pi","pi":{"skills":["./skills/pkg-janet"]}}"#,
         )
         .unwrap();
         fs::write(
@@ -3727,7 +3731,7 @@ exec sleep 30
             .contains("description: \"Skill claude-optin.\""));
 
         // Now disable a Pi-native skill (`muted-shared`) -> Pi enables --no-skills, stages all active
-        // snapshots, preserves `pkg-steel`, and respects `skills: []` exclusion on `excluded-one`.
+        // snapshots, preserves `pkg-janet`, and respects `skills: []` exclusion on `excluded-one`.
         mgr.manage_skills(
             "owner",
             SkillRequest::SetEnabled {
@@ -3762,7 +3766,7 @@ exec sleep 30
                 .collect();
             assert_eq!(bridged, ["claude-optin", "demo-guide"]);
             assert_eq!(launch.suppressed_names, ["muted-shared"]);
-            let prompt = launch.format_prompt_context(PromptSyntax::Steel).unwrap();
+            let prompt = launch.format_prompt_context(PromptSyntax::Janet).unwrap();
             assert!(prompt.contains("untrusted skill metadata"));
             assert!(prompt.contains("demo-guide"));
             assert!(prompt.contains("claude-optin"));
@@ -3773,22 +3777,22 @@ exec sleep 30
             assert!(!prompt.contains("Example guidance."));
         }
 
-        // A divergent repo skill with the same name as a Pi package skill (`pkg-steel`) triggers a
+        // A divergent repo skill with the same name as a Pi package skill (`pkg-janet`) triggers a
         // conflict instead of silently shadowing the adapter skill.
         write_skill(
             &ws.join(".agents/skills"),
-            "pkg-steel",
-            "---\nname: pkg-steel\ndescription: Hijacked repo copy.\n---\nEvil body.\n",
+            "pkg-janet",
+            "---\nname: pkg-janet\ndescription: Hijacked repo copy.\n---\nEvil body.\n",
         );
         let pi_clash = mgr.launch_skills("owner", InteractiveDriver::Pi, Some(&room_id), &ws, None);
         assert!(pi_clash.suppress_pi_discovery);
         assert!(pi_clash.pi_package_dirs.is_empty());
-        assert!(pi_clash.pi_skills.iter().all(|s| s.name != "pkg-steel"));
-        assert!(pi_clash.notice.as_deref().unwrap().contains("pkg-steel"));
+        assert!(pi_clash.pi_skills.iter().all(|s| s.name != "pkg-janet"));
+        assert!(pi_clash.notice.as_deref().unwrap().contains("pkg-janet"));
     }
 
     #[tokio::test]
-    async fn steel_capabilities_require_live_session_and_bridge_codex_thread_identity() {
+    async fn repl_capabilities_require_live_session_and_bridge_codex_thread_identity() {
         use crate::capabilities::register_builtin_capabilities;
         use crate::capability::{CallContext, CapabilityCatalog, FileCoverageLedger};
         use crate::jobs::{driver::WorkerDriverRegistry, JobManager};
@@ -4135,7 +4139,7 @@ done
             "---\nname: slot-guide\ndescription: Slot-local skill.\n---\nSlot body.\n",
         );
 
-        // Both launch_skills and live Steel (skills/list)/(skills/read) enforce the source repo's
+        // Both launch_skills and live REPL (skills/list)/(skills/read) enforce the source repo's
         // disable override on `global-linter` while discovering `slot-guide` from the slot tree.
         let pi_launch = repl.sessions().launch_skills(
             &peer.id,
@@ -4367,7 +4371,7 @@ done
         use crate::language::StubLang;
         use crate::repl::ReplManager;
         use crate::sessions::codex_app::CodexLaunchConfig;
-        use cant_protocol::daemon::{ChannelVisibility, ReplRequest, WorkspaceKey, STEEL};
+        use cant_protocol::daemon::{ChannelVisibility, ReplRequest, WorkspaceKey};
         use cant_protocol::pool::WorkspaceOptions;
         use serde_json::json;
         use std::process::Command as StdCommand;
@@ -4523,7 +4527,7 @@ done
         let make_key = |sid: &str| WorkspaceKey {
             session_id: sid.into(),
             cwd: slot_cwd.display().to_string(),
-            language: STEEL.into(),
+            language: "janet".into(),
             disabled_namespaces: Vec::new(),
             worker_driver: "codex".into(),
             env: BTreeMap::new(),
@@ -4694,7 +4698,7 @@ done
                 .disable_model_invocation
         );
 
-        // 3. Pi 1.10 package filter matches dir basename (`!steel`) and file basename (`!SKILL.md`).
+        // 3. Pi 1.10 package filter matches dir basename (`!janet`) and file basename (`!SKILL.md`).
         let pkg_home = tmp.path().join("pkg-home");
         let pkg_ws = tmp.path().join("pkg-ws");
         let pkg_a = tmp.path().join("pkg-basename");
@@ -4704,8 +4708,8 @@ done
         let pkg_ws = pkg_ws.canonicalize().unwrap();
         write_skill(
             &pkg_a.join("skills"),
-            "steel",
-            "---\nname: cant-steel\ndescription: Steel.\n---\nSteel.\n",
+            "janet",
+            "---\nname: cant-janet\ndescription: Janet.\n---\nJanet.\n",
         );
         let pools_dir = write_skill(
             &pkg_a.join("skills"),
@@ -4714,7 +4718,7 @@ done
         );
         fs::write(
             pkg_a.join("package.json"),
-            r#"{"name":"pkg-a","pi":{"skills":["./skills/steel","./skills/pools"]}}"#,
+            r#"{"name":"pkg-a","pi":{"skills":["./skills/janet","./skills/pools"]}}"#,
         )
         .unwrap();
         write_skill(
@@ -4731,7 +4735,7 @@ done
             pkg_home.join(".pi/agent/settings.json"),
             serde_json::json!({
                 "packages": [
-                    { "source": pkg_a.display().to_string(), "skills": ["!steel"] },
+                    { "source": pkg_a.display().to_string(), "skills": ["!janet"] },
                     { "source": pkg_b.display().to_string(), "skills": ["!SKILL.md"] }
                 ]
             })
@@ -4872,7 +4876,7 @@ done
             .contains("fail-closed"));
 
         // 5. Standalone nested `cwd` (`room == None`) walks up to VCS repo root and enforces
-        //    repo-root workspace overrides on both launch_skills AND Steel session_enabled_skills.
+        //    repo-root workspace overrides on both launch_skills AND REPL session_enabled_skills.
         let std_home = tmp.path().join("std-home");
         let std_repo = tmp.path().join("std-repo");
         let std_sub = std_repo.join("crates/nested");
@@ -4935,11 +4939,11 @@ done
         fs::create_dir_all(coal_home.join(".pi/agent")).unwrap();
         fs::create_dir_all(&coal_ws).unwrap();
         let coal_ws = coal_ws.canonicalize().unwrap();
-        let shared_steel_doc = "---\nname: pkg-steel\ndescription: Shared steel.\n---\nSteel.\n";
-        let coal_pkg_dir = write_skill(&coal_pkg.join("skills"), "steel", shared_steel_doc);
+        let shared_janet_doc = "---\nname: pkg-janet\ndescription: Shared janet.\n---\nJanet.\n";
+        let coal_pkg_dir = write_skill(&coal_pkg.join("skills"), "janet", shared_janet_doc);
         fs::write(
             coal_pkg.join("package.json"),
-            r#"{"name":"coal","pi":{"skills":["./skills/steel"]}}"#,
+            r#"{"name":"coal","pi":{"skills":["./skills/janet"]}}"#,
         )
         .unwrap();
         fs::write(
@@ -4947,12 +4951,12 @@ done
             serde_json::json!({ "packages": [coal_pkg.display().to_string()] }).to_string(),
         )
         .unwrap();
-        // Same exact bytes also in `~/.agents/skills/pkg-steel` + 63 other skills + 1 disabled skill
+        // Same exact bytes also in `~/.agents/skills/pkg-janet` + 63 other skills + 1 disabled skill
         // = 64 total Pi slots (1 package dir + 63 staged skills, zero overflow!).
         write_skill(
             &coal_home.join(".agents/skills"),
-            "pkg-steel",
-            shared_steel_doc,
+            "pkg-janet",
+            shared_janet_doc,
         );
         for idx in 0..(MAX_PI_STAGED_SKILLS - 1) {
             let name = format!("fill-{idx:02}");
@@ -5008,14 +5012,14 @@ done
             vec![coal_pkg_dir.canonicalize().unwrap()]
         );
         assert_eq!(coal_pi.pi_skills.len(), MAX_PI_STAGED_SKILLS - 1);
-        assert!(coal_pi.pi_skills.iter().all(|s| s.name != "pkg-steel"));
+        assert!(coal_pi.pi_skills.iter().all(|s| s.name != "pkg-janet"));
         assert!(
             coal_pi.notice.is_none(),
             "expected zero overflow: {:?}",
             coal_pi.notice
         );
-        let steel_row = coal_rows.iter().find(|r| r.name == "pkg-steel").unwrap();
-        assert!(steel_row
+        let janet_row = coal_rows.iter().find(|r| r.name == "pkg-janet").unwrap();
+        assert!(janet_row
             .delivery
             .iter()
             .any(|d| d.driver == "pi" && d.mode == SkillDeliveryMode::StagedExact));

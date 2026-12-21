@@ -5,13 +5,11 @@ use std::{
 use tempfile::{Builder, TempDir};
 use tokio::process::{Child, Command};
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 mod janet;
 
 #[derive(Clone)]
 pub enum RunnerExecutable {
     Path(PathBuf),
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     PinnedJanet(janet::PinnedJanet),
 }
 
@@ -31,7 +29,6 @@ impl std::fmt::Display for RunnerExecutable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Path(path) => write!(f, "{}", path.display()),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Self::PinnedJanet(_) => f.write_str("pinned Janet runner"),
         }
     }
@@ -59,7 +56,6 @@ impl RunnerCommand {
         // Resolve relative overrides before changing the child's working directory.
         let mut command = match &self.executable {
             RunnerExecutable::Path(path) => Command::new(std::path::absolute(path)?),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             RunnerExecutable::PinnedJanet(pin) => pin.command(),
         };
         command.args(&self.args);
@@ -88,7 +84,6 @@ impl RunnerCommand {
     }
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 impl RunnerCommand {
     pub(crate) fn spawn_janet(
         &self,
@@ -103,7 +98,10 @@ impl RunnerCommand {
         if !exe.metadata()?.is_file() || exe.as_raw_fd() < 3 || fd < 3 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        #[cfg(target_os = "linux")]
         let mut command = Command::new(janet::proc_fd(&exe));
+        #[cfg(not(target_os = "linux"))]
+        let mut command = Command::new(self.executable.janet_exec_path()?);
         command.arg(format!("{}{fd}", cant_protocol::runner::janet::FD_ARG));
         // SAFETY: only async-signal-safe fcntl in the child. Never clear
         // CLOEXEC in the parent, which may be launching unrelated processes.

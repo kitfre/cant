@@ -205,7 +205,6 @@ impl Worker {
         let driver = worker_driver(args, &ctx.worker_driver)?;
         // A launch-bound interactive adapter is not a one-shot worker. Never
         // fall back to an unrelated Pi registration, even for direct callers.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if driver.trim() == "pi" && ctx.sessions.janet_launches_enabled() {
             return Err(CapabilityError::exec(
                 "WorkerUnavailable",

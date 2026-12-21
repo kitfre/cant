@@ -32,7 +32,7 @@ async function preparePrompt(
 	selectedTools: string[],
 	loadedSkills: Skill[],
 	hiddenTools: string[] = [],
-	language: GuestId = "steel",
+	language: GuestId = "janet",
 ) {
 	t.mock.method(CantClient.prototype, "ping", async () => ({ languages: [language] }));
 	t.mock.method(CantClient.prototype, "attachAdapter", async () => ({ updateCapabilities() {}, close() {} }));

@@ -22,15 +22,19 @@ pub(super) async fn language(root: &Path, seed: bool) -> JanetLanguage {
             .unwrap();
         io::copy(&mut fs::File::open(WORKER).unwrap(), &mut copy).unwrap();
         drop(copy);
-        let target = RunnerExecutable::pin_janet(&path, expected).unwrap();
+        let target = RunnerExecutable::pin_janet(&path, Some(expected)).unwrap();
 
-        // Truncate the very inode we pinned: keeping the original fd is not sufficient.
-        fs::write(&path, b"not a runner").unwrap();
-        assert!(RunnerExecutable::pin_janet(&path, expected).is_err());
-        if !seed {
-            fs::remove_file(&path).unwrap();
-            assert!(RunnerExecutable::pin_janet(&path, expected).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            // Truncate the very inode we pinned: keeping the original fd is not sufficient.
+            fs::write(&path, b"not a runner").unwrap();
+            assert!(RunnerExecutable::pin_janet(&path, Some(expected)).is_err());
+            if !seed {
+                fs::remove_file(&path).unwrap();
+                assert!(RunnerExecutable::pin_janet(&path, Some(expected)).is_err());
+            }
         }
+        let _ = seed;
         target
     })
     .await

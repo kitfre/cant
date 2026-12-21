@@ -1,5 +1,5 @@
 //! Unified job inspection/control across scripts and delegates:
-//! - Steel capabilities: `jobs/list`, `jobs/tail`, `jobs/cancel`
+//! - REPL capabilities: `jobs/list`, `jobs/tail`, `jobs/cancel`
 //! - Shared MCP `jobs` tool schema, typed request parser, and markdown formatters.
 
 use crate::capability::{
@@ -441,7 +441,7 @@ pub fn background_tool_entry(worker_driver: &str) -> Value {
     })
 }
 
-fn steel_job(job: &JobSummary) -> Value {
+fn guest_job(job: &JobSummary) -> Value {
     json!({
         "id": job.id,
         "kind": job.kind,
@@ -486,7 +486,7 @@ impl Capability for JobsList {
         );
         let total = all.len();
         let active_count = all.iter().filter(|j| is_active_status(&j.status)).count();
-        let page: Vec<Value> = all.iter().skip(offset).take(limit).map(steel_job).collect();
+        let page: Vec<Value> = all.iter().skip(offset).take(limit).map(guest_job).collect();
         let returned = page.len();
         Ok(json!({
             "jobs": page,
@@ -527,7 +527,7 @@ impl Capability for JobsTail {
             )
             .map_err(|e| CapabilityError::exec("JobError", e.to_string()))?;
 
-        let mut result = steel_job(&tail.summary);
+        let mut result = guest_job(&tail.summary);
         result["output"] = Value::String(tail.output);
         Ok(result)
     }
@@ -559,7 +559,7 @@ impl Capability for JobsCancel {
     }
 }
 
-fn steel_job_schema() -> Value {
+fn guest_job_schema() -> Value {
     json!({
         "type": "object",
         "required": ["id", "kind", "name", "status", "elapsedMs", "startedAtMs", "finishedAtMs", "summary"],
@@ -596,7 +596,7 @@ pub fn register(catalog: &CapabilityCatalog) {
             "type": "object",
             "required": ["jobs", "total", "activeCount", "offset", "limit", "returned", "hasMore"],
             "properties": {
-                "jobs": { "type": "array", "items": steel_job_schema() },
+                "jobs": { "type": "array", "items": guest_job_schema() },
                 "total": { "type": "integer" },
                 "activeCount": { "type": "integer" },
                 "offset": { "type": "integer" },

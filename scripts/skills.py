@@ -9,9 +9,8 @@ import subprocess
 
 
 SOURCES = Path("skill-sources")
-LEGACY = ("steel", "monty")
-NATIVE = (*LEGACY, "janet")
-PROFILES = {"pi": NATIVE, "codex": LEGACY, "antigravity": NATIVE}
+NATIVE = ("janet", "monty")
+PROFILES = {"pi": NATIVE, "codex": NATIVE, "antigravity": NATIVE}
 JANET_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
 REPL_HEADER = """---
 name: cant-repl
@@ -94,26 +93,15 @@ def guide(cant, guest, profile):
         return docs
 
     # Both MCP packages disable delegates. Antigravity also uses its own
-    # background tool and disables web search. Strip Pi-only Steel sections.
+    # background tool and disables web search.
     _, docs["jobs.md"] = render(cant, f"{profile}-jobs.md", guest)
-    if guest == "steel":
-        text = docs["channels.md"]
-        start = text.index("## Spawning Workers With `#:channel`")
-        end = text.index("## Managed Sessions & Shared Rooms", start)
-        docs["channels.md"] = text[:start] + text[end:]
-        if profile == "antigravity":
-            before, heading, web = docs["http.md"].partition("\n## Public web search and pages\n")
-            if not heading or re.search(r"^ {0,3}#{1,2}(?:[ \t]|$)", web, re.MULTILINE):
-                raise SystemExit("http.md: expected public web to be the final section")
-            docs["http.md"] = before
     return docs
 
 
 def check_content(root, docs, disabled):
     wrong_guest = {
-        "steel": r"```python|\bMonty\b|\b\w+_\w+\s*\(|\bresults?\(|\b\w+\.\w+\(|\binputs\[",
-        "monty": r"```scheme|\bSteel\b|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",
-        "janet": (r"```(?:python|scheme)|\b(?:Steel|Monty)\b|#[tf]\b|#:|\binputs\[|\b\w+\.\w+\("
+        "monty": r"```scheme|#[tf]\b|#:|\((?:define\b|[\w-]+/|last-result\b|results?\b(?!\.))",
+        "janet": (r"```(?:python|scheme)|\bMonty\b|#[tf]\b|#:|\binputs\[|\b\w+\.\w+\("
                   r"|\b\w+_\w+\(|\((?:define|lambda|last-result|room/set(?:-fn)?|background/start|system/exec)\b"),
     }
     for name, text in docs.items():
@@ -152,7 +140,7 @@ def main():
     if pi["skills"] != ["../../skills/repl", "../../skills/pools"]:
         raise SystemExit("Unexpected Pi skill registration")
     pools = {guest: render(args.cant, "pools.md", guest) for guest in NATIVE}
-    pool_header = pools["steel"][0]
+    pool_header = pools["janet"][0]
     if any(header != pool_header for header, _ in pools.values()):
         raise SystemExit("Expected one neutral pool header")
     problems = []

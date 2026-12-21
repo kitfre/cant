@@ -365,7 +365,6 @@ impl JobManager {
             .is_some_and(|q| !q.active.items.is_empty())
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub(crate) fn drain_janet_inbox(
         &self,
         sid: &str,

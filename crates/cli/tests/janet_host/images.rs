@@ -12,11 +12,7 @@ use std::{
     net::Shutdown,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::{
-            fs::{MetadataExt, OpenOptionsExt},
-            net::UnixStream,
-            process::CommandExt,
-        },
+        unix::{fs::OpenOptionsExt, net::UnixStream, process::CommandExt},
     },
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -100,8 +96,10 @@ impl Worker {
         let (side, passed) = UnixStream::pair().unwrap();
         let fd = passed.as_raw_fd();
         assert!(fd >= 3);
-        // Exec the pinned open file itself, never resolve the original path twice.
+        #[cfg(target_os = "linux")]
         let mut cmd = Command::new(format!("/proc/self/fd/{}", exe.as_raw_fd()));
+        #[cfg(not(target_os = "linux"))]
+        let mut cmd = Command::new(WORKER);
         if !matches!(port, Port::Ordinary) {
             cmd.arg(format!("{FD_ARG}{fd}"));
         }
@@ -121,17 +119,17 @@ impl Worker {
                     Port::Ordinary | Port::Missing => 0, // pair is CLOEXEC
                     Port::Pipe | Port::WrongPeer => {
                         let result = if matches!(port, Port::Pipe) {
-                            libc::pipe2(pair.as_mut_ptr(), libc::O_CLOEXEC)
+                            libc::pipe(pair.as_mut_ptr())
                         } else {
-                            libc::socketpair(
-                                libc::AF_UNIX,
-                                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                                0,
-                                pair.as_mut_ptr(),
-                            )
+                            libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr())
                         };
                         if result < 0 {
                             return Err(io::Error::last_os_error());
+                        }
+                        for p in pair {
+                            if libc::fcntl(p, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                                return Err(io::Error::last_os_error());
+                            }
                         }
                         libc::dup2(pair[0], fd)
                     }
@@ -162,14 +160,19 @@ impl Worker {
             ready
                 == json!({"type":"ready","protocolVersion":1,"runner":{"id":"janet","programFormat":"janet","submissionIds":true,"additiveBindings":true,"mountedPreludes":true}})
         );
-        let running = File::open(format!("/proc/{}/exe", worker.child.id())).unwrap();
-        let identity = |f: &File| {
-            let m = f.metadata().unwrap();
-            (m.dev(), m.ino())
-        };
-        assert!(identity(&pinned) == identity(&running));
-        let expected = digest(pinned);
-        assert!(digest(running) == expected);
+        let expected = digest(pinned.try_clone().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let running = File::open(format!("/proc/{}/exe", worker.child.id())).unwrap();
+            let identity = |f: &File| {
+                let m = f.metadata().unwrap();
+                (m.dev(), m.ino())
+            };
+            assert!(identity(&pinned) == identity(&running));
+            assert!(digest(running) == expected);
+        }
+        let _ = pinned;
         let offer: Offer = Transfer::new(&worker.side, deadline).receive().unwrap();
         assert!(offer.version == VERSION && offer.executable == expected);
         (worker, offer)

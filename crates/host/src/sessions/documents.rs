@@ -84,7 +84,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn only_local_kea_can_publish_and_only_explicit_members_can_read_in_steel() {
+    async fn only_local_kea_can_publish_and_only_explicit_members_can_read() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = PersistenceConfig {
             data_dir: Some(dir.path().into()),

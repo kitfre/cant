@@ -40,7 +40,6 @@ fn context() -> (CallContext, Arc<Calls>) {
     (ctx, calls)
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 #[tokio::test]
 async fn checkpoints_deny_pi_before_attachment_job_or_worker_permit() {
     use crate::adapter::{AdapterHub, AdapterWorkerDriver};

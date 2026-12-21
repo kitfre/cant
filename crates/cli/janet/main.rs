@@ -2,10 +2,9 @@
 //! synchronous call; a transport failure discards the VM rather than replaying.
 mod bindings;
 mod compute;
-#[cfg(target_os = "linux")]
 mod image;
 mod mounts;
-#[path = "../steel/process_setup.rs"]
+#[path = "../process_setup.rs"]
 mod process_setup;
 mod values;
 
@@ -60,7 +59,6 @@ fn eval_frame(mut message: Child, limit: usize) -> io::Result<String> {
 struct Wire {
     input: BufReader<File>,
     output: File,
-    #[cfg(target_os = "linux")]
     inherited: Option<image::Inherited>,
 }
 
@@ -205,7 +203,6 @@ impl Wire {
                 mounted_preludes: true,
             },
         })?;
-        #[cfg(target_os = "linux")]
         let mut images = if let Some(port) = self.inherited.take() {
             let (channel, mounts) = port
                 .admit(&mut vm, &mut registry, &mut last_submission)
@@ -256,7 +253,6 @@ impl Wire {
                 last_submission = id.get();
             }
             let is_eval = matches!(op, RunnerReplOp::Eval { .. });
-            #[cfg(target_os = "linux")]
             if let Some(port) = &mut images {
                 if is_eval && id.is_none() {
                     return Err(io::Error::other("Missing Janet submission ID"));
@@ -287,7 +283,6 @@ impl Wire {
             } else {
                 self.send(&message)?;
             }
-            #[cfg(target_os = "linux")]
             if let Some(port) = &images {
                 port.save(&mut vm, registry.high_water(), last_submission)
                     .map_err(|_| io::Error::other("Janet image transfer failed"))?;
@@ -320,18 +315,12 @@ fn main() -> io::Result<()> {
             };
         }
     }
-    #[cfg(target_os = "linux")]
     let inherited = image::inherited()?;
     let (input, output) = process_setup::private_protocol()?;
     process_setup::resource_limits()?;
-    #[cfg(not(target_os = "linux"))]
-    if std::env::args_os().len() != 1 {
-        return Err(io::Error::other("Unexpected argument"));
-    }
     let mut wire = Wire {
         input: BufReader::new(input),
         output,
-        #[cfg(target_os = "linux")]
         inherited,
     };
     let result = wire.run();

@@ -34,8 +34,10 @@ def exercise(cant, guest, work):
     config = work / "config.json"
     config.write_text(json.dumps({"language": guest}))
     path = work / "cant.sock"
+    data = work / "data"
+    data.mkdir(mode=0o700)
     env = dict(PATH=os.defpath, HOME=str(work), TMPDIR=str(work), CANT_SOCKET=str(path),
-               CANT_CONFIG=str(config), CANT_DATA_DIR=str(work / "data"))
+               CANT_CONFIG=str(config), CANT_DATA_DIR=str(data))
     (work / "README.md").write_text("# Sample\n## Install\n")
     (work / "src").mkdir()
     (work / "tests").mkdir()
@@ -45,11 +47,14 @@ def exercise(cant, guest, work):
         return subprocess.run(argv, cwd=work, env=env, check=True, timeout=30,
                               input=data, stdout=subprocess.PIPE).stdout
 
-    def request(body, session="guide", disabled=()):
+    def reply_for(body, session="guide", disabled=()):
         key = dict(sessionId=session, cwd=str(work), language=guest, disabledNamespaces=disabled)
         reply = rpc(path, type="repl", key=key, request=body)
         assert reply.get("status") == "ok", reply
-        return reply["rawValue"]
+        return reply
+
+    def request(body, session="guide", disabled=()):
+        return reply_for(body, session=session, disabled=disabled)["rawValue"]
 
     def evaluate(code):
         return request(dict(op="eval", code=code))
@@ -76,25 +81,23 @@ def exercise(cant, guest, work):
             assert request(json.loads(literal))["preview"] == "[7]"
             assert evaluate("results.last()[0]")["preview"] == "7"
         else:
-            browse, = fences(guide / "index.md", "scheme", "Browse source first")
-            assert "TODO" in evaluate(browse)["preview"]
-            scan, = fences(guide / "files.md", "scheme", "Browse without shell pipelines")
+            read_lines, doc_call = fences(guide / "index.md", "janet", "Read a few lines")
+            assert "## Install" in evaluate(read_lines)["preview"]
+            assert "(files/read" in reply_for(dict(op="eval", code=doc_call))["text"]
+            scan, = fences(guide / "files.md", "janet", "Find the relevant lines")
             evaluate(scan)
-            assert evaluate("(get (car hits) 'line)")["preview"] == "2"
-            literal, double = fences(guide / "repl.md", "json", "Small, explicit submissions")
-            assert request(json.loads(literal))["preview"] == "3"
-            assert request(json.loads(double))["preview"] == "(2 4 6)"
-            assert evaluate("(last-result)")["preview"] == "(2 4 6)"
+            literal, = fences(guide / "repl.md", "json", "Pass text without quoting it as code")
+            assert "(+ 1 2)" in request(json.loads(literal))["preview"]
 
         # Check the CLI examples as two guest submissions, never as a shell script.
-        steel, python = fences(readme, "sh", "Working with data")
-        words = shlex.split(python if monty else steel)
+        janet_sh, python = fences(readme, "sh", "Working with data")
+        words = shlex.split(python if monty else janet_sh)
         assert len(words) == 10
         for offset, expected in [(0, "1"), (5, "## Install")]:
             assert words[offset:offset + 4] == ["cant", "repl", "--language", guest]
             assert expected in evaluate(words[offset + 4])["preview"]
-        steel_input, monty_input = fences(readme, "json", "Working with data")
-        assert request(json.loads(monty_input if monty else steel_input))["preview"] == "5"
+        janet_input, monty_input = fences(readme, "json", "Working with data")
+        assert request(json.loads(monty_input if monty else janet_input))["preview"] == "5"
 
         # Probe the profile's public spellings without invoking any of them.
         for profile, filename in [("codex", ".mcp.json"), ("antigravity", "mcp_config.json")]:
@@ -102,10 +105,14 @@ def exercise(cant, guest, work):
             args = mcp["mcpServers"]["cant"]["args"]
             disabled = [args[i + 1] for i, arg in enumerate(args) if arg == "--disable"]
             names = ["agents.start", "jobs.start", "web.search", "jobs.list"] if monty else [
-                "agents/start", "background/start", "web/search", "jobs/list"]
+                "agents/start", "jobs/start", "web/search", "jobs/list"]
             for name, visible in zip(names, [False, profile == "codex", profile == "codex", True]):
-                meta = request(dict(op="describe", name=name), profile, disabled)
-                assert (meta["kind"] != "missing") == visible, (profile, name, meta)
+                reply = rpc(path, type="repl",
+                            key=dict(sessionId=profile, cwd=str(work), language=guest,
+                                     disabledNamespaces=disabled),
+                            request=dict(op="describe", name=name))
+                found = reply.get("status") == "ok" and reply["rawValue"]["kind"] != "missing"
+                assert found == visible, (profile, name, reply)
 
         # Use a fresh workspace after mounting. Compute separately, with no live bridge.
         mounts = map(json.loads, fences(readme, "json", "Client-mounted helpers and previews"))
@@ -119,7 +126,7 @@ def exercise(cant, guest, work):
         if monty:
             assert "view" not in request(dict(op="eval", code=json.dumps(expected)), "preview")
         source = ("lambda state: demo.card(state['label'])" if monty
-                  else "(lambda (s) (demo/card (get s 'label)))")
+                  else '(fn [s] (demo/card (get s "label")))')
         payload = dict(language=guest, source=source, state={"label": "North"},
                        preludes=rpc(path, type="list_preludes")["preludes"])
         assert json.loads(run(runner, "--room-compute", data=json.dumps(payload).encode())) == expected
@@ -137,8 +144,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cant-guide-", dir="/var/tmp") as tmp:
         subprocess.run([sys.executable, "-I", "scripts/skills.py", "--cant", cant, "--check"],
                        check=True, cwd=ROOT, env=dict(PATH=os.defpath, HOME=tmp, TMPDIR=tmp))
-        for guest in ("steel", "monty"):
-            work = Path(tmp) / guest
+        for guest in ("janet", "monty"):
+            work = Path(tmp).resolve() / guest
             work.mkdir()
             exercise(cant, guest, work)
 

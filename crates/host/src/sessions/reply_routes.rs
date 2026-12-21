@@ -97,7 +97,7 @@ impl Routes {
         if specs.len() > 16
             || specs.iter().any(|s| {
                 s.tool_name.len() > 1024
-                    || !serde_json::to_vec(&(&s.params_schema, &s.steel_positional))
+                    || !serde_json::to_vec(&(&s.params_schema, &s.positional))
                         .is_ok_and(|shape| shape.len() <= MAX_INPUT_SHAPE_BYTES)
                     || !is_valid_api_path(&s.api_path)
                     || s.api_path.len() < 2
@@ -272,7 +272,7 @@ mod tests {
             description: "Select an item".into(),
             params_schema: json!({"type":"object","properties":{"item":{"type":"string"}}}),
             result_schema: json!({"type":"object"}),
-            steel_positional: Some(vec!["item".into()]),
+            positional: Some(vec!["item".into()]),
         }
     }
     fn capability(snapshot: Snapshot) -> ClientCapability {

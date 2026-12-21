@@ -221,7 +221,6 @@ impl StateStore {
         slot: &mut SlotRecord,
         binding: Option<BindingChange>,
     ) -> Result<(), PoolError> {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         let registry = self.janet.clone();
         let old = slot.version;
         let mut next = slot.clone();
@@ -282,7 +281,6 @@ impl StateStore {
                 }
                 Ok(next)
             }).inspect(|_slot| {
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                 registry.revoke_slot(&_slot.id.0);
             })
         }).await?;

@@ -174,7 +174,6 @@ fn stale_peers_are_hidden_by_default_unless_push_or_include_stale() {
     assert!(agy.stale);
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 #[test]
 fn repl_route_access_is_exact_and_managed_owners_cannot_lend_membership() {
     let hub = CommsHub::new();
@@ -265,7 +264,6 @@ fn repl_route_access_is_exact_and_managed_owners_cannot_lend_membership() {
     assert!(hub.check_repl_route("visitor", id, &epoch).is_ok());
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 #[test]
 fn repl_route_changes_only_after_successful_transitions() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,7 +367,6 @@ fn queued_post(update: Option<DaemonEvent>) -> (ChannelSummary, ChannelMessage) 
     }
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 #[test]
 fn queued_channel_update_drops_cleared_posts_not_newer_summaries() {
     let hub = CommsHub::new();
@@ -430,7 +427,6 @@ fn queued_channel_update_preserves_legacy_coalescing_and_rechecks_access() {
     assert_eq!(channel.message_count, 0);
     assert!(channel.repl_route_epoch.is_none());
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     hub.enable_repl_routes();
     hub.send_message("owner", cwd, id, "private".into())
         .unwrap();
@@ -1688,7 +1684,7 @@ async fn guest_boundary_rejected_function_reads_do_not_create_or_advance_cursors
 async fn room_functions_keep_their_guest_across_restart_and_cas() {
     use crate::{
         config::PersistenceConfig,
-        language::{STEEL, TEST_MONTY},
+        language::{TEST_JANET, TEST_MONTY},
         store::StateStore,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -1704,34 +1700,34 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
         Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
         (store, ctx)
     };
-    let (store, steel) = boot(STEEL);
-    let room = steel
+    let (store, janet) = boot(TEST_JANET);
+    let room = janet
         .comms
         .open_private_room("author", "writer", dir.path(), None, Default::default())
         .unwrap();
     let cap = |name: &str| {
-        steel
+        janet
             .catalog
             .get_by_api_path(&["room".into(), name.into()])
             .unwrap()
     };
     let (set, set_fn, get) = (cap("set"), cap("setFn"), cap("get"));
     let data = json!({"kind":"fn", "source":"not code"});
-    set.call(&steel, json!({"name":"room/data", "value":data}))
+    set.call(&janet, json!({"name":"room/data", "value":data}))
         .await
         .unwrap();
     let first = set_fn
         .call(
-            &steel,
-            json!({"name":"room/f", "source":"(lambda (x) x)", "language":"monty"}),
+            &janet,
+            json!({"name":"room/f", "source":"(fn [x] x)", "language":"monty"}),
         )
         .await
         .unwrap();
     assert_eq!(
-        get.call(&steel, json!({"key":"room/f", "meta":true}))
+        get.call(&janet, json!({"key":"room/f", "meta":true}))
             .await
             .unwrap()["language"],
-        "steel"
+        "janet"
     );
     store.shutdown();
     // Historical rows have no language field. They must never inherit the current guest.
@@ -1757,9 +1753,9 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("requires steel"));
+        assert!(err.to_string().contains("requires janet"));
     }
-    let update = json!({"name":"room/f", "source":"lambda x: x", "basedOn":first["rev"], "language":"steel"});
+    let update = json!({"name":"room/f", "source":"lambda x: x", "basedOn":first["rev"], "language":"janet"});
     let second = set_fn.call(&monty, update.clone()).await.unwrap();
     assert!(set_fn.call(&monty, update).await.is_err());
     assert_eq!(
@@ -1767,9 +1763,9 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
         "monty"
     );
     store.shutdown();
-    let (store, steel) = boot(STEEL);
+    let (store, janet) = boot(TEST_JANET);
     let err = get
-        .call(&steel, json!({"key":"room/f", "meta":true}))
+        .call(&janet, json!({"key":"room/f", "meta":true}))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("requires monty"));
@@ -1777,12 +1773,12 @@ async fn room_functions_keep_their_guest_across_restart_and_cas() {
         key: "room/f".into(),
         revision: second["rev"].as_u64().unwrap(),
     };
-    assert!(steel
+    assert!(janet
         .comms
-        .room_computation("author", &room.id, &pin, None, "steel")
+        .room_computation("author", &room.id, &pin, None, "janet")
         .is_err());
     assert_eq!(
-        steel
+        janet
             .comms
             .room_computation("author", &room.id, &pin, None, "monty")
             .unwrap()
@@ -1939,7 +1935,7 @@ async fn room_env_public_only_checks_the_exact_room_at_read_time() {
 
 #[tokio::test]
 async fn room_env_only_janet_revision_mismatches_are_typed_conflicts() {
-    use crate::language::{Language, MountPolicy, STEEL, TEST_MONTY};
+    use crate::language::{TEST_JANET, TEST_MONTY};
     let dir = tempfile::tempdir().unwrap();
     let cfg = crate::config::PersistenceConfig {
         enabled: true,
@@ -1964,13 +1960,7 @@ async fn room_env_only_janet_revision_mismatches_are_typed_conflicts() {
     let snapshot = || hub.room_env_snapshot(Some("author"), &room.id).unwrap();
     let before = snapshot();
     let updates = hub.subscribe_env_updates();
-    let janet = Language {
-        id: "janet",
-        name: "Janet",
-        program_format: "janet",
-        mounts: MountPolicy::Frozen,
-    };
-    for language in [STEEL, TEST_MONTY, janet] {
+    for language in [TEST_MONTY, TEST_JANET] {
         Arc::get_mut(&mut ctx.sessions).unwrap().language = language;
         let expected = if language.id == "janet" {
             "RoomRevisionConflict"
@@ -2901,7 +2891,7 @@ async fn private_room_checks_membership_before_lookup_mutation_and_worker_admiss
         assert!(hub.close_channel(sid, ch, None).is_err());
         assert!(hub.room_env_snapshot(Some(sid), ch).is_err());
         assert!(hub
-            .room_env_get(sid, Some(ch), "room/goal", "steel")
+            .room_env_get(sid, Some(ch), "room/goal", "janet")
             .is_err());
         assert!(hub.room_env_history(sid, Some(ch), 5).is_err());
         assert!(hub
@@ -2988,7 +2978,7 @@ async fn private_room_ui_requires_aware_adapter_and_sends_trusted_context_id() {
         description: "Read pane".into(),
         params_schema: json!({}),
         result_schema: json!({}),
-        steel_positional: None,
+        positional: None,
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let (legacy, rejected) = hub.attach(

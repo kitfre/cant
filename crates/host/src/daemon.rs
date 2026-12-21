@@ -2,7 +2,7 @@
 //! live event subscriptions (`Subscribe`), and bidirectional reverse-RPC (`AttachAdapter`).
 
 use crate::comms::env::CasExpectation;
-use crate::config::{CantConfig, GuestClass, GuestId};
+use crate::config::{CantConfig, GuestId};
 use crate::jobs::NotifyMode;
 use crate::repl::{ReplManager, ReplTarget};
 use crate::sessions::DocumentCaller;
@@ -568,7 +568,6 @@ pub(crate) async fn handle_client(
                 languages: vec![manager.language().identity().id.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             DaemonRequest::CheckAgyLaunchV1 {
                 session_id,
                 cwd,
@@ -582,10 +581,6 @@ pub(crate) async fn handle_client(
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
-            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-            DaemonRequest::CheckAgyLaunchV1 { .. } => DaemonResponse::Error {
-                message: "Managed Janet launches are unavailable".into(),
-            },
             DaemonRequest::Status => {
                 let workspaces = manager.list_workspaces().await;
                 let auto_rotate_percent = manager.sessions().global_auto_rotate_percent();
@@ -786,7 +781,7 @@ pub(crate) async fn handle_client(
                     .comms()
                     .list_channels(session_id.as_deref(), include_closed),
             },
-            // Trusted local control socket only. Never expose as a Steel capability.
+            // Trusted local control socket only. Never expose as a REPL capability.
             DaemonRequest::Conversation {
                 session_id,
                 handle,
@@ -1997,7 +1992,6 @@ impl<'a> AdapterConnection<'a> {
                 capabilities,
                 worker_driver,
             } if unstamped_adapter_frame(frame) => {
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
                 {
                     let sessions = manager.sessions();
                     sessions.check_legacy_adapter(&session_id).ok()?;
@@ -2018,7 +2012,6 @@ impl<'a> AdapterConnection<'a> {
                 );
                 (session, rejected, None)
             }
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             DaemonRequest::AttachManagedV1 {
                 adapter_id,
                 session_id,
@@ -2064,7 +2057,6 @@ impl<'a> AdapterConnection<'a> {
             _ => return Err(()),
         };
         match (self.revision, request) {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             (
                 Some(last),
                 DaemonRequest::UpdateManagedCapabilitiesV1 {
@@ -2130,14 +2122,11 @@ async fn run_adapter_connection(
 
     let (tx, mut outbound) = mpsc::channel(64);
     let (mut connection, ack) = AdapterConnection::attach(manager, request, frame, tx).ok_or(())?;
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     let closed = connection
         .session
         .managed_closed()
         .cloned()
         .unwrap_or_else(|| shutdown.clone());
-    #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
-    let closed = shutdown;
 
     // ACKs precede the next read or queued invocation. All writes (including
     // the first ACK) must be interruptible without retrying a partial frame.
@@ -2708,7 +2697,7 @@ fn checked_executable(path: &Path) -> Result<PathBuf, String> {
 
 enum Launch<'a> {
     Auto,
-    Guest(GuestClass),
+    Guest(GuestId),
     Restart(GuestId),
     Relaunch(Option<&'a Path>),
 }
@@ -2740,7 +2729,7 @@ fn daemon_command(socket_path: &Path, launch: Launch<'_>) -> Result<std::process
         .unwrap_or_default();
     let guest = cfg.validated_language()?;
     let active_dir = match launch {
-        Launch::Guest(class) if guest.class() != class => {
+        Launch::Guest(expected) if guest != expected => {
             return Err(format!(
                 "Daemon now configured for {}; reload the client.",
                 guest.as_str()
@@ -2753,7 +2742,6 @@ fn daemon_command(socket_path: &Path, launch: Launch<'_>) -> Result<std::process
         _ => None,
     };
     // Never turn an invalid relative Janet override into a valid absolute one.
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
     if guest == GuestId::Janet {
         crate::store::StateStore::preflight_janet(&cfg.persistence, &abs_socket, active_dir)?;
     }
@@ -2776,7 +2764,6 @@ fn daemon_command(socket_path: &Path, launch: Launch<'_>) -> Result<std::process
         }
     }
     cmd.env("CANT_SOCKET", &abs_socket);
-    absolutize_env_path(&mut cmd, "CANT_STEEL_RUNNER");
     absolutize_env_path(&mut cmd, "CANT_MONTY_RUNNER");
     strip_ephemeral_daemon_env(&mut cmd);
     #[cfg(unix)]
@@ -2853,19 +2840,16 @@ pub async fn connect_or_spawn(socket_path: &Path) -> Result<UnixStream, String> 
 
 // Try the running listener first. Only fallback may read a new selector, and
 // it must still agree with the class selected when the client was opened.
-pub(crate) async fn connect_for_guest(
-    path: &Path,
-    class: GuestClass,
-) -> Result<UnixStream, String> {
-    connect_with_command(path, || daemon_command(path, Launch::Guest(class))).await
+pub(crate) async fn connect_for_guest(path: &Path, guest: GuestId) -> Result<UnixStream, String> {
+    connect_with_command(path, || daemon_command(path, Launch::Guest(guest))).await
 }
 
 pub async fn send_guest_request(
     path: &Path,
-    class: GuestClass,
+    guest: GuestId,
     request: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    exchange_on_stream(connect_for_guest(path, class).await?, request).await
+    exchange_on_stream(connect_for_guest(path, guest).await?, request).await
 }
 
 async fn connect_with_command(
@@ -2919,9 +2903,9 @@ pub(crate) mod tests {
             return;
         }
         for (languages, accepted) in [
-            (vec!["steel"], true),
+            (vec!["janet"], true),
             (vec!["monty"], false),
-            (vec!["steel", "monty"], false),
+            (vec!["janet", "monty"], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("rpc");
@@ -2963,7 +2947,7 @@ pub(crate) mod tests {
             };
             let (result, _winner) = timeout(Duration::from_secs(3), async {
                 tokio::join!(
-                    restart_daemon(&path, StopMode::Immediate, GuestId::Steel),
+                    restart_daemon(&path, StopMode::Immediate, GuestId::Janet),
                     serve
                 )
             })
@@ -3802,7 +3786,7 @@ pub(crate) mod tests {
         let key = WorkspaceKey {
             session_id: "visitor".into(),
             cwd: "/workspace/demo".into(),
-            language: "steel".into(),
+            language: "janet".into(),
             disabled_namespaces: vec![],
             worker_driver: "pi".into(),
             env: Default::default(),
@@ -4210,7 +4194,7 @@ pub(crate) mod tests {
                 description: "global ping".into(),
                 params_schema: serde_json::json!({ "type": "object" }),
                 result_schema: serde_json::json!({ "type": "object" }),
-                steel_positional: None,
+                positional: None,
             }],
             worker_driver: None,
         };
@@ -4273,7 +4257,7 @@ pub(crate) mod tests {
                     description: "bad hyphen".into(),
                     params_schema: serde_json::json!({ "type": "object" }),
                     result_schema: serde_json::json!({ "type": "object" }),
-                    steel_positional: None,
+                    positional: None,
                 },
                 ExternalCapabilitySpec {
                     tool_name: "ui/split".into(),
@@ -4281,7 +4265,7 @@ pub(crate) mod tests {
                     description: "valid".into(),
                     params_schema: serde_json::json!({ "type": "object" }),
                     result_schema: serde_json::json!({ "type": "object" }),
-                    steel_positional: None,
+                    positional: None,
                 },
             ],
             worker_driver: None,
@@ -4318,7 +4302,7 @@ pub(crate) mod tests {
                 description: "bad hyphen".into(),
                 params_schema: serde_json::json!({ "type": "object" }),
                 result_schema: serde_json::json!({ "type": "object" }),
-                steel_positional: None,
+                positional: None,
             }],
         };
         w.write_all(format!("{}\n", serde_json::to_string(&update).unwrap()).as_bytes())
@@ -4727,7 +4711,7 @@ pub(crate) mod tests {
         assert!(manager.list_workspaces().await.is_empty());
 
         // The session ID and language survive a restart, but the workspace ID does not.
-        key.language = "steel".into();
+        key.language = "janet".into();
         key.disabled_namespaces = vec!["files".into()];
         let history = cant_protocol::daemon::ReplRequest::History {
             id: None,

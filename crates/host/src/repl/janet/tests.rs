@@ -113,19 +113,22 @@ impl Idle {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
+        let path = dir.path().canonicalize().unwrap();
         let cfg = PersistenceConfig {
             enabled: true,
-            data_dir: Some(dir.path().into()),
+            data_dir: Some(path.clone()),
             ..Default::default()
         };
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         let (store, notice) = StateStore::open(&cfg).unwrap();
-        assert!(notice.is_none() && store.is_persistent() && store.data_dir() == Some(dir.path()));
+        assert!(
+            notice.is_none() && store.is_persistent() && store.data_dir() == Some(path.as_path())
+        );
         if mounted {
             use sha2::{Digest, Sha256};
             let mut row = cant_protocol::runner::MountedPrelude {
                 name: "demo".into(),
-                language: "steel".into(),
+                language: "janet".into(),
                 preview_kinds: vec![],
                 source: "(define demo/value 1)".into(),
                 exports: vec![],
@@ -145,7 +148,7 @@ impl Idle {
         let mounts = crate::sessions::encode_janet_mounts(&rows).unwrap().0;
         let key = WorkspaceKey {
             session_id: "demo-idle".into(),
-            cwd: dir.path().to_str().unwrap().into(),
+            cwd: path.to_str().unwrap().into(),
             language: mgr.language.identity().id.into(),
             disabled_namespaces: vec![],
             worker_driver: "demo".into(),
@@ -255,7 +258,7 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
             description: name.into(),
             params_schema: json!({}),
             result_schema: json!({}),
-            steel_positional: None,
+            positional: None,
         };
         let (_, rejected) = ws.adapters.attach(
             name.into(),
@@ -931,7 +934,7 @@ async fn reservation_overflow_does_not_downgrade_or_publish_a_turn() {
             description: String::new(),
             params_schema: json!({}),
             result_schema: json!({}),
-            steel_positional: None,
+            positional: None,
         }],
         tx,
     );

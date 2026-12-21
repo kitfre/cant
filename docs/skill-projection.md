@@ -11,7 +11,7 @@ name: demo
 description: Read the example file
 ---
 <!--cant:skill-v1-->
-Inspect it with <!--cant:slot read steel-->`(files/read "example.txt")`<!--cant:or monty-->`files.read("example.txt").text`<!--cant:end-->.
+Inspect it with <!--cant:slot read janet-->`(get (files/read "example.txt") :text)`<!--cant:or monty-->`files.read("example.txt").text`<!--cant:end-->.
 ```
 
 Use the strict four-line workbench header with a language-neutral, plain
@@ -26,14 +26,13 @@ lowercase ASCII slugs (start with a letter, digits and single hyphens allowed,
 64 bytes max). Only the selected bytes replace the slot; put entire fenced
 examples, including their language labels, inside it. There are no includes,
 nested slots, code execution, Markdown parsing, escaping or recursive
-substitutions. Include every guest the template supports in **every** slot: `steel`,
-`monty` and `janet` for the shared pool guide. Older readers do not select variants.
+substitutions. Include every guest the template supports in **every** slot: `janet`
+and `monty` for the shared pool guide. Older readers do not select variants.
 
 ```sh
 cargo build --locked -p cant --bin cant
-target/debug/cant skills render --language steel < skill-sources/pools.md
-target/debug/cant skills render --language monty < skill-sources/pools.md
 target/debug/cant skills render --language janet < skill-sources/pools.md
+target/debug/cant skills render --language monty < skill-sources/pools.md
 ```
 
 The offline command reads one complete UTF-8 skill (at most 256 KiB) and writes
@@ -61,8 +60,8 @@ Codex and Antigravity skills is advisory, not an access boundary. Don't register
 a plain native copy alongside its same-named managed source.
 
 Each bundled profile exposes one `cant-repl` and one `cant-pools` landing page.
-Both point to plain `references/<guest>/index.md` guides. Root, Pi and Antigravity
-include Janet; Codex covers Steel and Monty only. Only follow the
+Both point to plain `references/<guest>/index.md` guides for Janet and Monty.
+Only follow the
 one matching the live tool. Reference files are not skills. Do not advertise a
 second guest or bypass disabled, conflicted or unavailable skills via other copies.
 
@@ -75,7 +74,7 @@ python3 scripts/skills.py
 python3 scripts/skills.py --check  # also runs in CI
 ```
 
-- Edit `skill-sources/{steel,monty,janet}/` for guest-specific REPL guides. Use
+- Edit `skill-sources/{janet,monty}/` for guest-specific REPL guides. Use
   sibling links. The generator writes `skills/{repl,pools}/` for Pi and
   `adapters/{codex,antigravity}/skills/cant-{repl,pools}/` for MCP clients.
 - Edit `skill-sources/pools.md` for shared pool guidance. The generator uses

@@ -11,41 +11,19 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "lowercase")]
 pub enum GuestId {
     #[default]
-    Steel,
+    Janet,
     Monty,
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
-    Janet,
-}
-
-/// Steel and Monty can follow each other's configured daemon. Crossing
-/// into or out of Janet requires a new selection, including on reconnect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuestClass {
-    Legacy,
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
-    Janet,
 }
 
 impl GuestId {
-    pub fn class(self) -> GuestClass {
-        match self {
-            Self::Steel | Self::Monty => GuestClass::Legacy,
-            #[cfg(all(target_os = "linux", feature = "janet-images"))]
-            Self::Janet => GuestClass::Janet,
-        }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
-    const EXPECTED: &'static str = "expected 'steel', 'monty' or 'janet'";
-    #[cfg(not(all(target_os = "linux", feature = "janet-images")))]
-    const EXPECTED: &'static str = "expected 'steel' or 'monty'";
+    const EXPECTED: &'static str = "expected 'janet' or 'monty'";
+    const STEEL_REMOVED: &'static str =
+        "Steel guest has been removed; use 'janet' or 'monty' instead";
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Steel => "steel",
-            Self::Monty => "monty",
-            #[cfg(all(target_os = "linux", feature = "janet-images"))]
             Self::Janet => "janet",
+            Self::Monty => "monty",
         }
     }
 }
@@ -55,10 +33,9 @@ impl std::str::FromStr for GuestId {
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
         match id {
-            "steel" => Ok(Self::Steel),
-            "monty" => Ok(Self::Monty),
-            #[cfg(all(target_os = "linux", feature = "janet-images"))]
             "janet" => Ok(Self::Janet),
+            "monty" => Ok(Self::Monty),
+            "steel" => Err(Self::STEEL_REMOVED),
             _ => Err(Self::EXPECTED),
         }
     }
@@ -75,11 +52,13 @@ impl<'de> Deserialize<'de> for GuestId {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CantConfig {
-    /// Default to Steel only when the setting is absent.
+    /// Default to Janet when the setting is absent.
     #[serde(default)]
     pub language: GuestId,
     #[serde(skip)]
     pub language_parse_error: bool,
+    #[serde(skip)]
+    pub language_steel_removed: bool,
     /// Capability namespaces disabled by default (e.g., `["web"]`).
     #[serde(default)]
     pub disabled_namespaces: Vec<String>,
@@ -699,6 +678,8 @@ impl CantConfig {
             _language: GuestId,
         }
         let language_bad = serde_json::from_str::<Selector>(&text).is_err();
+        let language_steel = language_bad
+            && fields.get("language").and_then(serde_json::Value::as_str) == Some("steel");
         if language_bad {
             fields.remove("language");
         }
@@ -740,6 +721,7 @@ impl CantConfig {
                 config.llm_parse_error = llm_bad || !any_known_bad;
                 config.context_parse_error = context_bad || !any_known_bad;
                 config.language_parse_error = language_bad || !any_known_bad;
+                config.language_steel_removed = language_steel;
                 config
             }
             Err(_) => Self::invalid(),
@@ -764,13 +746,18 @@ impl CantConfig {
     }
 
     pub fn validated_language(&self) -> Result<GuestId, String> {
+        if self.language_steel_removed {
+            return Err(
+                "Steel guest has been removed; update 'language' in Cant config to 'janet' or 'monty'."
+                    .into(),
+            );
+        }
         if self.language_parse_error {
             return Err(format!(
                 "Cant config is unreadable or invalid; for 'language' {}.",
                 GuestId::EXPECTED
             ));
         }
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
         if self.language == GuestId::Janet && self.has_parse_errors() {
             return Err("Janet requires a fully parsed Cant config".into());
         }
@@ -902,17 +889,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let load = || CantConfig::load_from(&path);
-        assert_eq!(load().validated_language().unwrap(), GuestId::Steel);
+        assert_eq!(load().validated_language().unwrap(), GuestId::Janet);
         for bad in [
             "{",
             "null",
             "[]",
             r#"{"language":"python"}"#,
+            r#"{"language":"steel"}"#,
             r#"{"language":"Monty"}"#,
             r#"{"language":null}"#,
             r#"{"language":{"monty":null}}"#,
-            r#"{"language":"monty","language":"steel"}"#,
-            r#"{"language":"steel","langu\u0061ge":"janet"}"#,
+            r#"{"language":"monty","language":"janet"}"#,
+            r#"{"language":"janet","langu\u0061ge":"monty"}"#,
             r#"{"language":"Janet"}"#,
             r#"{"language":" janet"}"#,
             r#"{"language":"janet","pool":{"sccache":"bad"}}"#,
@@ -923,6 +911,17 @@ mod tests {
             assert!(cfg.save_to(&path).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
+        std::fs::write(&path, r#"{"language":"steel"}"#).unwrap();
+        let err = load().validated_language().unwrap_err();
+        assert!(
+            err.contains("Steel") && err.contains("janet") && err.contains("monty"),
+            "{err}"
+        );
+        let parse_err = "steel".parse::<GuestId>().unwrap_err();
+        assert!(
+            parse_err.contains("Steel") && parse_err.contains("janet"),
+            "{parse_err}"
+        );
         std::fs::write(&path, r#"{"language":"monty","pool":{"sccache":"bad"}}"#).unwrap();
         assert_eq!(load().validated_language().unwrap(), GuestId::Monty);
         std::fs::write(&path, r#"{"language":"monty"}"#).unwrap();
@@ -933,28 +932,20 @@ mod tests {
     }
 
     #[test]
-    fn janet_selector_requires_linux_and_host_support() {
+    fn janet_selector_persists_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"language":"janet"}"#).unwrap();
         let cfg = CantConfig::load_from(&path);
-        #[cfg(all(target_os = "linux", feature = "janet-images"))]
-        {
-            assert_eq!(cfg.validated_language().unwrap(), GuestId::Janet);
-            cfg.save_to(&path).unwrap();
-            assert_eq!(
-                CantConfig::load_from(&path)
-                    .validated_language()
-                    .unwrap()
-                    .as_str(),
-                "janet"
-            );
-        }
-        #[cfg(not(all(target_os = "linux", feature = "janet-images")))]
-        {
-            assert!(cfg.validated_language().is_err());
-            assert!(cfg.save_to(&path).is_err());
-        }
+        assert_eq!(cfg.validated_language().unwrap(), GuestId::Janet);
+        cfg.save_to(&path).unwrap();
+        assert_eq!(
+            CantConfig::load_from(&path)
+                .validated_language()
+                .unwrap()
+                .as_str(),
+            "janet"
+        );
     }
 
     #[test]

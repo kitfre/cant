@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,7 @@ test("binary selection honors explicit paths then PATH, without consulting check
 });
 
 test("pin exactly one known language and never silently renegotiate after a switch", async (t) => {
-	for (const languages of [undefined, "steel", [], ["other"], ["steel", "monty"], ["monty", "monty"]]) {
+	for (const languages of [undefined, "janet", [], ["other"], ["steel"], ["janet", "monty"], ["monty", "monty"]]) {
 		const client = new CantClient();
 		t.mock.method(client, "ping", async () => ({ languages }));
 		await assert.rejects(client.language(), /expected one guest/);
@@ -30,12 +30,12 @@ test("pin exactly one known language and never silently renegotiate after a swit
 	const ping = t.mock.method(client, "ping", async () => ({ languages: [id] }));
 	assert.deepEqual(await Promise.all([client.language(), client.language()]), ["monty", "monty"]);
 	assert.equal(ping.mock.callCount(), 1);
-	id = "steel";
-	await assert.rejects(client.checkedPing(), /expected monty.*steel.*reload/);
+	id = "janet";
+	await assert.rejects(client.checkedPing(), /expected monty.*janet.*reload/);
 	assert.equal(await client.language(), "monty");
-	await assert.rejects(client.repl({ sessionId: "demo", cwd: "/workspace/demo", language: "steel" }, { op: "close" }), /expected monty.*steel/);
+	await assert.rejects(client.repl({ sessionId: "demo", cwd: "/workspace/demo", language: "janet" }, { op: "close" }), /expected monty.*janet/);
 	t.mock.method(client, "request", async () => ({ input_schema: { properties: { language: { enum: [id] } } } }));
-	await assert.rejects(client.toolInfo({ language: "monty" }), /expected monty.*steel/);
+	await assert.rejects(client.toolInfo({ language: "monty" }), /expected monty.*janet/);
 });
 
 test("attachAdapter rejects immediately when daemon returns an error frame (e.g. stale daemon)", async () => {
@@ -108,15 +108,19 @@ test("subscribe notifies onClose when daemon drops the connection after ack, but
 });
 
 test("CantClient reverse-RPC external capabilities, Pi worker driver, and live Subscribe events", async (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "cant-pi-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "cant-pi-")));
 	const sock = join(dir, "cant.sock");
+	const dataDir = join(dir, "data");
+	mkdirSync(dataDir, { mode: 0o700 });
+	const configPath = join(dir, "config.json");
+	writeFileSync(configPath, JSON.stringify({ language: "monty" }));
 	// A private socket alone doesn't isolate the daemon's exclusive SQLite lock.
 	const env = process.env;
 	process.env = {
 		...env,
 		CANT_SOCKET: sock,
-		CANT_DATA_DIR: join(dir, "data"),
-		CANT_CONFIG: join(dir, "config.json"),
+		CANT_DATA_DIR: dataDir,
+		CANT_CONFIG: configPath,
 	};
 	t.after(() => {
 		process.env = env;
@@ -128,12 +132,12 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 
 	try {
 		const pong = await client.ping();
-		assert.ok(pong.languages.includes("steel"));
+		assert.ok(pong.languages.includes("monty"));
 		assert.ok(pong.drivers.includes("pi"));
 		assert.ok(pong.drivers.includes("agy"));
 		const info = await client.toolInfo({ language: await client.language(), sessionId });
-		assert.match(info.inputSchema.properties?.code?.description ?? "", /Steel Scheme/);
-		assert.match(info.inputSchema.properties?.inputs?.description ?? "", /\(input 'key\)/);
+		assert.match(info.inputSchema.properties?.code?.description ?? "", /Monty/);
+		assert.match(info.inputSchema.properties?.inputs?.description ?? "", /inputs\['key'\]/);
 
 		const events: DaemonEvent[] = [];
 		const unsub = await client.subscribe(sessionId, (ev) => events.push(ev));
@@ -152,7 +156,7 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 						required: ["msg"],
 						properties: { msg: { type: "string" } },
 					},
-					steelPositional: ["msg"],
+					positional: ["msg"],
 				},
 			],
 			async onInvokeCapability(toolName, args) {
@@ -174,26 +178,27 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 		});
 
 		try {
-			// 1. Call Pi's reverse-RPC external MCP capability from from the Steel runner!
+			// 1. Call Pi's reverse-RPC external MCP capability from the Monty runner!
 			const mcpReply = await client.repl(
-				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(get (mcp/demo/echo "hello") 'echoed)` },
+				{ sessionId, cwd, language: "monty", workerDriver: "pi" },
+				{ op: "eval", code: `mcp.demo.echo("hello")["echoed"]` },
 			);
 			assert.equal(mcpReply.isError, false, mcpReply.text);
 			assert.match(mcpReply.text, /pi:hello/);
 
-			// 2. Call foreground agents/run routed to the attached "pi" worker driver!
+			// 2. Call foreground agents.run routed to the attached "pi" worker driver!
 			const runReply = await client.repl(
-				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(get (get (agents/run "check-it") 'data) 'driver)` },
+				{ sessionId, cwd, language: "monty", workerDriver: "pi" },
+				{ op: "eval", code: `agents.run("check-it").data["driver"]` },
 			);
 			assert.equal(runReply.isError, false, runReply.text);
 			assert.match(runReply.text, /pi/);
 
 			// 3. Launch a background delegate via "pi" driver and verify Subscribe receives events!
 			const delReply = await client.repl(
-				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(define d (agents/start "bg-task" #:name "bg-test" #:input (obj (n 7)) #:output-schema (obj (type "object")))) (get d 'id)` },
+				{ sessionId, cwd, language: "monty", workerDriver: "pi" },
+				{ op: "eval", code: `d = agents.start("bg-task", name="bg-test", input={"n": 7}, output_schema={"type": "object"})
+d.id` },
 			);
 			assert.equal(delReply.isError, false, delReply.text);
 
@@ -207,8 +212,9 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			}, { timeout: 1_500 });
 
 			const resReply = await client.repl(
-				{ sessionId, cwd, language: "steel", workerDriver: "pi" },
-				{ op: "eval", code: `(define answer (agents/result (get d 'id))) (list (get answer 'text) (get-in answer '(data driver)))` },
+				{ sessionId, cwd, language: "monty", workerDriver: "pi" },
+				{ op: "eval", code: `answer = agents.result(d.id)
+[answer.text, answer.data["driver"]]` },
 			);
 			assert.equal(resReply.isError, false, resReply.text);
 			assert.match(resReply.text, /done:bg-task/);
@@ -216,18 +222,18 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 			assert.equal(delegate.kind, "delegate");
 			assert.equal((await client.tailJob(delegate.id)).output, "done:bg-task");
 
-			// 4. Verify session-forwarded env flows to system/exec and can be overridden per call.
+			// 4. Verify session-forwarded env flows to system.run and can be overridden per call.
 			const envReply = await client.repl(
 				{
 					sessionId,
 					cwd,
-					language: "steel",
+					language: "monty",
 					workerDriver: "pi",
 					env: { CARGO_TARGET_DIR: "/tmp/cant-session-target", BEAVER_WORKSPACE: "/repo/spindle" },
 				},
 				{
 					op: "eval",
-					code: `(list (get (system/exec "sh" '("-c" "printf '%s|%s' $CARGO_TARGET_DIR $BEAVER_WORKSPACE")) 'stdout) (get (system/exec "sh" '("-c" "printf '%s' $CARGO_TARGET_DIR") #:env (obj (CARGO_TARGET_DIR "/tmp/override"))) 'stdout))`,
+					code: `[system.run(["sh", "-c", "printf '%s|%s' $CARGO_TARGET_DIR $BEAVER_WORKSPACE"]).stdout, system.run(["sh", "-c", "printf '%s' $CARGO_TARGET_DIR"], env={"CARGO_TARGET_DIR": "/tmp/override"}).stdout]`,
 				},
 			);
 			assert.equal(envReply.isError, false, envReply.text);

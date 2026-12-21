@@ -213,9 +213,7 @@ impl SessionsInner {
             ""
         };
         let (sessions, workspaces, prompt) = match language.prompt_syntax() {
-            PromptSyntax::Steel | PromptSyntax::Janet => {
-                ("sessions/list", "workspaces/list", "sessions/prompt")
-            }
+            PromptSyntax::Janet => ("sessions/list", "workspaces/list", "sessions/prompt"),
             PromptSyntax::Monty => ("sessions.list", "workspaces.list", "sessions.prompt"),
             PromptSyntax::Neutral => ("session status", "workspace status", "session prompt"),
         };

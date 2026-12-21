@@ -16,11 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 mod managed;
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 use cant_protocol::daemon::ReplLaunchId;
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub(crate) use managed::ManagedAttach;
 
 impl From<ExternalCapabilitySpec> for CapabilityMeta {
@@ -31,7 +28,7 @@ impl From<ExternalCapabilitySpec> for CapabilityMeta {
             description: spec.description,
             params_schema: spec.params_schema,
             result_schema: spec.result_schema,
-            arguments: match spec.steel_positional {
+            arguments: match spec.positional {
                 Some(positional) => Arguments::Fields {
                     positional,
                     keywords: Default::default(),
@@ -42,9 +39,8 @@ impl From<ExternalCapabilitySpec> for CapabilityMeta {
     }
 }
 
-/// Stable external call identity for adapter and reply generation locks. Keep
-/// the exact historical encoding for the byte budget, including omitted vs
-/// explicitly empty steelPositional. Help and result schemas aren't inputs.
+/// Stable external call identity for adapter and reply generation locks.
+/// Preserves omitted vs explicitly empty positional. Help and result schemas aren't inputs.
 pub(crate) fn contract_bytes(meta: &CapabilityMeta) -> serde_json::Result<Vec<u8>> {
     use serde_json::json;
     let layout = match &meta.arguments {
@@ -52,9 +48,9 @@ pub(crate) fn contract_bytes(meta: &CapabilityMeta) -> serde_json::Result<Vec<u8
             positional,
             keywords,
         } => {
-            let mut layout = json!({"steel": {"positional": positional}});
+            let mut layout = json!({"positional": positional});
             if !keywords.is_empty() {
-                layout["steel"]["keywords"] = json!(keywords);
+                layout["keywords"] = json!(keywords);
             }
             layout
         }
@@ -77,7 +73,6 @@ pub struct AdapterSession {
     pub driver_name: Option<String>,
     pub outbound: mpsc::Sender<DaemonResponse>,
     hub: Weak<RwLock<HubInner>>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     managed: Option<managed::Binding>,
     pub pending_caps: Mutex<HashMap<String, CapabilityReply>>,
     pub pending_workers: Mutex<HashMap<String, PendingWorker>>,
@@ -186,7 +181,6 @@ impl AdapterSession {
         let hub = self.hub.upgrade()?;
         let guard = hub.read().unwrap();
         let registration = match self {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Self {
                 managed: Some(binding),
                 ..
@@ -269,7 +263,6 @@ impl Capability for ExternalAdapterCapability {
         args: Value,
         name: &str,
     ) -> Result<Value, CapabilityError> {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some((launch, scope)) = ctx.workspace.managed_caller() {
             return self.call_managed(ctx, launch, scope, args, name).await;
         }
@@ -384,7 +377,6 @@ struct Registration {
 
 #[derive(Default)]
 struct HubInner {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     managed: HashMap<ReplLaunchId, Registration>,
     by_adapter_id: HashMap<String, Registration>,
     /// Maps session_id -> active session-scoped adapter_id
@@ -494,7 +486,6 @@ impl AdapterHub {
             driver_name: driver_name.clone(),
             outbound,
             hub: Arc::downgrade(&self.inner),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             managed: None,
             pending_caps: Mutex::new(HashMap::new()),
             pending_workers: Mutex::new(HashMap::new()),
@@ -531,7 +522,6 @@ impl AdapterHub {
     }
 
     pub fn detach(&self, session: &Arc<AdapterSession>) {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(binding) = &session.managed {
             self.detach_managed(session, binding);
             return;
@@ -694,7 +684,7 @@ mod tests {
             description: desc.into(),
             params_schema: json!({ "type": "object" }),
             result_schema: json!({ "type": "object" }),
-            steel_positional: None,
+            positional: None,
         }
     }
 

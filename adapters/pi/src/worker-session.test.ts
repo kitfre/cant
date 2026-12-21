@@ -13,7 +13,7 @@ import { collectForwardedEnv, createCantPiExtension, resolveSessionIdentity } fr
 import { workerLoadout } from "./pi-bridge.ts";
 
 test.beforeEach((t) => {
-	if ("mock" in t) t.mock.method(CantClient.prototype, "ping", async () => ({ languages: ["steel"] }));
+	if ("mock" in t) t.mock.method(CantClient.prototype, "ping", async () => ({ languages: ["janet"] }));
 });
 
 test("resolveSessionIdentity honors CANT_WORKER_SESSION_ID only when CANT_WORKER=1", () => {
@@ -113,10 +113,10 @@ test("before_agent_start awaits initial repl description refresh before Turn 1",
 	await new Promise((r) => setTimeout(r, 15));
 	assert.equal(finished, false, "before_agent_start should wait for toolInfo description refresh");
 
-	resolveInfo("Full Steel capability catalog");
+	resolveInfo("Full Janet capability catalog");
 	await startPromise;
 	assert.equal(finished, true);
-	assert.equal(latestReplDesc, "Full Steel capability catalog");
+	assert.equal(latestReplDesc, "Full Janet capability catalog");
 	assert.deepEqual(seenSessionIds, ["sess_worker_42", "sess_worker_42", "sess_worker_42"]);
 	assert.equal((subscribeOpts[0] as SubscribeOptions | undefined)?.includeChannelUpdates, false);
 });
@@ -302,7 +302,7 @@ for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
 			on: hooks.set.bind(hooks),
 		} as unknown as ExtensionAPI);
 		const initial = tool;
-		assert.doesNotMatch(JSON.stringify(initial), /steel|scheme|monty|python|files\/read/i);
+		assert.doesNotMatch(JSON.stringify(initial), /janet|monty|python|files\/read/i);
 		const notify = t.mock.fn();
 		const ctx = { cwd: "/workspace/demo", hasUI: true, mode: "rpc", ui: { notify, setStatus() {} } } as unknown as ExtensionToolContext;
 		hooks.get("session_start")!({}, ctx);
@@ -311,14 +311,14 @@ for (const outcome of ["ready", "switched", "failed", "shutdown"]) {
 		assert.equal(info.mock.calls[0]!.arguments[0].language, "monty");
 		await commands.get("repl")!("", ctx);
 		assert.match(notify.mock.calls[0]!.arguments[0], /interactive terminal UI/);
-		if (outcome === "switched") language = "steel";
+		if (outcome === "switched") language = "janet";
 		if (outcome === "shutdown") await hooks.get("session_shutdown")!({}, ctx);
 		publish();
 		await setImmediate();
 		if (outcome !== "ready") {
 			assert.equal(tool, initial);
 			if (outcome === "switched") {
-				assert.match(notify.mock.calls.at(-1)!.arguments[0], /expected monty.*steel/);
+				assert.match(notify.mock.calls.at(-1)!.arguments[0], /expected monty.*janet/);
 				await assert.rejects(tool.execute("eval", { op: "eval", code: "42" }, undefined, undefined, ctx), /Guest mismatch/);
 				assert.equal(repl.mock.callCount(), 1);
 				assert.equal(repl.mock.calls[0]!.arguments[0].language, "monty");

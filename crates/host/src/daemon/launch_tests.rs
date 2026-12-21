@@ -12,6 +12,10 @@ pub(crate) fn run_isolated(name: &str) -> bool {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    let data = root.join("cant");
+    fs::create_dir(&data).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env::current_exe().unwrap());
     child
         .env_clear()
@@ -58,11 +62,6 @@ async fn detached_paths() {
             "blank",
             "bad-bytes",
         ] {
-            if matches!(case, "janet" | "relative" | "blank" | "bad-bytes")
-                && !cfg!(all(target_os = "linux", feature = "janet-images"))
-            {
-                continue;
-            }
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let cwd = match case {
@@ -84,8 +83,18 @@ async fn detached_paths() {
                     "daemon::launch_tests::detached_paths",
                     "--nocapture",
                 ]);
-            if case == "absent" {
-                child.env_remove("CANT_CONFIG");
+            if case == "legacy" {
+                fs::write(root.join("missing"), r#"{"language":"monty"}"#).unwrap();
+            }
+            if matches!(case, "absent" | "drift") {
+                let data = root.join("data");
+                fs::create_dir_all(&data).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+                child.env("CANT_DATA_DIR", &data);
+                if case == "absent" {
+                    child.env_remove("CANT_CONFIG");
+                }
             }
             if case == "slash" {
                 child.env("CANT_CONFIG", "./config/");
@@ -94,9 +103,9 @@ async fn detached_paths() {
             if matches!(case, "xdg" | "janet" | "relative" | "blank" | "bad-bytes") {
                 fs::create_dir_all(root.join("xdg/cant")).unwrap();
                 let (selected, decoy) = if case == "xdg" {
-                    ("steel", "janet")
+                    ("monty", "janet")
                 } else {
-                    ("janet", "steel")
+                    ("janet", "monty")
                 };
                 for (file, guest) in [("xdg/cant/config.json", selected), (" ", decoy)] {
                     fs::write(root.join(file), format!(r#"{{"language":"{guest}"}}"#)).unwrap();
@@ -206,35 +215,30 @@ async fn detached_paths() {
 }
 
 #[test]
-fn auto_start_rechecks_the_selected_guest_class() {
-    if run_isolated("daemon::launch_tests::auto_start_rechecks_the_selected_guest_class") {
+fn auto_start_rechecks_the_selected_guest() {
+    if run_isolated("daemon::launch_tests::auto_start_rechecks_the_selected_guest") {
         return;
     }
     let socket = Path::new("rpc");
     let config = Path::new("cant/config.json");
-    fs::create_dir("cant").unwrap();
+    fs::create_dir_all("cant").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions("cant", fs::Permissions::from_mode(0o700)).unwrap();
     let select = |id: GuestId| {
         fs::write(config, serde_json::json!({"language": id}).to_string()).unwrap();
         let selected = CantConfig::load().validated_language().unwrap();
         assert_eq!(selected, id);
-        selected.class()
+        selected
     };
-    let prepare = |class| daemon_command(socket, Launch::Guest(class));
-    let steel = select(GuestId::Steel);
-    assert!(prepare(steel).is_ok());
+    let prepare = |guest| daemon_command(socket, Launch::Guest(guest));
     let monty = select(GuestId::Monty);
-    assert!(prepare(steel).is_ok());
-    #[cfg(all(target_os = "linux", feature = "janet-images"))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions("cant", fs::Permissions::from_mode(0o700)).unwrap();
-        let janet = select(GuestId::Janet);
-        assert!(daemon_command(socket, Launch::Auto).is_ok());
-        assert!(prepare(janet).is_ok());
-        assert!(prepare(steel).is_err());
-        assert!(prepare(monty).is_err());
-        select(GuestId::Steel);
-        assert!(prepare(janet).is_err());
-    }
+    assert!(prepare(monty).is_ok());
+    assert!(prepare(GuestId::Janet).is_err());
+    let janet = select(GuestId::Janet);
+    assert!(daemon_command(socket, Launch::Auto).is_ok());
+    assert!(prepare(janet).is_ok());
+    assert!(prepare(monty).is_err());
+    select(GuestId::Monty);
+    assert!(prepare(janet).is_err());
     assert!(prepare(monty).is_ok());
 }

@@ -77,12 +77,15 @@ fn pair(case: Case) {
     assert_eq!(root, env::temp_dir());
     match role.as_str() {
         "supervisor" => {
-            // Only this filtered, otherwise childless process adopts orphaned runners.
-            // SAFETY: prctl takes a flag, no pointers. Never change the shared test harness.
-            assert_eq!(
-                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
-                0
-            );
+            #[cfg(target_os = "linux")]
+            {
+                // Only this filtered, otherwise childless process adopts orphaned runners.
+                // SAFETY: prctl takes a flag, no pointers. Never change the shared test harness.
+                assert_eq!(
+                    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+                    0
+                );
+            }
             spawn(case, &root, "seed");
             let mut expected = String::from("{\"once\":1}\n");
             assert_eq!(fs::read_to_string("effects").unwrap(), expected);
@@ -175,13 +178,16 @@ fn spawn(case: Case, root: &Path, role: &str) {
         std::thread::sleep(Duration::from_millis(10));
     };
     let crash = role == "seed" && matches!(case, Case::InFlight | Case::Volatile | Case::Repaired);
+    #[cfg(target_os = "linux")]
     let adopted = if supervisor { 0 } else { reap_workers() };
     assert!(!timed_out, "{role} deadline");
     if crash {
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        #[cfg(target_os = "linux")]
         assert_eq!(adopted, 1, "expected exactly one worker at crash");
     } else {
         assert!(status.success(), "{role}: {status}");
+        #[cfg(target_os = "linux")]
         assert_eq!(adopted, 0, "orderly shutdown left an orphaned worker");
     }
     // A libtest filter matching zero tests also exits successfully.
@@ -213,6 +219,7 @@ fn observe(child: &std::process::Child, seconds: u64) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn reap_workers() -> usize {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut adopted = 0;

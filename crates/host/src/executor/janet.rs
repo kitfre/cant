@@ -11,10 +11,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     net::Shutdown,
-    os::{
-        fd::AsRawFd,
-        unix::{fs::MetadataExt, net::UnixStream},
-    },
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -141,7 +138,9 @@ fn digest(mut file: File) -> io::Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+#[cfg(target_os = "linux")]
 fn identify(pinned: File, pid: u32, socket: &UnixStream, deadline: Instant) -> io::Result<Offer> {
+    use std::os::unix::fs::MetadataExt;
     let running = File::open(format!("/proc/{pid}/exe"))?;
     let a = pinned.metadata()?;
     let b = running.metadata()?;
@@ -153,6 +152,49 @@ fn identify(pinned: File, pid: u32, socket: &UnixStream, deadline: Instant) -> i
         || offer.executable != digest(pinned)?
         || offer.executable != digest(running)?
     {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(offer)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn identify(pinned: File, pid: u32, socket: &UnixStream, deadline: Instant) -> io::Result<Offer> {
+    // Receive the offer before checking peer credentials: on XNU, socketpair()
+    // initializes both endpoints' last_pid to the parent until the child writes.
+    let offer: Offer = Transfer::new(socket, deadline.into_std()).receive()?;
+    let fd = socket.as_raw_fd();
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: getpeereid writes to the valid local uid/gid pointers for the open Unix socket.
+    unsafe {
+        if libc::getpeereid(fd, &mut euid, &mut egid) != 0 || euid != libc::geteuid() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut peer_pid: libc::pid_t = 0;
+        let mut len = size_of_val(&peer_pid) as libc::socklen_t;
+        // SAFETY: getsockopt validates fd and writes at most len bytes into peer_pid.
+        unsafe {
+            if libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut peer_pid).cast(),
+                &mut len,
+            ) < 0
+                || len as usize != size_of_val(&peer_pid)
+                || peer_pid <= 0
+                || peer_pid as u32 != pid
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
+    if offer.version != VERSION || offer.executable != digest(pinned)? {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(offer)

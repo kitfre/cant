@@ -13,7 +13,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{FromRawFd, RawFd},
-        unix::{fs::MetadataExt, net::UnixStream},
+        unix::net::UnixStream,
     },
     time::{Duration, Instant},
 };
@@ -26,8 +26,74 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+fn fd_identity(fd: RawFd) -> io::Result<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: fstat validates fd in the kernel and initializes st on success.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let st = unsafe { st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+fn check_peer(fd: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = size_of_val(&peer) as libc::socklen_t;
+        // SAFETY: getsockopt validates fd and writes at most len bytes into peer.
+        unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut peer).cast(),
+                &mut len,
+            ) == 0
+                && len as usize == size_of_val(&peer)
+                && peer.uid == libc::getuid()
+                && peer.pid > 0
+                && peer.pid == libc::getppid()
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        let mut peer_pid: libc::pid_t = 0;
+        let mut len = size_of_val(&peer_pid) as libc::socklen_t;
+        // SAFETY: getpeereid/getsockopt validate fd and write to valid local outputs.
+        unsafe {
+            libc::getpeereid(fd, &mut euid, &mut egid) == 0
+                && euid == libc::geteuid()
+                && libc::getsockopt(
+                    fd,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    (&raw mut peer_pid).cast(),
+                    &mut len,
+                ) == 0
+                && len as usize == size_of_val(&peer_pid)
+                && peer_pid > 0
+                && peer_pid == libc::getppid()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: getpeereid validates fd and writes to valid local outputs.
+        unsafe { libc::getpeereid(fd, &mut euid, &mut egid) == 0 && euid == libc::geteuid() }
+    }
+}
+
 /// Check *before* duplicating stdio, so a missing descriptor cannot select
-/// one of the new protocol pipes. SO_PEERCRED identifies the socketpair's
+/// one of the new protocol pipes. Peer credentials identify the socketpair's
 /// creator, not a defence against an intentionally malicious same-uid launcher.
 pub fn inherited() -> io::Result<Option<Inherited>> {
     let mut args = std::env::args_os().skip(1);
@@ -43,12 +109,6 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
     if args.next().is_some() {
         return Err(invalid());
     }
-    let mut peer = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of_val(&peer) as libc::socklen_t;
     let mut kind: libc::c_int = 0;
     let mut kind_len = size_of_val(&kind) as libc::socklen_t;
     // SAFETY: fcntl/getsockopt validate the integer in the kernel. Both
@@ -65,26 +125,15 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
             ) < 0
             || kind_len as usize != size_of_val(&kind)
             || kind != libc::SOCK_STREAM
-            || libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut peer).cast(),
-                &mut len,
-            ) < 0
-            || len as usize != size_of_val(&peer)
-            || peer.uid != libc::getuid()
-            || peer.pid <= 0
-            || peer.pid != libc::getppid()
+            || !check_peer(fd)
         {
             return Err(invalid());
         }
     }
     // A duplicate of a standard port is not a separate image channel.
-    let identity = |n| std::fs::metadata(format!("/proc/self/fd/{n}")).map(|m| (m.dev(), m.ino()));
-    let selected = identity(fd)?;
+    let selected = fd_identity(fd)?;
     for stdio in 0..3 {
-        if selected == identity(stdio)? {
+        if selected == fd_identity(stdio)? {
             return Err(invalid());
         }
     }
@@ -100,7 +149,11 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
 
 fn offer() -> io::Result<Offer> {
     let mut hash = Sha256::new();
-    io::copy(&mut File::open("/proc/self/exe")?, &mut hash)?;
+    #[cfg(target_os = "linux")]
+    let mut exe = File::open("/proc/self/exe")?;
+    #[cfg(not(target_os = "linux"))]
+    let mut exe = File::open(std::env::current_exe()?)?;
+    io::copy(&mut exe, &mut hash)?;
     let executable = hash.finalize().into();
     let (abi, config) = Vm::image_abi();
     let stamp = Sha256::new()

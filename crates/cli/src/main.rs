@@ -5,7 +5,7 @@ mod pool_cli;
 use cant_host::adapter::{AdapterHub, AdapterWorkerDriver};
 use cant_host::capabilities::register_builtin_capabilities;
 use cant_host::capability::CapabilityCatalog;
-use cant_host::config::{CantConfig, GuestClass, GuestId};
+use cant_host::config::{CantConfig, GuestId};
 use cant_host::daemon::{
     default_socket_path, restart_daemon, run_daemon_with, send_daemon_request,
     send_daemon_request_if_running, send_guest_request, stop_daemon, StopMode,
@@ -84,12 +84,11 @@ enum Commands {
     /// Work with skill documents offline
     #[command(subcommand)]
     Skills(SkillCommand),
-    /// Start Cant on a Unix socket using config.json language (steel by default)
+    /// Start Cant on a Unix socket using config.json language (janet by default)
     Daemon,
     /// Run the stdio MCP server bridge
     Mcp {
         /// Direct unbound Janet session on an already running daemon
-        #[cfg(all(target_os = "linux", feature = "janet"))]
         #[arg(long, conflicts_with_all = ["driver", "background_tool"])]
         session: Option<String>,
         /// Disable capability namespaces or paths (repeatable, e.g. --disable web)
@@ -343,7 +342,6 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     let store = Arc::new(st);
     let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
         .with_pool_config(cfg.clone());
-    #[cfg(all(target_os = "linux", feature = "janet"))]
     let manager = if id == GuestId::Janet {
         manager.with_janet_checkpoints()?
     } else {
@@ -398,23 +396,19 @@ async fn run(cli: Cli) -> Result<(), String> {
             run_daemon_with(&socket, || build_manager(&cfg, &socket)).await
         }
         Commands::Mcp {
-            #[cfg(all(target_os = "linux", feature = "janet"))]
             session,
             disable,
             driver,
             language,
             background_tool,
         } => {
-            #[cfg(not(all(target_os = "linux", feature = "janet")))]
-            let session: Option<String> = None;
             let configured = guest::configured(&cfg)?;
-            if session.is_some() || language.is_some_and(|id| id.as_str() == "janet") {
+            if session.is_some() || language == Some(GuestId::Janet) {
                 guest::check_janet(&cfg)?;
             }
             // Match the plugin's explicit flag, not the default worker driver.
             // Generic Janet MCP still requires --session.
             let target = match (configured, driver.as_deref(), session) {
-                #[cfg(all(target_os = "linux", feature = "janet"))]
                 (GuestId::Janet, Some("agy"), None) => {
                     guest::check_janet(&cfg)?;
                     if language.is_some_and(|id| id != configured) {
@@ -1035,16 +1029,16 @@ fn resolve_attached_session<'a>(
 // drift. Keep the no-spawn restriction through lookup and every piped line.
 #[derive(Clone, Copy)]
 enum Connection<'a> {
-    Auto(&'a Path, GuestClass),
+    Auto(&'a Path, GuestId),
     RunningOnly(&'a Path),
 }
 
 impl<'a> Connection<'a> {
     fn for_guests(socket: &'a Path, configured: GuestId, selected: GuestId) -> Self {
-        if configured.class() != selected.class() {
+        if configured != selected {
             Self::RunningOnly(socket)
         } else {
-            Self::Auto(socket, selected.class())
+            Self::Auto(socket, selected)
         }
     }
 
@@ -1056,7 +1050,7 @@ impl<'a> Connection<'a> {
 
     async fn resolve(self, pin: GuestPin) -> Result<GuestId, String> {
         match self {
-            Self::Auto(path, class) => pin.resolve(path, class).await,
+            Self::Auto(path, guest) => pin.resolve(path, guest).await,
             Self::RunningOnly(path) => pin.resolve_running(path).await,
         }
     }
@@ -1067,7 +1061,7 @@ impl<'a> Connection<'a> {
         pinned: bool,
     ) -> Result<DaemonResponse, String> {
         match self {
-            Self::Auto(path, class) if !pinned => send_guest_request(path, class, request).await,
+            Self::Auto(path, guest) if !pinned => send_guest_request(path, guest, request).await,
             _ => send_daemon_request_if_running(self.path(), request)
                 .await?
                 .ok_or_else(|| "Cant daemon is no longer running".into()),
@@ -1269,7 +1263,7 @@ mod tests {
         WorkspaceSummary {
             session_id: session_id.into(),
             cwd: cwd.to_str().unwrap().into(),
-            language: "steel".into(),
+            language: "janet".into(),
             workspace_id: "ws-1".into(),
             generation: 1,
             active,
@@ -1378,40 +1372,34 @@ mod tests {
     }
 
     #[test]
-    fn repl_connection_only_crosses_janet_on_a_running_socket() {
+    fn repl_connection_only_crosses_guests_on_a_running_socket() {
         let socket = Path::new("fixture.sock");
-        for left in [GuestId::Steel, GuestId::Monty] {
-            for right in [GuestId::Steel, GuestId::Monty] {
-                assert!(matches!(
-                    Connection::for_guests(socket, left, right),
-                    Connection::Auto(_, GuestClass::Legacy)
-                ));
-            }
-            if let Ok(janet) = "janet".parse::<GuestId>() {
-                for (configured, selected) in [(left, janet), (janet, left)] {
-                    assert!(matches!(
-                        Connection::for_guests(socket, configured, selected),
-                        Connection::RunningOnly(_)
-                    ));
-                }
-                assert!(matches!(
-                    Connection::for_guests(socket, janet, janet),
-                    Connection::Auto(_, class) if class == janet.class()
-                ));
-            }
+        for guest in [GuestId::Janet, GuestId::Monty] {
+            assert!(matches!(
+                Connection::for_guests(socket, guest, guest),
+                Connection::Auto(_, g) if g == guest
+            ));
+        }
+        for (configured, selected) in [
+            (GuestId::Monty, GuestId::Janet),
+            (GuestId::Janet, GuestId::Monty),
+        ] {
+            assert!(matches!(
+                Connection::for_guests(socket, configured, selected),
+                Connection::RunningOnly(_)
+            ));
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "janet"))]
     #[tokio::test]
     async fn repl_connection_keeps_running_only_after_discovery() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("fixture.sock");
-        let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Steel);
+        let connection = Connection::for_guests(&socket, GuestId::Janet, GuestId::Monty);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let fixture = async {
-            for guest in ["steel", "janet"] {
+            for guest in ["monty", "janet"] {
                 let mut io = BufReader::new(listener.accept().await.unwrap().0);
                 let mut line = String::new();
                 io.read_line(&mut line).await.unwrap();
@@ -1437,17 +1425,17 @@ mod tests {
         let key = WorkspaceKey {
             session_id: "demo".into(),
             cwd: "/workspace/demo".into(),
-            language: "steel".into(),
+            language: "monty".into(),
             disabled_namespaces: vec![],
             worker_driver: "agy".into(),
             env: BTreeMap::new(),
         };
         let piped = async {
             let active = connection
-                .resolve(GuestPin::new(Some(GuestId::Steel)))
+                .resolve(GuestPin::new(Some(GuestId::Monty)))
                 .await
                 .unwrap();
-            assert_eq!(active, GuestId::Steel);
+            assert_eq!(active, GuestId::Monty);
             run_interactive_repl(
                 connection,
                 active,
@@ -1480,7 +1468,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", feature = "janet"))]
     #[tokio::test]
     async fn stale_attach_does_not_retry_or_relist() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1514,7 +1501,7 @@ mod tests {
             stream.write_all(frame.as_bytes()).await.unwrap();
         };
         let request = send_repl(
-            Connection::Auto(&socket, GuestId::Janet.class()),
+            Connection::Auto(&socket, GuestId::Janet),
             key,
             ReplRequest::Reset,
             Some("ws-original"),
@@ -1531,19 +1518,16 @@ mod tests {
     fn language_flags_assert_a_guest_except_for_offline_render() {
         for command in ["mcp", "repl"] {
             let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
-            assert!(parse("steel").is_ok());
+            assert!(parse("janet").is_ok());
             assert!(parse("monty").is_ok());
+            assert!(parse("steel").is_err());
             assert!(parse("python").is_err());
-            assert_eq!(parse("janet").is_ok(), guest::JANET);
             assert!(matches!(
                 Cli::try_parse_from(["cant", command]).unwrap().command,
                 Commands::Mcp { language: None, .. } | Commands::Repl { language: None, .. }
             ));
         }
-        assert_eq!(
-            Cli::try_parse_from(["cant", "mcp", "--session", "demo"]).is_ok(),
-            guest::JANET
-        );
+        assert!(Cli::try_parse_from(["cant", "mcp", "--session", "demo"]).is_ok());
         assert!(
             Cli::try_parse_from(["cant", "mcp", "--session", "demo", "--driver", "agy"]).is_err()
         );
@@ -1566,7 +1550,6 @@ mod tests {
         assert!(check_sub_llm_entry(&Commands::Ping, marker).is_err());
         assert!(check_sub_llm_entry(
             &Commands::Mcp {
-                #[cfg(all(target_os = "linux", feature = "janet"))]
                 session: None,
                 disable: Vec::new(),
                 driver: None,

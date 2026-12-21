@@ -776,13 +776,11 @@ pub struct CommsHub {
 
 /// Keep the channel stable until the store registry has captured the workspace guard.
 /// Otherwise reset could finish between validation and registration, missing the new guard.
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 #[must_use]
 pub(crate) struct ReplRouteRead<'a> {
     _lock: std::sync::MutexGuard<'a, CommsInner>,
 }
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 impl CommsHub {
     pub(crate) fn enable_repl_routes(&self) {
         let mut inner = self.inner.lock().unwrap();
@@ -3888,7 +3886,6 @@ impl CommsHub {
         ch.env.take_delta(session_id, &label)
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub(crate) fn take_janet_suffix(
         &self,
         guard: &crate::store::janet::ScopeGuard,

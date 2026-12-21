@@ -174,7 +174,7 @@ mod tests {
             json!({"cwd":"/workspace/other"}),
             json!({"sessionId":null}),
             json!({"sessionId":"other"}),
-            json!({"language":"steel"}),
+            json!({"language":"monty"}),
         ] {
             assert!(target.scope(&mut bad).is_none());
         }

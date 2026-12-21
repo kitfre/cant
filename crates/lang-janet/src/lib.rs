@@ -14,7 +14,7 @@ pub use plan::{validate_snapshot, CheckedBinding};
 pub use vocabulary::field_keyword;
 
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language, MountPolicy};
+use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
 use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::Value;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -23,7 +23,6 @@ pub const JANET: Language = Language {
     id: "janet",
     name: "Janet",
     program_format: "janet",
-    mounts: MountPolicy::Frozen,
 };
 
 pub struct JanetLanguage {

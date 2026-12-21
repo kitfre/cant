@@ -3,10 +3,9 @@ import { Type } from "typebox";
 import type { GuestId, ToolInfo } from "./client.ts";
 
 export const GUESTS = {
-	steel: { name: "Steel", source: "Steel Scheme", format: "scheme", reader: "files/read" },
-	monty: { name: "Monty", source: "Monty (Python subset)", format: "python", reader: "files.read" },
 	janet: { name: "Janet", source: "Janet", format: "janet", reader: "files/read" },
-} as const satisfies Record<GuestId | "janet", object>;
+	monty: { name: "Monty", source: "Monty (Python subset)", format: "python", reader: "files.read" },
+} as const satisfies Record<GuestId, object>;
 
 // Use the provider's wording, not its wire-only fields or validation rules.
 function sourceFields(info?: ToolInfo) {

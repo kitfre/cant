@@ -124,7 +124,11 @@ impl Seal {
         let host = HOST
             .get_or_init(|| {
                 let mut digest = Sha256::new();
-                io::copy(&mut File::open("/proc/self/exe").ok()?, &mut digest).ok()?;
+                #[cfg(target_os = "linux")]
+                let mut exe = File::open("/proc/self/exe").ok()?;
+                #[cfg(not(target_os = "linux"))]
+                let mut exe = File::open(std::env::current_exe().ok()?).ok()?;
+                io::copy(&mut exe, &mut digest).ok()?;
                 Some(digest.finalize().into())
             })
             .ok_or(Fault::Private)?;

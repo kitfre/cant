@@ -273,7 +273,7 @@ impl Wire {
                 RoomSetOpts {
                     name: pin.key,
                     kind: RoomBindingKind::Fn {
-                        language: "steel".into(),
+                        language: "monty".into(),
                         source: SHOW.into(),
                         params: vec![],
                     },
@@ -291,7 +291,7 @@ impl Wire {
             channel,
             &foreign,
             json!({}),
-            "requires steel; the active REPL is janet",
+            "requires monty; the active REPL is janet",
         )
         .await;
         assert_eq!(self.snapshot(channel).await.rev, foreign.revision);

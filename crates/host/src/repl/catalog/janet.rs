@@ -169,7 +169,7 @@ impl GenerationContracts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::language::{Language, MountPolicy, StubLang};
+    use crate::language::{Language, StubLang};
     use crate::sessions::encode_janet_mounts;
     use cant_protocol::runner::PreludeExport;
     use sha2::{Digest, Sha256};
@@ -183,7 +183,6 @@ mod tests {
                 id: "janet",
                 name: "Janet",
                 program_format: "janet",
-                mounts: MountPolicy::Frozen,
             }
         }
         fn runner_command(&self) -> Result<crate::runner_process::RunnerCommand, String> {

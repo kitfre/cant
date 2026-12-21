@@ -1100,7 +1100,7 @@ fn mounted_declarations_reject_effects_forged_roles_and_alias_collisions() {
 #[test]
 fn one_shot_requires_an_explicit_matching_language_even_without_mounts() {
     let mut request = json!({"source":"lambda state: 42", "state":{}});
-    for lang in [None, Some("steel"), Some("python"), Some("monty")] {
+    for lang in [None, Some("janet"), Some("python"), Some("monty")] {
         if let Some(id) = lang {
             request["language"] = json!(id);
         }
@@ -1113,7 +1113,7 @@ fn one_shot_requires_an_explicit_matching_language_even_without_mounts() {
         }
     }
     let mut other = prelude();
-    other["language"] = json!("steel");
+    other["language"] = json!("janet");
     let output = run(&["--check-prelude"], other.to_string().as_bytes());
     assert!(!output.status.success() && output.stdout.is_empty());
 }

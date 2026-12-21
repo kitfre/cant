@@ -74,7 +74,7 @@ pub(super) fn check_suffix(reply: &mut ReplToolResponse) {
 mod tests {
     use super::*;
     use crate::{
-        language::{BindingPlan, GuestLanguage, StubLang, STEEL, TEST_MONTY},
+        language::{BindingPlan, GuestLanguage, StubLang, TEST_JANET, TEST_MONTY},
         repl::{
             redact_reply, CapabilityMeta, ConsoleEntry, ConsoleLevel, ReplManager, ReplRequest,
             ReplWorkspace, WorkspaceKey,
@@ -255,7 +255,11 @@ read -r frame
     #[test]
     fn original_envelope_and_entire_preview_must_match() {
         let raw = marked("π\nQ");
-        for (guest, id) in [(STEEL, Some(1)), (TEST_MONTY, None), (TEST_MONTY, Some(0))] {
+        for (guest, id) in [
+            (TEST_JANET, Some(1)),
+            (TEST_MONTY, None),
+            (TEST_MONTY, Some(0)),
+        ] {
             let mut value = raw.clone();
             assert!(take(guest, id, &mut value).is_none());
             assert!(value.get("display").is_none());
@@ -283,12 +287,7 @@ read -r frame
 
     #[test]
     fn janet_views_survive_only_as_whole_documents() {
-        let janet = Language {
-            id: "janet",
-            name: "Janet",
-            program_format: "janet",
-            mounts: crate::language::MountPolicy::Frozen,
-        };
+        let janet = TEST_JANET;
         let token = concat!("cant_", "lease_", "sample");
         let render = |language, view: Value, console: &str| {
             let mut raw = json!({"kind":"janet", "preview":"ok", "view":view, "display":{}});
@@ -324,10 +323,8 @@ read -r frame
             assert!(raw.get("view").is_none());
         }
         // The selected guest, not a claimed envelope kind, determines policy.
-        for other in [STEEL, TEST_MONTY] {
-            let (_, raw) = render(other, json!({"text":token}), "ok");
-            assert_eq!(raw["view"]["text"], "[redacted]");
-        }
+        let (_, raw) = render(TEST_MONTY, json!({"text": token}), "ok");
+        assert_eq!(raw["view"]["text"], "[redacted]");
     }
 
     #[test]

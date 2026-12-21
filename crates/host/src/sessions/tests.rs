@@ -99,7 +99,6 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     for driver in ["agy", "pi", "codex"] {
         let dir = tempfile::tempdir().unwrap();
         let env = InteractiveSpawnEnv {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             launch: None,
             session_id: "demo".into(),
             daemon_socket: Some(dir.path().join("daemon.sock")),
@@ -1688,7 +1687,7 @@ async fn session_previews_require_local_viewer_and_current_direct_binding() {
         generation: 1,
         submission_id: Some(1),
         status: "ok".into(),
-        raw_value: Some(json!({"kind":"scheme","view":view})),
+        raw_value: Some(json!({"kind":"janet","view":view})),
     };
     let read = || mgr.session_previews(&viewer, id).unwrap();
     let capture = |sid: &str, call: &str| {
@@ -1864,7 +1863,7 @@ async fn private_room_only_admin_can_invite_and_steward_slot_is_exclusive() {
 }
 
 #[tokio::test]
-async fn session_steel_capabilities_start_list_and_stop() {
+async fn session_repl_capabilities_start_list_and_stop() {
     let fixture = MockAcpFixture::new(&format!(r#"{HANDSHAKE}exec sleep 30"#));
     let ctx = session_context(&fixture);
     let catalog = &ctx.catalog;
@@ -2815,9 +2814,9 @@ done
 
 #[tokio::test]
 async fn native_room_resume_refreshes_repl_once_without_bridged_skills() {
-    use crate::language::{STEEL, TEST_JANET, TEST_MONTY};
-    check_native_refresh(true, &[STEEL, TEST_MONTY, TEST_JANET, STEEL]).await;
-    check_native_refresh(false, &[STEEL, TEST_JANET]).await;
+    use crate::language::{TEST_JANET, TEST_MONTY};
+    check_native_refresh(true, &[TEST_MONTY, TEST_JANET, TEST_MONTY]).await;
+    check_native_refresh(false, &[TEST_MONTY, TEST_JANET]).await;
 }
 
 async fn check_native_refresh(room: bool, languages: &[crate::language::Language]) {
@@ -2952,7 +2951,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
         .unwrap();
     assert!(default_steward.contains("Room mechanics:"));
     assert!(default_steward.contains("Role: Steward."));
-    assert!(default_steward.contains("steward/watch-peer!"));
+    assert!(default_steward.contains("Coordinate peers"));
 
     let default_peer = mgr
         .build_room_primer(
@@ -2964,7 +2963,7 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
         )
         .unwrap();
     assert!(default_peer.contains("Role: Peer."));
-    assert!(default_peer.contains("proposal"));
+    assert!(default_peer.contains("publish status handoffs"));
 
     // With RoomPrompts configured, cant renders common + role prompt instead of fallback hints.
     comms
@@ -4913,7 +4912,7 @@ async fn activity_language_survives_reopen_under_a_different_guest() {
     let fixture = MockAcpFixture::new(&format!(
         r#"{HANDSHAKE}
 read -r prompt
-echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","title":"repl","status":"completed","rawInput":{{"language":"steel","code":"(+ 1 2)"}}}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","title":"repl","status":"completed","rawInput":{{"language":"janet","code":"(+ 1 2)"}}}}}}}}'
 echo '{{"jsonrpc":"2.0","id":10,"result":{{"stopReason":"end_turn"}}}}'
 exec sleep 30
 "#
@@ -4975,7 +4974,7 @@ exec sleep 30
     assert_eq!(
         tags,
         [
-            Some("scheme".into()),
+            Some("janet".into()),
             Some("python".into()),
             None,
             Some("é".repeat(32)),
@@ -5754,7 +5753,6 @@ done
 }
 
 mod coordination {
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     mod managed;
 
     use super::*;
@@ -5791,6 +5789,7 @@ done
 "#;
     struct World {
         fixture: MockAcpFixture,
+        dir: std::path::PathBuf,
         cfg: PersistenceConfig,
         room: String,
     }
@@ -5803,16 +5802,17 @@ done
         }
         fn new(parked: bool, interrupted_children: bool) -> Self {
             let fixture = MockAcpFixture::new(&format!("{HANDSHAKE}{REPLY}"));
+            let dir = fixture.dir.path().canonicalize().unwrap();
             let cfg = PersistenceConfig {
-                data_dir: Some(fixture.dir.path().into()),
+                data_dir: Some(dir.clone()),
                 ..Default::default()
             };
-            let store = Arc::new(Self::open(&cfg, fixture.dir.path()));
+            let store = Arc::new(Self::open(&cfg, &dir));
             let hub = CommsHub::with_store(store.clone());
             let room = hub
                 .open_channel(
                     "cli",
-                    fixture.dir.path(),
+                    &dir,
                     OpenChannelOpts {
                         name: Some("orchard".into()),
                         ..Default::default()
@@ -5822,7 +5822,7 @@ done
                 .channel
                 .id;
             store.shutdown();
-            let conn = rusqlite::Connection::open(fixture.dir.path().join("cant.db")).unwrap();
+            let conn = rusqlite::Connection::open(dir.join("cant.db")).unwrap();
             for (id, handle, interrupted) in [
                 (CHIEF, "chief", parked),
                 (CHILD, "scout", interrupted_children),
@@ -5853,13 +5853,18 @@ done
                     ).unwrap();
                 }
             }
-            Self { fixture, cfg, room }
+            Self {
+                fixture,
+                dir,
+                cfg,
+                room,
+            }
         }
         fn boot(&self) -> Arc<SessionManager> {
-            self.boot_with_language(crate::language::STEEL)
+            self.boot_with_language(crate::language::TEST_JANET)
         }
         fn boot_with_language(&self, language: crate::language::Language) -> Arc<SessionManager> {
-            let store = Arc::new(Self::open(&self.cfg, self.fixture.dir.path()));
+            let store = Arc::new(Self::open(&self.cfg, &self.dir));
             let hub = Arc::new(CommsHub::with_store(store.clone()));
             Arc::new(SessionManager::build(
                 hub,
@@ -5873,7 +5878,7 @@ done
             ))
         }
         fn db(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(self.fixture.dir.path().join("cant.db")).unwrap()
+            rusqlite::Connection::open(self.dir.join("cant.db")).unwrap()
         }
         fn stage_recovery(&self, mgr: &SessionManager) -> NoticeKey {
             let candidates = std::mem::take(&mut *mgr.boot_candidates.lock().unwrap());
@@ -5911,7 +5916,6 @@ done
                 )
                 .unwrap();
         }
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         fn publish_outline(&self, mgr: &SessionManager) {
             mgr.comms
                 .room_env_set(
@@ -6311,10 +6315,8 @@ done
 
     #[tokio::test]
     async fn boot_groups_peers_once_and_preserves_parked_retry_and_audience() {
-        use crate::language::{STEEL, TEST_JANET, TEST_MONTY};
+        use crate::language::{TEST_JANET, TEST_MONTY};
         for (language, parked) in [
-            (STEEL, true),
-            (STEEL, false),
             (TEST_MONTY, true),
             (TEST_MONTY, false),
             (TEST_JANET, true),
@@ -6644,10 +6646,8 @@ done
         entry.runtime.attach(None)
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     use cant_protocol::daemon::ReplLaunchId;
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     impl World {
         fn managed(
             &self,
@@ -6667,7 +6667,6 @@ done
 
     // Simulate a completed handshake in the store/queue tests. Every attachment
     // has the same native handle for its SID but a different launch ID.
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     fn publish_pi(mgr: &SessionManager, sid: &str) -> (Inbox, ReplLaunchId) {
         mgr.enable_janet_launches();
         let inbox = attach(mgr, sid);
@@ -6685,7 +6684,6 @@ done
         (inbox, id)
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[test]
     fn janet_launch_overrides_slot_and_inherited_env_without_leaking_in_debug() {
         let dir = tempfile::tempdir().unwrap();
@@ -6735,7 +6733,6 @@ done
         }
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_replacement_refuses_queued_attached_and_delayed_first_calls() {
         use crate::repl::{ReplManager, ReplTarget};
@@ -6743,7 +6740,7 @@ done
         use std::os::unix::fs::PermissionsExt;
 
         let w = World::new(false, false);
-        let dir = w.fixture.dir.path();
+        let dir = w.dir.as_path();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let repl = ReplManager::for_janet_admission_test(World::open(&w.cfg, dir));
         let mgr = repl.sessions();
@@ -6825,7 +6822,6 @@ done
         repl.shutdown().await;
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn agy_preflight_requires_the_initialized_writer_not_a_workspace() {
         use crate::{daemon::tests::rpc, repl::ReplManager};
@@ -6833,7 +6829,7 @@ done
         use std::os::unix::fs::PermissionsExt;
 
         let w = World::new(false, false);
-        let dir = w.fixture.dir.path();
+        let dir = w.dir.as_path();
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
         let repl = Arc::new(ReplManager::for_janet_admission_test(World::open(
             &w.cfg, dir,
@@ -6878,7 +6874,6 @@ done
         repl.shutdown().await;
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_unsupported_launches_fail_before_binding_or_changing_existing_entries() {
         let w = World::new(false, false);
@@ -6938,7 +6933,6 @@ done
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_pi_process_cannot_use_its_launch_until_initialized_or_after_reset() {
         use std::os::unix::fs::PermissionsExt;
@@ -7046,7 +7040,6 @@ cat >/dev/null"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn managed_repl_receipt_cannot_cross_reset_inside_admission() {
         use crate::repl::{ReplManager, ReplTarget};
@@ -7055,7 +7048,7 @@ cat >/dev/null"#;
 
         for keep in [None, Some("room/outline")] {
             let w = World::new(false, false);
-            let dir = w.fixture.dir.path();
+            let dir = w.dir.as_path();
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
             let repl = ReplManager::for_janet_admission_test(World::open(&w.cfg, dir));
             let mgr = repl.sessions();
@@ -7113,7 +7106,7 @@ cat >/dev/null"#;
                 DaemonEvent::SessionActivity { active: true, .. }
             ));
             let reply = ReplToolResponse {
-                raw_value: Some(json!({"kind":"scheme","view":{"kind":"demo.card/v1"}})),
+                raw_value: Some(json!({"kind":"janet","view":{"kind":"demo.card/v1"}})),
                 ..repl_reply("view".into())
             };
             assert!(mgr.complete_managed_repl(receipt, true, &reply, reply.text.clone(), None));
@@ -7130,7 +7123,7 @@ cat >/dev/null"#;
         let viewer = previews::local_kea_id();
         mgr.preludes.register_test_kind("demo.card/v1");
         let reply = ReplToolResponse {
-            raw_value: Some(json!({"kind":"scheme","view":{"kind":"demo.card/v1"}})),
+            raw_value: Some(json!({"kind":"janet","view":{"kind":"demo.card/v1"}})),
             ..repl_reply("view".into())
         };
         let begin = || begin_eval(&mgr, CHIEF, "repl-demo").unwrap();
@@ -9246,7 +9239,7 @@ exec sleep 10"#;
             (
                 "render",
                 RoomBindingKind::Fn {
-                    language: "steel".into(),
+                    language: "janet".into(),
                     source: "(lambda (state) state)".into(),
                     params: vec![],
                 },
@@ -9307,7 +9300,6 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_pi_detach_rejects_queued_forget_even_if_same_handle_reattaches() {
         use crate::store::janet::{Load, Outcome, ResumeMeta, Save};
@@ -9402,7 +9394,6 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_stale_tail_cannot_take_new_delta_inbox_or_wake() {
         use std::os::unix::fs::PermissionsExt;
@@ -9449,7 +9440,6 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[test]
     fn janet_pins_ignore_late_registration_after_reset_and_keep_ownerless_pins_local() {
         use crate::capabilities::workspace::Pins;
@@ -9492,7 +9482,6 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[test]
     fn janet_managed_scope_requires_an_admitted_home_and_original_viewer_access() {
         use std::os::unix::fs::PermissionsExt;
@@ -9550,7 +9539,6 @@ exec sleep 10"#;
         w.close(mgr);
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
     async fn janet_reset_revokes_queued_live_and_cold_scopes_only_after_commit() {
         use crate::store::{
@@ -13148,7 +13136,7 @@ done
 
     #[tokio::test]
     async fn deferred_rotation_preserves_room_membership_watches_env_and_turns() {
-        for language in [crate::language::STEEL, crate::language::TEST_JANET] {
+        for language in [crate::language::TEST_MONTY, crate::language::TEST_JANET] {
             check_watch_rotation(language).await;
         }
     }
@@ -13878,12 +13866,7 @@ done
 
         let pins_a = Arc::new(crate::capabilities::workspace::Pins::default());
         pins_a.set_for_test("k1", json!("v1"));
-        mgr.register_pins(
-            "sess_a",
-            &pins_a,
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
-            None,
-        );
+        mgr.register_pins("sess_a", &pins_a, None);
         assert_eq!(mgr.snapshot_pins("sess_a").get("k1"), Some(&json!("v1")));
 
         // Explicit unregister clears pins immediately.
@@ -13894,12 +13877,7 @@ done
         {
             let pins_b = Arc::new(crate::capabilities::workspace::Pins::default());
             pins_b.set_for_test("k2", json!("v2"));
-            mgr.register_pins(
-                "sess_b",
-                &pins_b,
-                #[cfg(all(feature = "janet-images", target_os = "linux"))]
-                None,
-            );
+            mgr.register_pins("sess_b", &pins_b, None);
             assert_eq!(mgr.snapshot_pins("sess_b").get("k2"), Some(&json!("v2")));
         }
         assert!(mgr.snapshot_pins("sess_b").is_empty());

@@ -1,13 +1,12 @@
 //! Language-neutral NDJSON wire protocol between the Cant host and language runners.
 //!
-//! Any language runner (Steel, Python, Lua, Janet, TypeScript, etc.) can plug into Cant by
+//! Any language runner (Janet, Python, Lua, TypeScript, etc.) can plug into Cant by
 //! speaking these newline-delimited JSON frames over private process pipes.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub mod janet;
 
 pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
@@ -146,7 +145,7 @@ pub struct Program {
 /// Capability bindings snapshot sent to the runner.
 ///
 /// `language_bindings` carries opaque, language-specific projection metadata (for example,
-/// Steel positional/keyword descriptors) so core protocol types remain language-neutral.
+/// positional/keyword descriptors) so core protocol types remain language-neutral.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bindings {
@@ -371,7 +370,7 @@ mod tests {
         };
         let fatal = ChildMessage::Fatal {
             error: SerializedError {
-                name: "SteelRunnerError".into(),
+                name: "RunnerError".into(),
                 message: "lost".into(),
                 stack: None,
             },
@@ -388,7 +387,7 @@ mod tests {
         ));
         // Older runners omit both typed fields.
         let legacy: ChildMessage = serde_json::from_str(
-            r#"{"type":"fatal","error":{"name":"SteelRunnerError","message":"lost"}}"#,
+            r#"{"type":"fatal","error":{"name":"RunnerError","message":"lost"}}"#,
         )
         .unwrap();
         assert!(matches!(legacy, ChildMessage::Fatal { budget: None, .. }));
@@ -399,7 +398,7 @@ mod tests {
             ChildMessage::Complete { usage: None, .. }
         ));
 
-        let ready_json = r#"{"type":"ready","protocolVersion":1,"runner":{"id":"steel-repl","programFormat":"scheme"}}"#;
+        let ready_json = r#"{"type":"ready","protocolVersion":1,"runner":{"id":"janet-repl","programFormat":"janet"}}"#;
         let ready: ChildMessage = serde_json::from_str(ready_json).unwrap();
         assert!(matches!(
             ready,

@@ -1,6 +1,5 @@
 //! A guest procedure retains its path and argument encoder for the whole
 //! generation. Reserve their meaning, never a socket or a capability object.
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 mod janet;
 use super::*;
 use crate::capability::is_path_disabled;
@@ -12,11 +11,7 @@ const MAX_BINDINGS: usize = 4096;
 const MAX_REPLY_NAMES: usize = 64;
 const MAX_CONTRACT_BYTES: usize = 4 * 1024 * 1024;
 
-#[cfg_attr(
-    all(feature = "janet-images", target_os = "linux"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Owner {
     Adapter(AdapterScope),
     Reply,
@@ -28,7 +23,6 @@ struct Contract {
     owner: Owner,
     spread: bool,
     shape: blake3::Hash,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     reservation: (String, usize),
 }
 
@@ -65,7 +59,7 @@ fn export_globals<'a>(
 }
 
 impl GenerationContracts {
-    // Steel adds host procedures before synchronizing mounts, and can keep old
+    // Legacy runners may add host procedures before synchronizing mounts, and can keep old
     // slots after unmount. Never reuse a native name in either direction within
     // a generation. Ordinary mount refreshes don't invalidate host procedures.
     pub(super) fn reserve_exports(
@@ -98,7 +92,6 @@ impl GenerationContracts {
             owner,
             spread: meta.arguments == Arguments::Spread,
             shape: blake3::hash(&shape),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             reservation: (meta.tool_name.clone(), shape.len()),
         };
         if let Some(previous) = self.paths.get(&names[0]) {
@@ -483,7 +476,7 @@ mod tests {
             description: "Save".into(),
             params_schema: json!({}),
             result_schema: json!({}),
-            steel_positional: None,
+            positional: None,
         };
         let (_adapter, rejected) = hub.attach(
             "client".into(),
@@ -533,7 +526,7 @@ mod tests {
             description: String::new(),
             params_schema: json!({"type":"object", "properties":{}}),
             result_schema: Value::Null,
-            steel_positional: None,
+            positional: None,
         });
         let names = names(&meta, &StubLang);
         assert!(g.admit(Owner::Reply, &meta, &names, 0));
@@ -546,7 +539,7 @@ mod tests {
         assert!(!g.admit(Owner::Reply, &meta, &names, 0));
         let mut fresh = GenerationContracts::default();
         assert!(fresh.admit(LOCAL, &meta, &names, 0));
-        assert_eq!(fresh.bytes - g.bytes, br#""steel":{"positional":[]}"#.len());
+        assert_eq!(fresh.bytes - g.bytes, br#""positional":[]"#.len());
     }
 
     #[test]

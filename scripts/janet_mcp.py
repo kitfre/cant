@@ -69,8 +69,8 @@ def selectors(p):
     for args, reason in [
         (("--language", "janet"), SESSION_REQUIRED),
         (("--session", "mcp-42"), "Expected a stable, non-reserved direct Janet session ID."),
-        (("--session", SID, "--language", "steel"),
-         "MCP --session requires Janet support and conflicts with other languages."),
+        (("--session", SID, "--language", "monty"),
+         "MCP --session requires Janet and conflicts with Monty."),
     ]:
         r = p.call("mcp", *args, expect=1)
         check(not r.stdout and r.stderr.strip() == f"cant error: {reason}", "wrong MCP selector error")
@@ -94,8 +94,8 @@ def legacy(p, guest, code):
         check([t["name"] for t in tools] == ["repl", "jobs"] and
               tools[0]["inputSchema"]["properties"]["language"]["enum"] == [guest], "legacy tool list")
         check(text(request(io, call("eval", code))).endswith("\n\n⇒ 42"), "legacy evaluation")
-        if guest == "steel":
-            text(request(io, call("control", CANARY)))
+        if guest == "monty":
+            text(request(io, call("control", 'files.write("mcp-canary", "x")')))
         finish(io)
 
 
@@ -107,7 +107,7 @@ def workspaces(p):
 
 def janet(p, io, canary):
     for tag, fields in [("missing", {}), ("case", {"language": "Janet"}),
-                        ("other", {"language": "steel"})]:
+                        ("other", {"language": "monty"})]:
         request(io, call(tag, CANARY, **fields), -32602)
     check(not canary.exists() and not workspaces(p), "rejected request opened a workspace")
 
@@ -142,7 +142,7 @@ def janet(p, io, canary):
     args = dict(op="eval", language="janet", code=CANARY)
     request(io, frame("meta", "tools/call", name="repl", arguments=args, _meta={}), -32602)
     duplicate = call("duplicate", CANARY, language="janet").replace(
-        b'"language":', br'"langu\u0061ge":"steel","language":')
+        b'"language":', br'"langu\u0061ge":"monty","language":')
     request(io, duplicate, -32602)
     request(io, frame("reset", "tools/call", name="repl", arguments={"op": "reset"}), -32602)
     for name in ("jobs", "background"):
@@ -196,12 +196,12 @@ def exercise(p):
             listing = janet(p, io, canary)
             antigravity(p)
 
-        p.config.write_text('{"language":"steel"}')
-        with p.daemon("steel"):
+        p.config.write_text('{"language":"monty"}')
+        with p.daemon("monty"):
             p.ping()
             check(request(io, frame("cached", "tools/list")) == listing, "held client changed tools")
             stale = text(request(io, call("stale", CANARY, language="janet")), failed=True)
-            check(stale.startswith("Requested REPL language 'janet', but this daemon runs Steel.") and
+            check(stale.startswith("Requested REPL language 'janet', but this daemon runs Monty.") and
                   "⇒" not in stale, "held client did not reject the replacement guest")
             finish(io)
             clients.close()
@@ -210,6 +210,6 @@ def exercise(p):
                 check(request(fresh, frame("fresh", "tools/list"), -32603) ==
                       "Janet MCP requires a running Janet daemon.", "wrong fresh discovery failure")
                 finish(fresh)
-            check(not canary.exists() and not workspaces(p), "rejected client reached Steel")
-            legacy(p, "steel", "(+ 40 2)")
-            check(canary.read_bytes() == b"x", "Steel canary control")
+            check(not canary.exists() and not workspaces(p), "rejected client reached Monty")
+            legacy(p, "monty", "40 + 2")
+            check(canary.read_bytes() == b"x", "Monty canary control")

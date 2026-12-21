@@ -11,17 +11,14 @@ use crate::comms::coordination::{ChildHandoff, Coordination, InterruptedChild, N
 use coordination::{InterruptedTurn, NoticeClaim, NoticeKind, RecoveryPhase, WakeIntent};
 mod documents;
 mod drain;
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 mod janet;
 use cant_protocol::daemon::DrainPhase;
 pub(crate) use drain::REPL_RESPONSE;
 use drain::{Drain, Phase, Ticket};
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub(crate) use janet::JanetObservation;
 pub mod driver;
 pub mod pi_rpc;
 mod preludes;
-#[cfg(all(feature = "janet-images", target_os = "linux"))]
 pub use preludes::encode_janet_mounts;
 pub use preludes::validate_mounts;
 mod previews;
@@ -202,7 +199,6 @@ struct SessionRuntime {
     // Retain the generation even while detached: late exits must not close a newer writer.
     generation: u64,
     live: Option<LiveSession>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     janet_launch: Option<janet::Published>,
     turn: TurnState,
     auto_paused: bool,
@@ -276,7 +272,6 @@ impl SessionRuntime {
         if let Some(command) = retry {
             cmd_tx.try_send(command).expect("empty inbox");
         }
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         {
             self.janet_launch = None;
         }
@@ -301,7 +296,6 @@ impl SessionRuntime {
     }
 
     fn take_live(&mut self) -> Option<LiveSession> {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         {
             self.janet_launch = None;
         }
@@ -443,7 +437,6 @@ impl SessionEntry {
     }
 
     fn set_driver_handle(&mut self, handle: Option<String>) {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.driver_handle_json != handle {
             self.runtime.janet_launch = None;
         }
@@ -637,7 +630,6 @@ struct CompactionCeilingState {
 /// Only a legacy admission can look up a managed session by caller ID alone.
 pub(crate) enum ReplAdmission<'a> {
     Plain(&'a str),
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     Janet(&'a crate::store::janet::ScopeGuard),
 }
 
@@ -645,7 +637,6 @@ impl<'a> ReplAdmission<'a> {
     fn managed_sid(self) -> Option<&'a str> {
         match self {
             Self::Plain(sid) => Some(sid),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             Self::Janet(guard) => (!guard.is_revoked()
                 && guard.scope().owner.as_deref() == Some(guard.sid()))
             .then_some(guard.sid()),
@@ -669,13 +660,11 @@ pub(crate) struct ReplReceipt {
 
 struct PinRegistration {
     pins: std::sync::Weak<crate::capabilities::workspace::Pins>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     scope: Option<crate::store::janet::ScopeGuard>,
 }
 
 impl PinRegistration {
     fn current(&self) -> bool {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(scope) = &self.scope {
             return !scope.is_revoked();
         }
@@ -685,7 +674,6 @@ impl PinRegistration {
 
 pub struct SessionManager {
     pub(crate) daemon_socket: OnceLock<PathBuf>,
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     janet_launches: OnceLock<()>,
     pub(crate) language: crate::language::Language,
     pub(crate) preludes: preludes::Registry,
@@ -809,7 +797,7 @@ impl SessionManager {
             launch,
             None,
             Arc::new(JobManager::new(Default::default())),
-            crate::language::STEEL,
+            crate::language::JANET,
         )
     }
 
@@ -823,7 +811,7 @@ impl SessionManager {
             launch,
             Some(store),
             Arc::new(JobManager::new(Default::default())),
-            crate::language::STEEL,
+            crate::language::JANET,
         )
     }
 
@@ -943,7 +931,6 @@ impl SessionManager {
         Self {
             language,
             daemon_socket: OnceLock::new(),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             janet_launches: OnceLock::new(),
             preludes: preludes::Registry::new(store.as_deref(), language),
             pool: Default::default(),
@@ -1035,18 +1022,14 @@ impl SessionManager {
         &self,
         session_id: &str,
         pins: &Arc<crate::capabilities::workspace::Pins>,
-        #[cfg(all(feature = "janet-images", target_os = "linux"))] scope: Option<
-            &crate::store::janet::ScopeGuard,
-        >,
+        scope: Option<&crate::store::janet::ScopeGuard>,
     ) {
         // Ownerless durable pins belong only to the workspace, not a session.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if scope.is_some_and(|s| s.scope().owner.as_deref() != Some(session_id)) {
             return;
         }
         let registration = PinRegistration {
             pins: Arc::downgrade(pins),
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             scope: scope.cloned(),
         };
         let mut map = self.session_pins.lock().unwrap();
@@ -1882,7 +1865,6 @@ impl SessionManager {
 
     fn room_repl_guidance(&self) -> String {
         let room_tools = match self.language.prompt_syntax() {
-            PromptSyntax::Steel => "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`",
             PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
             PromptSyntax::Janet => return format!(
                 "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
@@ -1950,22 +1932,12 @@ impl SessionManager {
             if let Some(role_prompt) = prompts.for_role(role) {
                 header.push(role_prompt.to_string());
             }
-        } else if syntax != PromptSyntax::Steel {
+        } else {
             header.push(if role == AgentRole::Steward {
                 "Role: Steward. Coordinate peers and maintain shared room state.".into()
             } else {
                 "Role: Peer. Read shared specs and publish status handoffs.".into()
             });
-        } else if role == AgentRole::Steward {
-            header.push(
-                "Role: Steward. Spawn peers with `sessions/start`, update shared room state via `(steward/digest! ...)` / `(steward/notes! ...)`, and watch peer handoffs via `(steward/watch-peer! \"<peer>/status\" \"...\")`."
-                    .into(),
-            );
-        } else {
-            header.push(
-                "Role: Peer. Consume shared specs/helpers from `room/*` and publish status handoffs via `(peer/status! (obj (status \"done\"|\"blocked\"|\"proposal\"|\"question\") (summary \"...\")))`."
-                    .into(),
-            );
         }
         let manifest = {
             let inner = self.inner.lock().unwrap();
@@ -1992,7 +1964,7 @@ impl SessionManager {
                     ));
                 }
                 let list = match syntax {
-                    PromptSyntax::Steel | PromptSyntax::Janet => "`(room/list)`",
+                    PromptSyntax::Janet => "`(room/list)`",
                     PromptSyntax::Monty => "`room.list()`",
                     PromptSyntax::Neutral => "the room binding list",
                 };
@@ -2231,7 +2203,6 @@ impl SessionManager {
         use crate::pool::{Acquire, Claimant};
         drop(self.admit()?);
         let driver = InteractiveDriver::parse(&opts.driver)?;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         self.check_janet_start(&opts, driver)?;
         let caller = || match admission {
             SessionAdmission::LocalAdmin => Ok(Caller::Admin),
@@ -2368,7 +2339,6 @@ impl SessionManager {
         session_id: String,
         branch_source: Option<(String, String)>,
     ) -> Result<SessionSummary, String> {
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         self.check_janet_start(&opts, driver)?;
         let cwd_trimmed = opts.cwd.trim();
         if cwd_trimmed.is_empty() {
@@ -2545,7 +2515,6 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             self.check_janet_entry(&entry.summary, None)?;
             if entry.runtime.live.is_some() {
                 return Ok(false);
@@ -2596,7 +2565,6 @@ impl SessionManager {
     ) -> Result<SessionSummary, String> {
         // A refused wake must not start background delivery. Revalidate under
         // the session locks before pool rebind and again before attachment.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if self.janet_launches.get().is_some() && !self.router_started.load(Ordering::Acquire) {
             let inner = self.inner.lock().unwrap();
             if let Some(entry) = inner.sessions.get(session_id) {
@@ -2679,7 +2647,6 @@ impl SessionManager {
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.runtime.ensure_available()?;
             intent.validate(self, entry)?;
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             self.check_janet_entry(&entry.summary, None)?;
             if entry.runtime.live.is_some() {
                 if !intent.automatic()
@@ -2820,11 +2787,9 @@ impl SessionManager {
             slot_env.insert("CANT_POOL_RUSTC_WRAPPER".into(), wrapper);
         }
         // Preflight before bind/rebind; recheck the actual backend at issuance.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         self.check_janet_entry(&summary, Some(driver))?;
         slot_env.remove("CANT_REPL_LAUNCH");
         let spawn_env = InteractiveSpawnEnv {
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             launch: self
                 .janet_launches
                 .get()
@@ -3274,7 +3239,6 @@ impl SessionManager {
                         }
                         if handle_json.is_some() {
                             entry.set_driver_handle(handle_json.clone());
-                            #[cfg(all(feature = "janet-images", target_os = "linux"))]
                             if let Some(id) = spawn_env.launch {
                                 entry.runtime.janet_launch = Some(janet::Published::new(id, &stop));
                             }
@@ -4193,7 +4157,6 @@ impl SessionManager {
             ));
         }
         entry.runtime.ensure_available()?;
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         self.check_janet_entry(&entry.summary, None)?;
         let key =
             self.comms
@@ -4406,7 +4369,6 @@ impl SessionManager {
                 .get(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             self.check_janet_entry(&entry.summary, requested_driver)?;
             let effective = requested_driver
                 .map(|d| d.name().to_owned())
@@ -4463,7 +4425,6 @@ impl SessionManager {
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown session '{session_id}'."))?;
             entry.check_switch(requested_driver)?;
-            #[cfg(all(feature = "janet-images", target_os = "linux"))]
             self.check_janet_entry(&entry.summary, requested_driver)?;
             match entry.runtime.commands() {
                 Some(tx) => Target::Live(tx),
@@ -4892,7 +4853,6 @@ impl SessionManager {
 
     fn take_session(&self, inner: &mut SessionsInner, session_id: &str) -> Option<SessionEntry> {
         // Removal cleanup runs outside `inner`; revoke the launch before handing it off.
-        #[cfg(all(feature = "janet-images", target_os = "linux"))]
         if let Some(entry) = inner.sessions.get_mut(session_id) {
             entry.runtime.janet_launch = None;
         }

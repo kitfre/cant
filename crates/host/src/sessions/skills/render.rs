@@ -89,8 +89,8 @@ mod tests {
 
     #[test]
     fn literal_selection_preserves_whitespace_and_ordinary_docs() {
-        let source = template("Use <!--cant:slot invocation steel-->`(f 1)`<!--cant:or mock-->`f(1)`<!--cant:end-->.\n");
-        for (language, body) in [("steel", "Use `(f 1)`.\n"), ("mock", "Use `f(1)`.\n")] {
+        let source = template("Use <!--cant:slot invocation janet-->`(f 1)`<!--cant:or mock-->`f(1)`<!--cant:end-->.\n");
+        for (language, body) in [("janet", "Use `(f 1)`.\n"), ("mock", "Use `f(1)`.\n")] {
             assert_eq!(
                 render(&source, language).unwrap(),
                 format!("{HEADER}{body}")
@@ -99,34 +99,34 @@ mod tests {
         let literal = format!("{HEADER}{{{{name}}}}\r\n{{{{{{{{");
         assert_eq!(render(&literal, "other").unwrap(), literal);
         let example = format!(
-            "{HEADER}Example: `{VERSION}`\n<!--cant:slot sample steel-->text<!--cant:end-->"
+            "{HEADER}Example: `{VERSION}`\n<!--cant:slot sample janet-->text<!--cant:end-->"
         );
         assert_eq!(render(&example, "mock").unwrap(), example);
-        let doc = template("α<!--cant:slot fence-1 steel-->```scheme\n  1\n```<!--cant:end-->β<!--cant:slot tail steel--> <!--cant:end-->");
+        let doc = template("α<!--cant:slot fence-1 janet-->```janet\n  1\n```<!--cant:end-->β<!--cant:slot tail janet--> <!--cant:end-->");
         assert_eq!(
-            render(&doc, "steel").unwrap(),
-            format!("{HEADER}α```scheme\n  1\n```β ")
+            render(&doc, "janet").unwrap(),
+            format!("{HEADER}α```janet\n  1\n```β ")
         );
     }
 
     #[test]
     fn invalid_sources_and_projections_never_fall_back() {
         for body in [
-            "<!--cant:slot x steel--> \n<!--cant:end-->",
+            "<!--cant:slot x janet--> \n<!--cant:end-->",
             "a<!--cant:slot x mock-->b<!--cant:end-->",
-            "a<!--cant:slot x steel-->b<!--cant:or mock-->c<!--cant:or mock-->d<!--cant:end-->",
-            "a<!--cant:slot x steel-->b<!--cant:end--><!--cant:slot x steel-->c<!--cant:end-->",
-            "a<!--cant:slot x steel-->b<!--cant:slot y steel-->c<!--cant:end-->",
-            "a<!--cant:slot X steel-->b<!--cant:end-->",
-            "a<!--cant:slot x steel-->b",
+            "a<!--cant:slot x janet-->b<!--cant:or mock-->c<!--cant:or mock-->d<!--cant:end-->",
+            "a<!--cant:slot x janet-->b<!--cant:end--><!--cant:slot x janet-->c<!--cant:end-->",
+            "a<!--cant:slot x janet-->b<!--cant:slot y janet-->c<!--cant:end-->",
+            "a<!--cant:slot X janet-->b<!--cant:end-->",
+            "a<!--cant:slot x janet-->b",
             "a<!--cant:end-->",
             "a<!--cant:skill-v1-->",
-            "a<!--cant:slot x steel-->b<!--cant:or ../bad-->c<!--cant:end-->",
+            "a<!--cant:slot x janet-->b<!--cant:or ../bad-->c<!--cant:end-->",
             "a<!--cant:bad-->",
-            "a<!--cant:slot x steel-->b<!--cant:end",
-            "<!--ca<!--cant:slot x steel-->nt:<!--cant:end-->",
+            "a<!--cant:slot x janet-->b<!--cant:end",
+            "<!--ca<!--cant:slot x janet-->nt:<!--cant:end-->",
         ] {
-            assert!(render(&template(body), "steel").is_err(), "{body}");
+            assert!(render(&template(body), "janet").is_err(), "{body}");
         }
         for source in [
             format!("{HEADER}\n{VERSION}\nx"),
@@ -134,7 +134,7 @@ mod tests {
             template(&"x".repeat(MAX_BYTES)),
             template("x").replace("name: demo", "name: ../bad"),
         ] {
-            assert!(render(&source, "steel").is_err());
+            assert!(render(&source, "janet").is_err());
         }
     }
 }

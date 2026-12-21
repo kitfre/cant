@@ -640,7 +640,6 @@ impl PoolRuntime {
         ))
     }
 
-    #[cfg(all(feature = "janet-images", target_os = "linux"))]
     pub(crate) fn janet_lease(
         &self,
         writer: &Writer,

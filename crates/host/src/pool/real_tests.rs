@@ -1955,6 +1955,10 @@ async fn external_git_start_rejects_protected_roots_and_non_git_sources() {
     for path in ["state", "pool", "external trees"] {
         let allowed = f.dir.path().join(path);
         fs::create_dir_all(&allowed).unwrap();
+        if path == "pool" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&allowed, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         f.config
             .pool
             .repos
