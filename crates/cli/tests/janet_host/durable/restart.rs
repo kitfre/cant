@@ -173,7 +173,20 @@ fn spawn(case: Case, root: &Path, role: &str) {
                 );
             }
             if libc::killpg(pid, libc::SIGKILL) != 0 {
-                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                let err = io::Error::last_os_error();
+                #[cfg(target_os = "linux")]
+                assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+                #[cfg(not(target_os = "linux"))]
+                // On macOS (XNU), killpg1() can return EPERM when the process group
+                // holds only an un-reaped WNOWAIT zombie (pgid < 0 above).
+                if pgid < 0 {
+                    assert!(
+                        matches!(err.raw_os_error(), Some(libc::ESRCH) | Some(libc::EPERM)),
+                        "unexpected killpg({pid}) after zombie getpgid: {err}"
+                    );
+                } else {
+                    assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+                }
             }
         }
     } else if timed_out {
