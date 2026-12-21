@@ -31,10 +31,17 @@ fn matches_namespace(entry: &Binding<'_>, namespace: Option<&str>) -> bool {
     };
     let mut prefix = ns.split(['.', '/']).filter(|s| !s.is_empty());
     let mut path = entry.meta.api_path.iter().map(String::as_str);
-    let mut binding = entry.name.split('.');
-    // A Python SDK namespace can span several wire namespaces (e.g. jobs).
-    prefix.clone().all(|part| path.next() == Some(part))
-        || (entry.language == "Python" && prefix.all(|part| binding.next() == Some(part)))
+    if prefix.clone().all(|part| path.next() == Some(part)) {
+        return true;
+    }
+    // A native SDK namespace can span multiple wire namespaces (e.g. jobs).
+    let separator = match entry.language {
+        "Python" => '.',
+        "Janet" => '/',
+        _ => return false,
+    };
+    let mut binding = entry.name.split(separator);
+    prefix.all(|part| binding.next() == Some(part))
 }
 
 fn summary_json(entry: &Binding<'_>) -> Value {
@@ -167,7 +174,10 @@ impl CapabilitiesDescribe {
             let path = crate::capability::tool_path(name);
             // Resolve the spelling the SDK actually advertises before tool_path
             // strips a tools. prefix or interprets a remapped name as a wire path.
-            let found = if entries.first().is_some_and(|e| e.language == "Python") {
+            let found = if entries
+                .first()
+                .is_some_and(|e| matches!(e.language, "Python" | "Janet"))
+            {
                 entries
                     .iter()
                     .find(|b| b.name == name)
@@ -395,6 +405,48 @@ fn python_discovery_prefers_sdk_names_then_tools_then_wire_paths() {
         CapabilitiesDescribe::describe(&entries, json!({"name": "jobs.start"})).unwrap()["binding"],
         "local.start"
     );
+}
+
+#[test]
+fn janet_discovery_prefers_exact_symbols_and_matches_whole_segments() {
+    let meta = |root: &str, tool: &str| CapabilityMeta {
+        api_path: vec![root.into(), "start".into()],
+        tool_name: tool.into(),
+        description: String::new(),
+        params_schema: json!({}),
+        result_schema: json!({}),
+        arguments: Arguments::Inferred,
+    };
+    // Exercise lookup independently of catalog admission, in both orders.
+    let metas = [meta("jobs", "other"), meta("background", "script")];
+    let mut entries = metas
+        .iter()
+        .zip(["tools/jobs/start", "jobs/start"])
+        .map(|(meta, name)| Binding {
+            meta,
+            name,
+            language: "Janet",
+            signature: format!("({name} argv)"),
+        })
+        .collect::<Vec<_>>();
+    assert!(matches_namespace(&entries[0], Some("tools/jobs/")));
+    for ns in ["jobs", "jobs/", "jobs/start", "background.start"] {
+        assert!(matches_namespace(&entries[1], Some(ns)));
+    }
+    for ns in ["job", "jobs/sta", "jobs/start/other", "tools"] {
+        assert!(!matches_namespace(&entries[1], Some(ns)));
+    }
+    for _ in 0..2 {
+        let batch = CapabilitiesDescribe::describe(&entries,
+            json!({"names": ["jobs/start", "tools/jobs/start", "script", "background.start", "jobs/missing"]}),
+        ).unwrap();
+        assert_eq!(batch[0]["apiPath"], "background.start");
+        assert_eq!(batch[1]["apiPath"], "jobs.start");
+        assert_eq!(batch[2], batch[0]);
+        assert_eq!(batch[3], batch[0]);
+        assert!(batch[4].is_null());
+        entries.reverse();
+    }
 }
 
 #[test]

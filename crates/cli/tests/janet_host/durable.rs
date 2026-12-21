@@ -121,6 +121,69 @@ impl Disk {
 }
 
 #[tokio::test]
+async fn janet_discovery_tracks_native_help_and_disabled_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = Disk::open(dir.path());
+    capabilities::register_builtin_capabilities(disk.mgr.catalog());
+    let describe = |name: &str| ReplRequest::Describe { name: name.into() };
+    let reply = disk.run(describe("sessions/start")).await;
+    let doc = reply.raw_value.as_ref().unwrap()["doc"].as_str().unwrap();
+    assert!(doc.contains("canonical cwd") && doc.contains("explicit room via :channel"));
+    let native = disk.run(eval("(doc sessions/start)")).await;
+    assert!(
+        !native.is_error && clean(&native.text).contains(&clean(doc)),
+        "{}",
+        native.text
+    );
+    let found = disk
+        .run(eval(
+            r#"
+        (def old-start jobs/start)
+        (def summary (first (capabilities/list :namespace "jobs/start")))
+        (def detail (capabilities/describe "jobs/start"))
+        (def page (capabilities/search "jobs/start" :namespace "jobs/"))
+        (and (= (get summary :binding) "jobs/start")
+             (= (get detail :binding) "jobs/start")
+             (= (get summary :api-path) "background.start")
+             (= (get detail :signature) (get (first (get page :items)) :signature)))
+    "#,
+        ))
+        .await;
+    assert_eq!(envelope(&found)["preview"], "true");
+    assert!(disk.run(describe("background/start")).await.is_error);
+    disk.close().await;
+
+    // A colliding adapter cannot claim the hidden SDK name after restore.
+    let mut collision = spec();
+    collision.api_path = vec!["jobs".into(), "start".into()];
+    collision.tool_name = "demo_start".into();
+    let mut disk = Disk::with_spec(dir.path(), collision);
+    capabilities::register_builtin_capabilities(disk.mgr.catalog());
+    disk.key.disabled_namespaces = vec!["background.start".into()];
+    for name in ["jobs/start", "tools/jobs/start"] {
+        assert!(disk.run(describe(name)).await.is_error);
+    }
+    let hidden = disk
+        .run(eval(
+            r#"
+        (and (= (capabilities/describe "jobs/start") cant/null)
+             (= (capabilities/describe "background.start") cant/null)
+             (= 0 (length (capabilities/list :namespace "jobs/start"))))
+    "#,
+        ))
+        .await;
+    assert_eq!(envelope(&hidden)["preview"], "true");
+    let stale = disk.run(eval("(old-start [])")).await;
+    assert!(
+        stale.is_error && stale.text.contains("retired binding"),
+        "{}",
+        stale.text
+    );
+    assert!(disk.calls.is_empty());
+    disk.close().await;
+}
+
+#[tokio::test]
 async fn restores_mutated_closure_not_history_or_authority() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Disk::open(dir.path());

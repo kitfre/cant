@@ -70,11 +70,58 @@ impl Language {
         }
     }
 
+    pub(crate) fn prompt_syntax(self) -> PromptSyntax {
+        match self.id {
+            cant_protocol::daemon::STEEL => PromptSyntax::Steel,
+            "monty" => PromptSyntax::Monty,
+            "janet" => PromptSyntax::Janet,
+            _ => PromptSyntax::Neutral,
+        }
+    }
+
+    pub(crate) fn recovery_guidance(self) -> String {
+        let (frame, log) = match self.prompt_syntax() {
+            PromptSyntax::Steel => ("(ctx/frame id)", "(ctx/log)"),
+            PromptSyntax::Monty => ("ctx.frame(frame_id)", "ctx.log()"),
+            PromptSyntax::Janet => ("(ctx/frame \"<id>\")", "(ctx/log)"),
+            PromptSyntax::Neutral => ("the frame reader", "the context log"),
+        };
+        format!(
+            "Current `repl` syntax ({}) supersedes earlier REPL instructions. \
+             Do not replay prior calls. If enabled, read a frame by ID with `{frame}` or browse with `{log}`.",
+            self.program_format,
+        )
+    }
+}
+
+/// Host-authored examples follow the injected provider, never the session driver
+/// or the guest that produced an earlier turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptSyntax {
+    Steel,
+    Monty,
+    Janet,
+    Neutral,
+}
+
+impl PromptSyntax {
     pub(crate) fn channel_send(self) -> &'static str {
-        if self.id == STEEL.id {
-            "channels/send"
-        } else {
-            "channels.send"
+        match self {
+            Self::Steel | Self::Janet => "channels/send",
+            Self::Monty => "channels.send",
+            Self::Neutral => "channel messaging",
+        }
+    }
+
+    pub(crate) fn skill_calls(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Steel => ("`(skills/read \"<name>\")`", "`(skills/list)`"),
+            Self::Monty => ("`skills.read(\"<name>\")`", "`skills.list()`"),
+            Self::Janet => (
+                "`(get (skills/read \"<name>\") :markdown)`",
+                "`(skills/list)`",
+            ),
+            Self::Neutral => ("the skill reader", "the skill list"),
         }
     }
 }
@@ -140,6 +187,14 @@ pub trait BindingPlan: Send + Sync {
     fn tool_description(&self) -> String;
     fn post_describe(&self, name: &str, value: Value) -> Value;
 }
+
+#[cfg(test)]
+pub(crate) const TEST_JANET: Language = Language {
+    id: "janet",
+    name: "Janet",
+    program_format: "janet",
+    mounts: MountPolicy::Frozen,
+};
 
 #[cfg(test)]
 pub(crate) const TEST_MONTY: Language = Language {

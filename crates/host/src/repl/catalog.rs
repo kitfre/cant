@@ -154,6 +154,67 @@ pub(super) struct CallCatalog {
     pub(super) projection: Arc<dyn BindingPlan>,
 }
 
+// Only the visible builtin copies, before adapters and reply routes join them.
+// Native doc and capability discovery must describe the same launch constraints.
+fn describe_janet_builtin(meta: &mut CapabilityMeta) {
+    let [namespace, method] = meta.api_path.as_slice() else {
+        return;
+    };
+    let mut field = |name: &str, text: &str| {
+        if let Some(Value::String(description)) = meta
+            .params_schema
+            .get_mut("properties")
+            .and_then(|p| p.get_mut(name))
+            .and_then(|p| p.get_mut("description"))
+        {
+            *description = text.into();
+        }
+    };
+    match (namespace.as_str(), method.as_str()) {
+        ("sessions", "start") => {
+            meta.description = "Start a managed interactive Pi session. Pass \"pi\" and an accessible, absolute, canonical cwd. Child sessions require an explicit room via :channel.".into();
+            field("driver", "Use \"pi\" for managed Janet sessions.");
+            field("cwd", "Accessible, absolute, canonical working directory.");
+            field(
+                "channel",
+                "Room ID or #room name. Required for a child session.",
+            );
+        }
+        ("ctx", "branch") => {
+            meta.description = "Start a managed child from your context checkpoint. Use :driver \"pi\" and an accessible, absolute, canonical :cwd. Pass :channel for the required room unless inheriting the current room.".into();
+            field(
+                "driver",
+                "Only \"pi\". Defaults to the current session or worker driver.",
+            );
+            field(
+                "cwd",
+                "Accessible, absolute, canonical working directory. Defaults to the current cwd.",
+            );
+            field(
+                "channel",
+                "Required room. Defaults to the current room if present.",
+            );
+        }
+        ("sessions", "prompt") => {
+            meta.description = "Send a prompt to an interactive Pi session.".into();
+        }
+        ("sessions", "setModel") => {
+            meta.description =
+                "Switch the model of a managed Pi session. A live session resumes with the new model; a detached session changes on wake.".into();
+            field("sessionId", "Session ID whose model to switch.");
+            field("driver", "Omit or use \"pi\".");
+        }
+        ("agents", "start" | "run") => {
+            meta.description.push_str(" Requires a one-shot worker driver. Pi workers are unavailable with Janet checkpoints.");
+            field(
+                "driver",
+                "One-shot worker driver ID. Defaults to the workspace driver. Pi is not available.",
+            );
+        }
+        _ => (),
+    }
+}
+
 impl CallCatalog {
     pub(super) fn bindings(&self) -> Bindings {
         let metas = self.projection.metas();
@@ -225,6 +286,12 @@ impl CallCatalog {
             }
         }
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
+        let janet = language.identity().id == "janet";
+        if janet {
+            for meta in &mut metas {
+                describe_janet_builtin(meta);
+            }
+        }
         let installed = WorkspaceCatalog {
             version,
             visible: metas.iter().map(|m| m.api_path.clone()).collect(),
@@ -237,7 +304,6 @@ impl CallCatalog {
         // Reserve them before admitting dynamic adapters or reply routes, using
         // exactly the snapshot sent with Execute (also for tool discovery).
         let reserved: HashSet<_> = export_globals(language, &preludes).collect();
-        let janet = language.identity().id == "janet";
         // Don't promote a losing reply when the winning adapter is hidden.
         // Count normalized names before filtering by policy, so two new names
         // cannot change meaning as their visibility or ordering changes.
@@ -326,6 +392,63 @@ mod tests {
             arguments: Arguments::Inferred,
         };
         g.admit(owner, &meta, &names(&meta, &StubLang), 1)
+    }
+
+    #[test]
+    fn janet_launch_help_changes_only_builtin_description_text() {
+        let catalog = CapabilityCatalog::new();
+        crate::capabilities::register_builtin_capabilities(&catalog);
+        let mut changed = Vec::new();
+        for mut meta in catalog.metas() {
+            let mut expected = meta.clone();
+            describe_janet_builtin(&mut meta);
+            if meta == expected {
+                continue;
+            }
+            let name = meta.public_name();
+            let prose = format!("{} {}", meta.description, meta.params_schema);
+            for stale in ["agy", "codex", "headless"] {
+                assert!(!prose.contains(stale), "{name}: {prose}");
+            }
+            let fields = &meta.params_schema["properties"];
+            let help = |field: &str| fields[field]["description"].as_str().unwrap();
+            match name.as_str() {
+                "sessions.start" | "ctx.branch" => {
+                    assert!(help("driver").contains("\"pi\""));
+                    assert!(help("cwd").contains("canonical"));
+                    assert!(help("channel").contains("Required"));
+                }
+                "agents.start" | "agents.run" => {
+                    assert!(meta.description.contains("Pi workers are unavailable"));
+                    assert!(help("driver").contains("Pi is not available"));
+                }
+                _ => (),
+            }
+            // Allow only existing prose to differ, not a new schema field.
+            expected.description.clone_from(&meta.description);
+            for (key, field) in expected.params_schema["properties"]
+                .as_object_mut()
+                .unwrap()
+            {
+                if let Some(Value::String(description)) = field.get_mut("description") {
+                    *description = help(key).into();
+                }
+            }
+            assert_eq!(meta, expected);
+            changed.push(name);
+        }
+        changed.sort();
+        assert_eq!(
+            changed,
+            [
+                "agents.run",
+                "agents.start",
+                "ctx.branch",
+                "sessions.prompt",
+                "sessions.setModel",
+                "sessions.start"
+            ]
+        );
     }
 
     #[test]

@@ -44,6 +44,7 @@ use crate::comms::{
     DeferReason, DeliveryOutcome, DeliveryReport, NotAddressedReason, TurnDisposition,
 };
 use crate::jobs::JobManager;
+use crate::language::PromptSyntax;
 use crate::now_ms;
 use crate::pool::runtime::{redact, PoolRuntime, SettlementRx, STOP_SETTLE_TIMEOUT};
 use crate::store::{CompactionCeilingKey, CompactionCeilingRow, SessionRow, StateStore, StoreOp};
@@ -107,7 +108,7 @@ impl TurnAudience {
             Self::Coordination => format!(
                 "[coordination · {room}] Your answer stays in session history, not chat. No routine acknowledgment. \
                  If the human needs a result, decision, material disagreement or failure, deliberately send a concise message to {room} using the {send} capability.",
-                send = language.channel_send(),
+                send = language.prompt_syntax().channel_send(),
             ),
         })
     }
@@ -1870,11 +1871,26 @@ impl SessionManager {
         })
     }
 
+    fn janet_repl_guidance(&self) -> String {
+        let (read, list) = self.language.prompt_syntax().skill_calls();
+        format!(
+            "- Active REPL: Janet. Inspect enabled calls with `(doc skills/read)` or `(doc \"skills/\")`.\n\
+             - For scoped skills, use {list} and {read}. \
+             For an explicitly enabled package skill, read its supplied SKILL.md router and adjacent references with `(get (files/read \"<absolute-path>\") :text)`. Never use files to bypass a disabled, conflicting or unavailable skill."
+        )
+    }
+
     fn room_repl_guidance(&self) -> String {
-        let room_tools = if self.language.id == crate::language::STEEL.id {
-            "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`"
-        } else {
-            "`room.set`, `room.set_fn`, `room.get` and `room.watch`"
+        let room_tools = match self.language.prompt_syntax() {
+            PromptSyntax::Steel => "`room/def`, `room/share`, `room/use`, `room/get` and `room/watch`",
+            PromptSyntax::Monty => "`room.set`, `room.set_fn`, `room.get` and `room.watch`",
+            PromptSyntax::Janet => return format!(
+                "- Shared Room Env: see `(doc \"room/\")`. Use `(room/list)`, `room/get`, `room/watch`, `room/put` and `room/publish-fn` (`:based-on` for guarded writes). \
+                 Recheck peer handoffs against current status; `[room-env ...]` deltas flag `! stale-read:`. `#t`/`#f` are display notation; write `true`/`false` in Janet.\n\
+                 {} If `cant-repl` is enabled, use only its Janet guide.",
+                self.janet_repl_guidance()
+            ),
+            PromptSyntax::Neutral => "the room environment capabilities",
         };
         format!(
             "- Shared Room Env: use {room_tools}. Updates arrive automatically as `[room-env ...]` deltas with `! stale-read:` warnings.\n\
@@ -1920,7 +1936,7 @@ impl SessionManager {
         if !ch.members.is_empty() {
             header.push(format!("Room peers: {}", ch.members.join(", ")));
         }
-        let steel = self.language.id == crate::language::STEEL.id;
+        let syntax = self.language.prompt_syntax();
         header.push(
             "Room mechanics:\n\
              - Only [room reply] answers auto-post. [coordination] turns are internal, including direct session prompts, peer handoffs and room watches.\n\
@@ -1934,7 +1950,7 @@ impl SessionManager {
             if let Some(role_prompt) = prompts.for_role(role) {
                 header.push(role_prompt.to_string());
             }
-        } else if !steel {
+        } else if syntax != PromptSyntax::Steel {
             header.push(if role == AgentRole::Steward {
                 "Role: Steward. Coordinate peers and maintain shared room state.".into()
             } else {
@@ -1975,10 +1991,10 @@ impl SessionManager {
                         b.key, b.rev, b.shape
                     ));
                 }
-                let list = if steel {
-                    "`(room/list)`"
-                } else {
-                    "`room.list()`"
+                let list = match syntax {
+                    PromptSyntax::Steel | PromptSyntax::Janet => "`(room/list)`",
+                    PromptSyntax::Monty => "`room.list()`",
+                    PromptSyntax::Neutral => "the room binding list",
                 };
                 if active.len() > 20 {
                     lines.push(format!("  … and {} more via {list}", active.len() - 20));
@@ -3319,14 +3335,14 @@ impl SessionManager {
                 .sessions
                 .get(&session_id)
                 .is_some_and(|e| e.next_turn_seq == 0);
-        let has_native_primer = is_resume && init_outcome.resumed_natively && !needs_primer;
+        let native_resume = is_resume && init_outcome.resumed_natively;
+        let has_native_primer = native_resume && !needs_primer;
         let started_from_checkpoint = mgr.has_pending_checkpoint_seed(&session_id);
         let mut seed_delivered_this_handle = false;
         let context_resume = is_resume && !init_outcome.resumed_natively;
         let mut turns_on_handle: u64 = 0;
-        let mut skill_context = spawn_env
-            .session_skills
-            .format_prompt_context(mgr.language.id);
+        let syntax = mgr.language.prompt_syntax();
+        let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
 
         loop {
             let Admitted {
@@ -3504,21 +3520,25 @@ impl SessionManager {
                     } else {
                         prompt
                     };
+                    // A native handle may contain another guest's instructions even
+                    // without a room, a prior Cant turn, or a projected seed.
+                    let first_janet = turns_on_handle == 0 && syntax == PromptSyntax::Janet;
+                    let effective_prompt = if first_janet && channel_id.is_none() {
+                        format!("{}\n\n{effective_prompt}", mgr.janet_repl_guidance())
+                    } else {
+                        effective_prompt
+                    };
                     // Stored projections may include another guest's recovery syntax.
                     // Correct it after the history, outside the immutable seed and its budget.
                     let effective_prompt = match context {
-                        Some(seed) => {
-                            let (frame, log) = if mgr.language.id == crate::language::STEEL.id {
-                                ("(ctx/frame id)", "(ctx/log)")
-                            } else {
-                                ("ctx.frame(frame_id)", "ctx.log()")
-                            };
-                            format!(
-                                "{seed}\n\n[context recovery · {}] Current `repl` syntax ({}) supersedes earlier REPL instructions. \
-                                 Do not replay prior calls. If enabled, read a frame by ID with `{frame}` or browse with `{log}`.\n\n{effective_prompt}",
-                                mgr.language.name, mgr.language.program_format,
-                            )
-                        }
+                        Some(seed) => format!(
+                            "{seed}\n\n[context recovery · {}] {}\n\n{effective_prompt}",
+                            mgr.language.name, mgr.language.recovery_guidance(),
+                        ),
+                        None if first_janet && native_resume => format!(
+                            "[workbench-resume]\n{}\n{effective_prompt}",
+                            mgr.language.recovery_guidance(),
+                        ),
                         None if native_room_resume => format!(
                             "[workbench-resume]\nCurrent `repl` syntax ({}) supersedes earlier REPL instructions. Do not replay prior calls.\n{effective_prompt}",
                             mgr.language.program_format,

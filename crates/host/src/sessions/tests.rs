@@ -2803,8 +2803,12 @@ done
 
 #[tokio::test]
 async fn native_room_resume_refreshes_repl_once_without_bridged_skills() {
-    use crate::language::{STEEL, TEST_MONTY};
+    use crate::language::{STEEL, TEST_JANET, TEST_MONTY};
+    check_native_refresh(true, &[STEEL, TEST_MONTY, TEST_JANET, STEEL]).await;
+    check_native_refresh(false, &[STEEL, TEST_JANET]).await;
+}
 
+async fn check_native_refresh(room: bool, languages: &[crate::language::Language]) {
     let fixture = MockAcpFixture::new(
         r#"read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
@@ -2822,7 +2826,7 @@ done"#,
         ..Default::default()
     };
     let mut session_id = String::new();
-    for language in [STEEL, TEST_MONTY, STEEL] {
+    for &language in languages {
         let store = Arc::new(StateStore::open(&cfg).unwrap().0);
         let mgr = Arc::new(SessionManager::build(
             Arc::new(CommsHub::with_store(store.clone())),
@@ -2841,7 +2845,7 @@ done"#,
                 .start_session(StartSessionOpts {
                     driver: "agy".into(),
                     cwd: fixture.dir.path().display().to_string(),
-                    channel: Some("#demo".into()),
+                    channel: room.then(|| "#demo".into()),
                     system_prompt: Some("Keep replies short.".into()),
                     ..Default::default()
                 })
@@ -2852,6 +2856,12 @@ done"#,
             mgr.wake_session(&session_id, false).await.unwrap();
         }
         wait_for_status(&mut events, &session_id, SessionStatus::Idle).await;
+        if fresh && !room {
+            // A native handle persisted on init, before any Cant turn or seed.
+            mgr.shutdown_all();
+            store.shutdown();
+            continue;
+        }
         for prompt in ["first", "second"] {
             mgr.prompt(&session_id, prompt.into()).await.unwrap();
             wait_for_status(&mut events, &session_id, SessionStatus::Running).await;
@@ -2865,10 +2875,23 @@ done"#,
             first.contains(&format!("Active REPL: {}", language.name)),
             "{first}"
         );
-        assert!(first.contains(&format!("references/{}/index.md", language.id)));
-        assert_eq!(first.contains("room/watch"), language.id == "steel");
+        if language.id == "janet" {
+            assert_eq!(first.matches("Active REPL: Janet").count(), 1);
+            assert_eq!(first.matches(r#"(ctx/frame "<id>")"#).count(), 1);
+            assert!(first.contains("(doc skills/read)") && first.contains("(skills/list)"));
+            assert!(first.contains("(get (skills/read \"<name>\") :markdown)"));
+            assert!(first.contains("explicitly enabled package") && first.contains(":text)"));
+            assert!(!first.contains("room.set") && !first.contains("room/def"));
+            assert_eq!(first.contains("room/publish-fn"), room);
+        } else {
+            assert!(first.contains(&format!("references/{}/index.md", language.id)));
+        }
+        assert_eq!(first.contains("room/watch"), room && language.id != "monty");
         assert_eq!(first.contains("room.watch"), language.id == "monty");
-        assert_eq!(first.contains("channels/send"), language.id == "steel");
+        assert_eq!(
+            first.contains("channels/send"),
+            room && language.id != "monty"
+        );
         assert_eq!(first.contains("channels.send"), language.id == "monty");
         assert_eq!(first.contains("[workbench-context]"), fresh);
         assert_eq!(first.contains("Keep replies short."), fresh);
@@ -2973,6 +2996,32 @@ fn build_room_primer_uses_room_prompts_when_configured_and_falls_back_when_unset
     assert!(custom_peer.contains("Client peer prompt."));
     assert!(!custom_peer.contains("Client steward prompt."));
     assert!(!custom_peer.contains("Role: Peer."));
+
+    let mut janet = mgr;
+    janet.language = crate::language::TEST_JANET;
+    for i in 0..21 {
+        publish_binding(
+            &comms,
+            &opened.channel.id,
+            "human",
+            &format!("room/item{i}"),
+        );
+    }
+    publish_binding(&comms, &opened.channel.id, "absent", "status");
+    let supplied = "Keep this example verbatim: room.set_fn and (peer/status! ...).";
+    let text = janet
+        .build_room_primer(
+            "human",
+            &opened.channel.id,
+            None,
+            AgentRole::Steward,
+            Some(supplied),
+        )
+        .unwrap();
+    assert!(text.contains("Client steward prompt.") && text.ends_with(supplied));
+    assert!(text.contains("and 1 more via `(room/list)`"));
+    assert!(text.contains("+1 inactive-peer bindings via `(room/list)`"));
+    assert!(!text.contains("absent/status") && !text.contains("steward/watch-peer!"));
 }
 
 #[test]
@@ -6250,12 +6299,14 @@ done
 
     #[tokio::test]
     async fn boot_groups_peers_once_and_preserves_parked_retry_and_audience() {
-        use crate::language::{STEEL, TEST_MONTY};
+        use crate::language::{STEEL, TEST_JANET, TEST_MONTY};
         for (language, parked) in [
             (STEEL, true),
             (STEEL, false),
             (TEST_MONTY, true),
             (TEST_MONTY, false),
+            (TEST_JANET, true),
+            (TEST_JANET, false),
         ] {
             let w = World::new(parked, true);
             let mgr = w.boot_with_language(language);
@@ -6282,13 +6333,13 @@ done
                     && prompt.contains("@fern")
                     && prompt.contains("<peer>/status, room/digest")
             );
-            for (steel, monty) in [
+            for (slash, dotted) in [
                 ("sessions/list", "sessions.list"),
                 ("workspaces/list", "workspaces.list"),
                 ("sessions/prompt", "sessions.prompt"),
             ] {
-                assert_eq!(prompt.contains(steel), language.id == STEEL.id);
-                assert_eq!(prompt.contains(monty), language.id == TEST_MONTY.id);
+                assert_eq!(prompt.contains(slash), language.id != TEST_MONTY.id);
+                assert_eq!(prompt.contains(dotted), language.id == TEST_MONTY.id);
             }
             assert!(!fs::read_to_string(w.fixture.dir.path().join("received"))
                 .unwrap()
@@ -7688,7 +7739,7 @@ cat >/dev/null"#;
         mgr.scan_pending();
         assert_eq!(w.pending(&mgr).len(), 1);
         w.close(mgr);
-        let mgr = w.boot();
+        let mgr = w.boot_with_language(crate::language::TEST_JANET);
         let mut events = mgr.subscribe_events();
         mgr.scan_pending();
         assert_eq!(
@@ -7704,6 +7755,7 @@ cat >/dev/null"#;
         assert!(
             turns[0].text.contains(&fresh.job_id)
                 && turns[0].text.contains("lost when the daemon restarted")
+                && turns[0].text.contains("channels/send")
         );
         assert_eq!(turns[1].text, "ack");
         assert!(w.pending(&mgr).is_empty() && !mgr.jobs.has_active_notice(CHILD));
@@ -13030,6 +13082,12 @@ done
 
     #[tokio::test]
     async fn deferred_rotation_preserves_room_membership_watches_env_and_turns() {
+        for language in [crate::language::STEEL, crate::language::TEST_JANET] {
+            check_watch_rotation(language).await;
+        }
+    }
+
+    async fn check_watch_rotation(language: crate::language::Language) {
         use crate::store::context::{CheckpointTrigger, CreateCheckpointRequest};
         use cant_protocol::daemon::RoomBindingKind;
 
@@ -13076,13 +13134,15 @@ done
             },
         );
 
-        let mgr = Arc::new(SessionManager::with_store(
+        let mgr = Arc::new(SessionManager::build(
             Arc::clone(&comms),
             InteractiveLaunchConfig {
                 agy: agy_fixture.launch_config(),
                 ..Default::default()
             },
-            Arc::clone(&store),
+            Some(Arc::clone(&store)),
+            Arc::new(JobManager::new(Default::default())),
+            language,
         ));
         mgr.start_channel_router();
 
@@ -13202,6 +13262,12 @@ done
             "watch wakeup must deliver the room-watch notice: {prompts}"
         );
         assert!(prompts.contains("Paused waiting for worker/status"));
+        if language.id == "janet" {
+            let (_, after) = prompts.split_once("[context recovery · Janet]").unwrap();
+            assert_eq!(after.matches("[workbench-context]").count(), 1);
+            assert_eq!(after.matches("room/publish-fn").count(), 1);
+            assert!(after.contains("[room-watch") && !after.contains("room.set_fn"));
+        }
 
         mgr.shutdown_all();
         store.shutdown();
@@ -13411,6 +13477,12 @@ done
 
     #[tokio::test]
     async fn branch_checkpoint_seed_survives_init_and_daemon_restart_before_first_prompt() {
+        for language in [crate::language::TEST_MONTY, crate::language::TEST_JANET] {
+            check_branch_seed(language).await;
+        }
+    }
+
+    async fn check_branch_seed(language: crate::language::Language) {
         use crate::store::context::{
             CheckpointTrigger, CreateCheckpointRequest, FrameKind, NewContextFrame,
         };
@@ -13536,7 +13608,7 @@ done
                 },
                 Some(store.clone()),
                 Arc::new(JobManager::new(Default::default())),
-                crate::language::TEST_MONTY,
+                language,
             ));
             let mut events = mgr.subscribe_events();
             mgr.prompt(&child_id, "first prompt after restart".into())
@@ -13563,7 +13635,15 @@ done
                 lines[0]
             );
             assert!(lines[0].contains("Branch mission seed"));
-            assert_monty_recovery(&lines[0]);
+            if language.id == "janet" {
+                let (_, advice) = lines[0].split_once("[context recovery · Janet]").unwrap();
+                assert!(advice.contains(r#"(ctx/frame \"<id>\")"#) && advice.contains("(ctx/log)"));
+                assert!(!advice.contains("ctx_log()") && !advice.contains("ctx.frame("));
+                assert_eq!(advice.matches("Active REPL: Janet").count(), 1);
+                assert!(!lines[1].contains("Active REPL"));
+            } else {
+                assert_monty_recovery(&lines[0]);
+            }
             assert!(lines[0].find(legacy).unwrap() < lines[0].find("[context recovery").unwrap());
             assert!(!lines[1].contains("[context recovery"));
             let saved = store.get_context_checkpoint(&child_cp_id).unwrap().unwrap();

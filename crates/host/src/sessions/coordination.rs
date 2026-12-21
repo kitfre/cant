@@ -212,10 +212,12 @@ impl SessionsInner {
         } else {
             ""
         };
-        let (sessions, workspaces, prompt) = if language.id == crate::language::STEEL.id {
-            ("sessions/list", "workspaces/list", "sessions/prompt")
-        } else {
-            ("sessions.list", "workspaces.list", "sessions.prompt")
+        let (sessions, workspaces, prompt) = match language.prompt_syntax() {
+            PromptSyntax::Steel | PromptSyntax::Janet => {
+                ("sessions/list", "workspaces/list", "sessions/prompt")
+            }
+            PromptSyntax::Monty => ("sessions.list", "workspaces.list", "sessions.prompt"),
+            PromptSyntax::Neutral => ("session status", "workspace status", "session prompt"),
         };
         Some(format!(
             "[daemon-recovered {}] Interrupted peers: {}.{parked} \
@@ -993,7 +995,7 @@ impl SessionManager {
                             prompt.push_str(&format!(
                                 "\nYour reply stays in session history. Escalate genuine questions or blockers \
                                  explicitly via a watched status update or a direct message using {}.",
-                                self.language.channel_send()
+                                self.language.prompt_syntax().channel_send()
                             ));
                             commit(Some(prompt))
                         });
