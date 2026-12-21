@@ -73,7 +73,7 @@ fn default_watch_channels() -> bool {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 pub enum BackgroundToolRequest {
     Run {
         script: String,
@@ -81,6 +81,8 @@ pub enum BackgroundToolRequest {
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        #[serde(default)]
+        workdir: Option<String>,
         #[serde(default, rename = "maxBytes")]
         max_bytes: Option<usize>,
     },
@@ -394,6 +396,10 @@ pub fn background_tool_entry(worker_driver: &str) -> Value {
             "type": "object",
             "additionalProperties": { "type": "string" },
             "description": "Optional extra environment variables for 'script' (for op='run')."
+        },
+        "workdir": {
+            "type": "string",
+            "description": "Optional directory to run the command in (defaults to the session's workspace cwd). Do not override `cwd`, which is reserved for the session scope."
         },
         "id": {
             "type": "string",

@@ -30,6 +30,8 @@ These are `repl` tool arguments, not source. Direct stdio MCP needs an explicit 
 
 Read `inputs` by string key, not keyword. Its literal strings are fresh each evaluation. Never splice a payload into source. Saving a value with `def` can keep it beyond this call. Keep sensitive data out of code, output and saved state.
 
+Janet double-quoted strings strip raw newlines; use `inputs` or backtick long strings (``` ``...`` ```) for multiline text or scripts.
+
 ## Work with values
 
 Keep intermediate values local with `let`. Here `->>` passes the previous value as the last argument of each step:

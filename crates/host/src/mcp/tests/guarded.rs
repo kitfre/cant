@@ -547,4 +547,160 @@ mod direct {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn agy_background_workdir_runs_in_sibling_while_cwd_enforces_scope() {
+        let (_dir, path, sock) = listener();
+        let root = tempfile::tempdir().unwrap();
+        let session_dir = root.path().join("workspace");
+        let sibling_dir = root.path().join("sibling");
+        let regular_file = root.path().join("note.txt");
+        std::fs::create_dir(&session_dir).unwrap();
+        std::fs::create_dir(&sibling_dir).unwrap();
+        std::fs::write(&regular_file, "hi").unwrap();
+        let session_cwd = session_dir.to_string_lossy().into_owned();
+        let sibling_cwd = sibling_dir.to_string_lossy().into_owned();
+        let canonical_sibling = std::fs::canonicalize(&sibling_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let target = agy::Target::Managed {
+            session_id: "sess_demo".into(),
+            cwd: session_cwd.clone(),
+            launch: cant_protocol::daemon::ReplLaunchId(
+                "12345678-90ab-4cde-8123-456789abcdef".into(),
+            ),
+        };
+        let opts = McpOptions {
+            target: McpTarget(Route::Janet(janet::Client::agy_for_test(target))),
+            worker_driver: "agy".into(),
+            enable_background_tool: true,
+            ..Default::default()
+        };
+
+        // 1. Valid session cwd + sibling workdir succeeds and passes canonical sibling to StartScriptJob.
+        let ok_call = call(
+            "background",
+            json!({
+                "op": "run",
+                "script": "pwd",
+                "sessionId": "sess_demo",
+                "cwd": session_cwd,
+                "workdir": sibling_cwd,
+                "toolSummary": "Check sibling workdir"
+            }),
+        );
+        let (reply, ()) = timeout(WAIT, async {
+            let expected_scope = session_cwd.as_str();
+            let expected_run_cwd = canonical_sibling.as_str();
+            tokio::join!(request(&path, &opts, &ok_call), async {
+                // Stream 1: subscribe
+                let mut sub = ping(&sock, "janet").await;
+                let check = read(&mut sub).await;
+                assert_eq!(check["type"], "check_agy_launch_v1");
+                assert_eq!(check["cwd"], expected_scope);
+                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
+                    .await
+                    .unwrap();
+                assert_eq!(read(&mut sub).await["type"], "subscribe");
+                write_json_line(sub.get_mut(), &json!({"type":"ok"}))
+                    .await
+                    .unwrap();
+
+                // Stream 2: start_script_job (receives canonical sibling workdir!)
+                let mut start = ping(&sock, "janet").await;
+                let check = read(&mut start).await;
+                assert_eq!(check["type"], "check_agy_launch_v1");
+                assert_eq!(check["cwd"], expected_scope);
+                write_json_line(start.get_mut(), &json!({"type":"ok"}))
+                    .await
+                    .unwrap();
+                let start_req = read(&mut start).await;
+                assert_eq!(start_req["type"], "start_script_job");
+                assert_eq!(start_req["cwd"], expected_run_cwd);
+                let job = json!({
+                    "id":"job-1","kind":"script","name":"pwd","sessionId":"sess_demo",
+                    "status":"succeeded","elapsedMs":5,"summary":"ok"
+                });
+                write_json_line(
+                    start.get_mut(),
+                    &json!({"type":"script_job_started","job":job}),
+                )
+                .await
+                .unwrap();
+
+                // Emit completion event on subscription stream
+                write_json_line(
+                    sub.get_mut(),
+                    &serde_json::to_value(DaemonResponse::Event(DaemonEvent::JobUpdated {
+                        job: serde_json::from_value(job.clone()).unwrap(),
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+                // Stream 3: job_tail
+                let mut tail = ping(&sock, "janet").await;
+                let check = read(&mut tail).await;
+                assert_eq!(check["type"], "check_agy_launch_v1");
+                assert_eq!(check["cwd"], expected_scope);
+                write_json_line(tail.get_mut(), &json!({"type":"ok"}))
+                    .await
+                    .unwrap();
+                assert_eq!(read(&mut tail).await["type"], "job_tail");
+                write_json_line(
+                    tail.get_mut(),
+                    &json!({
+                        "type":"job_tail","id":"job-1","kind":"script","status":"succeeded",
+                        "output":expected_run_cwd,"summary":job
+                    }),
+                )
+                .await
+                .unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false, "reply={reply}");
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&canonical_sibling));
+
+        // 2. Mismatched cwd is still rejected as invalid scope (even with valid workdir) without touching daemon.
+        let bad_scope = call(
+            "background",
+            json!({
+                "op": "run",
+                "script": "pwd",
+                "sessionId": "sess_demo",
+                "cwd": sibling_cwd,
+                "workdir": sibling_cwd
+            }),
+        );
+        let scope_err = request(&path, &opts, &bad_scope).await;
+        assert_eq!(scope_err["error"]["code"], -32602, "resp={scope_err}");
+
+        // 3. Invalid or non-string workdir values reject cleanly without touching daemon.
+        for bad_args in [
+            json!({"op":"run","script":"pwd","sessionId":"sess_demo","cwd":session_cwd,"workdir":123}),
+            json!({"op":"run","script":"pwd","sessionId":"sess_demo","cwd":session_cwd,"workdir":""}),
+            json!({"op":"run","script":"pwd","sessionId":"sess_demo","cwd":session_cwd,"workdir":root.path().join("missing").to_string_lossy()}),
+            json!({"op":"run","script":"pwd","sessionId":"sess_demo","cwd":session_cwd,"workdir":regular_file.to_string_lossy()}),
+            json!({"op":"watch","sessionId":"sess_demo","cwd":session_cwd,"workdir":sibling_cwd}),
+        ] {
+            let bad_resp = request(&path, &opts, &call("background", bad_args.clone())).await;
+            assert_eq!(
+                bad_resp["result"]["isError"], true,
+                "expected isError=true for {bad_args}, got {bad_resp}"
+            );
+        }
+
+        assert_eq!(
+            sock.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "rejected calls must not touch the daemon socket"
+        );
+    }
 }

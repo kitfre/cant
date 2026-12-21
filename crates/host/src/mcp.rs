@@ -688,6 +688,37 @@ async fn fetch_job_tail_response(
     }
 }
 
+fn resolve_background_workdir(session_cwd: &str, workdir: Option<&str>) -> Result<String, String> {
+    let Some(raw) = workdir else {
+        return Ok(session_cwd.to_owned());
+    };
+    if raw.trim().is_empty() || raw.contains('\0') || raw.len() > 4096 {
+        return Err("Invalid background workdir: expected a non-empty directory path.".into());
+    }
+    let candidate = if Path::new(raw).is_absolute() {
+        std::path::PathBuf::from(raw)
+    } else {
+        Path::new(session_cwd).join(raw)
+    };
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("Invalid background workdir '{raw}': {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "Invalid background workdir '{raw}': path is not a directory."
+        ));
+    }
+    let resolved = canonical
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("Invalid background workdir '{raw}': path is not valid UTF-8."))?;
+    if resolved.len() > 4096 {
+        return Err(format!(
+            "Invalid background workdir '{raw}': path too long."
+        ));
+    }
+    Ok(resolved)
+}
+
 async fn handle_background_tool_call(
     endpoint: Endpoint<'_>,
     id: Value,
@@ -706,8 +737,13 @@ async fn handle_background_tool_call(
             script,
             args,
             env,
+            workdir,
             max_bytes,
         } => {
+            let run_cwd = match resolve_background_workdir(&cwd, workdir.as_deref()) {
+                Ok(dir) => dir,
+                Err(e) => return mcp_tool_result(id, e, true),
+            };
             let max_bytes = max_bytes
                 .map(|n| n.clamp(256, crate::jobs::MAX_OUTPUT_REPLY_BYTES))
                 .unwrap_or(DEFAULT_TAIL_BYTES);
@@ -722,7 +758,7 @@ async fn handle_background_tool_call(
             merged_env.extend(env);
             let start_req = DaemonRequest::StartScriptJob {
                 session_id: session_id.clone(),
-                cwd,
+                cwd: run_cwd,
                 script,
                 args,
                 env: merged_env,
@@ -1989,6 +2025,10 @@ mod tests {
             bg_tool["inputSchema"]["properties"]["toolSummary"]["type"],
             "string"
         );
+        assert_eq!(
+            bg_tool["inputSchema"]["properties"]["workdir"]["type"],
+            "string"
+        );
 
         // Disabling the entire `background` namespace hides the tool even if flag is set.
         let disabled_opts = McpOptions {
@@ -2039,6 +2079,119 @@ mod tests {
         let ok_text = run_ok["result"]["content"][0]["text"].as_str().unwrap();
         assert!(ok_text.contains("bg-hello"), "unexpected text: {ok_text}");
         assert!(ok_text.contains("succeeded"), "unexpected text: {ok_text}");
+
+        // 2b. op='run' with workdir runs in the target sibling directory (both absolute and relative).
+        let sibling_dir = tempfile::tempdir().unwrap();
+        let canonical_sibling = std::fs::canonicalize(sibling_dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let run_workdir = handle_mcp_request(
+            &sock,
+            &agy_opts,
+            "fallback",
+            &workdir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {
+                    "name": "background",
+                    "arguments": {
+                        "op": "run",
+                        "script": "pwd",
+                        "sessionId": "agy-bg-1",
+                        "cwd": workdir,
+                        "workdir": sibling_dir.path().to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run_workdir["result"]["isError"], false,
+            "resp={run_workdir}"
+        );
+        let wd_text = run_workdir["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            wd_text.contains(&canonical_sibling),
+            "expected pwd in sibling dir {canonical_sibling}, got: {wd_text}"
+        );
+
+        let sub_dir = Path::new(&workdir).join("nested-sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let canonical_sub = std::fs::canonicalize(&sub_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let run_rel_workdir = handle_mcp_request(
+            &sock,
+            &agy_opts,
+            "fallback",
+            &workdir,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 402,
+                "method": "tools/call",
+                "params": {
+                    "name": "background",
+                    "arguments": {
+                        "op": "run",
+                        "script": "pwd",
+                        "sessionId": "agy-bg-1",
+                        "cwd": workdir,
+                        "workdir": "nested-sub"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run_rel_workdir["result"]["isError"], false,
+            "resp={run_rel_workdir}"
+        );
+        let rel_text = run_rel_workdir["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            rel_text.contains(&canonical_sub),
+            "expected pwd in relative subdir {canonical_sub}, got: {rel_text}"
+        );
+
+        // 2c. Invalid/non-string workdir rejects cleanly without starting a job.
+        for bad_workdir in [json!(42), json!(""), json!("/nonexistent/cant-workdir-xyz")] {
+            let bad_resp = handle_mcp_request(
+                &sock,
+                &agy_opts,
+                "fallback",
+                &workdir,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 403,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "background",
+                        "arguments": {
+                            "op": "run",
+                            "script": "pwd",
+                            "sessionId": "agy-bg-1",
+                            "cwd": workdir,
+                            "workdir": bad_workdir
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                bad_resp["result"]["isError"], true,
+                "expected error for workdir={bad_workdir}, got {bad_resp}"
+            );
+        }
 
         let drained = send_daemon_request(
             &sock,

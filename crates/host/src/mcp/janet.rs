@@ -98,6 +98,14 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn agy_for_test(target: agy::Target) -> Self {
+        Self {
+            binding: Binding::Agy(target),
+            discovery: OnceCell::new(),
+        }
+    }
+
     pub(super) fn is_agy(&self) -> bool {
         matches!(self.binding, Binding::Agy(_))
     }

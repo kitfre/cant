@@ -296,21 +296,11 @@ pub(crate) struct ChildHandoff {
 }
 
 impl ChannelRecord {
-    /// Equality with a published field is proof of duplication. A separate
-    /// question or result cannot be inferred from punctuation or status alone.
-    fn status_match(
-        &self,
-        child: &str,
-        handle: &str,
-        before: u64,
-        text: &str,
-    ) -> Option<(&str, u64, bool)> {
+    /// Returns the child's `<handle>/status` binding and revision if updated
+    /// during this turn (`binding.rev > before`).
+    fn status_update(&self, child: &str, handle: &str, before: u64) -> Option<(&str, u64)> {
         let binding = self.env.child_status(child, handle)?;
-        if binding.rev <= before {
-            return None;
-        }
-        let covered = status_fields(binding).any(|field| field.trim() == text.trim());
-        Some((&binding.key, binding.rev, covered))
+        (binding.rev > before).then_some((&binding.key, binding.rev))
     }
 
     /// Unclaimed silent (non-failed) endings from `child`, optionally only those owed to `parent`.
@@ -707,10 +697,8 @@ impl CommsHub {
         // claim it in the same transaction, but only with child authorization.
         let mut pin = None;
         let mut watch_rev = None;
-        if let Some((binding, rev, covered)) = ch.status_match(&child_id, &handle, before, &excerpt)
-        {
+        if let Some((binding, rev)) = ch.status_update(&child_id, &handle, before) {
             if !failed
-                && covered
                 && ch
                     .claimed_watches
                     .get(&(binding.to_owned(), parent.clone()))
@@ -730,7 +718,7 @@ impl CommsHub {
                 if let Coordination::Watch { handoff, .. } = &mut pinned.notice {
                     *handoff = true;
                 }
-                if !failed && covered {
+                if !failed {
                     commit(Some(pinned.put(k)))?;
                     let k = k.clone();
                     ch.pending.insert(k, pinned);

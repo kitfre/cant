@@ -2593,7 +2593,7 @@ while read -r line; do
         *"publish status"*)
             : > in_turn
             while [ ! -f release ]; do sleep 0.02; done
-            reply="all green"
+            reply="Summary: all 42 checks passed cleanly; see worker/status."
             ;;
         *)
             reply="ack"
@@ -2717,7 +2717,10 @@ done
 
     let (_, messages) = comms.peek_channel(Some("user-1"), &ch_id, 10).unwrap();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[1].body, "all green");
+    assert_eq!(
+        messages[1].body,
+        "Summary: all 42 checks passed cleanly; see worker/status."
+    );
     while let Ok((sid, event)) = events.try_recv() {
         assert!(!(sid == steward.id && matches!(event, DaemonEvent::SessionDelta { .. })));
     }
@@ -6065,7 +6068,7 @@ done
             let end = if error {
                 TurnEnd::Failed("failed task".into())
             } else {
-                completed("finished")
+                completed("Detailed markdown summary: all 12 checks passed.")
             };
             mgr.finalize_turn(CHILD, turn, end, |_, _| Vec::new())
                 .unwrap();
@@ -10332,7 +10335,7 @@ exec sleep 10"#;
     }
 
     #[test]
-    fn distinct_watched_final_joins_pending_watch_or_follows_a_claim() {
+    fn watched_status_suppresses_distinct_idle_final_but_keeps_errors() {
         for claimed in [false, true] {
             for failed in [false, true] {
                 let w = World::new(false, false);
@@ -10351,21 +10354,32 @@ exec sleep 10"#;
                 let end = if failed {
                     TurnEnd::Failed("missing source".into())
                 } else {
-                    completed("Which file?")
+                    completed("## Done\n\nUpdated 3 files and verified all tests pass.")
                 };
                 mgr.finalize_turn(CHILD, turn, end, |_, _| vec![]).unwrap();
-                let key = if claimed {
-                    queued_key(&mgr, &mut parent)
+                if failed {
+                    let key = if claimed {
+                        queued_key(&mgr, &mut parent)
+                    } else {
+                        watch
+                    };
+                    let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
+                    assert_eq!(claim.prompt.contains("[room-watch"), !claimed);
+                    assert!(claim.prompt.contains("(error)]: missing source"));
+                } else if claimed {
+                    assert!(
+                        w.pending(&mgr).is_empty(),
+                        "already-claimed watch must suppress duplicate idle handoff"
+                    );
                 } else {
-                    watch
-                };
-                let claim = mgr.begin_coordination(&key, 1).unwrap().unwrap();
-                assert_eq!(claim.prompt.contains("[room-watch"), !claimed);
-                assert!(claim.prompt.contains(if failed {
-                    "(error)]: missing source"
-                } else {
-                    "(idle)]: Which file?"
-                }));
+                    let claim = mgr.begin_coordination(&watch, 1).unwrap().unwrap();
+                    assert!(claim.prompt.contains("[room-watch"));
+                    assert!(
+                        !claim.prompt.contains("[peer-turn-ended"),
+                        "pending watch must suppress duplicate idle handoff: {}",
+                        claim.prompt
+                    );
+                }
                 assert!(w.pending(&mgr).is_empty());
                 w.close(mgr);
             }
