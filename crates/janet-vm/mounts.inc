@@ -111,16 +111,59 @@ static void primitive(Freeze *f, JanetTable *env, const char *name, Janet fn) {
     janet_table_put(f->trusted, fn, janet_wrap_true());
 }
 
-static JanetTable *data_env(Bridge *b, Freeze *f) {
-    JanetTable *env = janet_table(64); /* no ambient prototype or macro entries */
-    f->trusted = janet_table(64);
-    for (int i = 0; data_allow[i]; i++) {
-        Janet fn;
-        if (janet_resolve(b->base, janet_csymbol(data_allow[i]), &fn) != JANET_BINDING_DEF ||
-            !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION))
-            janet_panic("invalid mount primitive");
-        primitive(f, env, data_allow[i], fn);
+/* Exclude impure, I/O, reflection, compiler, macro and host-session helpers
+ * from Mode::Pure (mounted preludes and one-shot room views). Only pure
+ * JANET_BINDING_DEF functions/cfunctions from b->base are admitted. */
+static int pure_excluded(JanetSymbol sym) {
+    static const char *const prefixes[] = {
+        "os/", "file/", "filewatch/", "net/", "ev/", "ffi/", "module/", "debug/", "bundle/",
+        "results/", "eval", "defmacro", "macex", "import", "gc",
+        "print", "prin", "eprin", "xprin", "doc",
+        NULL
+    };
+    static const char *const exact[] = {
+        "compile", "asm", "disasm",
+        "require", "use", "dofile", "slurp", "spit",
+        "run-context", "flycheck", "repl", "sandbox", "native",
+        "pp", "flush", "eflush", "xflush", "getline",
+        "stdin", "stdout", "stderr",
+        "protect", "inputs", "cant/null",
+        "debugger", "debugger-on-status", "debugger-env", "debug",
+        "cli-main", "defglobal", "varglobal", "getproto", "struct/proto-flatten",
+        "return", "describe",
+        "array/weak", "table/weak", "table/weak-keys", "table/weak-values",
+        "all-bindings", "all-dynamics", "env-lookup", "merge-module",
+        "bad-compile", "bad-parse", "warn-compile", "maclintf",
+        "trace", "untrace", "tracev",
+        "math/random", "math/seedrandom",
+        NULL
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        if (sym_has_prefix(sym, prefixes[i])) return 1;
     }
+    for (int i = 0; exact[i]; i++) {
+        if (sym_eq(sym, exact[i])) return 1;
+    }
+    return 0;
+}
+
+static JanetTable *data_env(Bridge *b, Freeze *f) {
+    JanetTable *env = janet_table(256); /* no ambient prototype or macro entries */
+    f->trusted = janet_table(256);
+    for (int32_t i = 0; i < b->base->capacity; i++) {
+        Janet key = b->base->data[i].key;
+        if (!janet_checktype(key, JANET_SYMBOL)) continue;
+        JanetSymbol sym = janet_unwrap_symbol(key);
+        if (pure_excluded(sym)) continue;
+        Janet fn;
+        if (janet_resolve(b->base, sym, &fn) != JANET_BINDING_DEF ||
+            !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION))
+            continue;
+        primitive(f, env, (const char *)sym, fn);
+    }
+    Janet peg_grammar = janet_table_rawget(b->base, janet_ckeywordv("peg-grammar"));
+    if (janet_checktype(peg_grammar, JANET_TABLE))
+        janet_table_put(env, janet_ckeywordv("peg-grammar"), peg_grammar);
     janet_def(env, "cant/null", b->null, NULL);
     return env;
 }
@@ -159,6 +202,10 @@ static void declare(Bridge *b, Freeze *f, JanetTable *env, JanetArray *all, Jane
 
 static void install_mounts(Bridge *b, Reader *r) {
     b->pure = word(r) != 0;
+    if (b->pure && !b->sandboxed) {
+        janet_sandbox(JANET_SANDBOX_ALL);
+        b->sandboxed = 1;
+    }
     if (!r->n) return; /* the empty set has the legacy registry */
     JanetTable *exports = janet_table(8);
     exports->proto = b->base;

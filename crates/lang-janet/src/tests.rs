@@ -98,7 +98,7 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         unreachable!()
     };
     let checked = validate_snapshot(&bindings).unwrap();
-    assert_eq!(checked.len(), 95);
+    assert_eq!(checked.len(), 96);
     assert_eq!(checked.len(), plan.discovery().len());
     // vm.install: serial and two u32-prefixed strings per binding. Docs are
     // rendered after Execute is decoded, not included in its wire budget.
@@ -438,4 +438,69 @@ fn registry_checks_contract_membership_and_identical_path_replacement() {
     let mut bad = snapshot(language().project(metas()).as_ref());
     bad.language_bindings[0]["call"] = json!({"single":"json"});
     assert!(validate_snapshot(&bad).is_err());
+}
+
+#[test]
+fn files_grep_count_only_and_files_stats_project_losslessly() {
+    let grep = route("files/grep");
+    assert_eq!(
+        wire(
+            &grep,
+            &[Json(json!("TODO")), kw("count-only"), Json(json!(true))]
+        ),
+        json!({"pattern": "TODO", "countOnly": true})
+    );
+    grep.checked_result(json!({
+        "counts": [{"path": "src/lib.rs", "count": 3}],
+        "totalMatches": 3,
+        "limitReached": false
+    }))
+    .unwrap();
+    grep.checked_result(json!({
+        "matches": [{"path": "src/lib.rs", "line": 1, "column": 1, "text": "TODO"}],
+        "limitReached": false
+    }))
+    .unwrap();
+
+    let stats = route("files/stats");
+    assert_eq!(
+        wire(
+            &stats,
+            &[
+                kw("paths"),
+                Json(json!(["crates/host", "crates/cli"])),
+                kw("respect-gitignore"),
+                Json(json!(false)),
+                kw("include-hidden"),
+                Json(json!(true)),
+                kw("max-files"),
+                Json(json!(500))
+            ]
+        ),
+        json!({
+            "paths": ["crates/host", "crates/cli"],
+            "respectGitignore": false,
+            "includeHidden": true,
+            "maxFiles": 500
+        })
+    );
+    stats
+        .checked_result(json!({
+            "entries": [{
+                "path": "crates/host",
+                "files": 2,
+                "lines": 40,
+                "bytes": 1024,
+                "binaryFiles": 1,
+                "limitReached": false
+            }],
+            "totals": {
+                "files": 2,
+                "lines": 40,
+                "bytes": 1024,
+                "binaryFiles": 1
+            },
+            "limitReached": false
+        }))
+        .unwrap();
 }

@@ -18,7 +18,7 @@ Use the short views when their corresponding `files/*` capabilities are enabled.
 
 ## Search, batch, and read
 
-Use `files/grep` and `files/list` for raw records and `files/find` to discover paths by glob. Check `limitReached` before treating search results as exhaustive. Use `files/find-many` for several patterns sharing a root and `files/read-many` for bounded sets of small files; describe their live limits first. `map` does not make separate reads concurrent.
+Use `files/grep` (with optional `#:count-only #t` for per-file counts), `files/stats` (for text file, line, byte, and binary-file totals), and `files/list` for raw records, and `files/find` to discover paths by glob. Check `limitReached` before treating search results as exhaustive. Use `files/find-many` for several patterns sharing a root and `files/read-many` for bounded sets of small files; describe their live limits first. `map` does not make separate reads concurrent.
 
 ```scheme
 (define files (files/read-many '("adapters/pi/package.json" "adapters/antigravity/plugin.json")))

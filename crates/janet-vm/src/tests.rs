@@ -304,38 +304,132 @@ fn definitions_are_data_not_source() {
 fn restricted_core_and_invalid_forms() {
     let mut vm = vm();
     for name in [
-        "file/open",
-        "os/execute",
-        "ffi/call",
-        "native",
         "yield",
-        "eval",
-        "fiber/current",
         "emit",
-        "unmarshal",
-        "marshal",
-        "ffi/native",
-        "file/read",
-        "os/spawn",
-        "net/connect",
-        "dyn",
         "fiber/new",
+        "fiber/current",
+        "fiber/status",
+        "fiber/getenv",
+        "fiber/setenv",
         "resume",
-        "require",
-        "import",
-        "compile",
-        "asm",
-        "macex",
-        "macex1",
-        "defmacro",
-        "eval-string",
+        "propagate",
+        "cancel",
+        "signal",
+        "dyn",
+        "setdyn",
+        "with-dyns",
         "curenv",
         "root-env",
+        "make-env",
+        "table/setproto",
+        "table/getproto",
+        "table/proto-flatten",
+        "struct/with-proto",
+        "struct/getproto",
+        "marshal",
+        "unmarshal",
+        "make-image",
+        "make-image-dict",
+        "load-image",
+        "load-image-dict",
+        "quit",
+        "os/exit",
+        "asm",
+        "disasm",
+        "dofile",
+        "import",
+        "import*",
+        "require",
+        "use",
+        "merge-module",
+        "cli-main",
+        "run-context",
+        "getproto",
+        "struct/proto-flatten",
         "module/find",
-        "--",
+        "module/cache",
+        "ffi/call",
+        "ffi/native",
+        "native",
+        "sandbox",
+        "repl",
+        "flycheck",
+        "with-env",
+        "debug",
+        "debug/stack",
+        "debugger",
+        "defglobal",
+        "varglobal",
+        "varfn",
+        "ev/sleep",
+        "ev/spawn",
+        "filewatch/new",
+        "default-peg-grammar",
     ] {
-        assert_eq!(exact(&mut vm, name), None);
+        assert_eq!(exact(&mut vm, name), None, "{name} should be blocked");
     }
+    // Full janet_core_env + defmacro are available in Mode::Live.
+    assert_eq!(
+        eval(&mut vm, "(defmacro add2 [x] ~(+ ,x 2)) (add2 40)"),
+        "42"
+    );
+    assert_eq!(eval(&mut vm, "(eval '(+ 20 22))"), "42");
+    assert_eq!(eval(&mut vm, "(eval-string \"(* 6 7)\")"), "42");
+    assert_eq!(
+        eval(&mut vm, "(map |(get $ :k) [{:k 3} {:k 1} {:k 2}])"),
+        "@[3 1 2]"
+    );
+    assert_eq!(
+        eval(&mut vm, "(sorted-by |(get $ :k) [{:k 3} {:k 1} {:k 2}])"),
+        "@[{:k 1} {:k 2} {:k 3}]"
+    );
+    assert_eq!(
+        eval(
+            &mut vm,
+            "(let [f (frequencies [:a :b :a])] [(get f :a) (get f :b)])"
+        ),
+        "(2 1)"
+    );
+    assert_eq!(
+        eval(
+            &mut vm,
+            "[(min 3 1 2) (max 3 1 2) (take 2 [1 2 3]) (drop 2 [1 2 3])]"
+        ),
+        "(1 3 (1 2) (3))"
+    );
+    assert_eq!(
+        eval(&mut vm, r#"(string/format "%s=%d" "n" 7)"#),
+        r#""n=7""#
+    );
+    assert_eq!(eval(&mut vm, r#"(peg/match :d "7")"#), "@[]");
+    assert_eq!(
+        eval(&mut vm, r#"(peg/match '(capture (some :d)) "42abc")"#),
+        r#"@["42"]"#
+    );
+    // 1-arg compile uses b->env and cannot resolve blocked core symbols like yield.
+    assert_eq!(
+        eval(
+            &mut vm,
+            "(string/has-prefix? \"unknown symbol yield\" (get (compile '(yield [1 []])) :error))"
+        ),
+        "true"
+    );
+    // Uncaught non-error signals (e.g. USER0 from return) fail cleanly without killing the VM.
+    let sig_step = vm.eval("(return :a 1)", &BTreeMap::new(), None).unwrap();
+    assert!(
+        matches!(sig_step.event, Event::Failed(Value::String(ref msg)) if msg.contains("signal")),
+        "{sig_step:?}"
+    );
+    assert_eq!(eval(&mut vm, "(+ 40 2)"), "42");
+    // A yielding defmacro is still a compile error and never dispatches a host call.
+    let step = vm
+        .eval(
+            "(defmacro bad-yield [] (demo/read)) (bad-yield)",
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step.event, Event::Failed(_)), "{step:?}");
     for source in [
         "",
         "# only a comment",
@@ -1612,4 +1706,92 @@ fn image_rehash_keeps_shared_tails_and_cycles() {
             TestImage::save(&mut vm);
         }
     }
+}
+
+#[test]
+fn full_stdlib_and_macros_survive_deterministic_image_roundtrip() {
+    let setup = r#"
+        (defmacro double-add [x y] ~(* 2 (+ ,x ,y)))
+        (def get-k |(get $ :k))
+        (defn analyze [rows]
+          (let [ordered (sorted-by get-k rows)
+                counts (frequencies (map get-k rows))
+                grouped (group-by get-k rows)
+                nums (map get-k ordered)
+                parsed (peg/match '(capture (some :d)) "99x")]
+            {:first (first nums)
+             :min (min ;nums)
+             :max (max ;nums)
+             :head (take 2 nums)
+             :tail (drop 1 nums)
+             :count-1 (get counts 1)
+             :groups (length (get grouped 1))
+             :fmt (string/format "%d:%s" (double-add 1 2) (first parsed))
+             :caught (try (error "boom") ([e] e))}))"#;
+    let mut vm1 = vm();
+    eval(&mut vm1, setup);
+    let image1 = TestImage::save(&mut vm1);
+    drop(vm1);
+
+    let mut vm2 = image1.open();
+    assert_eq!(eval(&mut vm2, "(double-add 10 11)"), "42");
+    assert_eq!(eval(&mut vm2, "(get-k {:k 9})"), "9");
+    assert_eq!(
+        eval(
+            &mut vm2,
+            "(let [r (analyze [{:k 3} {:k 1} {:k 1} {:k 2}])] [(get r :min) (get r :max) (get r :count-1) (get r :groups) (get r :fmt) (get r :caught)])"
+        ),
+        r#"(1 3 2 2 "6:99" "boom")"#
+    );
+    // Re-saving in the restored VM also succeeds and round-trips.
+    let image2 = TestImage::save(&mut vm2);
+    drop(vm2);
+    assert_eq!(eval(&mut image2.open(), "(double-add 20 1)"), "42");
+}
+
+#[test]
+fn image_rejects_unserializable_live_handles_cleanly() {
+    let mut vm = vm();
+    eval(&mut vm, "(def keep 42)");
+    eval(&mut vm, r#"(def fh (file/open "/dev/null" :r)) nil"#);
+    assert!(matches!(
+        vm.snapshot().unwrap(),
+        Snapshot::Unavailable(SaveIssue::Unsupported)
+    ));
+    eval(&mut vm, "(file/close fh) (def fh nil)");
+    let img = TestImage::save(&mut vm);
+    drop(vm);
+    let mut vm = img.open();
+    assert_eq!(eval(&mut vm, "keep"), "42");
+
+    eval(&mut vm, r#"(def compiled (peg/compile '(* "a" "b"))) nil"#);
+    assert!(matches!(
+        vm.snapshot().unwrap(),
+        Snapshot::Unavailable(SaveIssue::Unsupported)
+    ));
+    eval(&mut vm, "(def compiled nil)");
+    let img = TestImage::save(&mut vm);
+    drop(vm);
+    assert_eq!(eval(&mut img.open(), "keep"), "42");
+}
+
+#[test]
+fn sandboxed_vm_does_not_poison_subsequent_live_vm() {
+    let mut sandboxed = Vm::new_sandboxed().unwrap();
+    for blocked in [
+        "(os/clock)",
+        "(eval '(+ 1 2))",
+        r#"(file/open "/dev/null" :r)"#,
+    ] {
+        let step = sandboxed.eval(blocked, &BTreeMap::new(), None).unwrap();
+        assert!(
+            matches!(step.event, Event::Failed(_)),
+            "{blocked}: {step:?}"
+        );
+    }
+    drop(sandboxed);
+
+    let mut live = Vm::new().unwrap();
+    assert_eq!(eval(&mut live, "(number? (os/clock))"), "true");
+    assert_eq!(eval(&mut live, "(eval '(+ 20 22))"), "42");
 }

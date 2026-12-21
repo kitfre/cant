@@ -20,7 +20,7 @@ pub fn run(request: RoomComputation, mut output: impl Write) -> io::Result<()> {
     }
     let state = values::state(state)?;
     let mounts = Frozen::new(preludes)?;
-    let mut vm = Vm::new().map_err(io::Error::other)?;
+    let mut vm = Vm::new_sandboxed().map_err(io::Error::other)?;
     mounts.install(&mut vm, Mode::Pure)?;
     let result = vm.compute(&source, &state).map_err(io::Error::other)?;
     output.write_all(&values::computation(result)?)

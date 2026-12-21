@@ -18,7 +18,7 @@ If `:next-offset` is present, use its value as the next `:offset`. A chunk can s
   [(get-in hits [:matches 0 :line]) (get hits :limit-reached)])
 ```
 
-Use `:ignore-case true` for case-insensitive matching. Narrow the search if it hits the limit. Read around a match before editing; matching lines may be clipped.
+Use `:ignore-case true` for case-insensitive matching. Pass `:count-only true` (without `:context`) for exact per-file hit counts sorted by descending count then path (`:counts`, `:total-matches`, `:limit-reached`). Use `(files/stats "src")` (or `:paths [...]`) to count text files, lines, bytes and skipped binary files while respecting `.gitignore`. Narrow the search if it hits the limit. Read around a match before editing; matching lines may be clipped.
 
 ## Edit only with approval
 

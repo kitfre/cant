@@ -125,7 +125,7 @@ pub fn check(request: PreludeCheck, mut output: impl Write) -> io::Result<()> {
             return Err(io::Error::other("Reserved Janet prelude export"));
         }
         // The VM owns a thread-local slot. Drop it between independent checks.
-        let mut vm = Vm::new().map_err(io::Error::other)?;
+        let mut vm = Vm::new_sandboxed().map_err(io::Error::other)?;
         frozen.install(&mut vm, Mode::Pure)
     };
     if !siblings.is_empty() {

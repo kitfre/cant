@@ -2,6 +2,7 @@
  * No call into Rust, including while a fiber is suspended for a host call. */
 #include "janet.h"
 #include <math.h>
+#include <stdlib.h>
 
 #if JANET_VERSION_MAJOR != 1 || JANET_VERSION_MINOR != 43 || JANET_VERSION_PATCH != 1
 #error "expected Janet 1.43.1"
@@ -37,7 +38,7 @@ typedef struct {
     JanetFiber *pending;
     JanetArray *forms, *input_cell;
     enum { FRESH, MOUNTED, SEALED, BROKEN } phase;
-    int pure, attempted_tool;
+    int pure, sandboxed, attempted_tool;
     int32_t next_form;
     Janet null, inputs_key;
     size_t printed;
@@ -132,43 +133,79 @@ static Janet result_list(int32_t argc, Janet *argv) {
     return janet_wrap_tuple(tuple);
 }
 
-static const char *const allow[] = {
-    "doc", "print", "protect", "defn", "let", "->", "->>", "when", "unless",
-    "cond", "case", "and", "or", "each", "eachp", "for", "loop",
-    /* loop emits as-macro with literal transformers for :let, :when,
-     * :unless and :repeat. It applies that literal, not an evaluator. */
-    "as-macro", NULL
-};
-static const char *const data_allow[] = {
-    "error", "+", "-", "*", "/", "=", "not=", "<", "<=", ">", ">=", "not", "int/s64", "int/u64",
-    "nil?", "empty?", "type", "length", "get", "get-in", "has-key?", "put", "keys",
-    "values", "pairs", "first", "last", "slice", "range", "map", "filter", "reduce",
-    "partial", "identity", "apply", "array/push", "freeze", "thaw-keep-keys",
-    "string", "string/split", "string/join", "string/trim", "string/has-prefix?",
-    "string/has-suffix?", "string/find", "string/replace-all", NULL
-};
+static int sym_has_prefix(JanetSymbol sym, const char *prefix) {
+    size_t plen = strlen(prefix);
+    return (size_t)janet_string_length(sym) >= plen && !memcmp(sym, prefix, plen);
+}
 
-static void start(Bridge *b) {
-    janet_sandbox(JANET_SANDBOX_ALL);
+static int sym_eq(JanetSymbol sym, const char *name) {
+    return !janet_cstrcmp(sym, name);
+}
+
+/* Bridge and image framing guard for Mode::Live. Everything else in
+ * janet_core_env is copied into b->base automatically. */
+static int bridge_blocked(JanetSymbol sym) {
+    static const char *const prefixes[] = {
+        "fiber/", "module/", "ffi/", "debug/", "debugger", "ev/", "filewatch/", NULL
+    };
+    static const char *const blocked[] = {
+        /* Host-call RPC framing and fiber/signal control */
+        "yield", "emit", "resume", "propagate", "cancel", "signal",
+        /* Protects Cant's :out, :err, :module-paths and :peg-grammar dynamics */
+        "dyn", "setdyn", "with-dyns", "default-peg-grammar",
+        /* Protects b->base/core isolation, globals and image identity */
+        "curenv", "root-env", "make-env", "with-env",
+        "getproto", "table/setproto", "table/getproto", "table/proto-flatten",
+        "struct/with-proto", "struct/getproto", "struct/proto-flatten",
+        "defglobal", "varglobal", "varfn",
+        /* Bytecode/loader/REPL/FFI/debug bypasses of b->base */
+        "asm", "disasm", "dofile", "import", "import*", "require", "use",
+        "merge-module", "cli-main", "run-context", "native", "sandbox",
+        "repl", "flycheck", "debug",
+        /* Keeps image serialization Cant-owned */
+        "marshal", "unmarshal",
+        "make-image", "make-image-dict", "load-image", "load-image-dict",
+        /* Prevents guest code from terminating the runner process abruptly */
+        "quit", "os/exit",
+        NULL
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        if (sym_has_prefix(sym, prefixes[i])) return 1;
+    }
+    for (int i = 0; blocked[i]; i++) {
+        if (sym_eq(sym, blocked[i])) return 1;
+    }
+    return 0;
+}
+
+static void start(Bridge *b, int sandbox) {
+    if (sandbox) {
+        janet_sandbox(JANET_SANDBOX_ALL);
+        b->sandboxed = 1;
+    }
     JanetTable *core = janet_core_env(NULL);
     /* janet/config-bits describes the boot image producer, not this target
      * (pointer shifts can differ on ARM64). Use JANET_CURRENT_CONFIG_BITS for images. */
     if (!core_is("janet/version", JANET_VERSION) || !core_is("janet/build", "b80a5a9"))
         janet_panic("Janet release mismatch");
 
-    b->base = janet_table(16); /* deliberately not a child of core */
+    b->base = janet_table(core->count + 16); /* deliberately not a child of core */
     janet_gcroot(janet_wrap_table(b->base));
     /* Native doc falls back to module/find on a miss. Give it no paths to
      * probe, so an unknown or retired symbol prints normal missing help. */
     janet_table_put(b->base, janet_ckeywordv("module-paths"), janet_wrap_tuple(janet_tuple_n(NULL, 0)));
-    const char *const *groups[] = {allow, data_allow};
-    for (int i = 0; i < 2; i++) {
-        for (const char *const *s = groups[i]; *s; s++) {
-            Janet key = janet_csymbolv(*s);
-            Janet entry = janet_table_rawget(core, key);
-            if (janet_checktype(entry, JANET_NIL)) janet_panic("missing Janet core entry");
-            janet_table_put(b->base, key, entry);
-        }
+    /* Clone Janet's default PEG grammar into a private dynamic on b->base so
+     * peg/match built-in rules (e.g. :d) work without exposing core's shared table. */
+    Janet peg_grammar = janet_table_rawget(core, janet_ckeywordv("peg-grammar"));
+    if (!janet_checktype(peg_grammar, JANET_TABLE)) janet_panic("missing Janet peg-grammar");
+    janet_table_put(b->base, janet_ckeywordv("peg-grammar"),
+                    janet_wrap_table(janet_table_clone(janet_unwrap_table(peg_grammar))));
+    for (int32_t i = 0; i < core->capacity; i++) {
+        Janet key = core->data[i].key;
+        Janet entry = core->data[i].value;
+        if (!janet_checktype(key, JANET_SYMBOL) || !janet_checktype(entry, JANET_TABLE)) continue;
+        if (bridge_blocked(janet_unwrap_symbol(key))) continue;
+        janet_table_put(b->base, key, entry);
     }
     b->null = janet_wrap_abstract(janet_abstract(&null_type, 1));
     janet_def(b->base, "cant/null", b->null, "Explicit JSON null, distinct from nil.");
@@ -861,7 +898,13 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
         failure(w, value);
         return FAILED;
     }
-    if (sig != JANET_SIGNAL_OK) return FATAL;
+    if (sig != JANET_SIGNAL_OK) {
+        static const char msg[] = "uncaught Janet signal";
+        byte(w, 's');
+        number(w, sizeof(msg) - 1, 4);
+        put(w, msg, sizeof(msg) - 1);
+        return FAILED;
+    }
     present(b, w, value, out);
     return COMPLETE;
 }
@@ -903,7 +946,18 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     Writer w = {buf, 0, 0};
     int event = OK;
     switch (op) {
-        case START: start(b); break;
+        case START: {
+            int sandbox = 0;
+            if (r.n == 1) {
+                uint8_t flag = *take(&r, 1);
+                if (flag > 1) janet_panic("invalid start");
+                sandbox = flag != 0;
+            } else if (r.n) {
+                janet_panic("invalid start");
+            }
+            start(b, sandbox);
+            break;
+        }
         case INSTALL: install(b, &r); break;
         case MOUNTS: install_mounts(b, &r); b->phase = MOUNTED; break;
         case SCAN: case EXACT:

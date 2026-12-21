@@ -41,26 +41,57 @@ static int register_identity(Graph *g, Janet name, Janet value) {
            janet_equals(janet_table_rawget(g->reverse, value), canonical);
 }
 
+static int sym_cmp(const void *a, const void *b) {
+    JanetSymbol sa = *(const JanetSymbol *)a;
+    JanetSymbol sb = *(const JanetSymbol *)b;
+    int32_t la = janet_string_length(sa), lb = janet_string_length(sb);
+    int32_t min = la < lb ? la : lb;
+    int cmp = memcmp(sa, sb, (size_t)min);
+    if (cmp) return cmp;
+    return la < lb ? -1 : la > lb ? 1 : 0;
+}
+
 static int image_registry(Graph *g) {
     Bridge *b = g->vm;
-    g->forward = janet_table(128);
-    g->reverse = janet_table(128);
-    /* Aliased base helpers rebind by identity. The private literals are
-     * emitted by the tool factory, doc, protect and iteration macros; they
-     * are NOT names added to the guest environment. */
-    static const char *const helpers[] = {"results/get", "results/last", "results/list", NULL};
-    static const char *const literals[] = {
-        "yield", "doc*", "fiber/new", "resume", "fiber/status", "next", "in", NULL
-    };
-    const char *const *groups[] = {allow, data_allow, helpers, literals};
-    for (int i = 0; i < 4; i++) {
-        JanetTable *env = groups[i] == literals ? janet_core_env(NULL) : b->base;
-        for (const char *const *s = groups[i]; *s; s++) {
-            Janet key = janet_csymbolv(*s), fn;
-            if (janet_resolve(env, janet_unwrap_symbol(key), &fn) == JANET_BINDING_NONE ||
-                !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION) ||
-                !register_identity(g, key, fn)) return 0;
+    g->forward = janet_table(1024);
+    g->reverse = janet_table(1024);
+    /* Register every function/cfunction in b->base (core + Cant helpers) in
+     * deterministic sorted symbol order so alias canonicalization never
+     * depends on hash-table layout across runs. */
+    JanetSymbol *syms = janet_smalloc((size_t)(b->base->count + 1) * sizeof(*syms));
+    size_t count = 0;
+    for (int32_t i = 0; i < b->base->capacity; i++) {
+        Janet key = b->base->data[i].key;
+        if (!janet_checktype(key, JANET_SYMBOL)) continue;
+        JanetSymbol sym = janet_unwrap_symbol(key);
+        Janet fn;
+        if (janet_resolve(b->base, sym, &fn) == JANET_BINDING_NONE ||
+            !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION)) continue;
+        syms[count++] = sym;
+    }
+    qsort(syms, count, sizeof(*syms), sym_cmp);
+    for (size_t i = 0; i < count; i++) {
+        Janet fn;
+        if (janet_resolve(b->base, syms[i], &fn) == JANET_BINDING_NONE ||
+            !register_identity(g, janet_wrap_symbol(syms[i]), fn)) {
+            janet_sfree(syms);
+            return 0;
         }
+    }
+    janet_sfree(syms);
+    /* Private core literals emitted by the tool factory or core macros (e.g.
+     * protect, try, defer, prompt); they are NOT added to the guest env. */
+    static const char *const literals[] = {
+        "yield", "fiber/new", "resume", "fiber/status", "propagate", "signal", "cancel",
+        "fiber/current", "fiber/getenv", "fiber/setenv", "fiber/last-value",
+        "dyn", "setdyn", "curenv", NULL
+    };
+    JanetTable *core = janet_core_env(NULL);
+    for (const char *const *s = literals; *s; s++) {
+        Janet key = janet_csymbolv(*s), fn;
+        if (janet_resolve(core, janet_unwrap_symbol(key), &fn) == JANET_BINDING_NONE ||
+            !janet_checktypes(fn, JANET_TFLAG_FUNCTION | JANET_TFLAG_CFUNCTION) ||
+            !register_identity(g, key, fn)) return 0;
     }
     /* The parent establishes the exact ordered set before decode. Use a
      * private ordinal namespace, not export names: even unexported helpers,

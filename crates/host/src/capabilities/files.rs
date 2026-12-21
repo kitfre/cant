@@ -3,6 +3,7 @@
 //! `files/list`, `files/grep`, `files/find`, `files/find-many`.
 
 mod grep;
+mod stats;
 
 use crate::capability::{
     Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
@@ -966,6 +967,20 @@ impl Capability for FilesGrep {
     }
 }
 
+struct FilesStats(CapabilityMeta);
+#[async_trait]
+impl Capability for FilesStats {
+    fn meta(&self) -> &CapabilityMeta {
+        &self.0
+    }
+    async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
+        let cwd = ctx.cwd.clone();
+        tokio::task::spawn_blocking(move || stats::collect(&cwd, &args))
+            .await
+            .map_err(|e| CapabilityError::exec("TaskError", e.to_string()))?
+    }
+}
+
 pub fn register(catalog: &CapabilityCatalog) {
     // split('\n') counts an empty file (and a trailing empty line) as a line.
     let line_number = json!({ "type": "integer", "minimum": 1 });
@@ -1038,7 +1053,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(FilesGrep(CapabilityMeta {
         tool_name: "grep".into(),
         api_path: vec!["files".into(), "grep".into()],
-        description: "Search with ripgrep under path or ordered paths, respecting .gitignore. Returns {matches, limitReached}; matches have path, line, column, text and optional before/after context lines.".into(),
+        description: "Search with ripgrep under path or ordered paths, respecting .gitignore. Returns {matches, limitReached} by default, or {counts, totalMatches, limitReached} sorted by descending count then path when countOnly is true.".into(),
         params_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -1049,6 +1064,7 @@ pub fn register(catalog: &CapabilityCatalog) {
                 "glob": { "type": "string" },
                 "ignoreCase": { "type": "boolean" },
                 "literal": { "type": "boolean" },
+                "countOnly": { "type": "boolean" },
                 "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_BATCH_ITEMS },
                 "context": { "type": "integer", "minimum": 0, "maximum": 20 },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 10000 }
@@ -1056,7 +1072,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         }),
         result_schema: json!({
             "type": "object",
-            "required": ["matches", "limitReached"],
+            "required": ["limitReached"],
             "properties": {
                 "matches": {
                     "type": "array",
@@ -1073,10 +1089,73 @@ pub fn register(catalog: &CapabilityCatalog) {
                         }
                     }
                 },
+                "counts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "count"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "count": { "type": "integer", "minimum": 1 }
+                        }
+                    }
+                },
+                "totalMatches": { "type": "integer", "minimum": 0 },
                 "limitReached": { "type": "boolean" }
             }
         }),
         arguments: Arguments::positional(&["pattern"]),
+    })));
+
+    catalog.register(Arc::new(FilesStats(CapabilityMeta {
+        tool_name: "__cant_files_stats".into(),
+        api_path: vec!["files".into(), "stats".into()],
+        description: "Count text files, lines, bytes, and skipped binary files under path or paths, respecting .gitignore by default.".into(),
+        params_schema: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string" },
+                "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": MAX_BATCH_ITEMS },
+                "exclude": { "type": "array", "items": { "type": "string" } },
+                "respectGitignore": { "type": "boolean" },
+                "includeHidden": { "type": "boolean" },
+                "maxFiles": { "type": "integer", "minimum": 1, "maximum": 50000 }
+            }
+        }),
+        result_schema: json!({
+            "type": "object",
+            "required": ["entries", "totals", "limitReached"],
+            "properties": {
+                "entries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "files", "lines", "bytes", "binaryFiles", "limitReached"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "files": byte_count,
+                            "lines": byte_count,
+                            "bytes": byte_count,
+                            "binaryFiles": byte_count,
+                            "limitReached": { "type": "boolean" }
+                        }
+                    }
+                },
+                "totals": {
+                    "type": "object",
+                    "required": ["files", "lines", "bytes", "binaryFiles"],
+                    "properties": {
+                        "files": byte_count,
+                        "lines": byte_count,
+                        "bytes": byte_count,
+                        "binaryFiles": byte_count
+                    }
+                },
+                "limitReached": { "type": "boolean" }
+            }
+        }),
+        arguments: Arguments::positional(&["path"]),
     })));
 
     catalog.register(Arc::new(FilesFind(CapabilityMeta {

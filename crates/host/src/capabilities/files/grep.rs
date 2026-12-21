@@ -14,6 +14,8 @@ fn invalid(message: impl Into<String>) -> CapabilityError {
     CapabilityError::invalid_args("files.grep", message.into())
 }
 
+const MAX_COUNT_FILES: usize = 2_000;
+
 fn clip(line: &str) -> &str {
     &line[..line.floor_char_boundary(2000)]
 }
@@ -41,10 +43,22 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
         .as_str()
         .map(|g| build_globset(&[g.to_owned()]))
         .transpose()?;
-    let limit = args["limit"]
-        .as_u64()
-        .unwrap_or(200)
-        .clamp(1, MAX_SEARCH_RESULTS as u64) as usize;
+    let count_only = match args.get("countOnly") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(invalid("countOnly must be a boolean.")),
+    };
+    let limit = if count_only {
+        args["limit"]
+            .as_u64()
+            .unwrap_or(MAX_COUNT_FILES as u64)
+            .clamp(1, MAX_COUNT_FILES as u64) as usize
+    } else {
+        args["limit"]
+            .as_u64()
+            .unwrap_or(200)
+            .clamp(1, MAX_SEARCH_RESULTS as u64) as usize
+    };
     let context = match args.get("context") {
         None => 0,
         Some(value) => value
@@ -53,6 +67,9 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
             .ok_or_else(|| invalid("context must be an integer between 0 and 20"))?
             as usize,
     };
+    if count_only && context > 0 {
+        return Err(invalid("countOnly cannot be combined with context > 0."));
+    }
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(args["ignoreCase"] == true)
         .fixed_strings(args["literal"] == true)
@@ -63,6 +80,9 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
         .bom_sniffing(false)
         .line_number(true)
         .build();
+    if count_only {
+        return search_counts(cwd, &roots, glob.as_ref(), &matcher, &mut searcher, limit);
+    }
     let mut matches = Vec::new();
     let mut limit_reached = false;
     let mut remaining = MAX_BATCH_RESULT_BYTES - br#"{"matches":[],"limitReached":false}"#.len();
@@ -164,6 +184,103 @@ pub(super) fn search(cwd: &Path, args: &Value) -> Result<Value, CapabilityError>
     Ok(json!({"matches": matches, "limitReached": limit_reached}))
 }
 
+fn search_counts(
+    cwd: &Path,
+    roots: &[std::path::PathBuf],
+    glob: Option<&globset::GlobSet>,
+    matcher: &grep_regex::RegexMatcher,
+    searcher: &mut grep_searcher::Searcher,
+    limit: usize,
+) -> Result<Value, CapabilityError> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut limit_reached = false;
+    let mut seen = HashSet::new();
+    'roots: for root in roots {
+        let walker = WalkBuilder::new(root)
+            .hidden(false)
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+            .sort_by_file_path(|a, b| a.cmp(b))
+            .build();
+        for entry in walker.flatten() {
+            let path = entry.path();
+            if entry.depth() > 0 && !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let relative = if entry.depth() == 0 {
+                Path::new(entry.file_name())
+            } else {
+                path.strip_prefix(root).unwrap_or(path)
+            };
+            if glob.is_some_and(|g| !g.is_match(relative)) {
+                continue;
+            }
+            if seen.contains(path) {
+                continue;
+            }
+            if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_GREP_FILE_BYTES) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            if text.as_bytes().contains(&0) {
+                continue;
+            }
+            let mut file_count: usize = 0;
+            let sink = UTF8(|_number, raw| {
+                let line = raw.strip_suffix('\n').unwrap_or(raw);
+                if matcher
+                    .find(line.as_bytes())
+                    .expect("infallible regex matcher")
+                    .is_some()
+                {
+                    file_count += 1;
+                }
+                Ok(true)
+            });
+            searcher
+                .search_slice(matcher, text.as_bytes(), sink)
+                .map_err(|e| CapabilityError::exec("SearchError", e.to_string()))?;
+            if file_count > 0 {
+                if counts.len() == MAX_COUNT_FILES {
+                    limit_reached = true;
+                    break 'roots;
+                }
+                let display = to_posix(path.strip_prefix(cwd).unwrap_or(path));
+                counts.push((display, file_count));
+                if roots.len() > 1 {
+                    seen.insert(path.to_owned());
+                }
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if counts.len() > limit {
+        counts.truncate(limit);
+        limit_reached = true;
+    }
+    let mut out_counts = Vec::with_capacity(counts.len());
+    let mut total_matches: u64 = 0;
+    let mut remaining = MAX_BATCH_RESULT_BYTES
+        - br#"{"counts":[],"totalMatches":18446744073709551615,"limitReached":false}"#.len();
+    for (path, count) in counts {
+        let item = json!({"path": path, "count": count});
+        let bytes = serde_json::to_vec(&item).expect("JSON value").len() + 1;
+        if bytes > remaining {
+            limit_reached = true;
+            break;
+        }
+        remaining -= bytes;
+        total_matches += count as u64;
+        out_counts.push(item);
+    }
+    Ok(json!({
+        "counts": out_counts,
+        "totalMatches": total_matches,
+        "limitReached": limit_reached,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +330,64 @@ mod tests {
         let reply = search(dir.path(), &json!({"pattern":"λ", "context":20})).unwrap();
         assert_eq!(reply["limitReached"], true);
         assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_BATCH_RESULT_BYTES);
+    }
+
+    #[test]
+    fn count_only_returns_exact_sorted_counts_and_rejects_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        // >500 total matches across files: verify exact per-file counts with no 500-match truncation.
+        fs::write(cwd.join("big.rs"), "needle\n".repeat(600)).unwrap();
+        fs::write(cwd.join("med.rs"), "needle\n".repeat(250)).unwrap();
+        fs::write(cwd.join("alpha.rs"), "needle\n".repeat(250)).unwrap();
+        fs::write(cwd.join("empty.rs"), "other\n").unwrap();
+        fs::write(cwd.join("bin.rs"), b"needle\0\n").unwrap();
+
+        let reply = search(cwd, &json!({"pattern": "needle", "countOnly": true})).unwrap();
+        assert_eq!(
+            reply,
+            json!({
+                "counts": [
+                    {"path": "big.rs", "count": 600},
+                    {"path": "alpha.rs", "count": 250},
+                    {"path": "med.rs", "count": 250},
+                ],
+                "totalMatches": 1100,
+                "limitReached": false,
+            })
+        );
+        assert!(reply.get("matches").is_none());
+
+        // Overlapping roots do not double-count, and :limit returns top-N by descending count.
+        let limited = search(
+            cwd,
+            &json!({"pattern": "needle", "countOnly": true, "paths": ["med.rs", "."], "limit": 2}),
+        )
+        .unwrap();
+        assert_eq!(
+            limited,
+            json!({
+                "counts": [
+                    {"path": "big.rs", "count": 600},
+                    {"path": "alpha.rs", "count": 250},
+                ],
+                "totalMatches": 850,
+                "limitReached": true,
+            })
+        );
+
+        // :count-only true + :context > 0 is rejected as invalid_args.
+        let err = search(
+            cwd,
+            &json!({"pattern": "needle", "countOnly": true, "context": 2}),
+        )
+        .unwrap_err();
+        assert_eq!(err.name(), "ToolArgumentError");
+        // :context 0 with :count-only true is allowed.
+        assert!(search(
+            cwd,
+            &json!({"pattern": "needle", "countOnly": true, "context": 0}),
+        )
+        .is_ok());
     }
 }

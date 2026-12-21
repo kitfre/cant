@@ -330,3 +330,70 @@ fn images_rebind_declarations_and_lexical_helpers_but_not_tools() {
     vm.install(&[tool(3)]).unwrap();
     continuation(&mut vm, 3);
 }
+
+#[test]
+fn mounts_support_pure_stdlib_helpers_and_reject_impure_ones() {
+    const PURE_STDLIB: Mount<'static> = Mount {
+        source: r#"
+            (defn demo/summary [xs]
+              (def ordered (sorted xs))
+              (def freqs (frequencies xs))
+              {"min" (apply min ordered)
+               "max" (apply max ordered)
+               "top" (get freqs (last ordered))
+               "label" (string/format "%d..%d" (first ordered) (last ordered))})"#,
+        exports: &[Export {
+            name: "demo/summary",
+            doc: "(demo/summary xs)",
+        }],
+    };
+    let mut live = Vm::new().unwrap();
+    live.install_mounts(&[PURE_STDLIB], Mode::Live).unwrap();
+    assert_eq!(
+        eval(&mut live, r#"(get (demo/summary [4 2 4 1]) "label")"#),
+        r#""1..4""#
+    );
+    let image = TestImage::save(&mut live);
+    drop(live);
+    let mut restored = Vm::new().unwrap();
+    restored.install_mounts(&[PURE_STDLIB], Mode::Live).unwrap();
+    image.restore(&mut restored).unwrap();
+    assert_eq!(
+        eval(&mut restored, r#"(get (demo/summary [5 1 5]) "top")"#),
+        "2"
+    );
+    drop(restored);
+
+    let mut pure = Vm::new_sandboxed().unwrap();
+    pure.install_mounts(&[PURE_STDLIB], Mode::Pure).unwrap();
+    let data = Value::Struct(vec![(
+        Key::String("xs".into()),
+        Value::Tuple(vec![Value::I64(3), Value::I64(1), Value::I64(3)]),
+    )]);
+    let out = pure
+        .compute(r#"(fn [s] (demo/summary (get s "xs")))"#, &data)
+        .unwrap();
+    assert!(matches!(out, Value::Struct(_)));
+
+    for impure in [
+        "(defn bad/clock [] (os/clock))",
+        "(defn bad/file [] (file/open \"/dev/null\" :r))",
+        "(defn bad/eval [] (eval '(+ 1 2)))",
+        "(defn bad/slurp [] (slurp \"/dev/null\"))",
+        "(defn bad/print [] (print 1))",
+        "(defn bad/rand [] (math/random))",
+    ] {
+        let mut vm = Vm::new().unwrap();
+        assert!(
+            vm.install_mounts(
+                &[Mount {
+                    source: impure,
+                    exports: &[]
+                }],
+                Mode::Live
+            )
+            .is_err(),
+            "{impure} must be rejected in mount"
+        );
+    }
+}

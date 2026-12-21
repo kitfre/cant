@@ -3,7 +3,7 @@
 use cant_protocol::runner::is_valid_api_path;
 
 pub(super) const REVIEWED: &[(&str, &str)] = &[
-    ("files", "read readMany grep find findMany list write edit replace"),
+    ("files", "read readMany grep find findMany list stats write edit replace"),
     ("system", "exec pipeline"),
     ("scripts", "run"),
     ("output", "tail lines search"),

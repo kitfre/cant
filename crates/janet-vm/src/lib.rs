@@ -214,6 +214,16 @@ impl Drop for Vm {
 }
 impl Vm {
     pub fn new() -> Result<Self, Error> {
+        Self::create(false)
+    }
+
+    /// Start a VM with Janet's `JANET_SANDBOX_ALL` enabled for this VM instance
+    /// (used by one-shot pure compute and prelude validation entrypoints).
+    pub fn new_sandboxed() -> Result<Self, Error> {
+        Self::create(true)
+    }
+
+    fn create(sandbox: bool) -> Result<Self, Error> {
         let buffer = vec![0; CAP + CONSOLE];
         // SAFETY: C guards its TLS slot against duplicate owners and transfers
         // the non-null handle exclusively to this value.
@@ -224,7 +234,7 @@ impl Vm {
             buffer,
             thread: PhantomData,
         };
-        vm.control(Op::Start, &[])?;
+        vm.control(Op::Start, if sandbox { &[1] } else { &[] })?;
         Ok(vm)
     }
 

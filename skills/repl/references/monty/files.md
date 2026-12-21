@@ -13,7 +13,7 @@ for hit in scan.matches:
 {"counts": counts, "limited": scan.limit_reached}
 ```
 
-Narrow a limited search. List a directory with `files.list(".").entries` or use `files.read_many(["README.md", "Cargo.toml"])` for small complete reads. For lines 20–39 use `files.read(path, offset=20, limit=20)`; follow `.next_offset` until `None` and check `sha256` stays constant across chunks.
+Pass `count_only=True` (without `context`) for per-file match counts (`counts`, `total_matches`, `limit_reached`), or `files.stats(".")` for file, line, byte and binary-file counts. Narrow a limited search. List a directory with `files.list(".").entries` or use `files.read_many(["README.md", "Cargo.toml"])` for small complete reads. For lines 20–39 use `files.read(path, offset=20, limit=20)`; follow `.next_offset` until `None` and check `sha256` stays constant across chunks.
 
 ## Edit only when authorized
 

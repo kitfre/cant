@@ -134,6 +134,14 @@ async fn pure_one_arg_function_has_no_ambient_or_catchable_authority() {
         Some(&json!(7)),
     )
     .await;
+    compute(
+        &request(
+            r#"(fn [s] (def xs (sorted (get s "xs"))) (string/format "%d:%d" (apply min xs) (apply max xs)))"#,
+            json!({"xs": [9, 2, 5]}),
+        ),
+        Some(&json!("2:9")),
+    )
+    .await;
     for source in [
         "(fn [] 1)",
         "(fn [s t] 1)",
@@ -147,6 +155,13 @@ async fn pure_one_arg_function_has_no_ambient_or_catchable_authority() {
         "(fn [s] (results/list))",
         "(fn [s] (doc view/card))",
         "(fn [s] (print 1) 7)",
+        "(fn [s] (os/clock))",
+        "(fn [s] (file/open \"/dev/null\" :r))",
+        "(fn [s] (net/connect \"127.0.0.1\" 80))",
+        "(fn [s] (eval '(+ 1 2)))",
+        "(fn [s] (defmacro m [] 1) (m))",
+        "(fn [s] (slurp \"/dev/null\"))",
+        "(fn [s] (spit \"/tmp/cant-compute-test\" \"x\"))",
         "(fn [s] (yield 7))",
         "(fn [s] (room/get \"room/demo\"))",
         "(fn [s] cant/resolve)",

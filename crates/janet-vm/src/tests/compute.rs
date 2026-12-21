@@ -182,3 +182,109 @@ fn bounded_whole_output_and_active_fiber_gc() {
     );
     assert!(run(&shared).is_err());
 }
+
+#[test]
+fn pure_compute_supports_pure_stdlib_and_blocks_impure_helpers() {
+    let expr = r#"(fn [s]
+        (def xs (get s "data"))
+        (def ordered (sorted xs))
+        (def freqs (frequencies xs))
+        (def grouped (group-by even? xs))
+        {"sorted" (freeze ordered)
+         "min" (apply min xs)
+         "max" (apply max xs)
+         "head" (take 2 ordered)
+         "tail" (drop 2 ordered)
+         "freq2" (get freqs 2)
+         "evens" (length (get grouped true))
+         "fmt" (string/format "%d-%d" (first ordered) (last ordered))
+         "peg" (first (peg/match '(capture (some :d)) "77px"))})"#;
+    let result = pure(&[])
+        .compute(
+            expr,
+            &state(Value::Tuple(vec![
+                Value::I64(3),
+                Value::I64(1),
+                Value::I64(2),
+                Value::I64(2),
+            ])),
+        )
+        .unwrap();
+    let Value::Struct(entries) = result else {
+        panic!("expected struct: {result:?}");
+    };
+    let get = |k: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key == &Key::String(k.into()))
+            .map(|(_, v)| v)
+            .unwrap()
+    };
+    assert_eq!(
+        get("sorted"),
+        &Value::Tuple(vec![
+            Value::I64(1),
+            Value::I64(2),
+            Value::I64(2),
+            Value::I64(3)
+        ])
+    );
+    assert_eq!(get("min"), &Value::I64(1));
+    assert_eq!(get("max"), &Value::I64(3));
+    assert_eq!(
+        get("head"),
+        &Value::Tuple(vec![Value::I64(1), Value::I64(2)])
+    );
+    assert_eq!(
+        get("tail"),
+        &Value::Tuple(vec![Value::I64(2), Value::I64(3)])
+    );
+    assert_eq!(get("freq2"), &Value::I64(2));
+    assert_eq!(get("evens"), &Value::I64(2));
+    assert_eq!(get("fmt"), &Value::String("1-3".into()));
+    assert_eq!(get("peg"), &Value::String("77".into()));
+
+    for blocked in [
+        "(fn [s] (os/clock))",
+        "(fn [s] (os/execute [\"true\"]))",
+        "(fn [s] (os/getenv \"PATH\"))",
+        "(fn [s] (file/open \"/dev/null\" :r))",
+        "(fn [s] (file/read stdin :all))",
+        "(fn [s] (net/connect \"127.0.0.1\" 80))",
+        "(fn [s] (ev/sleep 0))",
+        "(fn [s] (ffi/call))",
+        "(fn [s] (eval '(+ 1 2)))",
+        "(fn [s] (eval-string \"1\"))",
+        "(fn [s] (compile '1))",
+        "(fn [s] (asm {}))",
+        "(fn [s] (defmacro m [] 1) (m))",
+        "(fn [s] (macex '(+ 1 2)))",
+        "(fn [s] (slurp \"/dev/null\"))",
+        "(fn [s] (spit \"/tmp/cant-pure-test\" \"x\"))",
+        "(fn [s] (print 1) 1)",
+        "(fn [s] (printf \"%d\" 1) 1)",
+        "(fn [s] (pp 1) 1)",
+        "(fn [s] (require \"x\"))",
+        "(fn [s] (import x))",
+        "(fn [s] (use x))",
+        "(fn [s] (dofile \"/dev/null\"))",
+        "(fn [s] (sandbox :all))",
+        "(fn [s] (math/random))",
+        "(fn [s] (math/seedrandom 1))",
+        "(fn [s] (defglobal 'x 1))",
+        "(fn [s] (varglobal 'x 1))",
+        "(fn [s] (cli-main))",
+        "(fn [s] (filewatch/new (ev/chan)))",
+        "(fn [s] (return :a 1))",
+        "(fn [s] (describe s))",
+        "(fn [s] (getproto s))",
+        "(fn [s] (struct/proto-flatten s))",
+        "(fn [s] (array/weak 1))",
+        "(fn [s] (table/weak 1))",
+        "(fn [s] (table/weak-keys 1))",
+        "(fn [s] (table/weak-values 1))",
+        "(fn [s] default-peg-grammar)",
+    ] {
+        assert!(run(blocked).is_err(), "{blocked} must fail in Mode::Pure");
+    }
+}
