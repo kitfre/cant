@@ -476,6 +476,17 @@ impl std::fmt::Debug for ReplLaunchId {
 #[serde(transparent)]
 pub struct ReplRouteEpoch(pub String);
 
+// Losing an optional observation must invalidate the cached route, not discard
+// a channel update or reset. Dispatch requests still require a typed epoch.
+fn observed_epoch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReplRouteEpoch>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(epoch) => Some(ReplRouteEpoch(epoch)),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplRoomRoute {
@@ -487,7 +498,11 @@ pub struct ReplRoomRoute {
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSummary {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "observed_epoch"
+    )]
     pub repl_route_epoch: Option<ReplRouteEpoch>,
     pub kind: ChannelKind,
     #[serde(default)]
@@ -2246,6 +2261,18 @@ mod tests {
         assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
         wire["route"] = json!({"channelId":"ch-1"});
         assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        // A bad observation must revoke the route, not hide the entire update.
+        // The same malformed value in a dispatch request remains an error.
+        for bad in [json!(null), json!(false), json!(7), json!({}), json!(["x"])] {
+            let mut updated = legacy.clone();
+            updated["replRouteEpoch"] = bad.clone();
+            updated["closed"] = json!(true);
+            let channel: ChannelSummary = serde_json::from_value(updated).unwrap();
+            assert!(channel.closed);
+            assert!(channel.repl_route_epoch.is_none());
+            wire["route"]["epoch"] = bad;
+            assert!(serde_json::from_value::<DaemonRequest>(wire.clone()).is_err());
+        }
         let mut published = legacy;
         published["replRouteEpoch"] = json!("generation");
         let channel: ChannelSummary = serde_json::from_value(published).unwrap();
