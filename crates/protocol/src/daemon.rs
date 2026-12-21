@@ -129,7 +129,7 @@ where
                 return value.is_empty() || auto_wrapper.as_ref() != Some(value);
             }
             key != "CANT_POOL_RUSTC_WRAPPER"
-                && key != "CANT_REPL_LAUNCH"
+                && !matches!(key.as_str(), "CANT_REPL_LAUNCH" | "CANT_AGY_CWD")
                 && !value.is_empty()
                 && (FORWARDED_ENV_PREFIXES
                     .iter()
@@ -1189,6 +1189,12 @@ pub enum DaemonRequest {
         key: WorkspaceKey,
         launch: ReplLaunchId,
         request: ReplRequest,
+    },
+    /// Same-connection preflight for agy's auxiliary MCP requests, not a REPL admission.
+    CheckAgyLaunchV1 {
+        session_id: String,
+        cwd: String,
+        launch: ReplLaunchId,
     },
     /// Use the selected live workspace's policy without creating a new workspace.
     ReplAttached {
@@ -2471,9 +2477,10 @@ mod tests {
             ("RUSTC_WRAPPER", "sccache"),
             (
                 "CANT_FORWARD_ENV",
-                "CUSTOM_TOOL_CACHE, EMPTY_VAR, CANT_REPL_LAUNCH",
+                "CUSTOM_TOOL_CACHE, EMPTY_VAR, CANT_REPL_LAUNCH, CANT_AGY_CWD",
             ),
             ("CANT_REPL_LAUNCH", "demo-launch"),
+            ("CANT_AGY_CWD", "/workspace/demo"),
             ("CANT_SUB_LLM", "1"),
             ("CUSTOM_TOOL_CACHE", "/cache/custom"),
             ("EMPTY_VAR", ""),
@@ -2503,6 +2510,7 @@ mod tests {
         );
         assert!(!env.contains_key("EMPTY_VAR"));
         assert!(!env.contains_key("CANT_REPL_LAUNCH"));
+        assert!(!env.contains_key("CANT_AGY_CWD"));
         assert!(!env.contains_key("TERM"));
         assert!(!env.contains_key("SSH_AUTH_SOCK"));
     }

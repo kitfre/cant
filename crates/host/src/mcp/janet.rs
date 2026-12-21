@@ -1,5 +1,4 @@
-//! Explicit standalone Janet. Neither the MCP caller nor a replacement daemon
-//! can supply a different target after selection.
+//! Explicit Janet transports share discovery but not routing authority.
 use super::*;
 use crate::daemon::{exchange, pong_guest};
 use tokio::net::UnixStream;
@@ -13,9 +12,12 @@ impl Direct {
         Self::check_routes(|key| std::env::var_os(key))
     }
 
-    fn check_routes(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(), String> {
+    pub(super) fn check_routes(
+        get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(), String> {
         check_launch(get("CANT_REPL_LAUNCH"))?;
         for key in [
+            "CANT_AGY_CWD",
             "CANT_WORKER",
             "CANT_WORKER_SESSION_ID",
             "CANT_WORKER_TURNS",
@@ -35,6 +37,10 @@ impl Direct {
 
     pub fn new(sid: String) -> Result<Self, String> {
         Self::check_environment()?;
+        Self::parse(sid)
+    }
+
+    pub(super) fn parse(sid: String) -> Result<Self, String> {
         if sid.is_empty()
             || sid.trim() != sid
             || sid.len() > 512
@@ -57,9 +63,14 @@ impl Direct {
 }
 
 #[derive(Debug, Clone)]
+enum Binding {
+    Direct { session_id: String, cwd: String },
+    Agy(agy::Target),
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct Client {
-    session_id: String,
-    cwd: String,
+    binding: Binding,
     discovery: OnceCell<Result<Value, String>>,
 }
 
@@ -72,17 +83,37 @@ impl Client {
             .filter(|s| s.len() <= 4096)
             .ok_or("Janet MCP requires an absolute UTF-8 working directory.")?;
         Ok(Self {
-            session_id: direct.into_session_id(),
-            cwd,
+            binding: Binding::Direct {
+                session_id: direct.into_session_id(),
+                cwd,
+            },
             discovery: OnceCell::new(),
         })
     }
 
+    pub(super) fn agy() -> Result<Self, String> {
+        Ok(Self {
+            binding: Binding::Agy(agy::Target::from_env()?),
+            discovery: OnceCell::new(),
+        })
+    }
+
+    pub(super) fn is_agy(&self) -> bool {
+        matches!(self.binding, Binding::Agy(_))
+    }
+
+    pub(super) fn check_agy(&self, driver: &str) -> Result<(), String> {
+        if driver != "agy"
+            || !matches!(&self.binding, Binding::Agy(target) if *target == agy::Target::from_env()?)
+        {
+            return Err("Antigravity MCP launch changed.".into());
+        }
+        Ok(())
+    }
+
     async fn discover(&self, socket: &Path, disabled: &[String]) -> Result<Value, String> {
         let mut stream = connect(socket).await?;
-        if pong_guest(exchange(&mut stream, &DaemonRequest::Ping).await?)? != GuestId::Janet {
-            return Err("Janet MCP requires a running Janet daemon.".into());
-        }
+        check_guest(&mut stream).await?;
         let info = DaemonRequest::ToolInfo {
             language: GuestId::Janet.as_str().into(),
             disabled_namespaces: disabled.to_vec(),
@@ -117,20 +148,24 @@ impl Client {
             .as_object_mut()
             .unwrap()
             .retain(|field, _| {
-                matches!(
-                    field.as_str(),
-                    "language"
-                        | "op"
-                        | "code"
-                        | "inputs"
-                        | "name"
-                        | "origin"
-                        | "query"
-                        | "id"
-                        | "offset"
-                        | "limit"
-                )
+                (self.is_agy() && matches!(field.as_str(), "sessionId" | "cwd"))
+                    || matches!(
+                        field.as_str(),
+                        "language"
+                            | "op"
+                            | "code"
+                            | "inputs"
+                            | "name"
+                            | "origin"
+                            | "query"
+                            | "id"
+                            | "offset"
+                            | "limit"
+                    )
             });
+        if self.is_agy() {
+            return Ok(build_tool_entry(name, description, input_schema, "agy"));
+        }
         input_schema["required"] = json!(["op", "language"]);
         Ok(json!({"name":name,"description":description,"inputSchema":input_schema}))
     }
@@ -138,20 +173,76 @@ impl Client {
     pub(super) async fn tool(
         &self,
         socket: &Path,
-        disabled: &[String],
+        options: &McpOptions,
         id: Value,
         method: &str,
-        params: Value,
+        mut params: Value,
         cancel: CancellationToken,
     ) -> Value {
-        let invalid = || jsonrpc_error(id.clone(), -32602, "Invalid direct Janet MCP request.");
+        let invalid = || jsonrpc_error(id.clone(), -32602, "Invalid Janet MCP request.");
+        let disabled = &options.disabled_namespaces;
         let request = match method {
             "tools/list" => None,
-            "tools/call" if params["name"] == "repl" => {
-                let Some(request) = arguments(params["arguments"].clone()) else {
+            "tools/call" => {
+                let mut args = params
+                    .as_object_mut()
+                    .and_then(|p| p.remove("arguments"))
+                    .unwrap_or_else(|| json!({}));
+                let name = params["name"].as_str().unwrap_or("");
+                let (session_id, cwd) = match &self.binding {
+                    Binding::Direct { session_id, cwd } => {
+                        if name != "repl"
+                            || args.as_object_mut().and_then(|o| o.remove("language"))
+                                != Some(json!("janet"))
+                        {
+                            return invalid();
+                        }
+                        (session_id.clone(), cwd.clone())
+                    }
+                    Binding::Agy(target) => {
+                        let Some(scope) = target.scope(&mut args) else {
+                            return invalid();
+                        };
+                        let endpoint = Endpoint::Agy {
+                            path: socket,
+                            target,
+                        };
+                        match name {
+                            "jobs" if args["allSessions"] != true => {
+                                return handle_jobs_tool_call(endpoint, id, scope.0, args).await
+                            }
+                            "background" if options.background_enabled() => {
+                                return handle_background_tool_call(
+                                    endpoint, id, scope.0, scope.1, args, cancel,
+                                )
+                                .await
+                            }
+                            "repl" => scope,
+                            _ => return invalid(),
+                        }
+                    }
+                };
+                let Some(request) = arguments(args) else {
                     return invalid();
                 };
-                Some(request)
+                let key = WorkspaceKey {
+                    session_id,
+                    cwd,
+                    language: GuestId::Janet.as_str().into(),
+                    disabled_namespaces: disabled.clone(),
+                    worker_driver: "agy".into(),
+                    env: Default::default(),
+                };
+                Some(match &self.binding {
+                    Binding::Agy(agy::Target::Managed { launch, .. }) => {
+                        DaemonRequest::ReplManagedV1 {
+                            key,
+                            launch: launch.clone(),
+                            request,
+                        }
+                    }
+                    _ => DaemonRequest::Repl { key, request },
+                })
             }
             _ => return jsonrpc_error(id, -32601, "Method not found."),
         };
@@ -169,29 +260,36 @@ impl Client {
             Ok(entry) => entry,
             Err(message) => return jsonrpc_error(id, -32603, message),
         };
-        let Some(request) = request else {
-            return json!({"jsonrpc":"2.0", "id":id, "result":{"tools":[entry]}});
-        };
-        let req = DaemonRequest::Repl {
-            key: WorkspaceKey {
-                session_id: self.session_id.clone(),
-                cwd: self.cwd.clone(),
-                language: GuestId::Janet.as_str().into(),
-                disabled_namespaces: disabled.to_vec(),
-                worker_driver: "agy".into(),
-                env: Default::default(),
-            },
-            request,
+        let Some(req) = request else {
+            let tools = if self.is_agy() {
+                options.tools(entry.clone())
+            } else {
+                vec![entry.clone()]
+            };
+            return json!({"jsonrpc":"2.0", "id":id, "result":{"tools":tools}});
         };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => mcp_tool_result(id, "Janet request cancelled.".into(), true),
-            reply = async { exchange(&mut connect(socket).await?, &req).await } => repl_result(id, reply),
+            reply = async {
+                let mut stream = connect(socket).await?;
+                if self.is_agy() {
+                    tokio::time::timeout(DISCOVERY_TIMEOUT, check_guest(&mut stream)).await.map_err(|_| "Timed out verifying Janet daemon.")??;
+                }
+                exchange(&mut stream, &req).await
+            } => repl_result(id, reply),
         }
     }
 }
 
-async fn connect(socket: &Path) -> Result<UnixStream, String> {
+async fn check_guest(stream: &mut UnixStream) -> Result<(), String> {
+    if pong_guest(exchange(stream, &DaemonRequest::Ping).await?)? != GuestId::Janet {
+        return Err("Janet MCP requires a running Janet daemon.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn connect(socket: &Path) -> Result<UnixStream, String> {
     UnixStream::connect(socket)
         .await
         .map_err(|_| "Janet MCP requires a running daemon.".into())
@@ -199,9 +297,6 @@ async fn connect(socket: &Path) -> Result<UnixStream, String> {
 
 fn arguments(mut args: Value) -> Option<ReplRequest> {
     let fields = args.as_object_mut()?;
-    if fields.remove("language")? != "janet" {
-        return None;
-    }
     // Compare against the exact variant: serde ignores fields from other
     // operations and optional nulls. Empty eval inputs are omitted on the wire.
     if fields.get("op")?.as_str()? == "eval"
@@ -218,7 +313,7 @@ fn arguments(mut args: Value) -> Option<ReplRequest> {
 // serde_json::Value would erase duplicate keys, including escaped spellings.
 // Validate the original object at each routing boundary before dispatch. Inputs
 // themselves are literal strings, never another routing envelope.
-pub(super) fn valid_envelope(raw: &str, msg: &Value) -> bool {
+pub(super) fn valid_envelope(raw: &str, msg: &Value, agy: bool) -> bool {
     use serde::de::{IgnoredAny, MapAccess, Visitor};
     use serde::Deserialize;
     struct Unique {
@@ -258,6 +353,8 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value) -> bool {
     #[derive(Deserialize, Default)]
     #[serde(deny_unknown_fields)]
     struct Params {
+        #[serde(default)]
+        _meta: Option<IgnoredAny>,
         #[serde(default, rename = "name")]
         _name: Option<IgnoredAny>,
         #[serde(default, rename = "arguments", deserialize_with = "unique")]
@@ -275,13 +372,25 @@ pub(super) fn valid_envelope(raw: &str, msg: &Value) -> bool {
     let Ok(env) = serde_json::from_str::<Envelope>(raw) else {
         return false;
     };
+    let params = &msg["params"];
+    if msg.get("params").is_some_and(|p| !p.is_object())
+        || params
+            .get("_meta")
+            .is_some_and(|meta| !agy || !meta.is_object())
+    {
+        return false;
+    }
     env.jsonrpc == "2.0"
         && request_id_key(&env.id).is_some()
         && match env.method.as_str() {
-            "tools/list" => msg.get("params").is_none_or(|params| params == &json!({})),
-            "tools/call" => {
-                msg["params"]["name"] == "repl" && msg["params"]["arguments"].is_object()
-            }
+            "tools/list" => params.get("name").is_none() && params.get("arguments").is_none(),
+            "tools/call" => match params["name"].as_str() {
+                Some("repl") => params["arguments"].is_object(),
+                Some("jobs" | "background") if agy => {
+                    params.get("arguments").is_none_or(Value::is_object)
+                }
+                _ => false,
+            },
             _ => false,
         }
 }
@@ -293,8 +402,19 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
+    fn agy_accepts_mcp_metadata_but_not_duplicate_hook_fields() {
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"repl","_meta":{"progressToken":1},"arguments":{"op":"history","cwd":"/workspace/demo"}}}"#;
+        let msg = serde_json::from_str(raw).unwrap();
+        assert!(valid_envelope(raw, &msg, true));
+        assert!(!valid_envelope(raw, &msg, false));
+        let duplicate = raw.replace(r#""cwd":"#, r#""cw\u0064":"/workspace/other","cwd":"#);
+        assert!(!valid_envelope(&duplicate, &msg, true));
+    }
+
+    #[test]
     fn raw_routing_markers_are_never_treated_as_absent() {
         for marker in [
+            "CANT_AGY_CWD",
             "CANT_REPL_LAUNCH",
             "CANT_WORKER",
             "CANT_WORKER_SESSION_ID",

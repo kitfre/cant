@@ -79,6 +79,11 @@ impl AgyInteractiveProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         env.apply_to(&mut cmd);
+        #[cfg(all(feature = "janet-images", target_os = "linux"))]
+        if env.launch.is_some() {
+            // Preserve the session key, not the normalized ACP path or MCP's cwd.
+            cmd.env("CANT_AGY_CWD", cwd);
+        }
         #[cfg(unix)]
         cmd.process_group(0);
 

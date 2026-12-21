@@ -77,6 +77,7 @@ pub(crate) async fn wait_for_status(
 #[tokio::test]
 async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
     let script = r#"[ -z "${CANT_REPL_LAUNCH+x}" ] || exit 3
+        [ -z "${CANT_AGY_CWD+x}" ] || exit 4
         if read -r unwanted; then exit 1; fi
         dd if=/dev/zero bs=1024 count=1024 2>/dev/null || exit 2
         printf '%s' "$CANT_SOCKET" > eof"#;
@@ -105,6 +106,7 @@ async fn drivers_deliver_eof_and_consume_trailing_stdout_before_reaping() {
             slot_env: [
                 ("CANT_SOCKET".into(), "stale.sock".into()),
                 ("CANT_REPL_LAUNCH".into(), "stale".into()),
+                ("CANT_AGY_CWD".into(), "stale".into()),
             ]
             .into(),
             room_channel: None,
@@ -6696,6 +6698,7 @@ done
             slot_env: [
                 "CANT_SOCKET",
                 "CANT_REPL_LAUNCH",
+                "CANT_AGY_CWD",
                 "CANT_ROOM_CHANNEL",
                 "CANT_WORKER_SESSION_ID",
             ]
@@ -6727,6 +6730,7 @@ done
             assert_eq!(read("CANT_SOCKET"), socket.to_str());
             assert_eq!(read("CANT_WORKER_SESSION_ID"), Some(CHIEF));
             assert_eq!(read("CANT_ROOM_CHANNEL"), room);
+            assert_eq!(read("CANT_AGY_CWD"), None);
             assert_eq!(read("CANT_REPL_LAUNCH"), Some(id.0.as_str()));
         }
     }
@@ -6823,9 +6827,65 @@ done
 
     #[cfg(all(feature = "janet-images", target_os = "linux"))]
     #[tokio::test]
+    async fn agy_preflight_requires_the_initialized_writer_not_a_workspace() {
+        use crate::{daemon::tests::rpc, repl::ReplManager};
+        use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+        use std::os::unix::fs::PermissionsExt;
+
+        let w = World::new(false, false);
+        let dir = w.fixture.dir.path();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let repl = Arc::new(ReplManager::for_janet_admission_test(World::open(
+            &w.cfg, dir,
+        )));
+        let mgr = repl.sessions();
+        let cwd = dir.to_str().unwrap();
+        mgr.daemon_socket.set(dir.join("fixture.sock")).unwrap();
+        let writer = attach(mgr, CHIEF);
+        let launch = ReplLaunchId("fixture".into());
+        let request = DaemonRequest::CheckAgyLaunchV1 {
+            session_id: CHIEF.into(),
+            cwd: cwd.into(),
+            launch: launch.clone(),
+        };
+        assert!(matches!(
+            rpc(&repl, &request).await,
+            DaemonResponse::Error { .. }
+        ));
+        {
+            let mut inner = mgr.inner.lock().unwrap();
+            let entry = inner.sessions.get_mut(CHIEF).unwrap();
+            mgr.check_janet_entry(&entry.summary, None).unwrap();
+            entry.runtime.janet_launch = Some(janet::Published::new(launch.clone(), &writer.stop));
+        }
+        assert!(matches!(rpc(&repl, &request).await, DaemonResponse::Ok));
+        assert!(repl.list_workspaces().await.is_empty());
+        assert!(mgr.check_agy_launch(CHILD, cwd, &launch).is_err());
+        assert!(mgr
+            .check_agy_launch(CHIEF, cwd, &ReplLaunchId("stale".into()))
+            .is_err());
+        assert!(mgr
+            .check_agy_launch(CHIEF, &format!("{cwd}/."), &launch)
+            .is_err());
+        assert!(mgr.with_pi(CHIEF, &launch, |_| unreachable!()).is_err());
+        let scope = w.managed(mgr, CHIEF, &launch).unwrap();
+        writer.stop.cancel();
+        assert!(scope.is_revoked());
+        assert!(mgr.check_agy_launch(CHIEF, cwd, &launch).is_err());
+        let (_next, pi) = publish_pi(mgr, CHIEF);
+        assert!(mgr.check_agy_launch(CHIEF, cwd, &pi).is_err());
+        assert!(w.managed(mgr, CHIEF, &launch).is_err());
+        repl.shutdown().await;
+    }
+
+    #[cfg(all(feature = "janet-images", target_os = "linux"))]
+    #[tokio::test]
     async fn janet_unsupported_launches_fail_before_binding_or_changing_existing_entries() {
         let w = World::new(false, false);
         let dir = w.fixture.dir.path();
+        w.db()
+            .execute("UPDATE sessions SET driver='codex' WHERE id=?1", [CHIEF])
+            .unwrap();
         w.db()
             .execute(
                 "UPDATE sessions SET driver='pi', channel_id=NULL WHERE id=?1",
@@ -6848,11 +6908,7 @@ done
                 .member_ids
         };
         let original = members();
-        for (driver, channel) in [
-            ("agy", Some(w.room.clone())),
-            ("codex", Some(w.room.clone())),
-            ("pi", None),
-        ] {
+        for (driver, channel) in [("agy", None), ("codex", Some(w.room.clone())), ("pi", None)] {
             let opts = StartSessionOpts {
                 cwd: dir.to_str().unwrap().into(),
                 driver: driver.into(),
@@ -6949,7 +7005,7 @@ cat >/dev/null"#;
         assert!(!serde_json::to_string(&summary).unwrap().contains(&first.0));
         let old = w.managed(&mgr, &sid, &first).unwrap();
         assert!(old.is_managed() && old.partition().channel().is_none());
-        for driver in ["agy", "codex"] {
+        for driver in ["unknown", "codex"] {
             assert!(mgr
                 .set_runtime_with_options(&sid, Some(driver), "demo", true)
                 .await

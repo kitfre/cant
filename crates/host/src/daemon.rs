@@ -568,6 +568,24 @@ pub(crate) async fn handle_client(
                 languages: vec![manager.language().identity().id.into()],
                 drivers: manager.jobs().drivers.ids(),
             },
+            #[cfg(all(feature = "janet-images", target_os = "linux"))]
+            DaemonRequest::CheckAgyLaunchV1 {
+                session_id,
+                cwd,
+                launch,
+            } => {
+                match manager
+                    .sessions()
+                    .check_agy_launch(&session_id, &cwd, &launch)
+                {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            #[cfg(not(all(feature = "janet-images", target_os = "linux")))]
+            DaemonRequest::CheckAgyLaunchV1 { .. } => DaemonResponse::Error {
+                message: "Managed Janet launches are unavailable".into(),
+            },
             DaemonRequest::Status => {
                 let workspaces = manager.list_workspaces().await;
                 let auto_rotate_percent = manager.sessions().global_auto_rotate_percent();
@@ -2554,6 +2572,7 @@ const STRIPPED_DAEMON_ENV_KEYS: &[&str] = &[
     "CANT_WORKER",
     "CANT_WORKER_SESSION_ID",
     "CANT_ROOM_CHANNEL",
+    "CANT_AGY_CWD",
     "CANT_REPL_LAUNCH",
 ];
 
@@ -3016,6 +3035,19 @@ pub(crate) mod tests {
             summary: String::new(),
             cwd: None,
         }
+    }
+
+    #[tokio::test]
+    async fn agy_preflight_requires_managed_janet() {
+        let request = DaemonRequest::CheckAgyLaunchV1 {
+            session_id: "sess_demo".into(),
+            cwd: "/workspace/demo".into(),
+            launch: cant_protocol::daemon::ReplLaunchId("demo".into()),
+        };
+        assert!(matches!(
+            rpc(&test_manager(), &request).await,
+            DaemonResponse::Error { .. }
+        ));
     }
 
     #[tokio::test]
@@ -4332,6 +4364,7 @@ pub(crate) mod tests {
             "BEAVER_RESULT_FILE",
             "VIRTUAL_ENV",
             "CANT_WORKER",
+            "CANT_AGY_CWD",
             "CANT_WORKER_SESSION_ID",
         ] {
             assert!(

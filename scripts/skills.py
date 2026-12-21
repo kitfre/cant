@@ -11,7 +11,7 @@ import subprocess
 SOURCES = Path("skill-sources")
 LEGACY = ("steel", "monty")
 NATIVE = (*LEGACY, "janet")
-PROFILES = {"pi": NATIVE, "codex": LEGACY, "antigravity": LEGACY}
+PROFILES = {"pi": NATIVE, "codex": LEGACY, "antigravity": NATIVE}
 JANET_PAGES = {"index.md", "repl.md", "files.md", "channels.md", "room-env.md", "jobs.md"}
 REPL_HEADER = """---
 name: cant-repl
@@ -75,9 +75,12 @@ def disabled_calls(profile):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--disable", action="append", default=[])
     parser.add_argument("--background-tool", action="store_true")
+    parser.add_argument("--driver")
     flags, _ = parser.parse_known_args(args)
     if set(flags.disable) != disabled.keys() or flags.background_tool != (profile == "antigravity"):
         raise SystemExit(f"{config}: unexpected MCP profile {args}")
+    if profile == "antigravity" and flags.driver != "agy":
+        raise SystemExit(f"{config}: expected --driver agy")
     return disabled.values()
 
 

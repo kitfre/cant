@@ -258,6 +258,7 @@ impl InteractiveSpawnEnv {
     pub(super) fn apply_to(&self, cmd: &mut tokio::process::Command) {
         cmd.envs(&self.slot_env)
             .env_remove("CANT_REPL_LAUNCH")
+            .env_remove("CANT_AGY_CWD")
             .env("CANT_WORKER", "1")
             .env("CANT_WORKER_SESSION_ID", &self.session_id);
         #[cfg(all(feature = "janet-images", target_os = "linux"))]

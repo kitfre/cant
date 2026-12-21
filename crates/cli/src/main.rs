@@ -411,8 +411,28 @@ async fn run(cli: Cli) -> Result<(), String> {
             if session.is_some() || language.is_some_and(|id| id.as_str() == "janet") {
                 guest::check_janet(&cfg)?;
             }
+            // Match the plugin's explicit flag, not the default worker driver.
+            // Generic Janet MCP still requires --session.
+            let target = match (configured, driver.as_deref(), session) {
+                #[cfg(all(target_os = "linux", feature = "janet"))]
+                (GuestId::Janet, Some("agy"), None) => {
+                    guest::check_janet(&cfg)?;
+                    if language.is_some_and(|id| id != configured) {
+                        return Err("Antigravity MCP language differs from configured Janet".into());
+                    }
+                    if std::env::var_os("CANT_REPL_LAUNCH").is_some()
+                        && (!socket.is_absolute()
+                            || std::env::var_os("CANT_SOCKET").as_deref()
+                                != Some(socket.as_os_str()))
+                    {
+                        return Err("Managed Antigravity requires its launch socket".into());
+                    }
+                    McpTarget::agy()?
+                }
+                (_, _, session) => McpTarget::select(configured, language, session)?,
+            };
             let options = McpOptions {
-                target: McpTarget::select(configured, language, session)?,
+                target,
                 disabled_namespaces: merge_disabled(&cfg, disable),
                 worker_driver: driver
                     .or_else(|| cfg.worker_driver.clone())

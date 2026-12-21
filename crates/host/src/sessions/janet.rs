@@ -15,7 +15,7 @@ pub(crate) enum JanetObservation {
     Managed(ReplLaunchId),
 }
 
-// Published once by the initialized Pi writer. A later request can observe
+// Published once by the initialized interactive writer. A later request can observe
 // this proof but never create or renew one, even for the same native handle.
 pub(super) struct Published {
     id: ReplLaunchId,
@@ -47,10 +47,10 @@ fn indirect(sid: &str) -> bool {
 }
 
 impl SessionEntry {
-    fn pi_launch(&self, sid: &str, id: &ReplLaunchId) -> Option<&CancellationToken> {
+    fn janet_launch(&self, sid: &str, id: &ReplLaunchId) -> Option<&CancellationToken> {
         let launch = self.runtime.janet_launch.as_ref()?;
         (self.summary.id == sid
-            && self.summary.driver == "pi"
+            && matches!(self.summary.driver.as_str(), "pi" | "agy")
             && &launch.id == id
             && self.runtime.active()
             && !launch.stop.is_cancelled())
@@ -80,18 +80,38 @@ impl SessionManager {
         id: &ReplLaunchId,
         f: impl FnOnce(&CancellationToken) -> T,
     ) -> Result<T, String> {
-        let stale = "Stale managed Pi launch";
+        self.with_launch(sid, id, |session, stop| {
+            (session.driver == "pi").then(|| f(stop))
+        })
+    }
+
+    /// Preflight for auxiliary MCP calls only. Never admit a workspace here.
+    pub(crate) fn check_agy_launch(
+        &self,
+        sid: &str,
+        cwd: &str,
+        id: &ReplLaunchId,
+    ) -> Result<(), String> {
+        self.with_launch(sid, id, |session, _| {
+            (session.driver == "agy" && session.cwd == cwd).then_some(())
+        })
+    }
+
+    fn with_launch<T>(
+        &self,
+        sid: &str,
+        id: &ReplLaunchId,
+        f: impl FnOnce(&SessionSummary, &CancellationToken) -> Option<T>,
+    ) -> Result<T, String> {
+        let stale = "Stale managed Janet launch";
         if !self.janet_launches_enabled() || indirect(sid) {
             return Err(stale.into());
         }
         let _gate = self.admit()?;
         let inner = self.inner.lock().unwrap();
-        let stop = inner
-            .sessions
-            .get(sid)
-            .and_then(|entry| entry.pi_launch(sid, id))
-            .ok_or(stale)?;
-        Ok(f(stop))
+        let entry = inner.sessions.get(sid).ok_or(stale)?;
+        let stop = entry.janet_launch(sid, id).ok_or(stale)?;
+        f(&entry.summary, stop).ok_or_else(|| stale.into())
     }
 
     pub(crate) fn enable_janet_launches(&self) {
@@ -141,8 +161,8 @@ impl SessionManager {
         if !self.janet_launches_enabled() {
             return Ok(());
         }
-        if driver != "pi" {
-            return Err("Managed Janet sessions require the Pi driver".into());
+        if !matches!(driver, "pi" | "agy") {
+            return Err("Managed Janet sessions require the Pi or agy driver".into());
         }
         if parent.is_some() && channel.is_none_or(|id| id.trim().is_empty()) {
             return Err("Managed Janet child sessions require an explicit room".into());
@@ -194,7 +214,7 @@ impl SessionManager {
                 if entry.summary.cwd != cwd {
                     return Err(Fault::Stale);
                 }
-                let runtime = Some(entry.pi_launch(sid, id).ok_or(Fault::Stale)?.clone());
+                let runtime = Some(entry.janet_launch(sid, id).ok_or(Fault::Stale)?.clone());
                 match &entry.summary.channel_id {
                     Some(id) => (
                         Partition::Channel(id.clone()),

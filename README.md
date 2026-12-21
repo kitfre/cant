@@ -67,7 +67,7 @@ Janet can restore compatible definitions after a restart without replaying your 
 
 - **Build:** Use [the package builder](scripts/package-janet.py) with an approved clean checkout and prefetched registry in an offline sandbox. It embeds the final worker digest in `cant`; `cargo build --features janet` alone does not. Retain the printed digest separately and run [package acceptance](scripts/test-package-janet.py) before installing all four binaries together. Keep the license notices.
 - **Switch:** Finish work first. With Cant stopped, back up the entire private state directory including its key. Use a pre-existing, owned `0700` directory (absolute `CANT_DATA_DIR`), merge `"language":"janet"` into config, start the packaged daemon, and verify `cant ping` and the example above. A CLI language flag asserts the guest, not a switch. To roll back, restore the previous selector on the **new** binaries, not an older reader of the v23 database.
-- **Clients:** Use managed interactive Pi with the matching adapter, or direct stdio `cant mcp --session demo` with `"language":"janet"` on every `repl` call. Standalone Pi, Pi one-shot workers, reverse Pi tools and the bundled Codex and Antigravity adapters do not support Janet. Reconnect after switching; never retry an ambiguous effect.
+- **Clients:** Use managed interactive Pi, [Antigravity over MCP](#antigravity), or direct stdio `cant mcp --session demo` with `"language":"janet"` on every `repl` call. Standalone Pi, Pi one-shot workers, reverse Pi tools and the bundled Codex adapter do not support Janet. Reconnect after switching; never retry an ambiguous effect.
 - **Recovery:** Checkpoints are bounded (128 rows, at most 32 MiB). History, result IDs and captured output are not restored. Heed live-only warnings. If state is lost, check external effects before explicitly discarding the workspace with `--op reset`. Treat definitions and backups as private data.
 
 ## Working with data
@@ -153,6 +153,8 @@ With `cant` on `PATH` for both the MCP server and hooks, link the plugin from th
 mkdir -p ~/.gemini/config/plugins
 ln -s "$PWD/adapters/antigravity" ~/.gemini/config/plugins/cant
 ```
+
+For Janet, start the Janet daemon first and restart Antigravity after switching languages. The bundled `cant mcp --driver agy` uses Janet when it’s configured locally. Managed interactive sessions use the launching session’s workspace; standalone sessions need the plugin’s pre-tool hook to supply the conversation ID and working directory. Try `(doc files/read)` in `repl`. Cant’s one-shot `agy` workers do not get a Janet REPL.
 
 Use native Antigravity subagents and its background MCP tool in the plugin. Separately, Cant's `agy` workers use a fresh local `agy acp --stdio` session (tested with Antigravity CLI 1.5.20). The daemon uses `agy` on its `PATH` or `CANT_AGY_BIN`, selects the `default` permission mode and denies permission requests sent to Cant without prompting or remembering a decision. Use an advertised model ID. ACP workers reject explicit capability lists and output schemas.
 

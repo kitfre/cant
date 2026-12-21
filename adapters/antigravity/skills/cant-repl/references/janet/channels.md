@@ -1,0 +1,69 @@
+# Channels and sessions in Janet
+
+## Check the send contract without posting
+
+```janet
+(doc channels/send)
+```
+
+Pass opaque IDs and message text as literal strings, never spliced into source.
+For a local preview, pass fictional `channel` and `body` strings in the eval's
+[inputs](repl.md). This does not send:
+
+```janet
+[(get inputs "channel") (get inputs "body")]
+```
+
+## Choose the audience first
+
+The remaining recipes are for authorized participants only. Use enabled
+capabilities and follow the room's delivery instructions. Don't duplicate an
+automatic reply.
+
+- `(channels/list)` shows visible channels. Check `:id`, `:kind`, `:visibility`
+  and `:member-ids`. Public rooms may be visible without membership. Private
+  rooms and direct threads require membership for agent access. A handle or
+  working directory isn't permission. Don't reconstruct hidden data.
+- Named rooms default to public. Making a room public exposes its history and
+  [room bindings](room-env.md). Opening with `:message` sends immediately.
+- Normally join before posting, only with permission. A live group hub steward
+  can also post to active public sibling rooms without joining.
+
+Read recent history sparingly. Even `:unread false` can advance your read
+cursor. Omit that option for unread messages only.
+
+```janet
+(get (channels/read (get inputs "channel") :unread false :limit 5) :messages)
+```
+
+## Send once and check delivery
+
+With the destination and body approved, pass both inputs again. A mention can
+wake a peer. This sends a real message:
+
+```janet
+(let [sent (channels/send (get inputs "channel") (get inputs "body"))]
+  (map (fn [r] [(get r :handle) (get r :status)]) (get sent :deliveries)))
+```
+
+A `"persisted"` or `"queued"` report isn't a reply. Check for `"notAddressed"`,
+`"deferred"` or `"failed"` per recipient. If delivery is uncertain, check the
+channel rather than resending to everyone.
+
+## Take a session snapshot
+
+If enabled and authorized, inspect visible interactive sessions without
+prompting anyone. Use session IDs, not handles. Keep `:pending-permissions`
+private.
+
+```janet
+(let [snapshot (sessions/list)]
+  (map (fn [s] [(get s :id) (get s :status)]) (get snapshot :sessions)))
+```
+
+This is current state, not delivery evidence or permission to steer a session.
+`sessions/prompt` sends instructions; it is not a status check. Listing a
+legacy session doesn't make it resumable. Managed Janet sessions require `pi` or `agy`
+and an accessible absolute canonical working directory; a child needs an
+explicit room. Old history isn't Janet source to replay. If a needed
+skill is disabled or conflicting, stop rather than bypass it or switch guests.

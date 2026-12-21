@@ -61,8 +61,8 @@ Codex and Antigravity skills is advisory, not an access boundary. Don't register
 a plain native copy alongside its same-named managed source.
 
 Each bundled profile exposes one `cant-repl` and one `cant-pools` landing page.
-Both point to plain `references/<guest>/index.md` guides. Root and Pi bundles
-include Janet; Codex and Antigravity cover Steel and Monty only. Only follow the
+Both point to plain `references/<guest>/index.md` guides. Root, Pi and Antigravity
+include Janet; Codex covers Steel and Monty only. Only follow the
 one matching the live tool. Reference files are not skills. Do not advertise a
 second guest or bypass disabled, conflicted or unavailable skills via other copies.
 

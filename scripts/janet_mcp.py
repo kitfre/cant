@@ -1,6 +1,7 @@
 """Staged stdio acceptance. Only test-package-janet.py owns the private profile."""
 import json
 from contextlib import ExitStack
+from pathlib import Path
 
 
 SID = "demo"
@@ -161,6 +162,25 @@ def janet(p, io, canary):
     return listing
 
 
+def antigravity(p):
+    config = Path("/repo/adapters/antigravity/mcp_config.json")
+    plugin = json.loads(config.read_bytes())["mcpServers"]["cant"]
+    with p.client(*plugin["args"]) as child:
+        io = p.pipes(child)
+        tools = request(io, frame("list", "tools/list", _meta={}))["tools"]
+        check({t["name"] for t in tools} == {"repl", "jobs", "background"}, "wrong agy tools")
+        args = dict(op="eval", code="(def answer 42) answer", toolSummary="Test Janet")
+        ctx = dict(sessionId="conv-demo", cwd=str(p.cwd))
+        result = request(io, frame("agy", "tools/call", name="repl", arguments={**args, **ctx}))
+        check(text(result).endswith("\n\n⇒ 42"), "agy eager call")
+        request(io, call("wrong", "(def answer 0)", language="monty", **ctx), -32602)
+        check(text(request(io, call("again", "answer", language="janet", **ctx))).endswith("\n\n⇒ 42"),
+              "agy lost state")
+        check(any(w["sessionId"] == ctx["sessionId"] and w["cwd"] == ctx["cwd"]
+                  for w in workspaces(p)), "wrong agy workspace")
+        finish(io)
+
+
 def exercise(p):
     canary = p.cwd / "mcp-canary"
     p.config.write_text('{"language":"monty"}')
@@ -174,6 +194,7 @@ def exercise(p):
             selectors(p)
             io = start(p, clients.enter_context(p.client("mcp", "--session", SID)), direct=True)
             listing = janet(p, io, canary)
+            antigravity(p)
 
         p.config.write_text('{"language":"steel"}')
         with p.daemon("steel"):

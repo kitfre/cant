@@ -63,7 +63,7 @@ private.
 
 This is current state, not delivery evidence or permission to steer a session.
 `sessions/prompt` sends instructions; it is not a status check. Listing a
-legacy session doesn't make it resumable. Managed Janet sessions require Pi
+legacy session doesn't make it resumable. Managed Janet sessions require `pi` or `agy`
 and an accessible absolute canonical working directory; a child needs an
 explicit room. Old history isn't Janet source to replay. If a needed
 skill is disabled or conflicting, stop rather than bypass it or switch guests.

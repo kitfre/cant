@@ -7,20 +7,32 @@ use crate::daemon::{
 use tokio::net::UnixStream;
 
 #[derive(Clone, Copy)]
-pub(super) struct Endpoint<'a> {
-    pub path: &'a Path,
-    pub pin: &'a GuestPin,
-    pub autostart: bool,
+pub(super) enum Endpoint<'a> {
+    Legacy {
+        path: &'a Path,
+        pin: &'a GuestPin,
+        autostart: bool,
+    },
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    Agy {
+        path: &'a Path,
+        target: &'a agy::Target,
+    },
 }
 
 impl Endpoint<'_> {
     async fn connect(self) -> Result<UnixStream, String> {
-        if self.autostart {
-            connect_for_guest(self.path, GuestClass::Legacy).await
-        } else {
-            UnixStream::connect(self.path)
+        match self {
+            Self::Legacy {
+                path,
+                autostart: true,
+                ..
+            } => connect_for_guest(path, GuestClass::Legacy).await,
+            Self::Legacy { path, .. } => UnixStream::connect(path)
                 .await
-                .map_err(|_| "Cant daemon is not running.".into())
+                .map_err(|_| "Cant daemon is not running.".into()),
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            Self::Agy { path, .. } => janet::connect(path).await,
         }
     }
 
@@ -30,34 +42,41 @@ impl Endpoint<'_> {
     }
 
     pub async fn language(self) -> Result<&'static str, String> {
-        let guest = *self
-            .pin
+        let (path, pin) = match self {
+            Self::Legacy { path, pin, .. } => (path, pin),
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            Self::Agy { .. } => return Err("Expected legacy MCP endpoint.".into()),
+        };
+        let guest = *pin
             .active
             .get_or_try_init(|| async { pong_guest(self.tagged(&DaemonRequest::Ping).await?) })
             .await?;
-        self.check(guest)?;
+        Self::check(path, pin, guest)?;
         Ok(guest.as_str())
     }
 
-    fn check(self, guest: GuestId) -> Result<(), String> {
-        self.pin.check(self.path, guest)?;
+    fn check(path: &Path, pin: &GuestPin, guest: GuestId) -> Result<(), String> {
+        pin.check(path, guest)?;
         if !matches!(guest, GuestId::Steel | GuestId::Monty) {
             return Err("Janet MCP requires an explicit --session.".into());
         }
-        if self.pin.active.get().is_some_and(|active| *active != guest) {
+        if pin.active.get().is_some_and(|active| *active != guest) {
             return Err("Daemon language changed; reload the MCP client.".into());
         }
         Ok(())
     }
 
     async fn checked(self, mut stream: UnixStream) -> Result<UnixStream, String> {
-        let reply = tokio::time::timeout(
-            DISCOVERY_TIMEOUT,
-            exchange(&mut stream, &DaemonRequest::Ping),
-        )
+        tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+            let guest = pong_guest(exchange(&mut stream, &DaemonRequest::Ping).await?)?;
+            match self {
+                Self::Legacy { path, pin, .. } => Self::check(path, pin, guest),
+                #[cfg(all(target_os = "linux", feature = "janet-images"))]
+                Self::Agy { target, .. } => target.check_aux(&mut stream, guest).await,
+            }
+        })
         .await
         .map_err(|_| "Timed out verifying Cant daemon.")??;
-        self.check(pong_guest(reply)?)?;
         Ok(stream)
     }
 
@@ -85,8 +104,13 @@ impl Endpoint<'_> {
         self,
         request: &DaemonRequest,
     ) -> Result<Option<DaemonResponse>, String> {
-        let Ok(stream) = UnixStream::connect(self.path).await else {
-            return Ok(None);
+        let stream = match self {
+            Self::Legacy { path, .. } => match UnixStream::connect(path).await {
+                Ok(stream) => stream,
+                Err(_) => return Ok(None),
+            },
+            #[cfg(all(target_os = "linux", feature = "janet-images"))]
+            Self::Agy { .. } => self.connect().await?,
         };
         let mut stream = self.checked(stream).await?;
         exchange(&mut stream, request).await.map(Some)

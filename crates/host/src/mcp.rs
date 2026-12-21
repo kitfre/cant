@@ -95,6 +95,8 @@ impl GuestPin {
 }
 
 #[cfg(all(target_os = "linux", feature = "janet-images"))]
+mod agy;
+#[cfg(all(target_os = "linux", feature = "janet-images"))]
 mod janet;
 #[cfg(all(target_os = "linux", feature = "janet-images"))]
 pub use janet::Direct;
@@ -113,9 +115,10 @@ pub async fn interactive_jobs(
     if !matches!(guest, GuestId::Steel | GuestId::Monty) {
         return Err(":jobs is unavailable under Janet.".into());
     }
-    let endpoint = Endpoint {
+    let pin = GuestPin::new(Some(guest));
+    let endpoint = Endpoint::Legacy {
         path: socket,
-        pin: &GuestPin::new(Some(guest)),
+        pin: &pin,
         autostart: false,
     };
     tokio::time::timeout(
@@ -158,6 +161,11 @@ fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
 }
 
 impl McpTarget {
+    #[cfg(all(target_os = "linux", feature = "janet-images"))]
+    pub fn agy() -> Result<Self, String> {
+        Ok(Self(Route::Janet(janet::Client::agy()?)))
+    }
+
     pub fn select(
         configured: GuestId,
         language: Option<GuestId>,
@@ -188,6 +196,30 @@ pub struct McpOptions {
     pub disabled_namespaces: Vec<String>,
     pub worker_driver: String,
     pub enable_background_tool: bool,
+}
+
+impl McpOptions {
+    fn background_enabled(&self) -> bool {
+        self.enable_background_tool
+            && !is_path_disabled(&["background".into()], &self.disabled_namespaces)
+    }
+
+    fn tools(&self, repl: Value) -> Vec<Value> {
+        let mut tools = vec![repl, jobs_tool_entry(&self.disabled_namespaces)];
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        if matches!(&self.target.0, Route::Janet(_)) {
+            let jobs = &mut tools[1];
+            jobs["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("allSessions");
+            jobs["description"] = json!("List, tail or cancel Cant jobs for the current session.");
+        }
+        if self.background_enabled() {
+            tools.push(background_tool_entry(&self.worker_driver));
+        }
+        tools
+    }
 }
 
 impl Default for McpOptions {
@@ -234,7 +266,11 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
+    match &options.target.0 {
+        #[cfg(all(target_os = "linux", feature = "janet-images"))]
+        Route::Janet(client) if client.is_agy() => client.check_agy(&options.worker_driver)?,
+        _ => check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?,
+    }
     let mut reader = BufReader::new(input);
     let mut line = String::new();
     let output = std::sync::Arc::new(tokio::sync::Mutex::new(output));
@@ -248,6 +284,7 @@ where
                 .unwrap_or_else(|_| "/tmp".into()),
         ))
     });
+    let background = CancellationToken::new();
     let mut in_flight: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
     let in_flight_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -287,9 +324,9 @@ where
         };
 
         #[cfg(all(target_os = "linux", feature = "janet-images"))]
-        if matches!(options.target.0, Route::Janet(_))
-            && matches!(msg["method"].as_str(), Some("tools/call" | "tools/list"))
-            && !janet::valid_envelope(trimmed, &msg)
+        if matches!(&options.target.0, Route::Janet(client)
+            if matches!(msg["method"].as_str(), Some("tools/call" | "tools/list"))
+            && !janet::valid_envelope(trimmed, &msg, client.is_agy()))
         {
             let id = msg
                 .get("id")
@@ -299,7 +336,7 @@ where
             let mut out = output.lock().await;
             write_json_line(
                 &mut *out,
-                &jsonrpc_error(id, -32602, "Invalid direct Janet MCP envelope."),
+                &jsonrpc_error(id, -32602, "Invalid Janet MCP envelope."),
             )
             .await?;
             continue;
@@ -319,7 +356,11 @@ where
         }
 
         let req_key = msg.get("id").and_then(request_id_key);
-        let cancel = CancellationToken::new();
+        let cancel = if msg["method"] == "tools/call" && msg["params"]["name"] == "background" {
+            background.child_token()
+        } else {
+            CancellationToken::new()
+        };
         if let Some(ref key) = req_key {
             in_flight_cancels
                 .lock()
@@ -354,8 +395,8 @@ where
         });
     }
 
-    // EOF ends open-ended legacy watches. A piped Janet request, like a
-    // legacy REPL call, still gets its reply unless explicitly cancelled.
+    // EOF ends open-ended watches, but piped Janet REPL calls still get their replies.
+    background.cancel();
     if matches!(options.target.0, Route::Legacy { .. }) {
         for (_, tok) in in_flight_cancels.lock().unwrap().drain() {
             tok.cancel();
@@ -400,7 +441,7 @@ async fn handle_mcp_request_with_cancel(
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
     let endpoint = match &options.target.0 {
-        Route::Legacy { pin, autostart } => Endpoint {
+        Route::Legacy { pin, autostart } => Endpoint::Legacy {
             path: socket_path,
             pin,
             autostart: *autostart,
@@ -412,14 +453,7 @@ async fn handle_mcp_request_with_cancel(
                 "ping" => json!({"jsonrpc":"2.0", "id":id, "result":{}}),
                 _ => {
                     client
-                        .tool(
-                            socket_path,
-                            &options.disabled_namespaces,
-                            id,
-                            method,
-                            params,
-                            cancel,
-                        )
+                        .tool(socket_path, options, id, method, params, cancel)
                         .await
                 }
             });
@@ -447,15 +481,12 @@ async fn handle_mcp_request_with_cancel(
                     description,
                     input_schema,
                 }) => {
-                    let mut tools = vec![
-                        build_tool_entry(name, description, input_schema, &options.worker_driver),
-                        jobs_tool_entry(&options.disabled_namespaces),
-                    ];
-                    if options.enable_background_tool
-                        && !is_path_disabled(&["background".into()], &options.disabled_namespaces)
-                    {
-                        tools.push(background_tool_entry(&options.worker_driver));
-                    }
+                    let tools = options.tools(build_tool_entry(
+                        name,
+                        description,
+                        input_schema,
+                        &options.worker_driver,
+                    ));
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -574,9 +605,7 @@ async fn handle_mcp_request_with_cancel(
                     handle_jobs_tool_call(endpoint, id, session_id, args).await
                 }
                 "background" => {
-                    if !options.enable_background_tool
-                        || is_path_disabled(&["background".into()], &options.disabled_namespaces)
-                    {
+                    if !options.background_enabled() {
                         return Some(jsonrpc_error(id, -32602, "Unknown tool: background"));
                     }
                     let mut args = params
@@ -946,8 +975,15 @@ async fn handle_background_tool_call(
     }
 }
 
-fn enrich_cross_session_hint(message: String, all_sessions: bool) -> String {
-    if !all_sessions && message.contains("belongs to another session") {
+fn enrich_cross_session_hint(
+    endpoint: Endpoint<'_>,
+    message: String,
+    all_sessions: bool,
+) -> String {
+    if matches!(endpoint, Endpoint::Legacy { .. })
+        && !all_sessions
+        && message.contains("belongs to another session")
+    {
         format!("{message} Pass allSessions: true to access jobs from other sessions.")
     } else {
         message
@@ -1037,9 +1073,11 @@ async fn handle_jobs_tool_call(
                     format_job_tail(summary.as_ref(), &jid, &kind, &status, &output),
                     false,
                 ),
-                Ok(Some(DaemonResponse::Error { message })) => {
-                    mcp_tool_result(id, enrich_cross_session_hint(message, all_sessions), true)
-                }
+                Ok(Some(DaemonResponse::Error { message })) => mcp_tool_result(
+                    id,
+                    enrich_cross_session_hint(endpoint, message, all_sessions),
+                    true,
+                ),
                 Ok(Some(_)) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
                 Err(e) => mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
             }
@@ -1062,9 +1100,11 @@ async fn handle_jobs_tool_call(
                 Ok(Some(DaemonResponse::Ok)) => {
                     mcp_tool_result(id, format!("Cancelled job `{job_id}`."), false)
                 }
-                Ok(Some(DaemonResponse::Error { message })) => {
-                    mcp_tool_result(id, enrich_cross_session_hint(message, all_sessions), true)
-                }
+                Ok(Some(DaemonResponse::Error { message })) => mcp_tool_result(
+                    id,
+                    enrich_cross_session_hint(endpoint, message, all_sessions),
+                    true,
+                ),
                 Ok(Some(_)) => jsonrpc_error(id, -32603, "Unexpected daemon response"),
                 Err(e) => mcp_tool_result(id, format!("Cant daemon error: {e}"), true),
             }

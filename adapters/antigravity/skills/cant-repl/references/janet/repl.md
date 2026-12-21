@@ -1,0 +1,57 @@
+# Working in Janet
+
+## Find the callable name
+
+Search native help by prefix. Use `(doc files/read)` for one symbol.
+
+```janet
+(doc "files/")
+```
+
+For structured discovery use `op=search` with `query` and a small `limit`, then `op=describe` with the exact `name`, such as `files/read`, for its signature and documentation. Use `op=inspect` to check your own definitions. These are tool operations, not Janet calls.
+
+The capability catalog describes host calls, not all REPL bindings. For example, look up a file reader **without reading a file**:
+
+```janet
+(let [info (capabilities/describe "files/read")]
+  (if (= info cant/null) "unavailable"
+    [(get info :binding) (get info :api-path)]))
+```
+
+Use `:binding` for the Janet name. In the catalog, `:name` and `:api-path` identify the underlying operation. A `Wire:` line is metadata. Use only currently available calls. If a binding retires, check availability again; don't invoke a saved alias or try another spelling to bypass a restriction.
+
+## Pass text without quoting it as code
+
+These are `repl` tool arguments, not source. Direct stdio MCP needs an explicit `--session` at launch and `"language":"janet"` in the arguments of every `repl` call. The Antigravity plugin instead uses the managed launch or its standalone hook for routing; it pins Janet and accepts an omitted language tag.
+
+```json
+{"op":"eval","language":"janet","code":"(get inputs \"body\")","inputs":{"body":"(+ 1 2)"}}
+```
+
+Read `inputs` by string key, not keyword. Its literal strings are fresh each evaluation. Never splice a payload into source. Saving a value with `def` can keep it beyond this call. Keep sensitive data out of code, output and saved state.
+
+## Work with values
+
+Keep intermediate values local with `let`. Here `->>` passes the previous value as the last argument of each step:
+
+```janet
+(let [headings (->> (get (files/read "README.md" :limit 20) :text)
+                    (string/split "\n")
+                    (filter (partial string/has-prefix? "# ")))]
+  (string/join (map string/trim headings) " | "))
+```
+
+Use keyword keys like `:next-offset` for declared result fields. Raw JSON objects keep exact string keys, even inside a record. Use `cant/null` for JSON null; a missing key gives `nil`, not `false`.
+
+```janet
+(let [row {"buildID" "A7" "ready" false "note" cant/null}]
+  [(get row "buildID") (get row "ready")
+   (= (get row "note") cant/null) (nil? (get row :build-id))])
+```
+
+## Know what survives
+
+- **Preview:** a clipped display isn't the value. `(results/list)` lists retained results newest first. Use `(results/get id)` with a listed submission ID or `(results/last)` for the latest retained value. Both error on a miss. Retention is bounded by 16 entries and a 4 MiB budget.
+- **Live workspace:** `op=history` shows recent submissions, not saved values. `(workspace/pins)` reads local JSON scratch data. Neither history nor pins are backups.
+- **Definitions:** use `(def n 40)` for a name you need later. A compatible checkpoint can restore definitions in the same session, directory and scope. Don't assume compatibility across builds or changed mounts. After restore, check the new workspace ID and live bindings. Earlier results, history, captured output and pins aren't restored.
+- **Warnings:** “live only” means the latest state won't survive worker exit. If Cant reports loss, check external effects and get approval before an explicit reset. Nothing is replayed and Cant won't fall back to an older checkpoint. `reset` and `close` discard workspace state; neither undoes external writes. Don't retry an ambiguous action.

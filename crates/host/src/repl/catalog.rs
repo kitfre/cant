@@ -172,8 +172,11 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
     };
     match (namespace.as_str(), method.as_str()) {
         ("sessions", "start") => {
-            meta.description = "Start a managed interactive Pi session. Pass \"pi\" and an accessible, absolute, canonical cwd. Child sessions require an explicit room via :channel.".into();
-            field("driver", "Use \"pi\" for managed Janet sessions.");
+            meta.description = "Start a managed interactive session. Pass \"pi\" or \"agy\" and an accessible, absolute, canonical cwd. Child sessions require an explicit room via :channel.".into();
+            field(
+                "driver",
+                "Use \"pi\" or \"agy\" for managed Janet sessions.",
+            );
             field("cwd", "Accessible, absolute, canonical working directory.");
             field(
                 "channel",
@@ -181,10 +184,10 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
             );
         }
         ("ctx", "branch") => {
-            meta.description = "Start a managed child from your context checkpoint. Use :driver \"pi\" and an accessible, absolute, canonical :cwd. Pass :channel for the required room unless inheriting the current room.".into();
+            meta.description = "Start a managed child from your context checkpoint. Use :driver \"pi\" or \"agy\" and an accessible, absolute, canonical :cwd. Pass :channel for the required room unless inheriting the current room.".into();
             field(
                 "driver",
-                "Only \"pi\". Defaults to the current session or worker driver.",
+                "Only \"pi\" or \"agy\". Defaults to the current session or worker driver.",
             );
             field(
                 "cwd",
@@ -196,13 +199,13 @@ fn describe_janet_builtin(meta: &mut CapabilityMeta) {
             );
         }
         ("sessions", "prompt") => {
-            meta.description = "Send a prompt to an interactive Pi session.".into();
+            meta.description = "Send a prompt to a managed Pi or Antigravity session.".into();
         }
         ("sessions", "setModel") => {
             meta.description =
-                "Switch the model of a managed Pi session. A live session resumes with the new model; a detached session changes on wake.".into();
+                "Switch the model of a managed Pi or Antigravity session. A live session resumes with the new model; a detached session changes on wake.".into();
             field("sessionId", "Session ID whose model to switch.");
-            field("driver", "Omit or use \"pi\".");
+            field("driver", "Omit or use \"pi\" or \"agy\".");
         }
         ("agents", "start" | "run") => {
             meta.description.push_str(" Requires a one-shot worker driver. Pi workers are unavailable with Janet checkpoints.");
@@ -407,14 +410,16 @@ mod tests {
             }
             let name = meta.public_name();
             let prose = format!("{} {}", meta.description, meta.params_schema);
-            for stale in ["agy", "codex", "headless"] {
+            for stale in ["codex", "headless"] {
                 assert!(!prose.contains(stale), "{name}: {prose}");
             }
             let fields = &meta.params_schema["properties"];
             let help = |field: &str| fields[field]["description"].as_str().unwrap();
             match name.as_str() {
                 "sessions.start" | "ctx.branch" => {
-                    assert!(help("driver").contains("\"pi\""));
+                    assert!(
+                        help("driver").contains("\"pi\"") && help("driver").contains("\"agy\"")
+                    );
                     assert!(help("cwd").contains("canonical"));
                     assert!(help("channel").contains("Required"));
                 }

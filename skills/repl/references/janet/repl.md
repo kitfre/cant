@@ -10,10 +10,10 @@ Search native help by prefix. Use `(doc files/read)` for one symbol.
 
 For structured discovery use `op=search` with `query` and a small `limit`, then `op=describe` with the exact `name`, such as `files/read`, for its signature and documentation. Use `op=inspect` to check your own definitions. These are tool operations, not Janet calls.
 
-The capability catalog describes host calls, not all REPL bindings. For example, look up a job launcher **without starting a job**:
+The capability catalog describes host calls, not all REPL bindings. For example, look up a file reader **without reading a file**:
 
 ```janet
-(let [info (capabilities/describe "jobs/start")]
+(let [info (capabilities/describe "files/read")]
   (if (= info cant/null) "unavailable"
     [(get info :binding) (get info :api-path)]))
 ```
@@ -22,7 +22,7 @@ Use `:binding` for the Janet name. In the catalog, `:name` and `:api-path` ident
 
 ## Pass text without quoting it as code
 
-These are `repl` tool arguments, not source. Direct stdio MCP needs an explicit `--session` at launch and `"language":"janet"` in the arguments of every `repl` call.
+These are `repl` tool arguments, not source. Direct stdio MCP needs an explicit `--session` at launch and `"language":"janet"` in the arguments of every `repl` call. The Antigravity plugin instead uses the managed launch or its standalone hook for routing; it pins Janet and accepts an omitted language tag.
 
 ```json
 {"op":"eval","language":"janet","code":"(get inputs \"body\")","inputs":{"body":"(+ 1 2)"}}

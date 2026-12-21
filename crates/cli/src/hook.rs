@@ -401,6 +401,12 @@ async fn drain_session_notices(
     harness: HarnessKind,
     include_passive: bool,
 ) -> (Vec<CompletionNotice>, Vec<ChannelNotice>) {
+    // A stamped Janet session drains through its launch-bound REPL. A late
+    // hook has only an unversioned DrainNotices request and could otherwise
+    // consume the replacement writer's inbox or retire its wake.
+    if std::env::var_os("CANT_REPL_LAUNCH").is_some() {
+        return (Vec::new(), Vec::new());
+    }
     let req = DaemonRequest::DrainNotices {
         session_id,
         include_passive,

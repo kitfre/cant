@@ -7,6 +7,7 @@ Read **only** the guide matching the language named by the active Cant `repl` to
 
 - `steel` (Steel) → [Steel guide](references/steel/index.md)
 - `monty` (Monty) → [Monty guide](references/monty/index.md)
+- `janet` (Janet) → [Janet guide](references/janet/index.md)
 
 For sibling links in that guide, use the same `references/<language>/` directory
 under this skill. Use only enabled operations.
