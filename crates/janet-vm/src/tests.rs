@@ -1,6 +1,8 @@
 use super::*;
 
+mod compute;
 mod mounts;
+mod views;
 
 fn tool(serial: u32) -> Binding<'static> {
     Binding {

@@ -15,8 +15,21 @@ const PREVIEW: usize = 32 * 1024;
 pub(super) struct Encoder {
     pub bytes: Vec<u8>,
     nodes: usize,
+    json_only: bool,
 }
 impl Encoder {
+    pub fn computation(source: &str, state: &Value) -> Result<Self, Error> {
+        if !matches!(state, Value::Struct(_)) {
+            return Err(Error("expected JSON object state"));
+        }
+        let mut data = Self {
+            json_only: true,
+            ..Self::default()
+        };
+        data.string(source)?;
+        data.value(state, 0)?;
+        Ok(data)
+    }
     fn put(&mut self, data: &[u8]) -> Result<(), Error> {
         if data.len() > CAP - self.bytes.len() {
             return Err(Error("Janet payload too large"));
@@ -41,6 +54,7 @@ impl Encoder {
             return Err(Error("Janet value limit"));
         }
         match v {
+            Value::Nil | Value::Keyword(_) if self.json_only => Err(Error("expected JSON data")),
             Value::Nil => self.put(b"n"),
             Value::Null => self.put(b"0"),
             Value::Bool(b) => self.put(if *b { b"t" } else { b"f" }),
@@ -78,6 +92,9 @@ impl Encoder {
                     }
                     match k {
                         Key::String(s) => self.named(b's', s)?,
+                        Key::Keyword(_) if self.json_only => {
+                            return Err(Error("expected JSON key"));
+                        }
                         Key::Keyword(s) => self.named(b'k', s)?,
                     }
                     self.value(v, depth + 1)?;
@@ -192,7 +209,7 @@ impl<'a> Reader<'a> {
     // One bounded prefix, not a serialized value. No recursion, guest
     // printers or reconstruction from the preview. The native walk may
     // have continued validating retention long after it stopped emitting.
-    pub fn presentation(&mut self) -> Result<Presentation, Error> {
+    pub fn presentation(mut self, candidate: Option<Value>) -> Result<Presentation, Error> {
         let [reason, cut] = self.fixed()?;
         let retention = match reason {
             0 => Retention::Stored,
@@ -289,6 +306,7 @@ impl<'a> Reader<'a> {
             preview,
             truncated,
             retention,
+            candidate,
         })
     }
 

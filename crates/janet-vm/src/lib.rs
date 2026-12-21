@@ -130,6 +130,9 @@ pub struct Presentation {
     pub preview: String,
     pub truncated: bool,
     pub retention: Retention,
+    /// Whole untrusted data, never reconstructed from the preview. The worker
+    /// must still check the registered kind and the final encoded size.
+    pub candidate: Option<Value>,
 }
 #[derive(Debug, PartialEq)]
 pub enum Retention {
@@ -171,6 +174,7 @@ enum Op {
     Eval,
     Resume,
     Deny,
+    Compute,
 }
 // Deliberately not an Op: no safe byte-oriented dispatch to the decoder.
 const RESTORE: i32 = -1;
@@ -179,6 +183,7 @@ const RESTORE: i32 = -1;
 struct Report {
     len: usize,
     printed: usize,
+    tape_len: usize,
     serial: u32,
 }
 unsafe extern "C" {
@@ -321,6 +326,22 @@ impl Vm {
         }
     }
 
+    /// Consume a fresh VM immediately after installing the complete Pure set
+    /// (including an explicit empty set). Run exactly one `(fn [s] ...)` with
+    /// JSON object state, returning whole JSON data or failing without a call.
+    /// The worker still enforces request limits, deadlines and escaped JSON size.
+    pub fn compute(mut self, source: &str, state: &Value) -> Result<Value, Error> {
+        let data = Encoder::computation(source, state)?;
+        let (tag, r) = self.run(Op::Compute, &data.bytes)?;
+        if tag != 0 || r.printed != 0 || r.tape_len != 0 {
+            return Err(Error("invalid Janet computation result"));
+        }
+        let mut input = Reader::new(&self.buffer[..r.len]);
+        let value = input.value(0)?;
+        input.finish()?;
+        Ok(value)
+    }
+
     /// Parse the entire submission, then run forms in order, returning the
     /// last result. Resolve each Call with resume. An error stops evaluation
     /// without rolling back earlier effects or definitions.
@@ -363,9 +384,15 @@ impl Vm {
         let console = str::from_utf8(&self.buffer[CAP..CAP + r.printed])
             .unwrap_or("<invalid UTF-8 console output>")
             .to_owned();
-        let mut input = Reader::new(&self.buffer[..r.len]);
+        let (tape, data) = self.buffer[..r.len]
+            .split_at_checked(r.tape_len)
+            .ok_or(Error("invalid Janet tape length"))?;
+        let mut input = Reader::new(data);
         let event = match tag {
-            1 => Event::Complete(input.presentation()?),
+            1 => {
+                let candidate = (!data.is_empty()).then(|| input.value(0)).transpose()?;
+                Event::Complete(Reader::new(tape).presentation(candidate)?)
+            }
             2 => {
                 let Value::Tuple(args) = input.value(0)? else {
                     return Err(Error("invalid Janet arguments"));

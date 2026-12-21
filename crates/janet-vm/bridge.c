@@ -12,9 +12,9 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, MOUNTS, EVAL, RESUME, DENY };
+enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, MOUNTS, EVAL, RESUME, DENY, COMPUTE };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
-typedef struct { size_t len, printed; uint32_t serial; } Report;
+typedef struct { size_t len, printed, tape_len; uint32_t serial; } Report;
 
 #define SAFE_MAX INT64_C(9007199254740991)
 enum { RESULT_COUNT = 16, RESULT_BYTES = 4 << 20, TAPE = 32 << 10 };
@@ -37,7 +37,7 @@ typedef struct {
     JanetFiber *pending;
     JanetArray *forms, *input_cell;
     enum { FRESH, MOUNTED, SEALED, BROKEN } phase;
-    int pure;
+    int pure, attempted_tool;
     int32_t next_form;
     Janet null, inputs_key;
     size_t printed;
@@ -466,10 +466,11 @@ static int valid_text(JanetString text) {
     return 1;
 }
 
+enum { JSON_TEXT = 512 << 10, RESULT_SLOTS = 1 << 17 };
 typedef struct {
     Writer *w;
-    size_t bytes, slots;
-    int reason, cut;
+    size_t bytes, slots, text;
+    int reason, cut, not_json, has_kind;
 } Walk;
 
 static void reject(Walk *p, int reason) {
@@ -505,7 +506,8 @@ static void visit(Walk *p, Janet x, int depth) {
      * allowance. Reject rather than assuming shared storage is free. */
     charge(p, sizeof(Janet) + 16);
     switch (janet_type(x)) {
-        case JANET_NIL: case JANET_BOOLEAN: return;
+        case JANET_NIL: p->not_json = 1; return;
+        case JANET_BOOLEAN: return;
         case JANET_NUMBER: {
             double d = janet_unwrap_number(x);
             if (!isfinite(d) || fabs(d) > SAFE_MAX) reject(p, 'U');
@@ -522,6 +524,9 @@ static void visit(Walk *p, Janet x, int depth) {
             if (janet_checktype(x, JANET_SYMBOL)) reject(p, 'U');
             JanetString s = janet_unwrap_string(x);
             size_t len = janet_string_length(s);
+            /* JSON eligibility never changes retention or tape clipping. */
+            if (!janet_checktype(x, JANET_STRING) || len > JSON_TEXT - p->text) p->not_json = 1;
+            else p->text += len;
             if (len > cap) p->cut = 1;
             charge(p, sizeof(JanetStringHead) + len + 1);
             if (!p->reason && !valid_text(s)) reject(p, 'I');
@@ -566,6 +571,13 @@ static void visit(Walk *p, Janet x, int depth) {
                     continue;
                 }
                 if (!janet_checktype(k, JANET_KEYWORD) && !janet_checktype(k, JANET_STRING)) reject(p, 'U');
+                if (!depth && !table && janet_checktype(k, JANET_STRING) &&
+                    janet_string_length(janet_unwrap_string(k)) == 4 &&
+                    !memcmp(janet_unwrap_string(k), "kind", 4) &&
+                    janet_checktype(data[i].value, JANET_STRING)) {
+                    int32_t len = janet_string_length(janet_unwrap_string(data[i].value));
+                    p->has_kind = len > 0 && len <= 128;
+                }
                 visit(p, k, depth + 1);
                 if (visiting(p)) visit(p, data[i].value, depth + 1);
             }
@@ -577,16 +589,30 @@ static void visit(Walk *p, Janet x, int depth) {
     }
 }
 
-static void present(Bridge *b, Writer *w, Janet x) {
+/* The complete walk charged every occurrence, including dictionary keys
+ * and shared tails, at encode's depth or deeper. Each copied tag needs at
+ * most nine fixed bytes plus the aggregate text. No optional copy can hit
+ * a writer limit or encounter a new type while the GC lock is held. */
+_Static_assert(TAPE + JSON_TEXT + 9 * NODES <= CAP, "whole result fits after tape");
+static int copy_json(Walk *p, Janet x) {
+    if (p->reason || p->not_json) return 0;
+    p->w->nodes = 0;
+    encode(p->w, x, 0);
+    return 1;
+}
+
+static void present(Bridge *b, Writer *w, Janet x, Report *out) {
     Results *r = &b->results;
-    Walk p = {.w = w, .slots = 131072, .reason = b->submission ? 0 : 'N'};
+    Walk p = {.w = w, .slots = RESULT_SLOTS, .reason = b->submission ? 0 : 'N'};
     w->len = 2; /* retention and cutoff, followed by the typed prefix */
     visit(&p, x, 0);
     size_t budget = RESULT_BYTES - sizeof(Results) - sizeof(JanetArray) - r->values->capacity * sizeof(Janet);
     if (p.bytes > budget) reject(&p, 'L');
     w->buf[0] = (uint8_t)p.reason;
     w->buf[1] = (uint8_t)p.cut;
+    out->tape_len = w->len;
     if (p.reason) return;
+    if (b->declarations && !b->pure && p.has_kind) copy_json(&p, x);
 
     /* Commit only after complete validation. No allocation or guest call
      * between eviction and installing the new value in the rooted array. */
@@ -836,7 +862,7 @@ static int advance(Bridge *b, int op, Reader *r, Writer *w, Report *out, int loc
         return FAILED;
     }
     if (sig != JANET_SIGNAL_OK) return FATAL;
-    present(b, w, value);
+    present(b, w, value, out);
     return COMPLETE;
 }
 
@@ -851,6 +877,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     if ((op == START) != !b->base || !!b->pending != (op == RESUME || op == DENY)) return FATAL;
     if (b->phase == BROKEN || (op == MOUNTS && b->phase != FRESH)) return FATAL;
     if (op == RESTORE && b->phase == SEALED) return FATAL;
+    if (op == COMPUTE && (!b->pure || b->phase != MOUNTED)) return FATAL;
     if (b->pure && (op == RESTORE || op == SNAPSHOT || (op == INSTALL && n))) return FATAL;
     /* Fail closed even on a longjmp during setup. Only successful mount
      * installation leaves this VM eligible for a single trusted restore. */
@@ -862,7 +889,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             !janet_cstrcmp(janet_unwrap_string(b->trap.payload), "buffer cannot reallocate pinned memory"))
             return LIMIT;
         if (op >= EVAL) finish(b);
-        if (op < EVAL || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
+        if (op < EVAL || op == COMPUTE || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         Writer error = {buf, 0, 0};
         failure(&error, b->trap.payload);
         out->len = error.len;
@@ -885,6 +912,7 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             break;
         case SNAPSHOT: case RESTORE: event = transfer_image(b, op, &r, &w); break;
         case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
+        case COMPUTE: event = compute(b, &r, &w, lock); break;
         default: event = FATAL;
     }
     if (op >= EVAL && event != CALL) finish(b);

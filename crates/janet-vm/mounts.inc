@@ -1,13 +1,19 @@
 /* Private to bridge.c. A mount is a sequence of declarations, not a script.
  * The only macro expansion here is in the constant cant/attempt bootstrap.
- * All intermediate values stay under cant_janet_step's GC lock and trap. */
+ * Installation stays under cant_janet_step's GC lock and trap. */
 static Janet mount_resolve(int32_t argc, Janet *argv) {
+    if (current->pure) {
+        /* A mounted cant/attempt may catch the error, but a one-shot
+         * computation still fails even if its final value looks valid. */
+        current->attempted_tool = 1;
+        janet_panic("tool unavailable");
+    }
     janet_fixarity(argc, 1);
     JanetString name = janet_getstring(argv, 0);
     int32_t len = janet_string_length(name);
     Bridge *b = current;
     JanetTable *tools = b->env->proto;
-    if (b->pure || tools == b->frozen || !len || len > NAME_BYTES) janet_panic("tool unavailable");
+    if (tools == b->frozen || !len || len > NAME_BYTES) janet_panic("tool unavailable");
     /* No prototype walk, user lookup, path normalization or C-string prefix.
      * Return the actual wrapper: the worker still checks its serial on yield. */
     Janet entry = janet_table_rawget(tools, janet_symbolv(name, len));
@@ -24,6 +30,9 @@ typedef struct {
     int nodes, slots, instructions;
     JanetTable *trusted;
 } Freeze;
+static const Freeze freeze_limits = {
+    .nodes = NODES, .slots = 1 << 17, .instructions = (1 << 20) / sizeof(uint32_t)
+};
 
 /* Charge every occurrence across the set. Reject mutable syntax even under
  * quote and inspect the compiled constants as well, including nested defs.
@@ -102,7 +111,7 @@ static void primitive(Freeze *f, JanetTable *env, const char *name, Janet fn) {
     janet_table_put(f->trusted, fn, janet_wrap_true());
 }
 
-static JanetTable *mount_env(Bridge *b, Freeze *f, Janet attempt) {
+static JanetTable *data_env(Bridge *b, Freeze *f) {
     JanetTable *env = janet_table(64); /* no ambient prototype or macro entries */
     f->trusted = janet_table(64);
     for (int i = 0; data_allow[i]; i++) {
@@ -113,8 +122,6 @@ static JanetTable *mount_env(Bridge *b, Freeze *f, Janet attempt) {
         primitive(f, env, data_allow[i], fn);
     }
     janet_def(env, "cant/null", b->null, NULL);
-    primitive(f, env, "cant/resolve", janet_wrap_cfunction(mount_resolve));
-    primitive(f, env, "cant/attempt", attempt);
     return env;
 }
 
@@ -158,9 +165,11 @@ static void install_mounts(Bridge *b, Reader *r) {
     JanetArray *all = janet_array(8);
     Janet attempt = mount_attempt(b);
     janet_array_push(all, attempt);
-    Freeze f = {.nodes = NODES, .slots = 1 << 17, .instructions = (1 << 20) / sizeof(uint32_t)};
+    Freeze f = freeze_limits;
     while (r->n) {
-        JanetTable *env = mount_env(b, &f, attempt);
+        JanetTable *env = data_env(b, &f);
+        primitive(&f, env, "cant/resolve", janet_wrap_cfunction(mount_resolve));
+        primitive(&f, env, "cant/attempt", attempt);
         uint32_t len = word(r);
         JanetArray *forms = parse_forms(take(r, len), len);
         for (int32_t i = 0; i < forms->count; i++) declare(b, &f, env, all, forms->data[i]);
@@ -182,4 +191,63 @@ static void install_mounts(Bridge *b, Reader *r) {
     janet_gcroot(janet_wrap_array(all));
     b->declarations = all;
     b->env->proto = b->frozen = exports;
+}
+
+/* Compute sees only the data primitives and this set's own validated public
+ * declarations. Never chain the compiler or fiber environment to the REPL,
+ * the frozen table's ambient prototype, or even the mount-private helpers. */
+static JanetTable *compute_env(Bridge *b, Freeze *f) {
+    JanetTable *env = data_env(b, f);
+    if (b->frozen == b->base) return env;
+    for (int32_t i = 0; i < b->frozen->capacity; i++) {
+        JanetKV kv = b->frozen->data[i];
+        if (janet_checktype(kv.key, JANET_NIL)) continue;
+        if (!janet_checktype(kv.key, JANET_SYMBOL) || !janet_checktype(kv.value, JANET_TABLE))
+            janet_panic("invalid frozen binding");
+        Janet fn = janet_table_rawget(janet_unwrap_table(kv.value), janet_ckeywordv("value"));
+        if (!janet_checktype(fn, JANET_FUNCTION)) janet_panic("invalid frozen function");
+        primitive(f, env, (const char *)janet_unwrap_symbol(kv.key), fn);
+    }
+    return env;
+}
+
+static int unary_literal(Janet form) {
+    if (!janet_checktype(form, JANET_TUPLE)) return 0;
+    JanetTuple t = janet_unwrap_tuple(form);
+    if (janet_tuple_length(t) < 3 || (janet_tuple_flag(t) & JANET_TUPLE_FLAG_BRACKETCTOR) ||
+        !janet_equals(t[0], janet_csymbolv("fn")) || !janet_checktype(t[1], JANET_TUPLE)) return 0;
+    JanetTuple params = janet_unwrap_tuple(t[1]);
+    return (janet_tuple_flag(params) & JANET_TUPLE_FLAG_BRACKETCTOR) &&
+           janet_tuple_length(params) == 1 && janet_checktype(params[0], JANET_SYMBOL) &&
+           janet_string_length(janet_unwrap_symbol(params[0])) > 0 &&
+           janet_unwrap_symbol(params[0])[0] != '&';
+}
+
+static int compute(Bridge *b, Reader *r, Writer *w, int lock) {
+    uint32_t len = word(r);
+    JanetArray *forms = parse_forms(take(r, len), len);
+    if (forms->count != 1 || !unary_literal(forms->data[0])) return FATAL;
+    Freeze f = freeze_limits;
+    JanetTable *env = compute_env(b, &f);
+    frozen_value(&f, forms->data[0], 0);
+    JanetFuncDef *d = compile_literal(env, forms->data[0]);
+    if (d->arity != 1 || d->min_arity != 1 || d->max_arity != 1) return FATAL;
+    frozen_def(&f, d, 0);
+    Janet state = decode(r, 0), value;
+    if (r->n || !janet_checktype(state, JANET_STRUCT)) return FATAL;
+
+    /* The rooted fiber owns the compiled closure, state argument and env
+     * across the only unlock. finish() releases it on every exit, including
+     * a trapped panic. No yield or error is ever a resumable host request. */
+    b->pending = janet_fiber(janet_thunk(d), 64, 1, &state);
+    if (!b->pending) return FATAL;
+    b->pending->env = env;
+    janet_gcroot(janet_wrap_fiber(b->pending));
+    janet_gcunlock(lock);
+    JanetSignal sig = janet_continue(b->pending, janet_wrap_nil(), &value);
+    janet_gclock();
+    if (sig != JANET_SIGNAL_OK || b->attempted_tool || b->printed) return FATAL;
+    Walk p = {.w = w, .slots = RESULT_SLOTS, .cut = 1}; /* no tape or retention */
+    visit(&p, value, 0);
+    return copy_json(&p, value) ? OK : FATAL;
 }
