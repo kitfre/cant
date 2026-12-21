@@ -179,6 +179,33 @@ impl RunnerExecutable {
         Ok(Self::PinnedJanet(PinnedJanet(Arc::new(path.to_path_buf()))))
     }
 
+    /// Resolve and pin the sibling `cant-janet-runner` next to `exe`, enforcing
+    /// an optional lowercase hex SHA-256 `CANT_BUILD_JANET_SHA256` digest pin.
+    pub fn pin_sibling_janet(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
+        const INVALID: &str = "Invalid packaged Janet runner pin (CANT_BUILD_JANET_SHA256)";
+        let expected = match pin {
+            Some(raw) => {
+                if raw.len() != 64
+                    || !raw
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(INVALID.into());
+                }
+                let mut digest = [0; 32];
+                for (i, byte) in digest.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(|_| INVALID)?;
+                }
+                Some(digest)
+            }
+            None => None,
+        };
+        let runner =
+            exe.with_file_name(format!("cant-janet-runner{}", std::env::consts::EXE_SUFFIX));
+        Self::pin_janet(&runner, expected)
+            .map_err(|e| format!("Cannot pin Janet runner at {}: {e}", runner.display()))
+    }
+
     pub(crate) fn is_direct(&self) -> bool {
         match self {
             Self::Path(path) => path.is_absolute(),

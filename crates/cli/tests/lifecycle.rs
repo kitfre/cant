@@ -1861,3 +1861,271 @@ fn plain_build_janet_daemon_evaluates_and_checkpoints_via_runtime_fd_pin() {
         "expected missing sibling runner diagnostic, got: {stderr}"
     );
 }
+
+fn wait_for_pong_with_new_pid(socket: &Path, old_pid: u64) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(socket) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream);
+            if writeln!(reader.get_mut(), "{{\"type\":\"ping\"}}").is_ok() {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if let Ok(resp) = serde_json::from_str::<Value>(&line) {
+                        if resp["type"] == "pong" && resp["pid"].as_u64() != Some(old_pid) {
+                            return resp;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("daemon did not restart with a new pid after {old_pid}");
+}
+
+#[test]
+fn set_guest_language_switches_janet_and_monty_with_restart_and_preserves_config() {
+    let dir = TestDir::new("lang-sw");
+    let socket = dir.0.join("cant.sock");
+    let data = dir.0.join("data");
+    let cfg_path = dir.0.join("config.json");
+    let initial = json!({
+        "language": "janet",
+        "persistence": { "enabled": true, "dataDir": data },
+        "pool": { "sccache": "auto" },
+        "models": { "default": "demo-model" },
+        "futureSection": { "items": [1, 2], "enabled": true }
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    // Auto-start real daemon via `cant ping`.
+    let boot = Command::new(env!("CARGO_BIN_EXE_cant"))
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("CANT_DATA_DIR", &data)
+        .env("CANT_CONFIG", &cfg_path)
+        .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("ping")
+        .output()
+        .unwrap();
+    assert!(
+        boot.status.success(),
+        "boot ping failed: {}",
+        String::from_utf8_lossy(&boot.stderr)
+    );
+
+    let (pong1, _) = request(&socket, "ping");
+    assert_eq!(pong1["type"], "pong");
+    assert_eq!(pong1["languages"], json!(["janet"]));
+    let pid1 = pong1["pid"].as_u64().unwrap();
+
+    // No-op switch to active language does not bounce the daemon.
+    let (noop, _) = exchange(
+        &socket,
+        json!({
+            "type": "set_guest_language",
+            "language": "janet",
+            "restart": true
+        }),
+    );
+    assert_eq!(noop["type"], "guest_language_set");
+    assert_eq!(noop["language"], "janet");
+    assert_eq!(noop["previous"], "janet");
+    assert_eq!(noop["restart_scheduled"], false);
+    assert_eq!(noop["active_turns"], 0);
+    let (pong_noop, _) = request(&socket, "ping");
+    assert_eq!(pong_noop["pid"].as_u64(), Some(pid1));
+
+    // Invalid language fails without modifying config or bouncing daemon.
+    let cfg_before_err = std::fs::read_to_string(&cfg_path).unwrap();
+    let (bad, _) = exchange(
+        &socket,
+        json!({
+            "type": "set_guest_language",
+            "language": "bogus",
+            "restart": true
+        }),
+    );
+    assert_eq!(bad["type"], "error");
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_before_err);
+    let (pong_bad, _) = request(&socket, "ping");
+    assert_eq!(pong_bad["pid"].as_u64(), Some(pid1));
+
+    // Switch janet -> monty with restart.
+    let (to_monty, _) = exchange(
+        &socket,
+        json!({
+            "type": "set_guest_language",
+            "language": "monty",
+            "restart": true,
+            "drain_timeout_secs": 10
+        }),
+    );
+    assert_eq!(to_monty["type"], "guest_language_set");
+    assert_eq!(to_monty["language"], "monty");
+    assert_eq!(to_monty["previous"], "janet");
+    assert_eq!(to_monty["restart_scheduled"], true);
+
+    let pong2 = wait_for_pong_with_new_pid(&socket, pid1);
+    assert_eq!(pong2["languages"], json!(["monty"]));
+    let pid2 = pong2["pid"].as_u64().unwrap();
+    assert_ne!(pid2, pid1);
+
+    let cfg_after_monty: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_monty["language"], "monty");
+    assert_eq!(cfg_after_monty["persistence"], initial["persistence"]);
+    assert_eq!(cfg_after_monty["pool"], initial["pool"]);
+    assert_eq!(cfg_after_monty["models"], initial["models"]);
+    assert_eq!(cfg_after_monty["futureSection"], initial["futureSection"]);
+
+    // Switch monty -> janet with restart.
+    let (to_janet, _) = exchange(
+        &socket,
+        json!({
+            "type": "set_guest_language",
+            "language": "janet",
+            "restart": true,
+            "drain_timeout_secs": 10
+        }),
+    );
+    assert_eq!(to_janet["type"], "guest_language_set");
+    assert_eq!(to_janet["language"], "janet");
+    assert_eq!(to_janet["previous"], "monty");
+    assert_eq!(to_janet["restart_scheduled"], true);
+
+    let pong3 = wait_for_pong_with_new_pid(&socket, pid2);
+    assert_eq!(pong3["languages"], json!(["janet"]));
+    let pid3 = pong3["pid"].as_u64().unwrap();
+    assert_ne!(pid3, pid2);
+
+    let cfg_after_janet: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg_after_janet["language"], "janet");
+    assert_eq!(cfg_after_janet["futureSection"], initial["futureSection"]);
+
+    let _ = request(&socket, "shutdown");
+}
+
+#[test]
+fn set_guest_language_preflight_failures_leave_daemon_and_config_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A: Missing sibling cant-janet-runner rejects switching monty -> janet.
+    {
+        let dir = TestDir::new("lang-norun");
+        let socket = dir.0.join("cant.sock");
+        let data = dir.0.join("data");
+        let cfg_path = dir.0.join("config.json");
+        let isolated = dir.0.join("bin");
+        std::fs::create_dir(&isolated).unwrap();
+        let lone_cant = isolated.join("cant");
+        std::fs::copy(env!("CARGO_BIN_EXE_cant"), &lone_cant).unwrap();
+        std::fs::set_permissions(&lone_cant, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_cfg = serde_json::to_string_pretty(&json!({
+            "language": "monty",
+            "persistence": { "enabled": true, "dataDir": data },
+            "keepMe": 123
+        }))
+        .unwrap();
+        std::fs::write(&cfg_path, &original_cfg).unwrap();
+
+        let boot = Command::new(&lone_cant)
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("CANT_DATA_DIR", &data)
+            .env("CANT_CONFIG", &cfg_path)
+            .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("ping")
+            .output()
+            .unwrap();
+        assert!(
+            boot.status.success(),
+            "boot monty failed: {}",
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        let (pong1, _) = request(&socket, "ping");
+        assert_eq!(pong1["languages"], json!(["monty"]));
+        let pid1 = pong1["pid"].as_u64().unwrap();
+
+        let (reply, _) = exchange(
+            &socket,
+            json!({
+                "type": "set_guest_language",
+                "language": "janet",
+                "restart": true
+            }),
+        );
+        assert_eq!(reply["type"], "error", "expected error, got: {reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cant-janet-runner"),
+            "unexpected error: {reply}"
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original_cfg);
+        let (pong2, _) = request(&socket, "ping");
+        assert_eq!(pong2["pid"].as_u64(), Some(pid1));
+        assert_eq!(pong2["languages"], json!(["monty"]));
+        let _ = request(&socket, "shutdown");
+    }
+
+    // B: Conflicting CANT_LANGUAGE env var rejects switching without mutating config or bouncing.
+    {
+        let dir = TestDir::new("lang-env");
+        let socket = dir.0.join("cant.sock");
+        let data = dir.0.join("data");
+        let cfg_path = dir.0.join("config.json");
+        let original_cfg = serde_json::to_string_pretty(&json!({
+            "language": "monty",
+            "persistence": { "enabled": true, "dataDir": data }
+        }))
+        .unwrap();
+        std::fs::write(&cfg_path, &original_cfg).unwrap();
+
+        let boot = Command::new(env!("CARGO_BIN_EXE_cant"))
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("CANT_DATA_DIR", &data)
+            .env("CANT_CONFIG", &cfg_path)
+            .env("CANT_LANGUAGE", "monty")
+            .env("CANT_MONTY_RUNNER", env!("CARGO_BIN_EXE_cant-monty-runner"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("ping")
+            .output()
+            .unwrap();
+        assert!(
+            boot.status.success(),
+            "boot monty failed: {}",
+            String::from_utf8_lossy(&boot.stderr)
+        );
+        let (pong1, _) = request(&socket, "ping");
+        let pid1 = pong1["pid"].as_u64().unwrap();
+
+        let (reply, _) = exchange(
+            &socket,
+            json!({
+                "type": "set_guest_language",
+                "language": "janet",
+                "restart": true
+            }),
+        );
+        assert_eq!(reply["type"], "error", "expected error, got: {reply}");
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CANT_LANGUAGE"),
+            "unexpected error: {reply}"
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original_cfg);
+        let (pong2, _) = request(&socket, "ping");
+        assert_eq!(pong2["pid"].as_u64(), Some(pid1));
+        let _ = request(&socket, "shutdown");
+    }
+}

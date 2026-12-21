@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Canonical guest language identifiers supported by the Cant daemon.
+pub const SUPPORTED_GUEST_LANGUAGES: &[&str] = &["janet", "monty"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum ReplRequest {
@@ -1639,6 +1642,17 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drain_timeout_secs: Option<u64>,
     },
+    /// Persist a new default REPL guest language in `config.json` and optionally
+    /// schedule a graceful daemon restart to adopt it.
+    SetGuestLanguage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        language: String,
+        #[serde(default)]
+        restart: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain_timeout_secs: Option<u64>,
+    },
     ClientSignal {
         session_id: String,
         target: String,
@@ -1969,6 +1983,12 @@ pub struct DrainSession {
 pub enum DaemonResponse {
     RestartScheduled {
         already_scheduled: bool,
+        active_turns: usize,
+    },
+    GuestLanguageSet {
+        language: String,
+        previous: String,
+        restart_scheduled: bool,
         active_turns: usize,
     },
     ClientSignaled {
@@ -2660,5 +2680,72 @@ mod tests {
         .unwrap();
         assert_eq!(unclamped.effective_window().get(), 200_000);
         assert!((unclamped.percent() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn set_guest_language_request_and_response_roundtrip() {
+        use super::{DaemonRequest, DaemonResponse};
+        let minimal: DaemonRequest =
+            serde_json::from_str(r#"{"type":"set_guest_language","language":"monty"}"#).unwrap();
+        match minimal {
+            DaemonRequest::SetGuestLanguage {
+                session_id,
+                language,
+                restart,
+                drain_timeout_secs,
+            } => {
+                assert_eq!(session_id, None);
+                assert_eq!(language, "monty");
+                assert!(!restart);
+                assert_eq!(drain_timeout_secs, None);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let full = DaemonRequest::SetGuestLanguage {
+            session_id: Some("sid-1".into()),
+            language: "janet".into(),
+            restart: true,
+            drain_timeout_secs: Some(15),
+        };
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(wire["type"], "set_guest_language");
+        assert_eq!(wire["session_id"], "sid-1");
+        assert_eq!(wire["language"], "janet");
+        assert_eq!(wire["restart"], true);
+        assert_eq!(wire["drain_timeout_secs"], 15);
+        let parsed: DaemonRequest = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            parsed,
+            DaemonRequest::SetGuestLanguage {
+                session_id: Some(ref sid),
+                ref language,
+                restart: true,
+                drain_timeout_secs: Some(15),
+            } if sid == "sid-1" && language == "janet"
+        ));
+
+        let resp = DaemonResponse::GuestLanguageSet {
+            language: "monty".into(),
+            previous: "janet".into(),
+            restart_scheduled: true,
+            active_turns: 2,
+        };
+        let resp_wire = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_wire["type"], "guest_language_set");
+        assert_eq!(resp_wire["language"], "monty");
+        assert_eq!(resp_wire["previous"], "janet");
+        assert_eq!(resp_wire["restart_scheduled"], true);
+        assert_eq!(resp_wire["active_turns"], 2);
+        let resp_parsed: DaemonResponse = serde_json::from_value(resp_wire).unwrap();
+        assert!(matches!(
+            resp_parsed,
+            DaemonResponse::GuestLanguageSet {
+                ref language,
+                ref previous,
+                restart_scheduled: true,
+                active_turns: 2,
+            } if language == "monty" && previous == "janet"
+        ));
     }
 }

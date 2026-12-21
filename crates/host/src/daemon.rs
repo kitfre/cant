@@ -555,8 +555,12 @@ pub(crate) async fn handle_client(
             _ => ReplTarget::Plain,
         };
         let pooled_start = matches!(&req, DaemonRequest::SessionStartPooled { .. });
-        let _response_guard = matches!(&req, DaemonRequest::RequestDaemonRestart { .. })
-            .then(|| manager.sessions().response_guard());
+        let _response_guard = matches!(
+            &req,
+            DaemonRequest::RequestDaemonRestart { .. }
+                | DaemonRequest::SetGuestLanguage { restart: true, .. }
+        )
+        .then(|| manager.sessions().response_guard());
         // Keep an idle restart's ticket through reply delivery, not just evaluation.
         let repl_response;
         let mut ack = None;
@@ -1479,6 +1483,25 @@ pub(crate) async fn handle_client(
                         already_scheduled,
                         active_turns,
                     },
+                    Err(message) => DaemonResponse::Error { message },
+                }
+            }
+            DaemonRequest::SetGuestLanguage {
+                session_id,
+                language,
+                restart,
+                drain_timeout_secs,
+            } => {
+                match set_guest_language(
+                    &manager,
+                    session_id,
+                    language,
+                    restart,
+                    drain_timeout_secs,
+                )
+                .await
+                {
+                    Ok(response) => response,
                     Err(message) => DaemonResponse::Error { message },
                 }
             }
@@ -2682,6 +2705,186 @@ fn strip_deleted_exe_path(path: &Path) -> &Path {
 pub(crate) fn daemon_executable() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed resolving current exe: {e}"))?;
     checked_executable(&exe)
+}
+
+fn check_language_override(
+    target: GuestId,
+    env_value: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let Some(raw) = env_value else {
+        return Ok(());
+    };
+    let text = raw.to_str().ok_or_else(|| {
+        "Cannot switch guest language: CANT_LANGUAGE is not valid UTF-8; unset CANT_LANGUAGE and restart Cant."
+            .to_string()
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    match trimmed.parse::<GuestId>() {
+        Ok(locked) if locked == target => Ok(()),
+        _ => Err(format!(
+            "Cannot switch guest language to '{}': CANT_LANGUAGE='{}' is set in the daemon environment and conflicts with config.json; unset CANT_LANGUAGE and restart Cant.",
+            target.as_str(),
+            trimmed
+        )),
+    }
+}
+
+fn preflight_monty_runner(
+    exe: &Path,
+    monty_runner_env: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let runner = match monty_runner_env.filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => exe.with_file_name(format!("cant-monty-runner{}", std::env::consts::EXE_SUFFIX)),
+    };
+    if !runner.is_file() || rustix::fs::access(&runner, rustix::fs::Access::EXEC_OK).is_err() {
+        return Err(format!(
+            "Monty runner not found or not executable at {}. Reinstall Cant or set CANT_MONTY_RUNNER.",
+            runner.display()
+        ));
+    }
+    Ok(())
+}
+
+fn preflight_guest_switch(
+    target: GuestId,
+    cfg: &CantConfig,
+    socket: Option<&Path>,
+    active_dir: Option<&Path>,
+    exe: &Path,
+    janet_pin: Option<&str>,
+    monty_runner_env: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    match target {
+        GuestId::Janet => {
+            let socket = socket
+                .ok_or_else(|| "Daemon socket path unavailable for Janet preflight".to_string())?;
+            crate::store::StateStore::preflight_janet(&cfg.persistence, socket, active_dir)?;
+            crate::runner_process::RunnerExecutable::pin_sibling_janet(exe, janet_pin)?;
+            Ok(())
+        }
+        GuestId::Monty => preflight_monty_runner(exe, monty_runner_env),
+    }
+}
+
+async fn set_guest_language(
+    manager: &Arc<ReplManager>,
+    session_id: Option<String>,
+    language: String,
+    restart: bool,
+    drain_timeout_secs: Option<u64>,
+) -> Result<DaemonResponse, String> {
+    set_guest_language_with(
+        manager,
+        session_id,
+        language,
+        restart,
+        drain_timeout_secs,
+        std::env::var_os("CANT_LANGUAGE"),
+        daemon_executable,
+        std::env::var_os("CANT_MONTY_RUNNER"),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn set_guest_language_with(
+    manager: &Arc<ReplManager>,
+    session_id: Option<String>,
+    language: String,
+    restart: bool,
+    drain_timeout_secs: Option<u64>,
+    lang_override: Option<std::ffi::OsString>,
+    resolve_exe: impl FnOnce() -> Result<PathBuf, String>,
+    monty_runner_env: Option<std::ffi::OsString>,
+) -> Result<DaemonResponse, String> {
+    let target: GuestId = language.parse().map_err(str::to_owned)?;
+    check_language_override(target, lang_override.as_deref())?;
+
+    let _switch_guard = manager.language_switch_lock().lock().await;
+    let previous = manager.language().identity().id.to_string();
+    let config_path = manager
+        .pool_config
+        .loaded_from
+        .clone()
+        .or_else(CantConfig::config_path)
+        .ok_or_else(|| {
+            "Cannot resolve Cant config path (set CANT_CONFIG, XDG_CONFIG_HOME, or HOME)."
+                .to_string()
+        })?;
+    let update = CantConfig::prepare_language_update(&config_path, target)?;
+    let active_matches = previous == target.as_str();
+    if active_matches && update.already_matches {
+        return Ok(DaemonResponse::GuestLanguageSet {
+            language: target.as_str().to_string(),
+            previous,
+            restart_scheduled: false,
+            active_turns: manager.sessions().active_turns(),
+        });
+    }
+
+    let needs_restart = restart && !active_matches;
+    if needs_restart {
+        manager.sessions().check_restart_allowed()?;
+    }
+
+    let exe = resolve_exe()?;
+    let socket = manager.sessions().daemon_socket.get().cloned();
+    let active_dir = manager.store().data_dir().map(Path::to_owned);
+    let cfg_for_preflight = update.config.clone();
+    let janet_pin = manager.janet_runner_pin();
+    tokio::task::spawn_blocking(move || {
+        preflight_guest_switch(
+            target,
+            &cfg_for_preflight,
+            socket.as_deref(),
+            active_dir.as_deref(),
+            &exe,
+            janet_pin,
+            monty_runner_env.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Guest preflight task failed: {e}"))??;
+
+    if !update.already_matches {
+        let to_commit = update.clone();
+        tokio::task::spawn_blocking(move || to_commit.commit())
+            .await
+            .map_err(|e| format!("Config commit task failed: {e}"))??;
+    }
+
+    if needs_restart {
+        let origin = session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reason = format!(
+            "guest language switched from {previous} to {}",
+            target.as_str()
+        );
+        let (_already_scheduled, active_turns) = manager.sessions().request_operator_restart(
+            origin,
+            Some(&reason),
+            drain_timeout_secs,
+        )?;
+        Ok(DaemonResponse::GuestLanguageSet {
+            language: target.as_str().to_string(),
+            previous,
+            restart_scheduled: true,
+            active_turns,
+        })
+    } else {
+        Ok(DaemonResponse::GuestLanguageSet {
+            language: target.as_str().to_string(),
+            previous,
+            restart_scheduled: false,
+            active_turns: manager.sessions().active_turns(),
+        })
+    }
 }
 
 fn checked_executable(path: &Path) -> Result<PathBuf, String> {
@@ -5015,5 +5218,250 @@ pub(crate) mod tests {
 
         let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
         let _ = server.await;
+    }
+
+    #[test]
+    fn language_override_rejects_conflicting_or_invalid_values() {
+        use std::ffi::OsStr;
+        assert!(check_language_override(GuestId::Monty, None).is_ok());
+        assert!(check_language_override(GuestId::Monty, Some(OsStr::new(""))).is_ok());
+        assert!(check_language_override(GuestId::Monty, Some(OsStr::new("  "))).is_ok());
+        assert!(check_language_override(GuestId::Monty, Some(OsStr::new("monty"))).is_ok());
+
+        let conflict =
+            check_language_override(GuestId::Monty, Some(OsStr::new("janet"))).unwrap_err();
+        assert!(conflict.contains("CANT_LANGUAGE"));
+        assert!(conflict.contains("janet"));
+
+        let bogus = check_language_override(GuestId::Janet, Some(OsStr::new("steel"))).unwrap_err();
+        assert!(bogus.contains("CANT_LANGUAGE"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                check_language_override(GuestId::Janet, Some(OsStr::from_bytes(b"\xff"))).is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_guest_language_validates_preflights_preserves_config_and_handles_noop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("cant.sock");
+        let cfg_path = dir.path().join("config.json");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let fake_exe = bin_dir.join("cant");
+        std::fs::write(&fake_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let initial = serde_json::json!({
+            "language": "monty",
+            "persistence": { "enabled": true, "dataDir": data },
+            "pool": { "sccache": "auto" },
+            "models": { "default": "demo" },
+            "customFutureKey": { "keep": true }
+        });
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+        let (store, _) = crate::store::StateStore::open(&crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mgr = Arc::new(
+            ReplManager::with_store(
+                Arc::new(crate::language::StubMontyLang),
+                Arc::new(crate::capability::CapabilityCatalog::new()),
+                Arc::new(crate::adapter::AdapterHub::new()),
+                Arc::new(crate::jobs::JobManager::new(Arc::new(
+                    crate::jobs::driver::WorkerDriverRegistry::new(),
+                ))),
+                Arc::new(store),
+            )
+            .with_pool_config(CantConfig::load_from(&cfg_path)),
+        );
+        mgr.sessions().daemon_socket.set(socket.clone()).unwrap();
+
+        // 1. Invalid language rejected without touching config.json.
+        let before = std::fs::read_to_string(&cfg_path).unwrap();
+        let err = set_guest_language_with(
+            &mgr,
+            None,
+            "steel".into(),
+            true,
+            None,
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("Steel"));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+        // 2. Conflicting CANT_LANGUAGE rejected without touching config.json.
+        let err = set_guest_language_with(
+            &mgr,
+            None,
+            "janet".into(),
+            true,
+            None,
+            Some("monty".into()),
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("CANT_LANGUAGE"));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+        // 3. Missing cant-janet-runner fails preflight BEFORE mutating config.json.
+        let err = set_guest_language_with(
+            &mgr,
+            None,
+            "janet".into(),
+            true,
+            None,
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cant-janet-runner"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+
+        // 4. No-op switch to active language succeeds without restart or write.
+        let resp = set_guest_language_with(
+            &mgr,
+            None,
+            "monty".into(),
+            true,
+            None,
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resp,
+            DaemonResponse::GuestLanguageSet {
+                ref language,
+                ref previous,
+                restart_scheduled: false,
+                active_turns: 0,
+            } if language == "monty" && previous == "monty"
+        ));
+
+        // 5. With a valid sibling cant-janet-runner, switching to janet (restart: false)
+        //    atomically updates ONLY "language" and preserves all existing keys.
+        let fake_janet_runner = bin_dir.join("cant-janet-runner");
+        std::fs::write(&fake_janet_runner, b"runner-fixture").unwrap();
+        std::fs::set_permissions(&fake_janet_runner, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let resp = set_guest_language_with(
+            &mgr,
+            None,
+            "janet".into(),
+            false,
+            None,
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resp,
+            DaemonResponse::GuestLanguageSet {
+                ref language,
+                ref previous,
+                restart_scheduled: false,
+                active_turns: 0,
+            } if language == "janet" && previous == "monty"
+        ));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after["language"], "janet");
+        assert_eq!(after["persistence"], initial["persistence"]);
+        assert_eq!(after["pool"], initial["pool"]);
+        assert_eq!(after["models"], initial["models"]);
+        assert_eq!(after["customFutureKey"], initial["customFutureKey"]);
+
+        // 6. Calling again with restart: true schedules restart even though config already says janet.
+        let resp = set_guest_language_with(
+            &mgr,
+            None,
+            "janet".into(),
+            true,
+            Some(5),
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            resp,
+            DaemonResponse::GuestLanguageSet {
+                ref language,
+                ref previous,
+                restart_scheduled: true,
+                active_turns: 0,
+            } if language == "janet" && previous == "monty"
+        ));
+        assert!(mgr.sessions().wait_stopping().await);
+    }
+
+    #[tokio::test]
+    async fn set_guest_language_rejects_janet_when_persistence_disabled_without_mutating_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cant.sock");
+        let cfg_path = dir.path().join("config.json");
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let fake_exe = bin_dir.join("cant");
+        std::fs::write(&fake_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fake_janet = bin_dir.join("cant-janet-runner");
+        std::fs::write(&fake_janet, b"runner").unwrap();
+        std::fs::set_permissions(&fake_janet, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original = r#"{"language":"monty","persistence":{"enabled":false}}"#;
+        std::fs::write(&cfg_path, original).unwrap();
+
+        let mgr = Arc::new(
+            ReplManager::for_test_monty().with_pool_config(CantConfig::load_from(&cfg_path)),
+        );
+        mgr.sessions().daemon_socket.set(socket).unwrap();
+
+        let err = set_guest_language_with(
+            &mgr,
+            None,
+            "janet".into(),
+            true,
+            None,
+            None,
+            || Ok(fake_exe.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("persistent storage"),
+            "expected preflight_janet error, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
     }
 }

@@ -68,28 +68,7 @@ fn pinned_runner(
     exe: &Path,
     pin: Option<&str>,
 ) -> Result<cant_host::runner_process::RunnerExecutable, String> {
-    use cant_host::runner_process::RunnerExecutable;
-    const INVALID: &str = "Invalid packaged Janet runner pin (CANT_BUILD_JANET_SHA256)";
-    let expected = match pin {
-        Some(raw) => {
-            if raw.len() != 64
-                || !raw
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(INVALID.into());
-            }
-            let mut digest = [0; 32];
-            for (i, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(|_| INVALID)?;
-            }
-            Some(digest)
-        }
-        None => None,
-    };
-    let runner = exe.with_file_name(format!("cant-janet-runner{}", std::env::consts::EXE_SUFFIX));
-    RunnerExecutable::pin_janet(&runner, expected)
-        .map_err(|e| format!("Cannot pin Janet runner at {}: {e}", runner.display()))
+    cant_host::runner_process::RunnerExecutable::pin_sibling_janet(exe, pin)
 }
 
 /// Reject inherited managed selectors before discovery can spawn a daemon.

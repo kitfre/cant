@@ -262,14 +262,64 @@ impl SessionManager {
         self.drain.acks.token()
     }
 
+    pub(crate) fn active_turns(&self) -> usize {
+        self.drain
+            .work
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|w| w.seq.is_some())
+            .count()
+    }
+
+    pub(crate) fn check_restart_allowed(&self) -> Result<(), String> {
+        let phase = self.gate();
+        match *phase {
+            Phase::Running | Phase::AfterTurn { .. } | Phase::Draining { restart: true, .. } => {
+                drop(phase);
+                crate::daemon::daemon_executable().map(|_| ())
+            }
+            _ => Err("Daemon already shutting down".into()),
+        }
+    }
+
     pub(crate) fn request_restart(
         &self,
         id: &str,
         reason: Option<&str>,
         drain_timeout_secs: Option<u64>,
     ) -> Result<(bool, usize), String> {
-        let mut phase = self.gate();
+        let phase = self.gate();
         self.steward(id)?;
+        self.schedule_restart_locked(phase, Some(id), reason, drain_timeout_secs, "Steward")
+    }
+
+    /// Schedule a graceful daemon restart on behalf of a local operator/client
+    /// (does not require a live Steward session).
+    pub(crate) fn request_operator_restart(
+        &self,
+        origin_session: Option<&str>,
+        reason: Option<&str>,
+        drain_timeout_secs: Option<u64>,
+    ) -> Result<(bool, usize), String> {
+        let phase = self.gate();
+        self.schedule_restart_locked(
+            phase,
+            origin_session,
+            reason,
+            drain_timeout_secs,
+            "Operator",
+        )
+    }
+
+    fn schedule_restart_locked(
+        &self,
+        mut phase: MutexGuard<'_, Phase>,
+        origin_session: Option<&str>,
+        reason: Option<&str>,
+        drain_timeout_secs: Option<u64>,
+        actor: &str,
+    ) -> Result<(bool, usize), String> {
         let work = self.drain.work.lock().unwrap();
         let active_turns = work.values().filter(|w| w.seq.is_some()).count();
         match *phase {
@@ -282,18 +332,21 @@ impl SessionManager {
         // Pin this exact turn, not the session: a queued follow-up must not
         // renew the deadline. Ticket drop follows final reply persistence.
         let timeout = Duration::from_secs(drain_timeout_secs.unwrap_or(30).clamp(1, 120));
-        let turn = work
-            .iter()
-            .find_map(|(&ticket, w)| (w.session == id && w.seq.is_some()).then_some(ticket));
+        let turn = origin_session.and_then(|id| {
+            work.iter()
+                .find_map(|(&ticket, w)| (w.session == id && w.seq.is_some()).then_some(ticket))
+        });
         drop(work);
         crate::daemon::daemon_executable()?;
         let origin = turn.or_else(|| {
-            REPL_RESPONSE
-                .try_with(|slot| {
-                    slot.get_or_init(|| self.drain.ticket(id, DrainPhase::Running))
-                        .id
-                })
-                .ok()
+            origin_session.and_then(|id| {
+                REPL_RESPONSE
+                    .try_with(|slot| {
+                        slot.get_or_init(|| self.drain.ticket(id, DrainPhase::Running))
+                            .id
+                    })
+                    .ok()
+            })
         });
         *phase = match origin {
             Some(ticket) => Phase::AfterTurn { ticket, timeout },
@@ -305,7 +358,7 @@ impl SessionManager {
         drop(phase);
         self.drain.changed.notify_one();
         if let Some(reason) = control_reason(reason) {
-            eprintln!("[cantd] Steward scheduled restart: {reason}");
+            eprintln!("[cantd] {actor} scheduled restart: {reason}");
         }
         Ok((false, active_turns))
     }

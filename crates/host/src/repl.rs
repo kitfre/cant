@@ -1151,6 +1151,8 @@ pub struct ReplManager {
     sessions: Arc<SessionManager>,
     workspaces: Arc<Slots>,
     checkpoints: bool,
+    janet_runner_pin: Option<&'static str>,
+    language_switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ReplManager {
@@ -1224,6 +1226,8 @@ impl ReplManager {
             sessions,
             workspaces: Default::default(),
             checkpoints: false,
+            janet_runner_pin: None,
+            language_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1246,7 +1250,8 @@ impl ReplManager {
             Arc::new(store),
             self.sessions.launch.clone(),
         )
-        .with_pool_config(self.pool_config.clone());
+        .with_pool_config(self.pool_config.clone())
+        .with_janet_runner_pin(self.janet_runner_pin);
         let manager = if self.checkpoints {
             manager.with_janet_checkpoints()?
         } else {
@@ -1258,6 +1263,19 @@ impl ReplManager {
     pub fn with_pool_config(mut self, cfg: crate::config::CantConfig) -> Self {
         self.pool_config = cfg;
         self
+    }
+
+    pub fn with_janet_runner_pin(mut self, pin: Option<&'static str>) -> Self {
+        self.janet_runner_pin = pin;
+        self
+    }
+
+    pub(crate) fn janet_runner_pin(&self) -> Option<&'static str> {
+        self.janet_runner_pin
+    }
+
+    pub(crate) fn language_switch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {
+        &self.language_switch_lock
     }
 
     pub(crate) async fn drain_session(&self, sid: &str) {

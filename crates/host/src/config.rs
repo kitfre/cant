@@ -16,6 +16,7 @@ pub enum GuestId {
 }
 
 impl GuestId {
+    pub const ALL: [Self; 2] = [Self::Janet, Self::Monty];
     const EXPECTED: &'static str = "expected 'janet' or 'monty'";
     const STEEL_REMOVED: &'static str =
         "Steel guest has been removed; use 'janet' or 'monty' instead";
@@ -656,16 +657,20 @@ impl CantConfig {
             }
             Err(_) => return Self::invalid(),
         };
+        Self::from_json_str(&text)
+    }
+
+    fn from_json_str(text: &str) -> Self {
         // Serde structs also accept positional sequences. Config must be an object.
         if !text.trim_start().starts_with('{') {
             return Self::invalid();
         }
-        if let Ok(config) = serde_json::from_str::<Self>(&text) {
+        if let Ok(config) = serde_json::from_str::<Self>(text) {
             if config.context.validate().is_ok() {
                 return config;
             }
         }
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
             return Self::invalid();
         };
         let Some(fields) = value.as_object_mut() else {
@@ -677,7 +682,7 @@ impl CantConfig {
             #[serde(default, rename = "language")]
             _language: GuestId,
         }
-        let language_bad = serde_json::from_str::<Selector>(&text).is_err();
+        let language_bad = serde_json::from_str::<Selector>(text).is_err();
         let language_steel = language_bad
             && fields.get("language").and_then(serde_json::Value::as_str) == Some("steel");
         if language_bad {
@@ -877,6 +882,143 @@ impl CantConfig {
             .map_err(|e| format!("writing temp config {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .map_err(|e| format!("committing config {}: {e}", path.display()))
+    }
+
+    /// Parse and validate an in-memory update to ONLY `"language"` in `path`,
+    /// preserving all existing fields (including `pool`, `persistence`, `llm`,
+    /// `context`, and unknown future keys) without modifying disk yet.
+    pub fn prepare_language_update(
+        path: &Path,
+        target: GuestId,
+    ) -> Result<PreparedLanguageUpdate, String> {
+        let (target_path, existing_text, existing_permissions) =
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_owned(), None, None),
+                Err(e) => {
+                    return Err(format!("Inspecting Cant config {}: {e}", path.display()));
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let resolved = path.canonicalize().map_err(|e| {
+                        format!("Resolving Cant config symlink {}: {e}", path.display())
+                    })?;
+                    let resolved_meta = std::fs::metadata(&resolved).map_err(|e| {
+                        format!("Inspecting Cant config {}: {e}", resolved.display())
+                    })?;
+                    if !resolved_meta.is_file() {
+                        return Err(format!(
+                            "Cant config path is not a regular file: {}",
+                            resolved.display()
+                        ));
+                    }
+                    let text = std::fs::read_to_string(&resolved)
+                        .map_err(|e| format!("Reading Cant config {}: {e}", resolved.display()))?;
+                    (resolved, Some(text), Some(resolved_meta.permissions()))
+                }
+                Ok(meta) if meta.is_file() => {
+                    let text = std::fs::read_to_string(path)
+                        .map_err(|e| format!("Reading Cant config {}: {e}", path.display()))?;
+                    (path.to_owned(), Some(text), Some(meta.permissions()))
+                }
+                Ok(_) => {
+                    return Err(format!(
+                        "Cant config path is not a regular file: {}",
+                        path.display()
+                    ));
+                }
+            };
+
+        let (mut map, existing_valid_language) = match existing_text {
+            None => (serde_json::Map::new(), Some(GuestId::default())),
+            Some(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                    format!(
+                        "Cant config {} is not valid JSON: {e}",
+                        target_path.display()
+                    )
+                })?;
+                let serde_json::Value::Object(map) = value else {
+                    return Err(format!(
+                        "Cant config {} must be a JSON object",
+                        target_path.display()
+                    ));
+                };
+                let existing = Self::from_json_str(&text).validated_language().ok();
+                (map, existing)
+            }
+        };
+
+        map.insert(
+            "language".to_string(),
+            serde_json::Value::String(target.as_str().to_string()),
+        );
+        let rendered = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&serde_json::Value::Object(map))
+                .map_err(|e| format!("Serializing Cant config: {e}"))?
+        );
+        let mut config = Self::from_json_str(&rendered);
+        config.loaded_from = Some(target_path.clone());
+        config.validated_language()?;
+
+        Ok(PreparedLanguageUpdate {
+            target_path,
+            rendered,
+            config,
+            already_matches: existing_valid_language == Some(target),
+            existing_permissions,
+        })
+    }
+}
+
+/// Validated, in-memory `config.json` language update ready for atomic commit.
+#[derive(Debug, Clone)]
+pub struct PreparedLanguageUpdate {
+    target_path: PathBuf,
+    rendered: String,
+    pub config: CantConfig,
+    /// `true` when the existing on-disk config already validly resolves to the
+    /// requested language.
+    pub already_matches: bool,
+    existing_permissions: Option<std::fs::Permissions>,
+}
+
+impl PreparedLanguageUpdate {
+    pub fn target_path(&self) -> &Path {
+        &self.target_path
+    }
+
+    /// Atomically write the prepared config via a temp file in the same directory
+    /// followed by rename, preserving existing file permissions when present.
+    pub fn commit(&self) -> Result<(), String> {
+        let parent = match self.target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating config dir {}: {e}", parent.display()))?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".cant-config.")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .map_err(|e| format!("creating temp config in {}: {e}", parent.display()))?;
+        if let Some(perms) = &self.existing_permissions {
+            tmp.as_file()
+                .set_permissions(perms.clone())
+                .map_err(|e| format!("setting temp config permissions: {e}"))?;
+        }
+        std::io::Write::write_all(tmp.as_file_mut(), self.rendered.as_bytes())
+            .map_err(|e| format!("writing temp config: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("syncing temp config: {e}"))?;
+        tmp.persist(&self.target_path).map_err(|e| {
+            format!(
+                "committing config {}: {}",
+                self.target_path.display(),
+                e.error
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -1290,5 +1432,97 @@ mod tests {
             assert!(parsed.context_parse_error);
             assert!(parsed.save_to(&path).is_err());
         }
+    }
+
+    #[test]
+    fn prepare_language_update_preserves_all_fields_and_creates_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested").join("cant").join("config.json");
+
+        // Missing file defaults to Janet -> already_matches for Janet, creates cleanly for Monty.
+        let noop = CantConfig::prepare_language_update(&nested, GuestId::Janet).unwrap();
+        assert!(noop.already_matches);
+        assert!(!nested.exists());
+
+        let to_monty = CantConfig::prepare_language_update(&nested, GuestId::Monty).unwrap();
+        assert!(!to_monty.already_matches);
+        to_monty.commit().unwrap();
+        assert_eq!(
+            CantConfig::load_from(&nested).validated_language().unwrap(),
+            GuestId::Monty
+        );
+
+        // Rich config with pool, persistence, models, and unknown future keys.
+        let rich = serde_json::json!({
+            "language": "janet",
+            "strict": true,
+            "persistence": { "enabled": true, "maxTotalMb": 512 },
+            "pool": { "sccache": "auto" },
+            "models": { "default": "demo-model", "aliases": ["fast", "deep"] },
+            "futureFeature": { "nested": [1, 2, 3], "flag": false }
+        });
+        std::fs::write(&nested, serde_json::to_string_pretty(&rich).unwrap()).unwrap();
+
+        let update = CantConfig::prepare_language_update(&nested, GuestId::Monty).unwrap();
+        assert!(!update.already_matches);
+        update.commit().unwrap();
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&nested).unwrap()).unwrap();
+        assert_eq!(parsed["language"], "monty");
+        assert_eq!(parsed["strict"], true);
+        assert_eq!(parsed["persistence"], rich["persistence"]);
+        assert_eq!(parsed["pool"], rich["pool"]);
+        assert_eq!(parsed["models"], rich["models"]);
+        assert_eq!(parsed["futureFeature"], rich["futureFeature"]);
+    }
+
+    #[test]
+    fn prepare_language_update_rejects_corrupt_or_incomplete_janet_configs_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        // Corrupt JSON is rejected without touching disk.
+        std::fs::write(&path, "{not valid json").unwrap();
+        assert!(CantConfig::prepare_language_update(&path, GuestId::Monty).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not valid json");
+
+        // Non-object JSON is rejected.
+        std::fs::write(&path, "[1, 2, 3]").unwrap();
+        assert!(CantConfig::prepare_language_update(&path, GuestId::Monty).is_err());
+
+        // Broken pool section fails validation when switching to Janet.
+        let bad_pool = r#"{"language":"monty","pool":{"sccache":"bad"}}"#;
+        std::fs::write(&path, bad_pool).unwrap();
+        assert!(CantConfig::prepare_language_update(&path, GuestId::Janet).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad_pool);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_language_update_follows_symlink_and_rejects_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("config.json");
+        std::fs::write(&real, r#"{"language":"janet","extra":42}"#).unwrap();
+        symlink(&real, &link).unwrap();
+
+        let update = CantConfig::prepare_language_update(&link, GuestId::Monty).unwrap();
+        assert_eq!(update.target_path(), real.canonicalize().unwrap());
+        update.commit().unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(parsed["language"], "monty");
+        assert_eq!(parsed["extra"], 42);
+
+        let dangling = dir.path().join("dangling.json");
+        symlink(dir.path().join("missing.json"), &dangling).unwrap();
+        assert!(CantConfig::prepare_language_update(&dangling, GuestId::Monty).is_err());
     }
 }

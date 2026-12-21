@@ -341,7 +341,8 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     }
     let store = Arc::new(st);
     let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
-        .with_pool_config(cfg.clone());
+        .with_pool_config(cfg.clone())
+        .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"));
     let manager = if id == GuestId::Janet {
         manager.with_janet_checkpoints()?
     } else {
