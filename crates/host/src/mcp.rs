@@ -206,7 +206,10 @@ impl McpOptions {
     }
 
     fn tools(&self, repl: Value) -> Vec<Value> {
-        let mut tools = vec![repl, jobs_tool_entry(&self.disabled_namespaces)];
+        let mut tools = vec![
+            repl,
+            jobs_tool_entry(&self.disabled_namespaces, &self.worker_driver),
+        ];
         if matches!(&self.target.0, Route::Janet(_)) {
             let jobs = &mut tools[1];
             jobs["inputSchema"]["properties"]
@@ -1798,6 +1801,89 @@ mod tests {
             resp["result"]["isError"], false,
             "unexpected response: {resp}"
         );
+
+        let jobs_resp = handle_mcp_request(
+            &sock,
+            &opts,
+            "fallback",
+            "/tmp",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "jobs",
+                    "arguments": {
+                        "op": "list",
+                        "sessionId": "sess-ui",
+                        "cwd": "/tmp",
+                        "toolSummary": "List active jobs",
+                        "toolAction": "Listing jobs",
+                        "explanation": "Inspecting workspace jobs",
+                        "waitForPreviousTools": false
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            jobs_resp["result"]["isError"], false,
+            "unexpected jobs response: {jobs_resp}"
+        );
+
+        let list_agy = handle_mcp_request(
+            &sock,
+            &opts,
+            "fallback",
+            "/tmp",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await
+        .unwrap();
+        let agy_jobs = list_agy["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "jobs")
+            .unwrap();
+        assert_eq!(
+            agy_jobs["inputSchema"]["properties"]["toolSummary"]["type"],
+            "string"
+        );
+
+        let codex_opts = McpOptions {
+            worker_driver: "codex".into(),
+            ..McpOptions::default()
+        };
+        let list_codex = handle_mcp_request(
+            &sock,
+            &codex_opts,
+            "fallback",
+            "/tmp",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await
+        .unwrap();
+        let codex_jobs = list_codex["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "jobs")
+            .unwrap();
+        assert!(codex_jobs["inputSchema"]["properties"]
+            .get("toolSummary")
+            .is_none());
 
         let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
         let _ = daemon_handle.await;

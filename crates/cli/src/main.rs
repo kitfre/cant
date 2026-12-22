@@ -222,6 +222,11 @@ enum StorageCommand {
 
 #[derive(Subcommand)]
 enum HookCommand {
+    /// SessionStart hook reporting Cant daemon readiness to the user (zero model tokens)
+    SessionStart {
+        #[arg(long, value_enum, default_value_t = hook::HookHost::Auto)]
+        host: hook::HookHost,
+    },
     /// PreToolUse hook injecting sessionId/cwd and optionally enforcing strict Cant mode
     PreTool {
         /// Block direct workspace file/shell tools and redirect to cant repl (overridable via CANT_STRICT=0 or config.strict=false)
@@ -457,6 +462,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             run_mcp_stdio(&socket, options).await
         }
         Commands::Hook { kind } => match kind {
+            HookCommand::SessionStart { host } => {
+                if hook::should_silence_session_start() {
+                    println!("{{}}");
+                    Ok(())
+                } else {
+                    let effective_strict = hook::resolve_strict(true, cfg.strict);
+                    hook::run_session_start(&socket, host, effective_strict).await
+                }
+            }
             HookCommand::PreTool { strict, host } => {
                 let effective_strict = hook::resolve_strict(strict, cfg.strict);
                 hook::run_pre_tool(effective_strict, host)
@@ -1661,6 +1675,15 @@ mod tests {
             marker,
         )
         .is_err());
+        assert!(check_sub_llm_entry(
+            &Commands::Hook {
+                kind: HookCommand::SessionStart {
+                    host: hook::HookHost::Auto,
+                },
+            },
+            marker,
+        )
+        .is_ok());
         assert!(check_sub_llm_entry(
             &Commands::Hook {
                 kind: HookCommand::PreInvocation {

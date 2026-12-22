@@ -1,5 +1,12 @@
 {
   "cant-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "cant hook session-start",
+        "timeout": 3
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "call_mcp_tool|.*repl.*|.*cant.*(jobs|background).*|read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|grep_search|find_by_name|list_dir",

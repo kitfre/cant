@@ -282,7 +282,7 @@ pub fn format_job_tail(
     lines.join("\n")
 }
 
-pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
+pub fn jobs_tool_entry(disabled_namespaces: &[String], worker_driver: &str) -> Value {
     let mut kinds = Vec::new();
     let mut labels = Vec::new();
     if !is_path_disabled(&["background".into(), "start".into()], disabled_namespaces) {
@@ -302,6 +302,56 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
         labels.join(" and ")
     );
 
+    let mut properties = json!({
+        "op": {
+            "type": "string",
+            "enum": ["list", "tail", "cancel"],
+            "description": "Operation to perform (default: list)."
+        },
+        "id": {
+            "type": "string",
+            "description": "Job ID (required for tail and cancel)."
+        },
+        "kind": {
+            "type": "string",
+            "enum": kinds,
+            "description": "Optional kind filter for list."
+        },
+        "activeOnly": {
+            "type": "boolean",
+            "description": "When true, list only queued/running jobs."
+        },
+        "allSessions": {
+            "type": "boolean",
+            "description": "When true, include or allow accessing jobs from other sessions."
+        },
+        "maxBytes": {
+            "type": "integer",
+            "minimum": 256,
+            "maximum": MAX_OUTPUT_REPLY_BYTES,
+            "description": "Maximum tail bytes to return (default: 8192)."
+        },
+        "sessionId": {
+            "type": "string",
+            "description": "Optional workspace session ID (injected automatically by hook)."
+        },
+        "cwd": {
+            "type": "string",
+            "description": "Optional working directory (injected automatically by hook)."
+        }
+    });
+    if worker_driver == "agy" {
+        if let Some(props) = properties.as_object_mut() {
+            props.insert(
+                "toolSummary".into(),
+                json!({
+                    "type": "string",
+                    "description": "Brief 2-5 word noun phrase summarizing this jobs action (e.g. 'List background jobs', 'Tail build output')."
+                }),
+            );
+        }
+    }
+
     json!({
         "name": "jobs",
         "title": "Cant Jobs",
@@ -309,44 +359,7 @@ pub fn jobs_tool_entry(disabled_namespaces: &[String]) -> Value {
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
-            "properties": {
-                "op": {
-                    "type": "string",
-                    "enum": ["list", "tail", "cancel"],
-                    "description": "Operation to perform (default: list)."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Job ID (required for tail and cancel)."
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": kinds,
-                    "description": "Optional kind filter for list."
-                },
-                "activeOnly": {
-                    "type": "boolean",
-                    "description": "When true, list only queued/running jobs."
-                },
-                "allSessions": {
-                    "type": "boolean",
-                    "description": "When true, include or allow accessing jobs from other sessions."
-                },
-                "maxBytes": {
-                    "type": "integer",
-                    "minimum": 256,
-                    "maximum": MAX_OUTPUT_REPLY_BYTES,
-                    "description": "Maximum tail bytes to return (default: 8192)."
-                },
-                "sessionId": {
-                    "type": "string",
-                    "description": "Optional workspace session ID (injected automatically by hook)."
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "Optional working directory (injected automatically by hook)."
-                }
-            }
+            "properties": properties
         }
     })
 }
@@ -675,7 +688,7 @@ mod tests {
 
     #[test]
     fn jobs_tool_entry_filters_description_and_kinds_for_disabled_namespaces() {
-        let all = jobs_tool_entry(&[]);
+        let all = jobs_tool_entry(&[], "agy");
         let all_desc = all["description"].as_str().unwrap();
         assert!(all_desc.contains("background scripts and delegated workers"));
         assert_eq!(
@@ -683,7 +696,7 @@ mod tests {
             json!(["script", "delegate"])
         );
 
-        let scripts_only = jobs_tool_entry(&["agents".into()]);
+        let scripts_only = jobs_tool_entry(&["agents".into()], "agy");
         let scripts_desc = scripts_only["description"].as_str().unwrap();
         assert!(scripts_desc.contains("background scripts"));
         assert!(!scripts_desc.contains("delegated workers"));
@@ -691,5 +704,25 @@ mod tests {
             scripts_only["inputSchema"]["properties"]["kind"]["enum"],
             json!(["script"])
         );
+    }
+
+    #[test]
+    fn jobs_tool_entry_includes_tool_summary_only_for_agy_driver() {
+        let agy = jobs_tool_entry(&[], "agy");
+        assert_eq!(
+            agy["inputSchema"]["properties"]["toolSummary"]["type"],
+            "string"
+        );
+        assert!(agy.get("annotations").is_none());
+
+        for driver in ["codex", "pi", "other"] {
+            let entry = jobs_tool_entry(&[], driver);
+            assert!(
+                entry["inputSchema"]["properties"]
+                    .get("toolSummary")
+                    .is_none(),
+                "unexpected toolSummary for driver {driver}"
+            );
+        }
     }
 }

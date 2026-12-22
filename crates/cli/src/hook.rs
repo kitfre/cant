@@ -1,9 +1,12 @@
 //! Lifecycle hook handlers for Antigravity and Codex CLI:
+//! - `cant hook session-start [--host auto|agy|codex]`: zero-token daemon readiness status for
+//!   Antigravity via `systemMessage.metadata.user_markdown` (silent for workers/sub-LLMs).
 //! - `cant hook pre-tool [--strict] [--host auto|agy|codex]`: injects `sessionId` and `cwd` into
 //!   MCP `repl` tool arguments, and in strict mode denies direct workspace file/shell tools so the
 //!   agent routes through `cant` `repl` instead.
 //! - `cant hook pre-invocation [--host ...]`: drains active + passive completed job notices into
-//!   the turn (`systemMessage` for Antigravity, `UserPromptSubmit` `additionalContext` for Codex).
+//!   the turn (`systemMessage` + `metadata.user_markdown` for Antigravity, `UserPromptSubmit`
+//!   `additionalContext` for Codex).
 //! - `cant hook post-tool [--host ...]`: drains completed job notices after a tool call in Codex
 //!   (`PostToolUse` `additionalContext`).
 //! - `cant hook stop [--host ...]`: if an active job finished (and continuation isn't already
@@ -11,13 +14,18 @@
 //!   for Codex).
 
 use cant_host::daemon::send_daemon_request_if_running;
+use cant_host::jobs::truncate_head_utf8;
+use cant_host::pool::redact_credentials;
 use cant_protocol::daemon::{
     ChannelNotice, CompletionNotice, DaemonRequest, DaemonResponse, HarnessKind, SUB_LLM_ENV,
 };
 use clap::ValueEnum;
 use serde_json::{json, Map, Value};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
+use std::time::Duration;
 
 fn is_sub_llm_process() -> bool {
     std::env::var_os(SUB_LLM_ENV).is_some_and(|v| !v.is_empty())
@@ -365,6 +373,264 @@ fn process_agy_pre_tool(payload: &Value, strict: bool) -> Value {
 
 use cant_host::jobs::unified::format_watched_notices as format_all_notices;
 
+const SESSION_START_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const AGY_JOB_SUMMARY_MAX_BYTES: usize = 400;
+
+fn strip_ansi_and_control(input: &str, preserve_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(c) if (' '..='~').contains(&c) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\r' => {
+                if preserve_newlines {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\n' => {
+                if preserve_newlines {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+            }
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_inline(input: &str) -> String {
+    strip_ansi_and_control(input, false)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn md_inline_code(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let pad = text.starts_with('`')
+        || text.ends_with('`')
+        || (!text.is_empty() && (text.starts_with(' ') || text.ends_with(' ')));
+    if pad {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
+
+fn md_escape_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '<' | '>' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn md_escape_blockquote_line(line: &str) -> String {
+    let trimmed_end = line.trim_end();
+    if trimmed_end.trim().is_empty() {
+        return String::new();
+    }
+    let leading_spaces = trimmed_end.len() - trimmed_end.trim_start_matches(' ').len();
+    let indent = " ".repeat(leading_spaces.min(3));
+    let content = &trimmed_end[leading_spaces..];
+
+    let mut escaped = md_escape_inline(content);
+    let bytes = escaped.as_bytes();
+    if bytes.first() == Some(&b'#')
+        || (matches!(bytes.first(), Some(b'-' | b'+'))
+            && (bytes.len() == 1 || bytes[1] == b' ' || bytes[1] == bytes[0]))
+    {
+        escaped.insert(0, '\\');
+    } else {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0
+            && matches!(bytes.get(digits), Some(b'.' | b')'))
+            && (bytes.len() == digits + 1 || bytes[digits + 1] == b' ')
+        {
+            escaped.insert(digits, '\\');
+        }
+    }
+    format!("{indent}{escaped}")
+}
+
+fn format_agy_notices_markdown(notices: &[CompletionNotice], channels: &[ChannelNotice]) -> String {
+    let mut sections = Vec::new();
+
+    if !notices.is_empty() {
+        let mut lines = Vec::with_capacity(notices.len());
+        for n in notices {
+            let icon = match n.status.as_str() {
+                "succeeded" | "completed" | "ok" => "✓",
+                "cancelled" | "canceled" => "⊘",
+                "failed" | "error" => "✗",
+                _ => match n.exit_code {
+                    Some(0) => "✓",
+                    _ => "✗",
+                },
+            };
+            let name_clean = {
+                let name = sanitize_inline(&n.name);
+                if name.is_empty() {
+                    sanitize_inline(&n.kind)
+                } else {
+                    name
+                }
+            };
+            let id_clean = sanitize_inline(&n.job_id);
+            let status_clean = sanitize_inline(&n.status);
+            let summary_clean = {
+                let collapsed = sanitize_inline(&n.summary);
+                let (head, truncated) = truncate_head_utf8(&collapsed, AGY_JOB_SUMMARY_MAX_BYTES);
+                if truncated {
+                    format!("{head}…")
+                } else {
+                    head
+                }
+            };
+
+            let mut line = format!(
+                "- {icon} **{}** {}",
+                md_escape_inline(&name_clean),
+                md_inline_code(&id_clean)
+            );
+            if let Some(rev) = &n.revision {
+                let rev_clean = sanitize_inline(rev);
+                if !rev_clean.is_empty() {
+                    let _ = write!(line, " · {}", md_inline_code(&rev_clean));
+                }
+            }
+            if !summary_clean.is_empty() {
+                let _ = write!(line, " — {}", md_escape_inline(&summary_clean));
+                if let Some(code) = n.exit_code {
+                    if !summary_clean.contains("exit") {
+                        let _ = write!(line, " (exit {code})");
+                    }
+                }
+            } else if !status_clean.is_empty() {
+                let _ = write!(line, " — {}", md_escape_inline(&status_clean));
+                if let Some(code) = n.exit_code {
+                    let _ = write!(line, " (exit {code})");
+                }
+            }
+            if let Some(hint) = &n.log_hint {
+                let hint_clean = sanitize_inline(hint);
+                if !hint_clean.is_empty() {
+                    let _ = write!(line, " · {}", md_inline_code(&hint_clean));
+                }
+            }
+            lines.push(line);
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    for m in channels {
+        let room_raw = match m
+            .channel_name
+            .as_deref()
+            .map(sanitize_inline)
+            .filter(|s| !s.is_empty())
+        {
+            Some(name) => format!("#{}", name.trim_start_matches('#')),
+            None => format!(
+                "#{}",
+                sanitize_inline(&m.channel_id).trim_start_matches('#')
+            ),
+        };
+        let handle_raw = {
+            let h = sanitize_inline(&m.from_handle);
+            let trimmed = h.trim_start_matches('@');
+            if trimmed.is_empty() {
+                "peer".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let trunc = if m.truncated { " *(truncated)*" } else { "" };
+        let header = format!(
+            "{} **@{}**{trunc}",
+            md_inline_code(&room_raw),
+            md_escape_inline(&handle_raw)
+        );
+        let body_clean = strip_ansi_and_control(&m.body, true);
+        let quoted: Vec<String> = body_clean
+            .split('\n')
+            .map(|line| {
+                let escaped = md_escape_blockquote_line(line);
+                if escaped.is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {escaped}")
+                }
+            })
+            .collect();
+        sections.push(format!("{header}\n{}", quoted.join("\n")));
+    }
+
+    redact_credentials(sections.join("\n\n"))
+}
+
 fn format_notice_response(
     host: HookHost,
     codex_event_name: &str,
@@ -386,12 +652,173 @@ fn format_notice_response(
             "injectSteps": [
                 {
                     "systemMessage": {
-                        "systemMessage": msg
+                        "systemMessage": msg,
+                        "metadata": {
+                            "user_markdown": format_agy_notices_markdown(notices, channels),
+                        }
                     }
                 }
             ]
         }),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonHealth {
+    Ready {
+        guest: String,
+    },
+    WrongGuest {
+        found: String,
+        expected: &'static str,
+    },
+    NotRunning,
+    TimedOut,
+    ProtocolError,
+}
+
+fn should_silence_session_start_env(
+    sub_llm: Option<&OsStr>,
+    worker: Option<&OsStr>,
+    repl_launch: Option<&OsStr>,
+) -> bool {
+    sub_llm.is_some_and(|v| !v.is_empty())
+        || worker.is_some_and(|v| v == OsStr::new("1"))
+        || repl_launch.is_some_and(|v| !v.is_empty())
+}
+
+pub fn should_silence_session_start() -> bool {
+    should_silence_session_start_env(
+        std::env::var_os(SUB_LLM_ENV).as_deref(),
+        std::env::var_os("CANT_WORKER").as_deref(),
+        std::env::var_os("CANT_REPL_LAUNCH").as_deref(),
+    )
+}
+
+async fn probe_daemon_health(socket_path: &Path, timeout: Duration) -> DaemonHealth {
+    match tokio::time::timeout(
+        timeout,
+        send_daemon_request_if_running(socket_path, &DaemonRequest::Ping),
+    )
+    .await
+    {
+        Err(_) => DaemonHealth::TimedOut,
+        Ok(Ok(None)) => DaemonHealth::NotRunning,
+        Ok(Ok(Some(DaemonResponse::Pong { languages, .. }))) => match languages.as_slice() {
+            [lang] if lang == "janet" => DaemonHealth::Ready {
+                guest: lang.clone(),
+            },
+            [] => DaemonHealth::WrongGuest {
+                found: "unknown".into(),
+                expected: "janet",
+            },
+            other => DaemonHealth::WrongGuest {
+                found: other.join(", "),
+                expected: "janet",
+            },
+        },
+        Ok(Ok(Some(_))) | Ok(Err(_)) => DaemonHealth::ProtocolError,
+    }
+}
+
+fn format_session_start_markdown(health: &DaemonHealth, strict: bool) -> String {
+    match health {
+        DaemonHealth::Ready { guest } => {
+            let guest = md_inline_code(&sanitize_inline(guest));
+            if strict {
+                format!("**Cant REPL** ({guest} · strict mode) — daemon ready")
+            } else {
+                format!("**Cant REPL** ({guest}) — daemon ready")
+            }
+        }
+        DaemonHealth::WrongGuest { found, expected } => {
+            let found = md_inline_code(&sanitize_inline(found));
+            let expected = md_inline_code(expected);
+            format!(
+                "> **Cant REPL warning:** daemon is running {found}, expected {expected} — switch `language` to {expected} in Cant config and restart `cant daemon`."
+            )
+        }
+        DaemonHealth::NotRunning => {
+            "> **Cant REPL warning:** daemon is not running — start `cant daemon` before calling `repl`."
+                .into()
+        }
+        DaemonHealth::TimedOut => {
+            "> **Cant REPL warning:** daemon probe timed out — check `cant status` or restart `cant daemon`."
+                .into()
+        }
+        DaemonHealth::ProtocolError => {
+            "> **Cant REPL warning:** daemon did not respond cleanly — check `cant status` or restart `cant daemon`."
+                .into()
+        }
+    }
+}
+
+fn format_session_start_response(host: HookHost, health: &DaemonHealth, strict: bool) -> Value {
+    match host {
+        HookHost::Codex => json!({}),
+        HookHost::Agy | HookHost::Auto => json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {
+                            "user_markdown": format_session_start_markdown(health, strict),
+                        }
+                    }
+                }
+            ]
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_start_response_with_env(
+    socket_path: &Path,
+    host: HookHost,
+    payload: &Value,
+    strict: bool,
+    timeout: Duration,
+    sub_llm: Option<&OsStr>,
+    worker: Option<&OsStr>,
+    repl_launch: Option<&OsStr>,
+) -> Value {
+    if should_silence_session_start_env(sub_llm, worker, repl_launch) {
+        return json!({});
+    }
+    let effective = resolve_host(host, payload);
+    if effective == HookHost::Codex {
+        return json!({});
+    }
+    let health = probe_daemon_health(socket_path, timeout).await;
+    format_session_start_response(effective, &health, strict)
+}
+
+pub async fn run_session_start(
+    socket_path: &Path,
+    host: HookHost,
+    strict: bool,
+) -> Result<(), String> {
+    if should_silence_session_start() {
+        println!("{{}}");
+        return Ok(());
+    }
+    let payload = read_stdin_json().unwrap_or(Value::Null);
+    let out = session_start_response_with_env(
+        socket_path,
+        host,
+        &payload,
+        strict,
+        SESSION_START_PROBE_TIMEOUT,
+        None,
+        None,
+        None,
+    )
+    .await;
+    println!(
+        "{}",
+        serde_json::to_string(&out).unwrap_or_else(|_| "{}".into())
+    );
+    Ok(())
 }
 
 async fn drain_session_notices(
@@ -950,5 +1377,284 @@ mod tests {
         // Ignored when CANT_WORKER is not "1"
         let (sid2, _) = extract_agy_context_with_env(&payload, None, Some("worker-bgdel-1"));
         assert_eq!(sid2.as_deref(), Some("conv-ephemeral"));
+    }
+
+    #[test]
+    fn agy_pre_invocation_formats_single_and_multi_notices_with_user_markdown() {
+        let ok_job = CompletionNotice {
+            job_id: "bg-1".into(),
+            kind: "script".into(),
+            name: "cargo test".into(),
+            status: "succeeded".into(),
+            notify: "active".into(),
+            summary: "`cargo test` succeeded (exit=0, 120ms) — 12 passed".into(),
+            exit_code: Some(0),
+            log_hint: Some("jobs/tail · id=bg-1".into()),
+            revision: Some("a1b2c3d".into()),
+            finished_at_ms: Some(1_000),
+        };
+        let failed_job = CompletionNotice {
+            job_id: "bg-2".into(),
+            kind: "script".into(),
+            name: "lint_check*".into(),
+            status: "failed".into(),
+            notify: "active".into(),
+            summary: "\x1b[31mclippy failed\x1b[0m: expected `]` in <demo>\x07".into(),
+            exit_code: Some(1),
+            log_hint: Some("jobs/tail · id=bg-2".into()),
+            revision: None,
+            finished_at_ms: Some(2_000),
+        };
+        let cancelled_job = CompletionNotice {
+            job_id: "bg-3".into(),
+            kind: "script".into(),
+            name: "watch".into(),
+            status: "cancelled".into(),
+            notify: "passive".into(),
+            summary: "cancelled".into(),
+            exit_code: None,
+            log_hint: None,
+            revision: None,
+            finished_at_ms: Some(3_000),
+        };
+        let channel = ChannelNotice {
+            origin: None,
+            reply_position: None,
+            channel_id: "ch-9".into(),
+            channel_name: Some("demo-room".into()),
+            topic: None,
+            seq: 4,
+            from: "peer-1".into(),
+            from_handle: "reviewer".into(),
+            from_harness: HarnessKind::Pi,
+            body: "Check `foo` and *bar* [x]\n\n# Heading\n```rust\n\x1b[31mlet x = 1;\x1b[0m\x00"
+                .into(),
+            truncated: true,
+            timestamp_ms: 4_000,
+        };
+
+        // Single job notice
+        let single = format_notice_response(
+            HookHost::Agy,
+            "PreInvocation",
+            std::slice::from_ref(&ok_job),
+            &[],
+        );
+        let single_sm = &single["injectSteps"][0]["systemMessage"];
+        assert_eq!(
+            single_sm["systemMessage"].as_str().unwrap(),
+            format_all_notices(std::slice::from_ref(&ok_job), &[])
+        );
+        let single_md = single_sm["metadata"]["user_markdown"].as_str().unwrap();
+        assert!(single_md.contains("✓ **cargo test** `bg-1`"));
+        assert!(single_md.contains("`a1b2c3d`"));
+        assert!(single_md.contains("`jobs/tail · id=bg-1`"));
+
+        // Multi-notice (jobs + multiline channel with ANSI, control chars, backticks, unclosed fence)
+        let multi_jobs = [ok_job, failed_job.clone(), cancelled_job];
+        let multi = format_notice_response(
+            HookHost::Agy,
+            "PreInvocation",
+            &multi_jobs,
+            std::slice::from_ref(&channel),
+        );
+        let multi_sm = &multi["injectSteps"][0]["systemMessage"];
+        assert_eq!(
+            multi_sm["systemMessage"].as_str().unwrap(),
+            format_all_notices(&multi_jobs, std::slice::from_ref(&channel))
+        );
+        let md = multi_sm["metadata"]["user_markdown"].as_str().unwrap();
+        assert!(md.contains("✓ **cargo test** `bg-1`"));
+        assert!(md.contains("✗ **lint\\_check\\*** `bg-2`"));
+        assert!(md.contains("(exit 1)"));
+        assert!(md.contains("⊘ **watch** `bg-3`"));
+        assert!(md.contains("`#demo-room` **@reviewer** *(truncated)*"));
+        assert!(md.contains("> Check \\`foo\\` and \\*bar\\* \\[x\\]"));
+        assert!(md.contains("\n>\n> \\# Heading"));
+        assert!(md.contains("> \\`\\`\\`rust"));
+        assert!(md.contains("> let x = 1;"));
+        assert!(!md.contains('\x1b'), "raw ANSI escape leaked: {md:?}");
+        assert!(!md.contains('\x07'), "raw BEL control leaked: {md:?}");
+        assert!(!md.contains('\x00'), "raw NUL control leaked: {md:?}");
+
+        // Non-AGY (Codex) host keeps exact legacy format without metadata.user_markdown
+        let codex = format_notice_response(
+            HookHost::Codex,
+            "UserPromptSubmit",
+            &[failed_job],
+            &[channel],
+        );
+        assert_eq!(
+            codex["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+        assert!(codex["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("bg-2"));
+        assert!(codex.get("injectSteps").is_none());
+        assert!(codex.pointer("/metadata/user_markdown").is_none());
+    }
+
+    #[tokio::test]
+    async fn session_start_is_silent_for_workers_sub_llms_and_managed_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("never-touched.sock");
+        let payload = json!({ "conversationId": "conv-demo", "cwd": "/workspace/demo" });
+
+        for (sub_llm, worker, launch) in [
+            (Some(OsStr::new("1")), None, None),
+            (None, Some(OsStr::new("1")), None),
+            (None, None, Some(OsStr::new("launch-1"))),
+        ] {
+            let out = session_start_response_with_env(
+                &sock,
+                HookHost::Auto,
+                &payload,
+                true,
+                SESSION_START_PROBE_TIMEOUT,
+                sub_llm,
+                worker,
+                launch,
+            )
+            .await;
+            assert_eq!(out, json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn session_start_warns_fast_when_daemon_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("missing.sock");
+        let payload = json!({ "conversationId": "conv-demo", "cwd": "/workspace/demo" });
+
+        let started = std::time::Instant::now();
+        let out = session_start_response_with_env(
+            &sock,
+            HookHost::Auto,
+            &payload,
+            true,
+            SESSION_START_PROBE_TIMEOUT,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "probe took too long: {:?}",
+            started.elapsed()
+        );
+        let sm = &out["injectSteps"][0]["systemMessage"];
+        assert_eq!(sm["systemMessage"], "");
+        let md = sm["metadata"]["user_markdown"].as_str().unwrap();
+        assert!(md.contains("Cant REPL warning"));
+        assert!(md.contains("cant daemon"));
+        assert!(
+            !sock.exists(),
+            "probe must never autostart or create socket"
+        );
+
+        // Stalled listener (accepts socket, never replies) must fail open within bounded timeout
+        let stalled_sock = dir.path().join("stalled.sock");
+        let _listener = tokio::net::UnixListener::bind(&stalled_sock).unwrap();
+        let started = std::time::Instant::now();
+        let timed_out = session_start_response_with_env(
+            &stalled_sock,
+            HookHost::Auto,
+            &payload,
+            true,
+            Duration::from_millis(60),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(
+            timed_out["injectSteps"][0]["systemMessage"]["systemMessage"],
+            ""
+        );
+        assert!(
+            timed_out["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("timed out")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_reports_ready_for_janet_and_warns_for_wrong_guest() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        async fn serve_single_pong(socket: &Path, languages: Vec<&'static str>) {
+            let listener = UnixListener::bind(socket).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let pong = serde_json::to_string(&DaemonResponse::Pong {
+                    version: "0.1.0".into(),
+                    pid: 42,
+                    languages: languages.into_iter().map(ToString::to_string).collect(),
+                    drivers: vec!["agy".into()],
+                })
+                .unwrap();
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(format!("{pong}\n").as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = json!({ "conversationId": "conv-demo", "cwd": "/workspace/demo" });
+
+        let janet_sock = dir.path().join("janet.sock");
+        serve_single_pong(&janet_sock, vec!["janet"]).await;
+        let ready = session_start_response_with_env(
+            &janet_sock,
+            HookHost::Auto,
+            &payload,
+            true,
+            SESSION_START_PROBE_TIMEOUT,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            ready["injectSteps"][0]["systemMessage"]["systemMessage"],
+            ""
+        );
+        assert_eq!(
+            ready["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+            "**Cant REPL** (`janet` · strict mode) — daemon ready"
+        );
+
+        let monty_sock = dir.path().join("monty.sock");
+        serve_single_pong(&monty_sock, vec!["monty"]).await;
+        let wrong = session_start_response_with_env(
+            &monty_sock,
+            HookHost::Auto,
+            &payload,
+            true,
+            SESSION_START_PROBE_TIMEOUT,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            wrong["injectSteps"][0]["systemMessage"]["systemMessage"],
+            ""
+        );
+        let md = wrong["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            .as_str()
+            .unwrap();
+        assert!(md.contains("Cant REPL warning"));
+        assert!(md.contains("`monty`"));
+        assert!(md.contains("`janet`"));
     }
 }
