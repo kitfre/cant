@@ -16,6 +16,8 @@ use tokio::sync::Notify;
 #[derive(Default)]
 struct Fake {
     tree: Mutex<BTreeMap<SlotId, Observed>>,
+    refs: Mutex<BTreeMap<String, Revision>>,
+    reclaim_override: Mutex<Option<Observed>>,
     pause: AtomicBool,
     install: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     entered: Notify,
@@ -124,6 +126,20 @@ impl PoolBackend for Fake {
             env: BTreeMap::new(),
             sccache: SccacheStatus::Off,
         })
+    }
+    async fn resolve_ref(&self, _: &Repository, name: &str) -> Result<Option<Revision>> {
+        Ok(self.refs.lock().unwrap().get(name).cloned())
+    }
+    async fn reclaim_clean_merged(
+        &self,
+        _: &Repository,
+        _: &SlotRecord,
+        observed: Observed,
+    ) -> Result<Observed> {
+        if let Some(overridden) = self.reclaim_override.lock().unwrap().take() {
+            return Ok(overridden);
+        }
+        Ok(observed)
     }
     async fn land(&self, _: &Repository, j: &mut Journal) -> Result<Observed> {
         let mut obs = observation("merged", 0);
@@ -904,6 +920,99 @@ async fn interrupted_land_accepts_only_verified_original_or_completed_publicatio
         assert_eq!(f.backend.mutations.load(Ordering::SeqCst), 0);
         pool.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn separate_branch_interrupted_publishing_requires_verified_target_ref() {
+    for case in ["unpublished_reset_tree", "unpublished_intact", "published"] {
+        let (f, g) = interrupted_land().await;
+        let mut record = f.record();
+        record.pending.as_mut().unwrap().target_ref = Some("feat/demo".into());
+        f.store.pool_cas(&mut record, None).await.unwrap();
+
+        match case {
+            "unpublished_reset_tree" => {
+                // Slot tree looks clean at `base`, but `feat/demo` was NEVER published!
+                // Must NOT falsely reconcile to Idle; must quarantine as Incomplete.
+                let mut obs = observation("base", 0);
+                obs.target = Revision("base".into());
+                f.backend.tree.lock().unwrap().insert(g.slot_id, obs);
+            }
+            "unpublished_intact" => {
+                // Slot tree is still intact at `pending` and `feat/demo` is absent.
+                // Safe rollback to ReadyToLand with pending cleared.
+            }
+            "published" => {
+                // Both `feat/demo == candidate` AND slot tree is clean at `base`.
+                f.backend
+                    .refs
+                    .lock()
+                    .unwrap()
+                    .insert("feat/demo".into(), Revision("candidate".into()));
+                let mut obs = observation("base", 0);
+                obs.target = Revision("base".into());
+                f.backend.tree.lock().unwrap().insert(g.slot_id, obs);
+            }
+            _ => unreachable!(),
+        }
+
+        let pool = f.start(1).await;
+        let rec = f.record();
+        match case {
+            "unpublished_reset_tree" => {
+                assert!(matches!(
+                    rec.state,
+                    SlotState::Dirty {
+                        reason: DirtyReason::Incomplete,
+                        ..
+                    }
+                ));
+                assert!(rec.pending.is_some());
+            }
+            "unpublished_intact" => {
+                assert!(matches!(rec.state, SlotState::ReadyToLand { .. }));
+                assert!(rec.pending.is_none());
+            }
+            "published" => {
+                assert_eq!(rec.state, SlotState::Idle);
+                assert!(rec.pending.is_none());
+            }
+            _ => unreachable!(),
+        }
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reclaim_clean_merged_non_clean_return_quarantines_instead_of_idle() {
+    let f = Fixture::new();
+    let pool = f.start(1).await;
+    let g = pool.acquire(acquire()).await.unwrap();
+    // Simulate a released slot whose commits are merged (ahead == 0, head != target),
+    // but whose reclaim backend returns a non-clean observation.
+    let mut merged = observation("merged_head", 0);
+    merged.target = Revision("new_base".into());
+    f.backend
+        .tree
+        .lock()
+        .unwrap()
+        .insert(g.slot_id.clone(), merged);
+    let mut dirty_reclaim = observation("new_base", 0);
+    dirty_reclaim.dirty = Some(DirtyReason::Edits);
+    *f.backend.reclaim_override.lock().unwrap() = Some(dirty_reclaim);
+
+    let err = release(&pool, &g).await.unwrap_err();
+    assert_eq!(err, PoolError::RecoveryRequired);
+    let rec = f.record();
+    assert!(matches!(
+        rec.state,
+        SlotState::Dirty {
+            reason: DirtyReason::Incomplete,
+            ..
+        }
+    ));
+    assert!(rec.pending.is_some());
+    pool.shutdown().await.unwrap();
 }
 
 #[tokio::test]

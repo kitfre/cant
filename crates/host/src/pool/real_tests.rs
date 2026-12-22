@@ -4218,7 +4218,15 @@ async fn land_target_ref_creates_fast_forwards_and_rejects_divergent_or_invalid(
         let h1 = ready(&s1);
 
         // Reject invalid target_ref names before touching state.
-        for bad in ["--evil", "../bad", "bad name", ""] {
+        for bad in [
+            "--evil",
+            "../bad",
+            "bad name",
+            "",
+            "refs",
+            "refs/heads/feat/demo",
+            "refs/tags/v1",
+        ] {
             assert_eq!(
                 pool.land_to(fence(&g1, s1.version), h1.clone(), Some(bad.into()))
                     .await,
@@ -4227,8 +4235,35 @@ async fn land_target_ref_creates_fast_forwards_and_rejects_divergent_or_invalid(
             );
         }
 
+        if kind == "git" {
+            // Reject creating a target_ref that is an unborn checked-out branch in another worktree.
+            let orphan_dir = f.dir.path().join("orphan-wt");
+            cmd(
+                &r,
+                &format!(
+                    "git worktree add --orphan -b feat/unborn {}",
+                    orphan_dir.display()
+                ),
+            );
+            assert_eq!(
+                pool.land_to(
+                    fence(&g1, s1.version),
+                    h1.clone(),
+                    Some("feat/unborn".into())
+                )
+                .await,
+                Err(PoolError::Changed),
+                "git: unborn checked-out target_ref must be rejected"
+            );
+            cmd(
+                &r,
+                &format!("git worktree remove --force {}", orphan_dir.display()),
+            );
+        }
+
+        let s1_ver = pool.snapshot().repos[0].slots[0].version;
         let landed1 = pool
-            .land_to(fence(&g1, s1.version), h1.clone(), Some("feat/demo".into()))
+            .land_to(fence(&g1, s1_ver), h1.clone(), Some("feat/demo".into()))
             .await
             .unwrap();
         assert_eq!(landed1.state, SlotState::Idle, "{kind}: landed1 idle");
@@ -4369,5 +4404,60 @@ async fn jj_sibling_bookmark_isolation_and_concurrent_op_merge() {
 
             pool.shutdown().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn jj_merge_op_with_unreached_parent_preserves_unchanged_and_rejects_changed_wc() {
+    if !jj_available() {
+        return;
+    }
+    for mutate_wc in [false, true] {
+        let (f, r) = init("no-colocate");
+        let pool = start(&f).await;
+
+        let g = grant(&pool).await.unwrap();
+        // Record an op BEFORE the slot commits and releases (so an off-branch op
+        // rooted here does NOT descend from the post-release checkpoint).
+        let pre_checkpoint_op = jj::live(&r).await.unwrap();
+
+        put(&g.path, "slot_a.txt", "work\n");
+        cmd(&g.path, "jj commit -m slot-a-work");
+        let ready_slot = release(&pool, &g).await.unwrap();
+        let head_a = ready(&ready_slot);
+
+        // Create a concurrent branch from `pre_checkpoint_op` (unreached by checkpoint)
+        // that merges with the post-release op (`reached_parents.len() == 1 < parents.len() == 2`).
+        if mutate_wc {
+            cmd(
+                &g.path,
+                &format!("jj --at-op {pre_checkpoint_op} describe -m hijacked-unreached"),
+            );
+        } else {
+            cmd(
+                &r,
+                &format!("jj --at-op {pre_checkpoint_op} bookmark create feat/pre -r trunk"),
+            );
+        }
+        // Trigger jj op-head reconciliation (produces a 2-parent merge op whose
+        // second parent did not descend from `ready_slot`'s verified checkpoint).
+        let _ = cmd(&r, "jj op log -n 1 -T id");
+
+        let refreshed = pool.refresh(g.slot_id.clone()).await.unwrap();
+        if mutate_wc {
+            assert_eq!(
+                dirty_reason(&refreshed.state),
+                DirtyReason::Unsafe,
+                "merge op with unreached parent that altered @ must fail closed to Unsafe"
+            );
+        } else {
+            assert_eq!(
+                ready(&refreshed),
+                head_a,
+                "merge op with unreached parent leaving @ unchanged must stay ReadyToLand"
+            );
+        }
+
+        pool.shutdown().await.unwrap();
     }
 }

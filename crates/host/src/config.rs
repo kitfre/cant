@@ -378,6 +378,8 @@ pub(crate) fn valid_base_ref(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name != "HEAD"
+        && name != "refs"
+        && !name.starts_with("refs/")
         && !name.starts_with('-')
         && !name.contains("..")
         && !name.ends_with('.')

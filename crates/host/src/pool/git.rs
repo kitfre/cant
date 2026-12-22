@@ -806,12 +806,22 @@ pub(super) async fn checked_out(repo: &Repository, name: &str, t: &Revision) -> 
     Ok(found)
 }
 pub(super) async fn ensure_branch_absent(source: &Path, name: &str) -> Result<()> {
-    check_ref_paths(source, &format!("refs/heads/{name}"))?;
+    let branch = format!("refs/heads/{name}");
+    check_ref_paths(source, &branch)?;
     match target(source, name).await {
-        Err(PoolError::NotFound) => Ok(()),
-        Ok(_) => Err(PoolError::Changed),
-        Err(e) => Err(e),
+        Err(PoolError::NotFound) => (),
+        Ok(_) => return Err(PoolError::Changed),
+        Err(e) => return Err(e),
     }
+    let list = git(source, &["worktree", "list", "--porcelain", "-z"]).await?;
+    let expected = format!("branch {branch}");
+    if list
+        .split("\0\0")
+        .any(|rec| rec.split('\0').any(|line| line == expected))
+    {
+        return Err(PoolError::Changed);
+    }
+    Ok(())
 }
 
 pub(super) async fn publish_new(repo: &Repository, name: &str, c: &Revision) -> Result<()> {
@@ -1003,7 +1013,7 @@ pub(super) async fn reclaim_clean_merged(
     s: &SlotRecord,
     obs: Observed,
 ) -> Result<Observed> {
-    if obs.head == obs.target {
+    if repo.config.external_git.is_some() || obs.head == obs.target {
         return Ok(obs);
     }
     let held = overlay::Reservation::existing(s)?;

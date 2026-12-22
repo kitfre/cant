@@ -142,8 +142,8 @@ Use `session_start_pooled` with the usual session fields, source `cwd` and `work
 - `acquire`: source `repo`, optional `task`, `baseRef`, `client`, `runId`, `ttlMs` (default 300000, range 1–3600000). Only the caller receives the `grant` with `slotId`, `leaseId`, `path`, `env`, `baseRev` and `expiresAtMs`. Merge defaults underneath the client's actual environment.
 - `renew`: `slotId`, `leaseId`, `ttlMs`. External clients must renew and stop all writers **before** expiry. Expiry alone cannot prove exit.
 - `release`: `slotId`, `leaseId`. External release attests all writers exited. Keep the token privately through cleanup; only its hash is persisted.
-- `land` / `discard`: `slotId`, `expectedVersion`, and exactly one of `leaseId` or bound `sessionId`. Discard also requires `confirm: true`.
+- `land` / `discard`: `slotId`, `expectedVersion`, and exactly one of `leaseId` or bound `sessionId`. `land` also accepts optional `targetRef` to create or fast-forward a local branch or bookmark without touching `baseRef`. `discard` also requires `confirm: true`.
 - `refresh`: `slotId`.
-- `reset` (operator only): `slotId`, `expectedVersion`, `confirmed: true`. No lease or session ID. See the recovery precautions above.
+- `reset` (local operator or authorized room steward): `slotId`, `expectedVersion`, `confirmed: true` (or `confirm: true` in REPL). No lease or session ID. See the recovery precautions above.
 
 An unscoped `subscribe` with `include_workspace_pool: true` receives an initial `workspace_pool_updated` event after `ok`, then coalesced full snapshots. Compare `epoch` and `rev`, not arrival order across RPCs. Other subscriptions are unchanged. Never log, publish or paste a grant into room messages.

@@ -508,6 +508,14 @@ pub trait PoolBackend: Send + Sync + 'static {
         journal: &mut Journal,
         base: &Base,
     ) -> Result<Provisioned>;
+    /// Resolve a local ref or bookmark if present, without side effects.
+    async fn resolve_ref(&self, repo: &Repository, name: &str) -> Result<Option<Revision>> {
+        match self.preflight(repo, Some(name)).await {
+            Ok(base) => Ok(Some(base.rev)),
+            Err(PoolError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     /// Cleanly advance a verified clean, already-merged (`ahead == 0`) slot to
     /// its current `baseRef` while preserving `target/` build caches.
     async fn reclaim_clean_merged(

@@ -641,6 +641,13 @@ impl PoolBackend for VcsBackend {
         repo.validate().await?;
         repo.observe(slot, &anchor(slot)?.base_ref, None).await
     }
+    async fn resolve_ref(&self, repo: &Repository, name: &str) -> Result<Option<Revision>> {
+        match repo.target(name).await {
+            Ok(rev) => Ok(Some(rev)),
+            Err(PoolError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     async fn reclaim_clean_merged(
         &self,
         repo: &Repository,

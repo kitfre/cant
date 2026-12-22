@@ -291,7 +291,19 @@ async fn interval(p: &Path, op: &str, w: &str, checkpoint: &str) -> Result<Strin
     let template = format!(
         r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ (workspace_name == "{w}@") ++ "\n""#,
     );
-    at(p, op, &["op", "log", "-G", "-n4096", "-T", &template]).await
+    let mut last = String::new();
+    for limit in [64usize, 512, 4096] {
+        let arg = format!("-n{limit}");
+        let out = at(p, op, &["op", "log", "-G", &arg, "-T", &template]).await?;
+        let found = out.lines().any(|row| {
+            row.starts_with(checkpoint) && row.as_bytes().get(checkpoint.len()) == Some(&b' ')
+        });
+        if found || out.lines().count() < limit {
+            return Ok(out);
+        }
+        last = out;
+    }
+    Ok(last)
 }
 
 fn op_dag<'a>(ops: &'a str, op: &'a str, checkpoint: &'a str) -> Result<OpDag<'a>> {
@@ -521,12 +533,22 @@ async fn idle_rewrite(
             .filter(|par| state_at.contains_key(par))
             .collect();
         ensure(!reached_parents.is_empty())?;
-        if reached_parents.len() > 1 {
-            // Merged op: accept only if it preserved a verified parent's scratch unchanged.
-            let matched = reached_parents
-                .iter()
-                .find_map(|par| state_at.get(par).filter(|prev| prev.wc.0 == commit))
-                .ok_or(PoolError::Unsafe)?;
+        if node.parents.len() > 1 {
+            // Merged op: if any parent was unreached from checkpoint, require
+            // this slot's scratch to match every reached parent unchanged.
+            let matched = if reached_parents.len() != node.parents.len() {
+                ensure(
+                    reached_parents
+                        .iter()
+                        .all(|par| state_at.get(par).is_some_and(|prev| prev.wc.0 == commit)),
+                )?;
+                state_at.get(reached_parents[0]).ok_or(PoolError::Unsafe)?
+            } else {
+                reached_parents
+                    .iter()
+                    .find_map(|par| state_at.get(par).filter(|prev| prev.wc.0 == commit))
+                    .ok_or(PoolError::Unsafe)?
+            };
             let next = Scratch {
                 wc: matched.wc.clone(),
                 head: matched.head.clone(),
@@ -653,9 +675,9 @@ async fn lineage(
                 .filter(|par| tip_at.contains_key(par))
                 .collect();
             ensure(!reached_parents.is_empty())?;
-            if reached_parents.len() > 1 {
-                // Concurrent merge op in shared jj store: ensure this slot's `@`
-                // did not diverge across parents and matches the winning branch.
+            if node.parents.len() > 1 {
+                // Concurrent merge op in shared jj store: never route a
+                // multi-parent merge into single-parent `rewrite()`.
                 let mut distinct_changes: BTreeSet<&str> = BTreeSet::new();
                 for par in &reached_parents {
                     if let Some(ch) = changed_at.get(par).copied().flatten() {
@@ -663,6 +685,16 @@ async fn lineage(
                     }
                 }
                 ensure(distinct_changes.len() <= 1)?;
+                if reached_parents.len() != node.parents.len() {
+                    // An unreached parent did not descend from checkpoint (or
+                    // fell outside the window): admit only if `@` stayed
+                    // identical across every reached parent.
+                    ensure(
+                        reached_parents
+                            .iter()
+                            .all(|par| tip_at.get(par) == Some(&current)),
+                    )?;
+                }
                 let winning = reached_parents
                     .iter()
                     .copied()
@@ -793,14 +825,14 @@ pub(super) async fn inspect(
     };
     snapshotting(repo, s, held, &["util", "snapshot"]).await?;
     repo.registration(s)?;
-    let op = live(p).await?;
+    let mut op = live(p).await?;
     // An identical pinned operation proves the graph is unchanged. If only
     // unrelated sibling operations advanced the shared log, verify this slot's
     // working copy stayed untouched. If jj rewrote the private WC, repeat the
     // whole proof at its new operation.
     let mut obs = if op == pinned_before {
         proof
-    } else if verify_slot_live(
+    } else if let Ok(live_op) = verify_slot_live(
         repo,
         s,
         name,
@@ -809,9 +841,9 @@ pub(super) async fn inspect(
         &proof.target,
     )
     .await
-    .is_ok()
     {
-        proof.verified_op = Some(op.clone());
+        proof.verified_op = Some(live_op.clone());
+        op = live_op;
         proof
     } else {
         ensure(!fresh && !idle_move(s, &proof))?;
@@ -1200,6 +1232,7 @@ async fn land_to_branch(
         .await?;
     repo.registration(&s)?;
     let held = overlay::Reservation::existing(&s)?;
+    overlay::protect_cache(repo, p, t).await?;
     snapshotting(repo, &s, &held, &["new", &id(t)]).await?;
     repo.observe(&s, base_name, Some(&held)).await
 }
@@ -1214,6 +1247,7 @@ pub(super) async fn reclaim_clean_merged(
     }
     let held = overlay::Reservation::existing(s)?;
     overlay::incoming(repo, &obs.target, false).await?;
+    overlay::protect_cache(repo, &s.path, &obs.target).await?;
     snapshotting(repo, s, &held, &["new", &id(&obs.target)]).await?;
     repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
 }
@@ -1262,6 +1296,26 @@ pub(super) async fn discard_fingerprint(repo: &Repository, s: &SlotRecord) -> Re
     Ok(digest)
 }
 
+async fn verify_reset_live(
+    repo: &Repository,
+    s: &SlotRecord,
+    base_name: &str,
+    op: &str,
+    tip: &Revision,
+    base_rev: &Revision,
+) -> Result<String> {
+    let p = &s.path;
+    let now = live(p).await?;
+    if now == op {
+        return Ok(now);
+    }
+    let w = workspace(repo, s);
+    ensure(private_tip(p, &now, &w).await? == *tip)?;
+    ensure(bookmark(p, &now, base_name).await? == *base_rev)?;
+    verify_unchanged_ops(p, &w, op, &now, tip).await?;
+    Ok(now)
+}
+
 pub(super) async fn reset(
     repo: &Repository,
     j: &mut Journal,
@@ -1272,7 +1326,7 @@ pub(super) async fn reset(
     let s = j.slot().clone();
     let p = &s.path;
     let w = workspace(repo, &s);
-    let op = live(p).await?;
+    let mut op = live(p).await?;
     let tip = private_tip(p, &op, &w).await?;
     let (checkout, old) = checkout_tip(p, &w).await?;
     held.reject_staging(repo, &s).await?;
@@ -1290,14 +1344,13 @@ pub(super) async fn reset(
         }
         repo.registration(&s)?;
         ensure(bookmark(p, &op, &base.name).await? == base.rev)?;
-        let op_after = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
+        op = verify_reset_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
         plan.apply(held, p).await?;
         j.checkpoint_overlay_manifest(plan.active.manifest.clone())
             .await?;
         j.record_failure(
             overlay::purge_stray_for_reset(repo, &s, held, &plan.active, &protected).await,
         )?;
-        let _ = op_after;
         plan.active
     } else {
         let active = overlay::ActiveOverlays::strict(repo, &s);
@@ -1324,10 +1377,10 @@ pub(super) async fn reset(
             overlay::protect_cache(repo, p, &tip).await?;
         }
         repo.registration(&s)?;
-        let op_pre_stale = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
+        op = verify_reset_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
         snapshotting(repo, &s, held, &["workspace", "update-stale"]).await?;
         repo.registration(&s)?;
-        let _ = verify_slot_live(repo, &s, &base.name, &op_pre_stale, &tip, &base.rev).await?;
+        op = verify_reset_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
         overlay::check_rules_for(&active.entries, p, true).await?;
     }
     j.record_failure(
@@ -1343,7 +1396,7 @@ pub(super) async fn reset(
         .await,
     )?;
     repo.registration(&s)?;
-    let _ = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
+    let _ = verify_reset_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
     // Never abandon the previous stack. A new scratch establishes the next
     // proof interval without moving any shared bookmark.
     snapshotting(repo, &s, held, &["new", &id(&base.rev)]).await
