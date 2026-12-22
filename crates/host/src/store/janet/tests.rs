@@ -1,6 +1,9 @@
 //! Opaque store fixtures only. These synthetic bytes never enter a VM.
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+};
 
 const OFFER: Offer = Offer {
     version: 1,
@@ -23,14 +26,17 @@ impl Disk {
     fn path(&self) -> &std::path::Path {
         &self.path
     }
-    fn open(&self) -> StateStore {
-        let cfg = PersistenceConfig {
-            data_dir: Some(self.path().into()),
-            max_total_mb: 1,
-            ..Default::default()
-        };
+    fn open_with(&self, mut cfg: PersistenceConfig) -> StateStore {
+        cfg.data_dir = Some(self.path().into());
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         StateStore::open(&cfg).unwrap().0
+    }
+    fn open(&self) -> StateStore {
+        self.open_with(PersistenceConfig {
+            max_total_mb: 1,
+            repl_snapshots_max_mb: 1,
+            ..Default::default()
+        })
     }
     fn db(&self) -> Connection {
         Connection::open(self.path().join("cant.db")).unwrap()
@@ -125,7 +131,7 @@ async fn same_locator_partitions_reopen_retire_and_authenticate_independently() 
         ));
     }
     disk.db()
-        .execute("UPDATE janet_checkpoints SET home='b' WHERE home='a'", [])
+        .execute("UPDATE repl_checkpoints SET home='b' WHERE home='a'", [])
         .unwrap();
     let replacement = partition(&store, "guest", Some("b"));
     assert!(matches!(
@@ -247,20 +253,20 @@ async fn private_opt_in_and_authenticated_reopen_reject_swaps_tamper_and_lost_ke
         Load::Lost(Reason::Invalid)
     ));
     let db = disk.db();
-    db.execute("UPDATE janet_checkpoints SET sid='b'", [])
+    db.execute("UPDATE repl_checkpoints SET sid='b'", [])
         .unwrap();
     assert!(matches!(
         store.load(&scope(&store, "b"), OFFER).await.unwrap(),
         Load::Lost(Reason::Invalid)
     ));
-    db.execute("UPDATE janet_checkpoints SET sid='a', body=zeroblob(8)", [])
+    db.execute("UPDATE repl_checkpoints SET sid='a', raw_bytes=9", [])
         .unwrap();
     assert!(matches!(
         store.load(&a, OFFER).await.unwrap(),
         Load::Lost(Reason::Invalid)
     ));
     db.execute_batch(
-        "INSERT INTO meta VALUES ('marker', 'retained'); UPDATE janet_checkpoints SET body=zeroblob(1048577);",
+        "INSERT INTO meta VALUES ('marker', 'retained'); UPDATE repl_checkpoints SET blob_id='not-a-valid-blob-id';",
     )
     .unwrap();
     assert!(matches!(
@@ -306,7 +312,7 @@ async fn malformed_storage_classes_and_oversize_fields_block_restore_cas_and_quo
         let guard = scope(&store, "b");
         let c = saved(&store, &guard).await;
         db.execute(
-            &format!("UPDATE janet_checkpoints SET {damage} WHERE sid='b'"),
+            &format!("UPDATE repl_checkpoints SET {damage} WHERE sid='b'"),
             [],
         )
         .unwrap();
@@ -333,7 +339,7 @@ async fn fences_commit_before_dispatch_and_retire_queued_or_late_saves() {
     store.enable_janet().unwrap();
     let g = scope(&store, "a");
     let sync = store
-        .checkpoint(&g, |tx, _, _| {
+        .checkpoint(&g, |tx, _, _, _| {
             Ok(tx.pragma_query_value(None, "synchronous", |r| r.get::<_, i32>(0))?)
         })
         .await
@@ -341,12 +347,22 @@ async fn fences_commit_before_dispatch_and_retire_queued_or_late_saves() {
     assert_eq!(sync, 2);
     let c = saved(&store, &g).await;
     let db = disk.db();
-    db.execute_batch("CREATE TRIGGER reject_begin BEFORE UPDATE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let old_blob: String = db
+        .query_row(
+            "SELECT blob_id FROM repl_checkpoints WHERE sid='a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let old_path = sidecar::blob_path(&disk.path().join("checkpoints"), &old_blob).unwrap();
+    assert!(old_path.exists());
+    db.execute_batch("CREATE TRIGGER reject_begin BEFORE UPDATE ON repl_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
     assert!(store.begin(&g, &c, 2).await.is_err());
     assert!(matches!(
         store.load(&g, OFFER).await.unwrap(),
         Load::Clean(..)
     ));
+    assert!(old_path.exists());
     db.execute_batch("DROP TRIGGER reject_begin").unwrap();
     let late = store.begin(&g, &c, 2).await.unwrap();
     assert!(store.begin(&g, &c, 2).await.is_err());
@@ -354,11 +370,18 @@ async fn fences_commit_before_dispatch_and_retire_queued_or_late_saves() {
         store.load(&g, OFFER).await.unwrap(),
         Load::Lost(Reason::InFlight)
     ));
-    assert_eq!(
-        db.query_row("SELECT length(body) FROM janet_checkpoints", [], |r| r
-            .get::<_, usize>(0))
-            .unwrap(),
-        0
+    let (blob_after_begin, raw_after_begin): (Option<String>, u64) = db
+        .query_row(
+            "SELECT blob_id, raw_bytes FROM repl_checkpoints WHERE sid='a'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(blob_after_begin.is_none());
+    assert_eq!(raw_after_begin, 0);
+    assert!(
+        !old_path.exists(),
+        "superseded sidecar must be unlinked on begin()"
     );
     store.forget(&g).await.unwrap();
     let fresh = scope(&store, "a");
@@ -381,7 +404,7 @@ async fn fences_commit_before_dispatch_and_retire_queued_or_late_saves() {
     // The phase alone is not a dispatch receipt. A different flight cannot
     // accept the completed effect, even if the revision and tag were retained.
     let flight = store.begin(&replacement, &c, 2).await.unwrap();
-    db.execute("UPDATE janet_checkpoints SET attempt=3", [])
+    db.execute("UPDATE repl_checkpoints SET attempt=3", [])
         .unwrap();
     assert!(matches!(
         store.finish(&replacement, flight, image(2, 8)).await,
@@ -393,6 +416,36 @@ async fn fences_commit_before_dispatch_and_retire_queued_or_late_saves() {
     ));
 }
 
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn image_bytes(attempt: u64, body: Vec<u8>) -> Save {
+    Save::Image {
+        offer: OFFER,
+        frontier: Frontier {
+            attempt,
+            submission: 1,
+            serial: 33,
+        },
+        meta: ResumeMeta {
+            generation: 2,
+            usage: None,
+            reservations: vec![3],
+        },
+        body,
+    }
+}
+
 #[tokio::test]
 async fn quota_and_refusal_fence_cold_recovery_but_permit_next_live_save() {
     let disk = Disk::new();
@@ -400,7 +453,12 @@ async fn quota_and_refusal_fence_cold_recovery_but_permit_next_live_save() {
     store.enable_janet().unwrap();
     let g = scope(&store, "a");
     let mut flight = first(&store, &g).await;
-    for (n, save, expect_quota) in [(1, image(1, 2 << 20), true), (2, Save::Unavailable, false)] {
+    // Incompressible >1 MiB payload exceeds the 1 MiB compressed checkpoint cap.
+    let oversize = incompressible(1, 1300 * 1024);
+    for (n, save, expect_quota) in [
+        (1, image_bytes(1, oversize), true),
+        (2, Save::Unavailable, false),
+    ] {
         let Outcome::LiveOnly { cursor: c, quota } = store.finish(&g, flight, save).await.unwrap()
         else {
             panic!()
@@ -416,19 +474,14 @@ async fn quota_and_refusal_fence_cold_recovery_but_permit_next_live_save() {
         store.finish(&g, flight, image(3, 16)).await.unwrap(),
         Outcome::Clean(_)
     ));
-    for n in 1..MAX_ROWS {
-        first(&store, &scope(&store, &n.to_string())).await;
-    }
-    let full = scope(&store, "full");
-    let Load::Empty(c) = store.load(&full, OFFER).await.unwrap() else {
-        panic!()
-    };
-    assert!(matches!(store.begin(&full, &c, 1).await, Err(Fault::Full)));
+    // Verify no hardcoded MAX_ROWS cliff blocks opening a fresh workspace in-flight.
+    let second = scope(&store, "second");
+    first(&store, &second).await;
     store.shutdown();
     let store = disk.open();
     store.enable_janet().unwrap();
     assert!(matches!(
-        store.load(&scope(&store, "1"), OFFER).await.unwrap(),
+        store.load(&scope(&store, "second"), OFFER).await.unwrap(),
         Load::Lost(Reason::InFlight)
     ));
 }
@@ -440,7 +493,7 @@ async fn delete_close_and_gc_remove_cold_rows_and_revoke_warm_epochs() {
     store.enable_janet().unwrap();
     let db = disk.db();
     let count = || {
-        db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
+        db.query_row("SELECT count(*) FROM repl_checkpoints", [], |r| {
             r.get::<_, usize>(0)
         })
         .unwrap()
@@ -553,4 +606,380 @@ async fn same_cwd_new_lease_revokes_old_scope_and_cold_image_in_slot_cas() {
         store.load(&granted(slot.version.0), OFFER).await.unwrap(),
         Load::Empty(_)
     ));
+}
+
+#[tokio::test]
+async fn sidecar_tampering_cross_workspace_swap_and_zstd_bomb_fail_closed() {
+    let disk = Disk::new();
+    let store = disk.open_with(PersistenceConfig {
+        max_total_mb: 16,
+        repl_snapshots_max_mb: 16,
+        ..Default::default()
+    });
+    store.enable_janet().unwrap();
+    let ckpt_dir = disk.path().join("checkpoints");
+
+    // Save two valid distinct workspaces A and B.
+    let ga = scope(&store, "ws-a");
+    let fa = first(&store, &ga).await;
+    let Outcome::Clean(_) = store
+        .finish(&ga, fa, image_bytes(1, b"workspace-a-payload".to_vec()))
+        .await
+        .unwrap()
+    else {
+        panic!("ws-a save failed");
+    };
+    let gb = scope(&store, "ws-b");
+    let fb = first(&store, &gb).await;
+    let Outcome::Clean(_) = store
+        .finish(&gb, fb, image_bytes(1, b"workspace-b-payload".to_vec()))
+        .await
+        .unwrap()
+    else {
+        panic!("ws-b save failed");
+    };
+
+    let db = disk.db();
+    let blob_a: String = db
+        .query_row(
+            "SELECT blob_id FROM repl_checkpoints WHERE sid='ws-a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let blob_b: String = db
+        .query_row(
+            "SELECT blob_id FROM repl_checkpoints WHERE sid='ws-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let path_a = sidecar::blob_path(&ckpt_dir, &blob_a).unwrap();
+    let path_b = sidecar::blob_path(&ckpt_dir, &blob_b).unwrap();
+    let orig_a = fs::read(&path_a).unwrap();
+    let orig_b = fs::read(&path_b).unwrap();
+
+    // 1) 1-byte tamper of `.ckpt.zst` fails closed.
+    let mut tampered = orig_a.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0xff;
+    fs::write(&path_a, &tampered).unwrap();
+    fs::set_permissions(&path_a, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        store.load(&ga, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+
+    // 2) Cross-workspace `.ckpt.zst` file swap (B's bytes placed at A's path) fails closed.
+    fs::write(&path_a, &orig_b).unwrap();
+    fs::set_permissions(&path_a, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        store.load(&ga, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+
+    // 2b) Swapping SQLite `blob_id` from B into A fails closed (blob_id is MAC-bound).
+    fs::write(&path_a, &orig_a).unwrap();
+    fs::set_permissions(&path_a, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute(
+        "UPDATE repl_checkpoints SET blob_id=?1 WHERE sid='ws-a'",
+        [&blob_b],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(&ga, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+    db.execute(
+        "UPDATE repl_checkpoints SET blob_id=?1 WHERE sid='ws-a'",
+        [&blob_a],
+    )
+    .unwrap();
+    // Sanity: restoring original A still loads cleanly.
+    assert!(matches!(
+        store.load(&ga, OFFER).await.unwrap(),
+        Load::Clean(..)
+    ));
+
+    // 3) Zstd decompression bomb: replace A's sidecar with a highly-compressed stream
+    // decompressing to 8 MiB (far past declared raw_bytes = 19) -> aborts immediately!
+    let bomb_raw = vec![0u8; 8 << 20];
+    let bomb_zst = zstd::bulk::compress(&bomb_raw, 3).unwrap();
+    assert!(bomb_zst.len() < 4096, "bomb should compress tightly");
+    fs::write(&path_a, &bomb_zst).unwrap();
+    fs::set_permissions(&path_a, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        store.load(&ga, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+
+    // 3b) Direct streaming bound check against MAX_BODY (70 MiB bomb > 64 MiB MAX_BODY)
+    // aborts without OOM.
+    let huge_id = sidecar::fresh_blob_id();
+    let huge_path = sidecar::blob_path(&ckpt_dir, &huge_id).unwrap();
+    fs::create_dir_all(huge_path.parent().unwrap()).unwrap();
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&huge_path)
+            .unwrap();
+        let mut enc = zstd::stream::write::Encoder::new(&mut f, 3).unwrap();
+        let zeros = vec![0u8; 1 << 20];
+        for _ in 0..70 {
+            std::io::Write::write_all(&mut enc, &zeros).unwrap();
+        }
+        enc.finish().unwrap();
+    }
+    let err =
+        sidecar::read_sidecar_bounded(&ckpt_dir, &huge_id, MAX_BODY as u64, MAX_BODY).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn four_tier_eviction_protects_tier0_and_resumes_evicted_hibernated_cleanly() {
+    let disk = Disk::new();
+    // 1 MiB compressed checkpoint pool cap.
+    let store = disk.open_with(PersistenceConfig {
+        max_total_mb: 16,
+        repl_snapshots_max_mb: 1,
+        ..Default::default()
+    });
+    store.enable_janet().unwrap();
+    let db = disk.db();
+
+    // Channels: ch-open (unpinned), ch-pinned (pinned=1).
+    db.execute_batch(
+        "INSERT INTO channels(id,kind,pinned,members_json,created_at,updated_at) VALUES
+         ('ch-open','room',0,json_array('active-s','hib-s','stop-s','new-s'),1,1),
+         ('ch-pinned','room',1,json_array('pin-s'),1,1);
+         INSERT INTO sessions(id,driver,cwd,channel_id,status,created_at,updated_at) VALUES
+         ('active-s','demo','/workspace/demo','ch-open','running',1,1),
+         ('pin-s','demo','/workspace/demo','ch-pinned','hibernated',1,1),
+         ('hib-s','demo','/workspace/demo','ch-open','hibernated',1,1),
+         ('stop-s','demo','/workspace/demo','ch-open','stopped',1,1),
+         ('new-s','demo','/workspace/demo','ch-open','running',1,1);",
+    )
+    .unwrap();
+
+    let owned_guard = |sid: &str, ch: &str| {
+        store
+            .janet_guard(
+                Scope {
+                    sid: sid.into(),
+                    cwd: CWD.into(),
+                    owner: Some(sid.into()),
+                    partition: Partition::Channel(ch.into()),
+                    lease: None,
+                },
+                Default::default(),
+                None,
+            )
+            .unwrap()
+    };
+
+    // Each chunk is 260 KiB incompressible (~260 KiB compressed). 4 * 260 KiB > 1024 KiB cap!
+    let save_chunk = |g: ScopeGuard, seed: u64, size: usize| {
+        let store = &store;
+        async move {
+            let f = first(store, &g).await;
+            store
+                .finish(&g, f, image_bytes(1, incompressible(seed, size)))
+                .await
+                .unwrap()
+        }
+    };
+
+    // Tier 0a: active running session (220 KiB)
+    let g_active = owned_guard("active-s", "ch-open");
+    assert!(matches!(
+        save_chunk(g_active.clone(), 1, 220 * 1024).await,
+        Outcome::Clean(_)
+    ));
+    // Tier 0b: pinned channel hibernated session (220 KiB)
+    let g_pin = owned_guard("pin-s", "ch-pinned");
+    assert!(matches!(
+        save_chunk(g_pin.clone(), 2, 220 * 1024).await,
+        Outcome::Clean(_)
+    ));
+    // Tier 1: unpinned hibernated session (200 KiB)
+    let g_hib = owned_guard("hib-s", "ch-open");
+    assert!(matches!(
+        save_chunk(g_hib.clone(), 3, 200 * 1024).await,
+        Outcome::Clean(_)
+    ));
+    // Tier 2: unpinned stopped session (180 KiB)
+    let g_stop = owned_guard("stop-s", "ch-open");
+    assert!(matches!(
+        save_chunk(g_stop.clone(), 4, 180 * 1024).await,
+        Outcome::Clean(_)
+    ));
+    // Tier 3: unowned standalone checkpoint (180 KiB) — drop guard & backdate past 5m grace.
+    {
+        let g_unowned = scope(&store, "unowned-s");
+        assert!(matches!(
+            save_chunk(g_unowned, 5, 180 * 1024).await,
+            Outcome::Clean(_)
+        ));
+    }
+    db.execute(
+        "UPDATE repl_checkpoints SET last_used_at_ms = 1000 WHERE sid = 'unowned-s'",
+        [],
+    )
+    .unwrap();
+    // Total currently = 220 + 220 + 200 + 180 + 180 = 1000 KiB (<= 1024 KiB).
+
+    // Commit a new 160 KiB active checkpoint -> needs ~136 KiB -> must evict Tier 3 ONLY!
+    let g_new = owned_guard("new-s", "ch-open");
+    let f1 = first(&store, &g_new).await;
+    let Outcome::Clean(c_new) = store
+        .finish(&g_new, f1, image_bytes(1, incompressible(6, 160 * 1024)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Tier 3 eviction to make room");
+    };
+    let phase_of = |sid: &str| -> Option<String> {
+        db.query_row(
+            "SELECT phase FROM repl_checkpoints WHERE sid=?1",
+            [sid],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    assert_eq!(phase_of("unowned-s"), None, "Tier 3 evicted first");
+    assert_eq!(phase_of("stop-s").as_deref(), Some("clean"), "Tier 2 kept");
+    assert_eq!(phase_of("hib-s").as_deref(), Some("clean"), "Tier 1 kept");
+    assert_eq!(
+        phase_of("active-s").as_deref(),
+        Some("clean"),
+        "Tier 0a kept"
+    );
+    assert_eq!(phase_of("pin-s").as_deref(), Some("clean"), "Tier 0b kept");
+
+    // Grow `new-s` to 340 KiB -> needs >180 KiB -> must evict Tier 2 next, keeping Tier 1 & Tier 0!
+    let f2 = store.begin(&g_new, &c_new, 2).await.unwrap();
+    let Outcome::Clean(c_new) = store
+        .finish(&g_new, f2, image_bytes(2, incompressible(7, 340 * 1024)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Tier 2 eviction to make room");
+    };
+    assert_eq!(phase_of("stop-s"), None, "Tier 2 evicted second");
+    assert_eq!(
+        phase_of("hib-s").as_deref(),
+        Some("clean"),
+        "Tier 1 still kept"
+    );
+    assert_eq!(
+        phase_of("active-s").as_deref(),
+        Some("clean"),
+        "Tier 0a kept"
+    );
+    assert_eq!(phase_of("pin-s").as_deref(), Some("clean"), "Tier 0b kept");
+
+    // Grow `new-s` to 540 KiB -> now 220 + 220 + 200 + 540 = 1180 > 1024 -> must evict Tier 1!
+    let f3 = store.begin(&g_new, &c_new, 3).await.unwrap();
+    let Outcome::Clean(c_new) = store
+        .finish(&g_new, f3, image_bytes(3, incompressible(8, 540 * 1024)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Tier 1 eviction to make room");
+    };
+    assert_eq!(
+        phase_of("hib-s").as_deref(),
+        Some("evicted"),
+        "Tier 1 marked phase='evicted'"
+    );
+    assert_eq!(
+        phase_of("active-s").as_deref(),
+        Some("clean"),
+        "Tier 0a protected"
+    );
+    assert_eq!(
+        phase_of("pin-s").as_deref(),
+        Some("clean"),
+        "Tier 0b protected"
+    );
+
+    // Resuming Tier-1 evicted hibernated workspace returns Load::Evicted cleanly (not corruption!).
+    match store.load(&g_hib, OFFER).await.unwrap() {
+        Load::Evicted { cursor, reason } => {
+            assert!(
+                reason.contains("checkpoint pruned"),
+                "unexpected evicted reason: {reason}"
+            );
+            // Can immediately begin/finish a brand-new clean checkpoint on the resumed cursor.
+            let f = store.begin(&g_hib, &cursor, 1).await.unwrap();
+            assert!(matches!(
+                store.finish(&g_hib, f, image(1, 32)).await.unwrap(),
+                Outcome::Clean(_)
+            ));
+        }
+        _ => panic!("expected Load::Evicted, got non-evicted load variant"),
+    }
+
+    // Forging phase='evicted' on an in-flight row without Seal fails closed to Lost(Invalid)!
+    let f_active = store
+        .begin(
+            &g_active,
+            &{
+                let Load::Clean(c, _) = store.load(&g_active, OFFER).await.unwrap() else {
+                    panic!()
+                };
+                c
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    drop(f_active);
+    db.execute(
+        "UPDATE repl_checkpoints SET phase='evicted', evicted_reason='forged' WHERE sid='active-s'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(&g_active, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+    store.forget(&g_active).await.unwrap();
+    let f_a_fresh = first(&store, &owned_guard("active-s", "ch-open")).await;
+    assert!(matches!(
+        store
+            .finish(
+                &owned_guard("active-s", "ch-open"),
+                f_a_fresh,
+                image_bytes(1, incompressible(11, 220 * 1024))
+            )
+            .await
+            .unwrap(),
+        Outcome::Clean(_)
+    ));
+
+    // When Tier 0 alone + new checkpoint exceeds 1 MiB cap, NEVER evict Tier 0 -> degrade to LiveOnly(GlobalQuota)!
+    // Currently Tier 0 holds active-s (220 KiB) + pin-s (220 KiB) = 440 KiB; growing new-s to 700 KiB = 1140 > 1024 KiB.
+    let f4 = store.begin(&g_new, &c_new, 4).await.unwrap();
+    let Outcome::LiveOnly { quota, .. } = store
+        .finish(&g_new, f4, image_bytes(4, incompressible(9, 700 * 1024)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected LiveOnly(GlobalQuota) when Tier 0 alone fills cap");
+    };
+    assert!(quota.is_some());
+    assert_eq!(
+        phase_of("active-s").as_deref(),
+        Some("clean"),
+        "Tier 0a still intact"
+    );
+    assert_eq!(
+        phase_of("pin-s").as_deref(),
+        Some("clean"),
+        "Tier 0b still intact"
+    );
 }

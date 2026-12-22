@@ -40,14 +40,14 @@ async fn failed_save(completion: Completion) {
     db.execute("ATTACH DATABASE ?1 AS fixture", [path.to_str().unwrap()])
         .unwrap();
     let phase = || {
-        db.query_row("SELECT phase FROM fixture.janet_checkpoints", [], |row| {
+        db.query_row("SELECT phase FROM fixture.repl_checkpoints", [], |row| {
             row.get::<_, String>(0)
         })
         .unwrap()
     };
     assert_eq!(phase(), "clean");
     db.execute_batch(
-        "CREATE TRIGGER fixture.reject_finish BEFORE UPDATE OF phase ON janet_checkpoints
+        "CREATE TRIGGER fixture.reject_finish BEFORE UPDATE OF phase ON repl_checkpoints
         WHEN OLD.phase='flight' AND NEW.phase='clean'
         BEGIN SELECT RAISE(ABORT, 'synthetic save failure'); END;",
     )

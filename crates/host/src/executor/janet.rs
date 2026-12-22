@@ -205,6 +205,7 @@ pub(crate) struct Opened<T> {
     pub cursor: Cursor,
     pub frontier: Frontier,
     pub restored: Option<T>,
+    pub evicted_reason: Option<String>,
 }
 
 pub(crate) struct Snapshot {
@@ -262,9 +263,12 @@ impl RunnerExecutor {
             })
             .await
             .map_err(|_| INVALID)??;
-            let (cursor, frontier, restored, body) =
+            let (cursor, frontier, restored, evicted_reason, body) =
                 match store.load(scope, link.offer).await.map_err(|_| INVALID)? {
-                    Load::Empty(cursor) => (cursor, Frontier::default(), None, vec![]),
+                    Load::Empty(cursor) => (cursor, Frontier::default(), None, None, vec![]),
+                    Load::Evicted { cursor, reason } => {
+                        (cursor, Frontier::default(), None, Some(reason), vec![])
+                    }
                     Load::Clean(cursor, verified) => {
                         let (frontier, meta, body) = verified.into_parts();
                         if frontier.attempt == 0
@@ -276,7 +280,7 @@ impl RunnerExecutor {
                         }
                         // Check the authenticated reservations (including mount identity)
                         // before handing the link or the original body to the writer.
-                        (cursor, frontier, Some(validate(meta)?), body)
+                        (cursor, frontier, Some(validate(meta)?), None, body)
                     }
                     Load::Lost(reason) => return Err(OpenError::Lost(reason)),
                 };
@@ -300,6 +304,7 @@ impl RunnerExecutor {
                 cursor,
                 frontier,
                 restored,
+                evicted_reason,
             })
         })
         .await

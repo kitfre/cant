@@ -415,7 +415,7 @@ async fn serve_epoch(
                 let sess = Arc::clone(&gc_sessions);
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = sess.prune_expired_ephemeral_channels_now(false);
-                    st.run_gc_without_ephemeral(false)
+                    st.run_gc_without_ephemeral(false, false)
                 })
                 .await;
                 tokio::select! {
@@ -1481,7 +1481,7 @@ pub(crate) async fn handle_client(
                 let sessions = Arc::clone(manager.sessions());
                 match tokio::task::spawn_blocking(move || {
                     let pruned = sessions.prune_expired_ephemeral_channels_now(dry_run)?;
-                    let mut report = st.run_gc_without_ephemeral(dry_run)?;
+                    let mut report = st.run_gc_without_ephemeral(dry_run, true)?;
                     report.expired_ephemeral_rooms = pruned.len();
                     Ok::<_, String>(report)
                 })

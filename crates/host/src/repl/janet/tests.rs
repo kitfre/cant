@@ -684,6 +684,7 @@ impl Idle {
             cursor,
             frontier: Frontier::default(),
             restored: None,
+            evicted_reason: None,
         }
     }
 

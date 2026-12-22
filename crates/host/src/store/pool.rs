@@ -232,13 +232,14 @@ impl StateStore {
         binding: Option<BindingChange>,
     ) -> Result<(), PoolError> {
         let registry = self.janet.clone();
+        let checkpoints_dir = self.checkpoints_dir();
         let old = slot.version;
         let mut next = slot.clone();
         next.version = SlotVersion(old.0.checked_add(1).ok_or(PoolError::RecoveryRequired)?);
         *slot = self.pool(move |conn| {
             let json = serde_json::to_string(&next).map_err(|_| PoolError::Unsafe)?;
             if json.len() > 1024 * 1024 { return Err(PoolError::Unsafe); }
-            durable(conn, |tx| {
+            let (saved, revoked_blobs) = durable(conn, |tx| {
                 let changed = if old.0 == 0 {
                     tx.execute(
                         "INSERT INTO pool_slots(slot_id,repo_key,slot_no,version,record_json)
@@ -253,7 +254,7 @@ impl StateStore {
                 if changed != 1 { return Err(PoolError::Changed); }
                 // No checkpoint may cross a lease/version transition, even on a
                 // host with the opt-in feature disabled. Historical bindings remain.
-                super::revoke_all(tx, "janet_checkpoints WHERE slot=?1", params![next.id.0])
+                let revoked_blobs = super::revoke_checkpoints(tx, "slot=?1", params![next.id.0])
                     .map_err(|_| PoolError::PersistenceUnavailable)?;
                 match binding {
                     // Fence a detach that won the race during VCS preflight.
@@ -289,10 +290,11 @@ impl StateStore {
                     }
                     None => (),
                 }
-                Ok(next)
-            }).inspect(|_slot| {
-                registry.revoke_slot(&_slot.id.0);
-            })
+                Ok((next, revoked_blobs))
+            })?;
+            super::janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
+            registry.revoke_slot(&saved.id.0);
+            Ok(saved)
         }).await?;
         Ok(())
     }

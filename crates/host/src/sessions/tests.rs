@@ -10408,12 +10408,12 @@ exec sleep 10"#;
             }
             let db = w.db();
             let count = || {
-                db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
+                db.query_row("SELECT count(*) FROM repl_checkpoints", [], |r| {
                     r.get::<_, usize>(0)
                 })
                 .unwrap()
             };
-            db.execute_batch("CREATE TRIGGER reject_reset BEFORE DELETE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+            db.execute_batch("CREATE TRIGGER reject_reset BEFORE DELETE ON repl_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
             assert!(mgr.reset_channel(&viewer, &w.room, keep).is_err());
             assert_eq!(count(), 4);
             assert!(!child.is_revoked() && !direct.is_revoked());

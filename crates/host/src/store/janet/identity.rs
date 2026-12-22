@@ -17,7 +17,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct Seal {
+pub(in crate::store) struct Seal {
     key: hmac::Key,
     host: [u8; 32],
     previous: Vec<[u8; 32]>,
@@ -114,6 +114,14 @@ pub(super) fn check_files(dir: &Path, require_db: bool) -> Result<()> {
             _ => return Err(Fault::Private),
         }
     }
+    match fs::symlink_metadata(dir.join("checkpoints")) {
+        Ok(m)
+            if m.is_dir()
+                && m.uid() == rustix::process::geteuid().as_raw()
+                && m.mode() & 0o7777 == 0o700 => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(Fault::Private),
+    }
     Ok(())
 }
 
@@ -148,7 +156,7 @@ impl Seal {
                 file.read_exact(&mut bytes)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if db.query_row("SELECT EXISTS(SELECT 1 FROM janet_checkpoints)", [], |r| {
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM repl_checkpoints)", [], |r| {
                     r.get::<_, bool>(0)
                 })? {
                     return Err(Fault::Private);
@@ -174,33 +182,85 @@ impl Seal {
         })
     }
 
+    fn sign_stream(
+        &self,
+        domain: &[u8],
+        host: &[u8; 32],
+        encoded: &[u8],
+        parts: &[&[u8]],
+    ) -> hmac::Tag {
+        let mut ctx = hmac::Context::with_key(&self.key);
+        ctx.update(domain);
+        ctx.update(host);
+        ctx.update(&(encoded.len() as u64).to_be_bytes());
+        ctx.update(encoded);
+        for part in parts {
+            ctx.update(&(part.len() as u64).to_be_bytes());
+            for chunk in part.chunks(64 * 1024) {
+                ctx.update(chunk);
+            }
+        }
+        ctx.sign()
+    }
+
+    fn verify_or_sign(
+        &self,
+        domain: &[u8],
+        fields: impl Serialize,
+        parts: &[&[u8]],
+        stored: Option<&[u8]>,
+    ) -> Result<[u8; 32]> {
+        let encoded = serde_json::to_vec(&fields).map_err(|_| Fault::Invalid)?;
+        if let Some(tag) = stored {
+            if tag.len() != 32 {
+                return Err(Fault::Invalid);
+            }
+            for host in std::iter::once(&self.host).chain(&self.previous) {
+                let computed = self.sign_stream(domain, host, &encoded, parts);
+                let mut diff = 0u8;
+                for (&a, &b) in computed.as_ref().iter().zip(tag.iter()) {
+                    diff |= a ^ b;
+                }
+                if std::hint::black_box(diff) == 0 {
+                    return tag.try_into().map_err(|_| Fault::Invalid);
+                }
+            }
+            return Err(Fault::Invalid);
+        }
+        let tag = self.sign_stream(domain, &self.host, &encoded, parts);
+        Ok(tag.as_ref().try_into().expect("HMAC-SHA256 tag"))
+    }
+
+    /// Streaming v3 MAC covering metadata fields and payload slices without
+    /// allocating a full-body contiguous copy.
     pub(super) fn authenticate(
         &self,
         fields: impl Serialize,
         parts: [&[u8]; 3],
         stored: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
-        let encoded = serde_json::to_vec(&fields).map_err(|_| Fault::Invalid)?;
-        let mut msg = b"cant/janet/checkpoint/v2\0".to_vec();
-        let producer = msg.len()..msg.len() + self.host.len();
-        msg.extend_from_slice(&self.host);
-        for part in [encoded.as_slice()].into_iter().chain(parts) {
-            msg.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            msg.extend_from_slice(part);
-        }
-        if let Some(tag) = stored {
-            // Reuse the complete v2 message. Only the producer bytes vary;
-            // CAS still needs the original tag, not one signed by this host.
-            for host in std::iter::once(&self.host).chain(&self.previous) {
-                msg[producer.clone()].copy_from_slice(host);
-                if hmac::verify(&self.key, &msg, tag).is_ok() {
-                    return tag.try_into().map_err(|_| Fault::Invalid);
-                }
-            }
-            return Err(Fault::Invalid);
-        }
-        let tag = hmac::sign(&self.key, &msg);
-        Ok(tag.as_ref().try_into().expect("HMAC-SHA256 tag"))
+        self.verify_or_sign(b"cant/repl/checkpoint/v3\0", fields, &parts, stored)
+    }
+
+    /// Read-only streaming verifier for v24 `janet_checkpoints` rows migrated
+    /// to sidecar storage during schema v25 upgrade.
+    pub(super) fn verify_v2(
+        &self,
+        fields: impl Serialize,
+        parts: [&[u8]; 3],
+        stored: &[u8],
+    ) -> Result<[u8; 32]> {
+        self.verify_or_sign(b"cant/janet/checkpoint/v2\0", fields, &parts, Some(stored))
+    }
+
+    /// Streaming MAC authenticating a Tier-1 `phase='evicted'` tombstone so an
+    /// unauthenticated DB edit cannot forge `'evicted'` to bypass a `'flight'` fence.
+    pub(in crate::store) fn authenticate_evicted(
+        &self,
+        fields: impl Serialize,
+        stored: Option<&[u8]>,
+    ) -> Result<[u8; 32]> {
+        self.verify_or_sign(b"cant/repl/evicted/v1\0", fields, &[], stored)
     }
 }
 
@@ -329,11 +389,29 @@ impl ScopeGuard {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    pub(super) seal: OnceLock<Seal>,
+    pub(in crate::store) seal: OnceLock<Seal>,
     scopes: Mutex<Vec<Weak<Epoch>>>,
 }
 
 impl Registry {
+    pub(in crate::store) fn seal(&self) -> Option<&Seal> {
+        self.seal.get()
+    }
+
+    pub(in crate::store) fn has_live_scope(
+        &self,
+        sid: &str,
+        cwd: &str,
+        home: Option<&str>,
+    ) -> bool {
+        let entries = self.scopes.lock().unwrap();
+        entries.iter().filter_map(Weak::upgrade).any(|entry| {
+            !entry.expired()
+                && entry.scope.sid == sid
+                && entry.scope.cwd == cwd
+                && entry.scope.partition.channel() == home
+        })
+    }
     pub(crate) fn capture(
         &self,
         scope: Scope,

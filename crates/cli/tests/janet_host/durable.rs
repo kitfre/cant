@@ -561,7 +561,7 @@ async fn readonly_metadata_ops_skip_checkpoint_writes() {
         .unwrap();
     let counters = || -> (u64, u64) {
         db.query_row(
-            "SELECT revision, attempt FROM fixture.janet_checkpoints",
+            "SELECT revision, attempt FROM fixture.repl_checkpoints",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

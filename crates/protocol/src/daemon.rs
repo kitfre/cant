@@ -985,12 +985,54 @@ pub struct SearchMessageHit {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ReplCheckpointEntry {
+    pub language: String,
+    pub sid: String,
+    pub tier: String,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub last_used_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplCheckpointStats {
+    pub active_count: u64,
+    pub hibernated_count: u64,
+    pub stopped_count: u64,
+    pub standalone_count: u64,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_largest: Vec<ReplCheckpointEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverSessionStorageStats {
+    pub active_files: u64,
+    pub active_bytes: u64,
+    pub stopped_files: u64,
+    pub stopped_bytes: u64,
+    pub orphan_files: u64,
+    pub orphan_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageStatusSummary {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
     pub db_bytes: u64,
+    #[serde(default)]
+    pub db_live_bytes: u64,
+    #[serde(default)]
+    pub db_freelist_bytes: u64,
     pub blobs_bytes: u64,
+    #[serde(default)]
+    pub checkpoints_bytes: u64,
     pub driver_sessions_bytes: u64,
     pub total_bytes: u64,
     pub max_total_bytes: u64,
@@ -1001,6 +1043,12 @@ pub struct StorageStatusSummary {
     pub message_count: u64,
     pub session_count: u64,
     pub blob_count: u64,
+    #[serde(default)]
+    pub repl_checkpoints: ReplCheckpointStats,
+    #[serde(default)]
+    pub driver_sessions: DriverSessionStorageStats,
+    #[serde(default)]
+    pub reclaimable_bytes: u64,
     #[serde(default)]
     pub repl_restarts: ReplRestartTotals,
 }
@@ -1013,9 +1061,19 @@ pub struct StorageGcReport {
     pub expired_closed_rooms: usize,
     #[serde(default)]
     pub expired_ephemeral_rooms: usize,
+    #[serde(default)]
+    pub pruned_stopped_sessions: usize,
+    #[serde(default)]
+    pub pruned_checkpoints: usize,
     pub budget_evicted_blobs: usize,
     pub budget_evicted_rooms: usize,
     pub orphan_files_removed: usize,
+    #[serde(default)]
+    pub orphan_driver_session_files: usize,
+    #[serde(default)]
+    pub orphan_checkpoint_files: usize,
+    #[serde(default)]
+    pub freelist_reclaimed_bytes: u64,
     pub freed_bytes: u64,
 }
 
@@ -2683,6 +2741,32 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_gc.expired_ephemeral_rooms, 0);
+        assert_eq!(legacy_gc.pruned_stopped_sessions, 0);
+        assert_eq!(legacy_gc.pruned_checkpoints, 0);
+        assert_eq!(legacy_gc.orphan_driver_session_files, 0);
+        assert_eq!(legacy_gc.orphan_checkpoint_files, 0);
+        assert_eq!(legacy_gc.freelist_reclaimed_bytes, 0);
+
+        let legacy_status: super::StorageStatusSummary = serde_json::from_value(json!({
+            "enabled": true,
+            "dbBytes": 100,
+            "blobsBytes": 20,
+            "driverSessionsBytes": 10,
+            "totalBytes": 130,
+            "maxTotalBytes": 1024,
+            "channelCount": 1,
+            "openChannelCount": 1,
+            "closedChannelCount": 0,
+            "pinnedChannelCount": 0,
+            "messageCount": 2,
+            "sessionCount": 1,
+            "blobCount": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy_status.db_freelist_bytes, 0);
+        assert_eq!(legacy_status.checkpoints_bytes, 0);
+        assert_eq!(legacy_status.reclaimable_bytes, 0);
+        assert!(legacy_status.repl_checkpoints.top_largest.is_empty());
 
         // Legacy ChannelOpen / ChannelOpenPrivate / ChannelUpdate omitting ephemeral default cleanly.
         let legacy_open: DaemonRequest = serde_json::from_value(json!({

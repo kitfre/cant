@@ -670,12 +670,63 @@ async fn run(cli: Cli) -> Result<(), String> {
                             println!("data dir:    {dir}");
                         }
                         println!(
-                            "disk usage:  {} / {} (db {}, blobs {}, driver sessions {})",
+                            "disk usage:  {} / {} (db {} [live {}, freelist {} reclaimable], blobs {}, checkpoints {}, driver sessions {})",
                             mb(status.total_bytes),
                             mb(status.max_total_bytes),
                             mb(status.db_bytes),
+                            mb(status.db_live_bytes),
+                            mb(status.db_freelist_bytes),
                             mb(status.blobs_bytes),
+                            mb(status.checkpoints_bytes),
                             mb(status.driver_sessions_bytes),
+                        );
+                        let ck = &status.repl_checkpoints;
+                        let ck_total = ck.active_count
+                            + ck.hibernated_count
+                            + ck.stopped_count
+                            + ck.standalone_count;
+                        let cap_str = if ck.max_bytes == 0 {
+                            "unbounded".to_string()
+                        } else {
+                            mb(ck.max_bytes)
+                        };
+                        println!(
+                            "repl checkpoints: {} total (active={}, hibernated={}, stopped={}, standalone={}), raw {} -> compressed {} / {}",
+                            ck_total,
+                            ck.active_count,
+                            ck.hibernated_count,
+                            ck.stopped_count,
+                            ck.standalone_count,
+                            mb(ck.raw_bytes),
+                            mb(ck.compressed_bytes),
+                            cap_str,
+                        );
+                        if !ck.top_largest.is_empty() {
+                            let items: Vec<String> = ck
+                                .top_largest
+                                .iter()
+                                .map(|e| {
+                                    format!(
+                                        "{} ({}/{}: {} -> {})",
+                                        e.sid,
+                                        e.language,
+                                        e.tier,
+                                        mb(e.raw_bytes),
+                                        mb(e.compressed_bytes)
+                                    )
+                                })
+                                .collect();
+                            println!("  largest:   {}", items.join(", "));
+                        }
+                        let ds = &status.driver_sessions;
+                        println!(
+                            "driver sessions: active {} ({}), stopped {} ({}), orphaned {} ({})",
+                            ds.active_files,
+                            mb(ds.active_bytes),
+                            ds.stopped_files,
+                            mb(ds.stopped_bytes),
+                            ds.orphan_files,
+                            mb(ds.orphan_bytes),
                         );
                         println!(
                             "entities:    {} channels ({} open, {} closed, {} pinned), {} messages, {} sessions, {} blobs",
@@ -698,6 +749,12 @@ async fn run(cli: Cli) -> Result<(), String> {
                             r.cancelled,
                             r.reset,
                         );
+                        if status.reclaimable_bytes > 0 {
+                            println!(
+                                "reclaimable: ~{} (run 'cant storage gc' or 'cant storage gc --dry-run')",
+                                mb(status.reclaimable_bytes),
+                            );
+                        }
                         Ok(())
                     }
                     Ok(DaemonResponse::Error { message }) => Err(message),
@@ -709,16 +766,22 @@ async fn run(cli: Cli) -> Result<(), String> {
                 match send_daemon_request(&socket, &DaemonRequest::StorageGc { dry_run }).await {
                     Ok(DaemonResponse::StorageGc { report }) => {
                         let mode = if report.dry_run { "dry-run" } else { "applied" };
-                        let freed_mb = report.freed_bytes as f64 / (1024.0 * 1024.0);
+                        let mb = |b: u64| format!("{:.2} MiB", b as f64 / (1024.0 * 1024.0));
                         println!(
-                                "gc ({mode}): expired_blobs={}, expired_closed_rooms={}, expired_ephemeral_rooms={}, budget_evicted_blobs={}, budget_evicted_rooms={}, orphan_files={}, freed={freed_mb:.2} MiB",
-                                report.expired_blobs,
-                                report.expired_closed_rooms,
-                                report.expired_ephemeral_rooms,
-                                report.budget_evicted_blobs,
-                                report.budget_evicted_rooms,
-                                report.orphan_files_removed,
-                            );
+                            "gc ({mode}): expired_blobs={}, expired_closed_rooms={}, expired_ephemeral_rooms={}, pruned_stopped_sessions={}, pruned_checkpoints={}, budget_evicted_blobs={}, budget_evicted_rooms={}, orphan_blobs={}, orphan_driver_sessions={}, orphan_checkpoints={}, freelist={}, freed={}",
+                            report.expired_blobs,
+                            report.expired_closed_rooms,
+                            report.expired_ephemeral_rooms,
+                            report.pruned_stopped_sessions,
+                            report.pruned_checkpoints,
+                            report.budget_evicted_blobs,
+                            report.budget_evicted_rooms,
+                            report.orphan_files_removed,
+                            report.orphan_driver_session_files,
+                            report.orphan_checkpoint_files,
+                            mb(report.freelist_reclaimed_bytes),
+                            mb(report.freed_bytes),
+                        );
                         Ok(())
                     }
                     Ok(DaemonResponse::Error { message }) => Err(message),

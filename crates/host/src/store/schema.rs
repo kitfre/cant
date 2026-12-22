@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 24;
+pub const CURRENT_SCHEMA_VERSION: u32 = 25;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -602,6 +602,41 @@ ALTER TABLE channels ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0 CHECK(ephem
 CREATE INDEX idx_channels_ephemeral_updated ON channels(ephemeral, pinned, updated_at) WHERE ephemeral = 1;
 "#;
 
+// Language-agnostic REPL checkpoints with sidecar zstd bodies under `<data_dir>/checkpoints/`.
+// Untrusted checkpoint fields remain nullable without CHECK constraints so quick_check
+// never quarantines the entire database for one damaged checkpoint row.
+const MIGRATION_V25_DDL: &str = r#"
+CREATE TABLE repl_checkpoints (
+    language TEXT NOT NULL DEFAULT 'janet',
+    sid TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    owner TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+    home TEXT REFERENCES channels(id) ON DELETE CASCADE,
+    slot TEXT,
+    lease INTEGER,
+    epoch BLOB,
+    revision INTEGER,
+    phase TEXT,
+    attempt INTEGER,
+    header BLOB,
+    reservations BLOB,
+    tag BLOB,
+    blob_id TEXT,
+    raw_bytes INTEGER NOT NULL DEFAULT 0,
+    compressed_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL DEFAULT 0,
+    last_used_at_ms INTEGER NOT NULL DEFAULT 0,
+    evicted_reason TEXT,
+    UNIQUE (language, sid, cwd, home)
+);
+CREATE UNIQUE INDEX repl_checkpoints_unbound ON repl_checkpoints(language, sid, cwd) WHERE home IS NULL;
+CREATE INDEX repl_checkpoints_owner ON repl_checkpoints(owner);
+CREATE INDEX repl_checkpoints_home ON repl_checkpoints(home);
+CREATE INDEX repl_checkpoints_slot ON repl_checkpoints(slot);
+CREATE INDEX repl_checkpoints_blob_id ON repl_checkpoints(blob_id) WHERE blob_id IS NOT NULL;
+CREATE INDEX repl_checkpoints_lru ON repl_checkpoints(phase, last_used_at_ms);
+"#;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -623,7 +658,11 @@ fn configure_connection(conn: &Connection, on_disk: bool) -> Result<(), DbOpenEr
     Ok(())
 }
 
-fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError> {
+fn run_migrations_with_dir(
+    conn: &mut Connection,
+    version: u32,
+    data_dir: Option<&Path>,
+) -> Result<(), DbOpenError> {
     if version > CURRENT_SCHEMA_VERSION {
         return Err(DbOpenError::SchemaTooNew {
             found: version,
@@ -888,8 +927,150 @@ fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError
             .map_err(migration)?;
         tx.commit().map_err(migration)?;
     }
+    if version < 25 {
+        migrate_v25_repl_checkpoints(conn, data_dir)?;
+    }
     // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
+}
+
+fn run_migrations(conn: &mut Connection, version: u32) -> Result<(), DbOpenError> {
+    run_migrations_with_dir(conn, version, None)
+}
+
+fn migrate_v25_repl_checkpoints(
+    conn: &mut Connection,
+    data_dir: Option<&Path>,
+) -> Result<(), DbOpenError> {
+    use cant_protocol::runner::janet::MAX_BODY;
+    use rusqlite::types::Value;
+
+    let migration = |e| classify_migration_error("v25 repl_checkpoints", e);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let checkpoints_dir = data_dir.map(|d| d.join("checkpoints"));
+    let mut created_blobs: Vec<String> = Vec::new();
+
+    let result: Result<(), DbOpenError> = (|| {
+        let tx = conn.transaction().map_err(migration)?;
+        tx.execute_batch(MIGRATION_V25_DDL).map_err(migration)?;
+
+        // Copy existing rows from janet_checkpoints without reading oversized/corrupt blobs into RAM.
+        let mut rows_meta: Vec<(i64, [Value; 13], String, i64)> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, sid, cwd, owner, home, slot, lease, epoch, revision,
+                            phase, attempt, header, reservations, tag,
+                            typeof(body),
+                            CASE WHEN typeof(body) = 'blob' THEN octet_length(body) ELSE 0 END
+                     FROM janet_checkpoints",
+                )
+                .map_err(migration)?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    let rowid: i64 = r.get(0)?;
+                    let vals = [
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                    ];
+                    let body_type: String = r.get(14)?;
+                    let body_len: i64 = r.get(15)?;
+                    Ok((rowid, vals, body_type, body_len))
+                })
+                .map_err(migration)?;
+            for item in mapped {
+                rows_meta.push(item.map_err(migration)?);
+            }
+        }
+
+        for (rowid, vals, body_type, body_len) in rows_meta {
+            let is_clean = matches!(&vals[8], Value::Text(s) if s == "clean");
+            let mut blob_id: Option<String> = None;
+            let mut raw_bytes: i64 = body_len.max(0);
+            let mut compressed_bytes: i64 = 0;
+
+            if is_clean && body_type == "blob" && body_len > 0 && (body_len as usize) <= MAX_BODY {
+                if let Some(dir) = checkpoints_dir.as_deref() {
+                    let body: Vec<u8> = tx
+                        .query_row(
+                            "SELECT body FROM janet_checkpoints WHERE rowid = ?1",
+                            [rowid],
+                            |r| r.get(0),
+                        )
+                        .map_err(migration)?;
+                    let id = format!("v2-{}", uuid::Uuid::new_v4().simple());
+                    let comp = super::janet::sidecar::write_sidecar(dir, &id, &body).map_err(
+                        |source| DbOpenError::Io {
+                            context: "migrate v24 checkpoint body to sidecar",
+                            source,
+                        },
+                    )?;
+                    created_blobs.push(id.clone());
+                    blob_id = Some(id);
+                    raw_bytes = body.len() as i64;
+                    compressed_bytes = comp as i64;
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO repl_checkpoints (
+                    language, sid, cwd, owner, home, slot, lease, epoch, revision,
+                    phase, attempt, header, reservations, tag,
+                    blob_id, raw_bytes, compressed_bytes, created_at_ms, last_used_at_ms, evicted_reason
+                ) VALUES (
+                    'janet', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?17, NULL
+                )",
+                rusqlite::params![
+                    vals[0],
+                    vals[1],
+                    vals[2],
+                    vals[3],
+                    vals[4],
+                    vals[5],
+                    vals[6],
+                    vals[7],
+                    vals[8],
+                    vals[9],
+                    vals[10],
+                    vals[11],
+                    vals[12],
+                    blob_id,
+                    raw_bytes,
+                    compressed_bytes,
+                    now_ms,
+                ],
+            )
+            .map_err(migration)?;
+        }
+
+        tx.execute_batch("DROP TABLE janet_checkpoints;")
+            .map_err(migration)?;
+        tx.pragma_update(None, "user_version", 25u32)
+            .map_err(migration)?;
+        tx.commit().map_err(migration)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        super::janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &created_blobs);
+    }
+    result
 }
 
 fn ensure_activity_display(conn: &mut Connection) -> Result<(), DbOpenError> {
@@ -984,7 +1165,7 @@ pub(crate) fn open_or_recover_disk(
             });
         }
         configure_connection(&conn, true)?;
-        run_migrations(&mut conn, version)?;
+        run_migrations_with_dir(&mut conn, version, path.parent())?;
         Ok(conn)
     };
 
@@ -1026,9 +1207,9 @@ mod tests {
         let path = dir.path().join("cant.db");
         Connection::open(&path).unwrap().execute_batch(
             "INSERT INTO meta VALUES ('marker','retained');
-             INSERT INTO janet_checkpoints
-                 (sid,cwd,epoch,revision,phase,attempt,header,reservations,body,tag)
-             VALUES ('demo','/workspace/demo',zeroblob(16),1,'clean',1,x'01',x'',zeroblob(1048577),zeroblob(32));"
+             INSERT INTO repl_checkpoints
+                 (language,sid,cwd,epoch,revision,phase,attempt,header,reservations,tag,blob_id,raw_bytes,compressed_bytes,created_at_ms,last_used_at_ms)
+             VALUES ('janet','demo','/workspace/demo',zeroblob(16),1,'clean',1,x'01',x'',zeroblob(32),'bad-blob-id',1048577,0,1,1);"
         ).unwrap();
         let (store, notice) = StateStore::open(&cfg).unwrap();
         assert!(notice.is_none());
@@ -1041,7 +1222,7 @@ mod tests {
             "retained"
         );
         assert_eq!(
-            db.query_row("SELECT length(body) FROM janet_checkpoints", [], |r| r
+            db.query_row("SELECT raw_bytes FROM repl_checkpoints", [], |r| r
                 .get::<_, usize>(0))
                 .unwrap(),
             1048577
@@ -1055,7 +1236,7 @@ mod tests {
         db.execute_batch(
             "DROP INDEX idx_channels_ephemeral_updated;
             ALTER TABLE channels DROP COLUMN ephemeral;
-            DROP TABLE janet_checkpoints;
+            DROP TABLE repl_checkpoints;
             INSERT INTO meta VALUES ('demo', 'kept'); PRAGMA user_version=22;",
         )
         .unwrap();
@@ -1065,9 +1246,9 @@ mod tests {
         tx.execute_batch(
             "INSERT INTO sessions(id,driver,cwd,created_at,updated_at)
              VALUES ('demo','demo','/workspace/demo',1,1);
-             INSERT INTO janet_checkpoints
-                (sid,cwd,owner,epoch,revision,phase,attempt,header,reservations,body,tag)
-             VALUES ('codex-demo','/workspace/demo','demo',zeroblob(16),1,'flight',1,x'',x'',x'',zeroblob(32));",
+             INSERT INTO repl_checkpoints
+                (language,sid,cwd,owner,epoch,revision,phase,attempt,header,reservations,tag,created_at_ms,last_used_at_ms)
+             VALUES ('janet','codex-demo','/workspace/demo','demo',zeroblob(16),1,'flight',1,x'',x'',zeroblob(32),1,1);",
         ).unwrap();
         crate::store::gc::reset_session_tx(&tx, "demo", "stopped", 2).unwrap();
         tx.commit().unwrap();
@@ -1078,7 +1259,7 @@ mod tests {
             "kept"
         );
         assert_eq!(
-            db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| r
+            db.query_row("SELECT count(*) FROM repl_checkpoints", [], |r| r
                 .get::<_, usize>(0))
                 .unwrap(),
             0
@@ -1088,6 +1269,122 @@ mod tests {
                 .unwrap(),
             CURRENT_SCHEMA_VERSION
         );
+    }
+
+    #[test]
+    fn migrates_v24_janet_checkpoints_losslessly_to_v25_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        let conn = Connection::open(&path).unwrap();
+        configure_connection(&conn, true).unwrap();
+        for (ver, sql) in [
+            (1u32, MIGRATION_V1),
+            (2, MIGRATION_V2),
+            (3, MIGRATION_V3),
+            (4, MIGRATION_V4),
+            (5, MIGRATION_V5),
+            (6, MIGRATION_V6),
+            (7, MIGRATION_V7),
+            (8, MIGRATION_V8),
+            (9, MIGRATION_V9),
+            (10, MIGRATION_V10),
+            (11, MIGRATION_V11),
+            (12, MIGRATION_V12),
+            (13, MIGRATION_V13),
+            (14, MIGRATION_V14),
+            (15, MIGRATION_V15),
+            (16, MIGRATION_V16),
+            (17, MIGRATION_V17),
+            (18, MIGRATION_V18),
+            (19, MIGRATION_V19),
+            (20, MIGRATION_V20),
+            (21, MIGRATION_V21),
+            (22, MIGRATION_V22),
+            (23, MIGRATION_V23),
+            (24, MIGRATION_V24),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", ver).unwrap();
+        }
+        let body = vec![0x5au8; 4096];
+        conn.execute(
+            "INSERT INTO janet_checkpoints
+                (sid,cwd,epoch,revision,phase,attempt,header,reservations,body,tag)
+             VALUES ('clean-ws','/workspace/demo',zeroblob(16),2,'clean',1,x'7b7d',x'',?1,zeroblob(32))",
+            rusqlite::params![body],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO janet_checkpoints
+                (sid,cwd,epoch,revision,phase,attempt,header,reservations,body,tag)
+             VALUES ('flight-ws','/workspace/demo',zeroblob(16),1,'flight',1,x'',x'',x'',zeroblob(32))",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let cfg = PersistenceConfig {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let (store, notice) = StateStore::open(&cfg).unwrap();
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        store.shutdown();
+
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let old_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='janet_checkpoints')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!old_exists);
+
+        let (lang, phase, blob_id, raw_bytes, comp_bytes): (
+            String,
+            String,
+            Option<String>,
+            u64,
+            u64,
+        ) = db
+            .query_row(
+                "SELECT language, phase, blob_id, raw_bytes, compressed_bytes
+                 FROM repl_checkpoints WHERE sid='clean-ws'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(lang, "janet");
+        assert_eq!(phase, "clean");
+        let blob_id = blob_id.expect("clean row migrated to sidecar");
+        assert!(blob_id.starts_with("v2-"));
+        assert_eq!(raw_bytes, 4096);
+        assert!(comp_bytes > 0 && comp_bytes < raw_bytes);
+        let ckpt_dir = dir.path().join("checkpoints");
+        let restored = crate::store::janet::sidecar::read_sidecar_bounded(
+            &ckpt_dir,
+            &blob_id,
+            raw_bytes,
+            64 << 20,
+        )
+        .unwrap();
+        assert_eq!(restored, vec![0x5au8; 4096]);
+
+        let (f_phase, f_blob): (String, Option<String>) = db
+            .query_row(
+                "SELECT phase, blob_id FROM repl_checkpoints WHERE sid='flight-ws'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(f_phase, "flight");
+        assert!(f_blob.is_none());
     }
 
     #[test]

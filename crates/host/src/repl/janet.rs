@@ -260,6 +260,7 @@ impl LiveOnlyReason {
 enum DurabilityNotice {
     EnteredLiveOnly(LiveOnlyReason),
     Restored,
+    Evicted(String),
 }
 
 pub(super) struct Durable {
@@ -342,6 +343,9 @@ impl Durable {
             }
             Some(DurabilityNotice::Restored) => {
                 text.push_str("\n\nWorkspace durability restored.");
+            }
+            Some(DurabilityNotice::Evicted(reason)) => {
+                text.push_str(&format!("\n\nWorkspace started fresh ({reason})."));
             }
             None => {}
         }

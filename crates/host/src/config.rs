@@ -521,7 +521,23 @@ fn default_true() -> bool {
 }
 
 fn default_max_total_mb() -> u64 {
-    1024
+    2048
+}
+
+fn default_repl_snapshots_max_mb() -> u64 {
+    512
+}
+
+fn default_stopped_session_ttl_days() -> u32 {
+    14
+}
+
+fn default_hibernated_checkpoint_ttl_days() -> u32 {
+    7
+}
+
+fn default_standalone_checkpoint_ttl_days() -> u32 {
+    3
 }
 
 fn default_blob_ttl_days() -> u32 {
@@ -558,9 +574,21 @@ pub struct PersistenceConfig {
     /// Optional override for the state directory (`$CANT_DATA_DIR` still takes precedence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<PathBuf>,
-    /// Hard disk budget in MiB across `cant.db`, `blobs/`, and `driver-sessions/` (default: 1024 MiB).
+    /// Hard disk budget in MiB across `cant.db`, `blobs/`, `checkpoints/`, and `driver-sessions/` (default: 2048 MiB).
     #[serde(default = "default_max_total_mb")]
     pub max_total_mb: u64,
+    /// Compressed sidecar REPL checkpoint pool cap in MiB (default: 512 MiB; `0` = unbounded up to `max_total_mb`).
+    #[serde(default = "default_repl_snapshots_max_mb")]
+    pub repl_snapshots_max_mb: u64,
+    /// Age in days before stopped sessions in open, unpinned rooms have heavy artifacts pruned (`0` = disabled; default: 14).
+    #[serde(default = "default_stopped_session_ttl_days")]
+    pub stopped_session_ttl_days: u32,
+    /// Age in days before hibernated session REPL checkpoints expire (`0` = disabled; default: 7).
+    #[serde(default = "default_hibernated_checkpoint_ttl_days")]
+    pub hibernated_checkpoint_ttl_days: u32,
+    /// Age in days before unowned/standalone REPL checkpoints expire (`0` = disabled; default: 3).
+    #[serde(default = "default_standalone_checkpoint_ttl_days")]
+    pub standalone_checkpoint_ttl_days: u32,
     /// Age in days before unpinned cold tool/REPL output blobs are pruned while keeping previews (default: 14).
     #[serde(default = "default_blob_ttl_days")]
     pub blob_ttl_days: u32,
@@ -587,6 +615,10 @@ impl Default for PersistenceConfig {
             enabled: default_true(),
             data_dir: None,
             max_total_mb: default_max_total_mb(),
+            repl_snapshots_max_mb: default_repl_snapshots_max_mb(),
+            stopped_session_ttl_days: default_stopped_session_ttl_days(),
+            hibernated_checkpoint_ttl_days: default_hibernated_checkpoint_ttl_days(),
+            standalone_checkpoint_ttl_days: default_standalone_checkpoint_ttl_days(),
             blob_ttl_days: default_blob_ttl_days(),
             closed_room_ttl_days: default_closed_room_ttl_days(),
             ephemeral_room_ttl_hours: default_ephemeral_room_ttl_hours(),
@@ -621,6 +653,10 @@ impl PersistenceConfig {
 
     pub fn max_total_bytes(&self) -> u64 {
         self.max_total_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn repl_snapshots_max_bytes(&self) -> u64 {
+        self.repl_snapshots_max_mb.saturating_mul(1024 * 1024)
     }
 
     pub fn ephemeral_room_ttl_ms(&self) -> u64 {

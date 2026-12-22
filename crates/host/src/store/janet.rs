@@ -1,27 +1,32 @@
-//! A single authenticated checkpoint per Janet workspace. Only a committed Clean
-//! row is restorable; neither cancellation nor a failed save resurrects old bytes.
+//! Authenticated sidecar zstd checkpoints per REPL workspace. Only a committed
+//! Clean row with a verified sidecar file is restorable; neither cancellation nor
+//! a failed save resurrects old bytes.
 mod identity;
+pub(super) mod sidecar;
 #[cfg(test)]
 mod tests;
+
 use super::{BlobStore, PersistenceConfig, StateStore, StoreCmd, StoreOp};
+use crate::now_ms;
 use cant_protocol::runner::{
     janet::{Frontier, Offer, MAX_BODY},
     RunnerUsage,
 };
-use identity::Seal;
+pub(in crate::store) use identity::Seal;
 pub(crate) use identity::{Partition, Registry, Scope, ScopeGuard};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::oneshot;
 
 pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
-// Fixed per-row overhead outside the payload quota: a ≤512 byte counters header,
-// 16 byte incarnation, 32 byte tag, ≤6144 bytes for cwd + four identities,
-// plus SQLite counters, phase and index bookkeeping.
 const MAX_HEADER: usize = 512;
-const MAX_ROWS: usize = 1024;
-const MAX_BYTES: u64 = 256 << 20;
+const MAX_BLOB_ID: usize = 64;
+const MAX_EVICTED_REASON: usize = 512;
+pub(super) const JANET_LANGUAGE: &str = "janet";
+/// Active grace window (5 min) protecting recently used unowned/standalone
+/// checkpoints from immediate commit-time LRU eviction.
+pub(super) const ACTIVE_UNOWNED_GRACE_MS: u64 = 5 * 60 * 1000;
 
 type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, thiserror::Error)]
@@ -34,8 +39,6 @@ pub(crate) enum Fault {
     Stale,
     #[error("Invalid or incompatible Janet checkpoint")]
     Invalid,
-    #[error("Janet checkpoint row limit reached")]
-    Full,
 }
 impl From<rusqlite::Error> for Fault {
     fn from(_: rusqlite::Error) -> Self {
@@ -81,6 +84,7 @@ impl Verified {
 
 pub(crate) enum Load {
     Empty(Cursor),
+    Evicted { cursor: Cursor, reason: String },
     Clean(Cursor, Verified),
     Lost(Reason),
 }
@@ -114,36 +118,289 @@ pub(crate) struct Cursor {
 
 pub(crate) struct Flight(Cursor);
 
+fn effective_checkpoint_cap(cfg: &PersistenceConfig) -> u64 {
+    match (cfg.repl_snapshots_max_bytes(), cfg.max_total_bytes()) {
+        (0, 0) => u64::MAX,
+        (0, total) => total,
+        (snap, 0) => snap,
+        (snap, total) => snap.min(total),
+    }
+}
+
 // Validate both reads and CAS in the same transaction as the actual access.
 // typeof and octet_length on bare columns use SQLite record metadata, even for
 // TEXT containing embedded NULs. SQLite 3.43+ (workspace uses bundled SQLite).
 fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
-    Ok(tx.query_row(
-        "SELECT CASE
-            WHEN typeof(owner) NOT IN ('text','null') OR typeof(home) NOT IN ('text','null')
-              OR typeof(slot) NOT IN ('text','null') OR typeof(lease) NOT IN ('integer','null')
-              OR typeof(phase)!='text' OR typeof(revision)!='integer' OR typeof(attempt)!='integer'
-              OR typeof(epoch)!='blob' OR typeof(tag)!='blob' OR typeof(header)!='blob'
-              OR typeof(reservations)!='blob' OR typeof(body)!='blob' THEN 0
-            WHEN octet_length(owner)>512 OR octet_length(home)>512 OR octet_length(slot)>512
-              OR octet_length(phase)>11 OR octet_length(epoch)!=16 OR octet_length(tag)!=32
-              OR octet_length(header)>?3 OR octet_length(reservations)>?4 OR octet_length(body)>?5 THEN 0
-            ELSE 1 END FROM janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?6",
-        params![s.sid, s.cwd, MAX_HEADER, MAX_RESERVATIONS, MAX_BODY, s.partition.channel()], |r| r.get(0),
-    ).optional()?)
+    Ok(tx
+        .query_row(
+            "SELECT CASE
+                WHEN typeof(language)!='text' OR language!=?1
+                  OR typeof(owner) NOT IN ('text','null') OR typeof(home) NOT IN ('text','null')
+                  OR typeof(slot) NOT IN ('text','null') OR typeof(lease) NOT IN ('integer','null')
+                  OR typeof(phase)!='text' OR typeof(revision)!='integer' OR typeof(attempt)!='integer'
+                  OR typeof(epoch)!='blob' OR typeof(tag)!='blob' OR typeof(header)!='blob'
+                  OR typeof(reservations)!='blob'
+                  OR typeof(blob_id) NOT IN ('text','null')
+                  OR typeof(raw_bytes)!='integer' OR typeof(compressed_bytes)!='integer'
+                  OR typeof(created_at_ms)!='integer' OR typeof(last_used_at_ms)!='integer'
+                  OR typeof(evicted_reason) NOT IN ('text','null') THEN 0
+                WHEN octet_length(owner)>512 OR octet_length(home)>512 OR octet_length(slot)>512
+                  OR octet_length(phase)>11 OR octet_length(epoch)!=16 OR octet_length(tag)!=32
+                  OR octet_length(header)>?4 OR octet_length(reservations)>?5
+                  OR octet_length(blob_id)>?6
+                  OR raw_bytes<0 OR raw_bytes>?7 OR compressed_bytes<0
+                  OR octet_length(evicted_reason)>?8 THEN 0
+                ELSE 1 END
+             FROM repl_checkpoints
+             WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?9",
+            params![
+                JANET_LANGUAGE,
+                s.sid,
+                s.cwd,
+                MAX_HEADER,
+                MAX_RESERVATIONS,
+                MAX_BLOB_ID,
+                MAX_BODY as i64,
+                MAX_EVICTED_REASON,
+                s.partition.channel()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+#[derive(Serialize)]
+struct AuthV3Fields<'a> {
+    language: &'a str,
+    scope: &'a Scope,
+    offer: Offer,
+    epoch: [u8; 16],
+    revision: u64,
+    phase: &'a str,
+    attempt: u64,
+    blob_id: Option<&'a str>,
+    raw_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct EvictedAuthFields<'a> {
+    language: &'a str,
+    sid: &'a str,
+    cwd: &'a str,
+    owner: Option<&'a str>,
+    home: Option<&'a str>,
+    slot: Option<&'a str>,
+    lease: Option<u64>,
+    epoch: &'a [u8],
+    revision: u64,
+    phase: &'a str,
+    reason: &'a str,
+}
+
+pub(super) struct EvictionCandidate {
+    pub(super) rowid: i64,
+    pub(super) language: String,
+    pub(super) sid: String,
+    pub(super) cwd: String,
+    pub(super) owner: Option<String>,
+    pub(super) home: Option<String>,
+    pub(super) slot: Option<String>,
+    pub(super) lease: Option<u64>,
+    pub(super) epoch: Vec<u8>,
+    pub(super) revision: u64,
+    pub(super) blob_id: Option<String>,
+    pub(super) compressed_bytes: u64,
+    pub(super) tier: u8,
+}
+
+/// Mark a Tier-1 hibernated checkpoint as `phase = 'evicted'` with an authenticated
+/// tombstone so resuming starts cleanly with a one-line explanation.
+pub(super) fn mark_hibernated_evicted(
+    tx: &Transaction<'_>,
+    seal: Option<&Seal>,
+    cand: &EvictionCandidate,
+    reason: &str,
+) -> std::result::Result<Option<String>, String> {
+    let next_revision = cand.revision.saturating_add(1).max(1);
+    let tag: Vec<u8> = match seal {
+        Some(s) => s
+            .authenticate_evicted(
+                EvictedAuthFields {
+                    language: &cand.language,
+                    sid: &cand.sid,
+                    cwd: &cand.cwd,
+                    owner: cand.owner.as_deref(),
+                    home: cand.home.as_deref(),
+                    slot: cand.slot.as_deref(),
+                    lease: cand.lease,
+                    epoch: &cand.epoch,
+                    revision: next_revision,
+                    phase: "evicted",
+                    reason,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?
+            .to_vec(),
+        None => vec![0u8; 32],
+    };
+    tx.execute(
+        "UPDATE repl_checkpoints
+         SET revision = ?1,
+             phase = 'evicted',
+             header = x'',
+             reservations = x'',
+             tag = ?2,
+             blob_id = NULL,
+             raw_bytes = 0,
+             compressed_bytes = 0,
+             evicted_reason = ?3
+         WHERE rowid = ?4",
+        params![next_revision as i64, tag, reason, cand.rowid],
+    )
+    .map_err(|e| format!("mark checkpoint evicted: {e}"))?;
+    Ok(cand.blob_id.clone())
+}
+
+fn collect_evictable_candidates(
+    tx: &Transaction<'_>,
+    reg: &Registry,
+    now: u64,
+) -> Result<Vec<EvictionCandidate>> {
+    let grace_cutoff = now.saturating_sub(ACTIVE_UNOWNED_GRACE_MS) as i64;
+    let mut stmt = tx.prepare(
+        "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
+                rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes, rc.last_used_at_ms,
+                s.status,
+                COALESCE(ch_home.pinned, 0),
+                COALESCE(ch_sess.pinned, 0)
+         FROM repl_checkpoints rc
+         LEFT JOIN sessions s ON s.id = rc.owner
+         LEFT JOIN channels ch_home ON ch_home.id = rc.home
+         LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
+         WHERE rc.phase = 'clean'
+         ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<Vec<u8>>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, Option<String>>(13)?,
+            r.get::<_, i64>(14)?,
+            r.get::<_, i64>(15)?,
+        ))
+    })?;
+
+    let mut tier3 = Vec::new();
+    let mut tier2 = Vec::new();
+    let mut tier1 = Vec::new();
+
+    for row in rows {
+        let (
+            rowid,
+            language,
+            sid,
+            cwd,
+            owner,
+            home,
+            slot,
+            lease,
+            epoch,
+            revision,
+            blob_id,
+            compressed_bytes,
+            last_used_at_ms,
+            session_status,
+            home_pinned,
+            sess_pinned,
+        ) = row?;
+
+        // Tier 0: pinned channels are NEVER auto-evicted.
+        if home_pinned != 0 || sess_pinned != 0 {
+            continue;
+        }
+
+        let tier = match (&owner, session_status.as_deref()) {
+            // Tier 0: active / live sessions are NEVER auto-evicted.
+            (
+                Some(_),
+                Some("starting" | "running" | "idle" | "waiting_permission" | "interrupted"),
+            ) => continue,
+            // Tier 1: hibernated sessions (evicted last, marked phase='evicted').
+            (Some(_), Some("hibernated")) => 1,
+            // Tier 2: stopped or errored sessions (evicted second).
+            (Some(_), Some("stopped" | "error")) | (Some(_), _) => 2,
+            // Unowned/standalone: Tier 0 if actively attached in Registry or within grace window;
+            // otherwise Tier 3 (evicted first).
+            (None, _) => {
+                if reg.has_live_scope(&sid, &cwd, home.as_deref()) || last_used_at_ms > grace_cutoff
+                {
+                    continue;
+                }
+                3
+            }
+        };
+
+        let cand = EvictionCandidate {
+            rowid,
+            language,
+            sid,
+            cwd,
+            owner,
+            home,
+            slot,
+            lease: lease.and_then(|v| u64::try_from(v).ok()),
+            epoch: epoch.unwrap_or_else(|| vec![0u8; 16]),
+            revision: revision.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
+            blob_id,
+            compressed_bytes: compressed_bytes.max(0) as u64,
+            tier,
+        };
+        match tier {
+            3 => tier3.push(cand),
+            2 => tier2.push(cand),
+            _ => tier1.push(cand),
+        }
+    }
+
+    // Strict eviction order: Tier 3 -> Tier 2 -> Tier 1 (each already LRU by last_used_at_ms ASC).
+    tier3.extend(tier2);
+    tier3.extend(tier1);
+    Ok(tier3)
 }
 
 impl Cursor {
-    fn auth(&self, seal: &Seal, parts: [&[u8]; 3], tag: Option<&[u8]>) -> Result<[u8; 32]> {
+    fn auth_v3(
+        &self,
+        seal: &Seal,
+        blob_id: Option<&str>,
+        raw_bytes: u64,
+        parts: [&[u8]; 3],
+        tag: Option<&[u8]>,
+    ) -> Result<[u8; 32]> {
         seal.authenticate(
-            (
-                self.guard.scope(),
-                self.offer,
-                self.epoch,
-                self.revision,
-                self.phase,
-                self.attempt,
-            ),
+            AuthV3Fields {
+                language: JANET_LANGUAGE,
+                scope: self.guard.scope(),
+                offer: self.offer,
+                epoch: self.epoch,
+                revision: self.revision,
+                phase: self.phase,
+                attempt: self.attempt,
+                blob_id,
+                raw_bytes,
+            },
             parts,
             tag,
         )
@@ -151,13 +408,12 @@ impl Cursor {
 
     // Only a first begin can insert. Every transition after that, including
     // finish, must still own the previous incarnation, revision, phase, attempt and tag.
-    fn advance(
+    fn advance_empty(
         mut self,
         tx: &Transaction<'_>,
         seal: &Seal,
         phase: &'static str,
-        parts: [&[u8]; 3],
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<String>)> {
         let (revision, previous, tag, attempt) =
             (self.revision, self.phase, self.tag, self.attempt);
         if phase == "flight" {
@@ -165,31 +421,136 @@ impl Cursor {
         }
         self.revision = self.revision.checked_add(1).ok_or(Fault::Invalid)?;
         self.phase = phase;
-        self.tag = self.auth(seal, parts, None)?;
+        self.tag = self.auth_v3(seal, None, 0, [&[]; 3], None)?;
         let s = self.guard.scope();
-        let [header, names, body] = parts;
-        let count = if revision == 0 {
-            if tx.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
-                r.get::<_, usize>(0)
-            })? >= MAX_ROWS
-            {
-                return Err(Fault::Full);
+        let ts = now_ms() as i64;
+        let old_blob: Option<String> = if revision == 0 {
+            let count = tx.execute(
+                "INSERT INTO repl_checkpoints (
+                    language, sid, cwd, owner, home, slot, lease,
+                    epoch, revision, phase, attempt, header, reservations, tag,
+                    blob_id, raw_bytes, compressed_bytes, created_at_ms, last_used_at_ms, evicted_reason
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 'flight', ?9, x'', x'', ?10, NULL, 0, 0, ?11, ?11, NULL)
+                ON CONFLICT DO NOTHING",
+                params![
+                    JANET_LANGUAGE,
+                    s.sid,
+                    s.cwd,
+                    s.owner,
+                    s.partition.channel(),
+                    s.slot(),
+                    s.version(),
+                    self.epoch,
+                    self.attempt,
+                    self.tag,
+                    ts
+                ],
+            )?;
+            if count != 1 {
+                return Err(Fault::Stale);
             }
-            tx.execute("INSERT INTO janet_checkpoints
-                (sid,cwd,owner,home,slot,lease,epoch,revision,phase,attempt,header,reservations,body,tag)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,1,'flight',?8,x'',x'',x'',?9) ON CONFLICT DO NOTHING",
-                params![s.sid, s.cwd, s.owner, s.partition.channel(), s.slot(), s.version(), self.epoch, self.attempt, self.tag])?
+            None
         } else {
             if !matches!(shape(tx, s)?, Some(true)) {
                 return Err(Fault::Stale);
             }
-            tx.execute("UPDATE janet_checkpoints SET revision=?1,phase=?2,attempt=?3,header=?4,reservations=?5,body=?6,tag=?7
-                WHERE sid=?8 AND cwd=?9 AND epoch=?10 AND revision=?11 AND phase=?12 AND tag=?13
-                  AND owner IS ?14 AND home IS ?15 AND slot IS ?16 AND lease IS ?17 AND attempt=?18",
-                params![self.revision, phase, self.attempt, header, names, body, self.tag,
-                    s.sid, s.cwd, self.epoch, revision, previous, tag,
-                    s.owner, s.partition.channel(), s.slot(), s.version(), attempt])?
+            let prev_blob: Option<String> = tx
+                .query_row(
+                    "SELECT blob_id FROM repl_checkpoints
+                     WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
+                    params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let count = tx.execute(
+                "UPDATE repl_checkpoints
+                 SET revision=?1, phase=?2, attempt=?3, header=x'', reservations=x'', tag=?4,
+                     blob_id=NULL, raw_bytes=0, compressed_bytes=0, last_used_at_ms=?5, evicted_reason=NULL
+                 WHERE language=?6 AND sid=?7 AND cwd=?8 AND epoch=?9 AND revision=?10 AND phase=?11 AND tag=?12
+                   AND owner IS ?13 AND home IS ?14 AND slot IS ?15 AND lease IS ?16 AND attempt=?17",
+                params![
+                    self.revision,
+                    phase,
+                    self.attempt,
+                    self.tag,
+                    ts,
+                    JANET_LANGUAGE,
+                    s.sid,
+                    s.cwd,
+                    self.epoch,
+                    revision,
+                    previous,
+                    tag,
+                    s.owner,
+                    s.partition.channel(),
+                    s.slot(),
+                    s.version(),
+                    attempt
+                ],
+            )?;
+            if count != 1 {
+                return Err(Fault::Stale);
+            }
+            prev_blob
         };
+        Ok((self, old_blob))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_clean(
+        mut self,
+        tx: &Transaction<'_>,
+        header: &[u8],
+        reservations: &[u8],
+        new_tag: [u8; 32],
+        blob_id: &str,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+    ) -> Result<Self> {
+        let (revision, previous, tag, attempt) =
+            (self.revision, self.phase, self.tag, self.attempt);
+        if revision == 0 {
+            return Err(Fault::Stale);
+        }
+        self.revision = self.revision.checked_add(1).ok_or(Fault::Invalid)?;
+        self.phase = "clean";
+        self.tag = new_tag;
+        let s = self.guard.scope();
+        if !matches!(shape(tx, s)?, Some(true)) {
+            return Err(Fault::Stale);
+        }
+        let ts = now_ms() as i64;
+        let count = tx.execute(
+            "UPDATE repl_checkpoints
+             SET revision=?1, phase='clean', attempt=?2, header=?3, reservations=?4, tag=?5,
+                 blob_id=?6, raw_bytes=?7, compressed_bytes=?8, last_used_at_ms=?9, evicted_reason=NULL
+             WHERE language=?10 AND sid=?11 AND cwd=?12 AND epoch=?13 AND revision=?14 AND phase=?15 AND tag=?16
+               AND owner IS ?17 AND home IS ?18 AND slot IS ?19 AND lease IS ?20 AND attempt=?21",
+            params![
+                self.revision,
+                self.attempt,
+                header,
+                reservations,
+                self.tag,
+                blob_id,
+                raw_bytes as i64,
+                compressed_bytes as i64,
+                ts,
+                JANET_LANGUAGE,
+                s.sid,
+                s.cwd,
+                self.epoch,
+                revision,
+                previous,
+                tag,
+                s.owner,
+                s.partition.channel(),
+                s.slot(),
+                s.version(),
+                attempt
+            ],
+        )?;
         if count != 1 {
             return Err(Fault::Stale);
         }
@@ -201,50 +562,18 @@ fn valid(frontier: Frontier, attempt: u64) -> bool {
     attempt > 0 && frontier.attempt == attempt && frontier.serial <= i32::MAX as u32
 }
 
-fn decode(row: &Row<'_>, mut cursor: Cursor, seal: &Seal) -> Result<Load> {
-    if !row.get::<_, bool>(0)? {
-        return Err(Fault::Invalid);
-    }
-    cursor.phase = match row.get_ref(1)?.as_str().map_err(|_| Fault::Invalid)? {
-        "flight" => return Ok(Load::Lost(Reason::InFlight)),
-        "unavailable" => return Ok(Load::Lost(Reason::Unavailable)),
-        "clean" => "clean",
-        _ => return Err(Fault::Invalid),
-    };
-    cursor.epoch = row.get(2)?;
-    cursor.revision = row.get(3)?;
-    cursor.attempt = row.get(4)?;
-    let blob = |i| row.get_ref(i)?.as_blob().map_err(|_| Fault::Invalid);
-    let (header, reservations, body, tag) = (blob(5)?, blob(6)?, blob(7)?, blob(8)?);
-    if cursor.revision == 0
-        || header.len() > MAX_HEADER
-        || reservations.len() > MAX_RESERVATIONS
-        || !(1..=MAX_BODY).contains(&body.len())
-        || tag.len() != 32
-    {
-        return Err(Fault::Invalid);
-    }
-    cursor.tag = cursor.auth(seal, [header, reservations, body], Some(tag))?;
-    let Header {
-        frontier,
-        generation,
-        usage,
-    } = serde_json::from_slice(header).map_err(|_| Fault::Invalid)?;
-    if !valid(frontier, cursor.attempt) || generation == 0 {
-        return Err(Fault::Invalid);
-    }
-    Ok(Load::Clean(
-        cursor,
-        Verified(
-            frontier,
-            ResumeMeta {
-                generation,
-                usage,
-                reservations: reservations.to_vec(),
-            },
-            body.to_vec(),
-        ),
-    ))
+struct CleanMeta {
+    cursor: Cursor,
+    header: Vec<u8>,
+    reservations: Vec<u8>,
+    stored_tag: [u8; 32],
+    blob_id: String,
+    raw_bytes: u64,
+}
+
+enum LoadMeta {
+    Ready(Load),
+    NeedSidecar(CleanMeta),
 }
 
 type Action = dyn FnOnce(&mut Connection, &Registry, &PersistenceConfig, &BlobStore) + Send;
@@ -262,6 +591,10 @@ impl Command {
 }
 
 impl StateStore {
+    pub(super) fn checkpoints_dir(&self) -> Option<PathBuf> {
+        self.data_dir.as_ref().map(|d| d.join("checkpoints"))
+    }
+
     /// Metadata only: suitable before stopping an existing daemon. Does not
     /// acquire its lock, open SQLite, or read or create a key.
     pub fn preflight_janet(
@@ -282,7 +615,9 @@ impl StateStore {
             .or(configured.as_deref())
             .filter(|dir| dir.is_absolute() && dir.to_str().is_some())
             .ok_or("Janet requires an absolute UTF-8 data directory")?;
-        identity::check_files(dir, false).map_err(|_| "Janet requires an existing private 0700 data directory with owned, single-link store files and a private key if present")?;
+        identity::check_files(dir, false).map_err(|_| {
+            "Janet requires an existing private 0700 data directory with owned, single-link store files and a private key if present"
+        })?;
         let socket = crate::daemon::absolute_socket_path(socket)?;
         let lock = crate::daemon::socket_lock_path(&socket);
         identity::check_socket(dir, &socket, &lock)
@@ -300,6 +635,7 @@ impl StateStore {
 
     // Synchronous startup only. FULL applies to this opted-in connection, including
     // reset/delete transactions, and is preserved by the pool's durability wrapper.
+    // Sidecar zstd compression, streaming MAC, and fsync run off the SQLite actor.
     pub(crate) fn enable_janet(&self) -> Result<()> {
         let dir = self.data_dir.clone().ok_or(Fault::Private)?;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -326,18 +662,16 @@ impl StateStore {
     async fn checkpoint<T: Send + 'static>(
         &self,
         guard: &ScopeGuard,
-        op: impl FnOnce(&Transaction<'_>, &Seal, u64) -> Result<T> + Send + 'static,
+        op: impl FnOnce(&Transaction<'_>, &Registry, &Seal, &PersistenceConfig) -> Result<T>
+            + Send
+            + 'static,
     ) -> Result<T> {
         let guard = guard.clone();
         let (reply, rx) = oneshot::channel();
         self.janet_command(move |db, reg, cfg, _| {
             let result = guard.transaction(db, |tx| {
                 let seal = reg.seal.get().ok_or(Fault::Private)?;
-                let cap = match cfg.max_total_bytes() {
-                    0 => MAX_BYTES,
-                    n => n.min(MAX_BYTES),
-                };
-                op(tx, seal, cap)
+                op(tx, reg, seal, cfg)
             });
             let _ = reply.send(result);
         })?;
@@ -346,39 +680,251 @@ impl StateStore {
 
     pub(crate) async fn load(&self, guard: &ScopeGuard, offer: Offer) -> Result<Load> {
         let captured = guard.clone();
-        self.checkpoint(guard, move |tx, seal, _| {
-            let cursor = Cursor {
-                guard: captured,
-                offer,
-                epoch: *uuid::Uuid::new_v4().as_bytes(),
-                revision: 0,
-                phase: "empty",
-                attempt: 0,
-                tag: [0; 32],
-            };
-            let s = cursor.guard.scope();
-            match shape(tx, s)? {
-                None => return Ok(Load::Empty(cursor)),
-                Some(false) => return Ok(Load::Lost(Reason::Invalid)),
-                Some(true) => (),
+        let meta = self
+            .checkpoint(guard, move |tx, _, seal, _| {
+                let fresh_cursor = Cursor {
+                    guard: captured,
+                    offer,
+                    epoch: *uuid::Uuid::new_v4().as_bytes(),
+                    revision: 0,
+                    phase: "empty",
+                    attempt: 0,
+                    tag: [0; 32],
+                };
+                let s = fresh_cursor.guard.scope();
+                match shape(tx, s)? {
+                    None => return Ok(LoadMeta::Ready(Load::Empty(fresh_cursor))),
+                    Some(false) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                    Some(true) => (),
+                }
+                let mut stmt = tx.prepare(
+                    "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
+                        phase, epoch, revision, attempt, header, reservations, tag,
+                        blob_id, raw_bytes, evicted_reason
+                     FROM repl_checkpoints
+                     WHERE language=?7 AND sid=?1 AND cwd=?2 AND home IS ?4",
+                )?;
+                let mut rows = stmt.query(params![
+                    s.sid,
+                    s.cwd,
+                    s.owner,
+                    s.partition.channel(),
+                    s.slot(),
+                    s.version(),
+                    JANET_LANGUAGE
+                ])?;
+                let row = rows.next()?.ok_or(Fault::Stale)?;
+                let scope_matches: bool = row.get(0)?;
+                if !scope_matches {
+                    return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid)));
+                }
+                let phase_str = match row.get_ref(1)?.as_str() {
+                    Ok(p) => p,
+                    Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                match phase_str {
+                    "flight" => return Ok(LoadMeta::Ready(Load::Lost(Reason::InFlight))),
+                    "unavailable" => return Ok(LoadMeta::Ready(Load::Lost(Reason::Unavailable))),
+                    "evicted" => {
+                        let epoch: Vec<u8> = match row.get(2) {
+                            Ok(v) => v,
+                            Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                        };
+                        let revision: u64 = match row.get::<_, i64>(3).ok().and_then(|v| u64::try_from(v).ok()) {
+                            Some(v) if v > 0 => v,
+                            _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                        };
+                        let tag = match row.get_ref(7)?.as_blob() {
+                            Ok(t) if t.len() == 32 => t,
+                            _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                        };
+                        let reason: String = row
+                            .get::<_, Option<String>>(10)?
+                            .unwrap_or_else(|| "checkpoint pruned".into());
+                        if seal
+                            .authenticate_evicted(
+                                EvictedAuthFields {
+                                    language: JANET_LANGUAGE,
+                                    sid: &s.sid,
+                                    cwd: &s.cwd,
+                                    owner: s.owner.as_deref(),
+                                    home: s.partition.channel(),
+                                    slot: s.slot(),
+                                    lease: s.version(),
+                                    epoch: &epoch,
+                                    revision,
+                                    phase: "evicted",
+                                    reason: &reason,
+                                },
+                                Some(tag),
+                            )
+                            .is_err()
+                        {
+                            return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid)));
+                        }
+                        drop(rows);
+                        drop(stmt);
+                        tx.execute(
+                            "DELETE FROM repl_checkpoints
+                             WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4 AND phase='evicted'",
+                            params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
+                        )?;
+                        return Ok(LoadMeta::Ready(Load::Evicted {
+                            cursor: fresh_cursor,
+                            reason,
+                        }));
+                    }
+                    "clean" => {}
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                }
+
+                let mut cursor = fresh_cursor;
+                cursor.phase = "clean";
+                cursor.epoch = match row.get(2) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                cursor.revision = match row.get::<_, i64>(3).ok().and_then(|v| u64::try_from(v).ok()) {
+                    Some(v) if v > 0 => v,
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                cursor.attempt = match row.get::<_, i64>(4).ok().and_then(|v| u64::try_from(v).ok()) {
+                    Some(v) if v > 0 => v,
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let header = match row.get_ref(5)?.as_blob() {
+                    Ok(b) if b.len() <= MAX_HEADER => b.to_vec(),
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let reservations = match row.get_ref(6)?.as_blob() {
+                    Ok(b) if b.len() <= MAX_RESERVATIONS => b.to_vec(),
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let stored_tag: [u8; 32] = match row.get_ref(7)?.as_blob().ok().and_then(|b| b.try_into().ok()) {
+                    Some(t) => t,
+                    None => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let blob_id = match row.get::<_, Option<String>>(8)? {
+                    Some(id) if sidecar::valid_blob_id(&id) => id,
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let raw_bytes: u64 = match row.get::<_, i64>(9).ok().and_then(|v| u64::try_from(v).ok()) {
+                    Some(n) if (1..=MAX_BODY as u64).contains(&n) => n,
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                drop(rows);
+                drop(stmt);
+
+                // Refresh LRU timestamp on clean load.
+                let s = cursor.guard.scope();
+                let _ = tx.execute(
+                    "UPDATE repl_checkpoints SET last_used_at_ms=?1
+                     WHERE language=?2 AND sid=?3 AND cwd=?4 AND home IS ?5 AND phase='clean'",
+                    params![
+                        now_ms() as i64,
+                        JANET_LANGUAGE,
+                        s.sid,
+                        s.cwd,
+                        s.partition.channel()
+                    ],
+                );
+
+                Ok(LoadMeta::NeedSidecar(CleanMeta {
+                    cursor,
+                    header,
+                    reservations,
+                    stored_tag,
+                    blob_id,
+                    raw_bytes,
+                }))
+            })
+            .await?;
+
+        let CleanMeta {
+            mut cursor,
+            header,
+            reservations,
+            stored_tag,
+            blob_id,
+            raw_bytes,
+        } = match meta {
+            LoadMeta::Ready(load) => return Ok(load),
+            LoadMeta::NeedSidecar(clean) => clean,
+        };
+
+        let Some(checkpoints_dir) = self.checkpoints_dir() else {
+            return Ok(Load::Lost(Reason::Invalid));
+        };
+        let registry = std::sync::Arc::clone(&self.janet);
+        let guard_check = guard.clone();
+
+        tokio::task::spawn_blocking(move || {
+            if guard_check.is_revoked() {
+                return Err(Fault::Stale);
             }
-            let mut stmt = tx.prepare(
-                "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
-                    phase, epoch, revision, attempt, header, reservations, body, tag
-                 FROM janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?4",
-            )?;
-            let mut rows = stmt.query(params![
-                s.sid,
-                s.cwd,
-                s.owner,
-                s.partition.channel(),
-                s.slot(),
-                s.version()
-            ])?;
-            let row = rows.next()?.ok_or(Fault::Stale)?;
-            Ok(decode(row, cursor, seal).unwrap_or(Load::Lost(Reason::Invalid)))
+            let Some(seal) = registry.seal() else {
+                return Err(Fault::Private);
+            };
+            let Ok(body) =
+                sidecar::read_sidecar_bounded(&checkpoints_dir, &blob_id, raw_bytes, MAX_BODY)
+            else {
+                return Ok(Load::Lost(Reason::Invalid));
+            };
+            let verified_tag = if sidecar::is_legacy_v2_blob_id(&blob_id) {
+                seal.verify_v2(
+                    (
+                        cursor.guard.scope(),
+                        cursor.offer,
+                        cursor.epoch,
+                        cursor.revision,
+                        cursor.phase,
+                        cursor.attempt,
+                    ),
+                    [&header, &reservations, &body],
+                    &stored_tag,
+                )
+            } else {
+                cursor.auth_v3(
+                    seal,
+                    Some(&blob_id),
+                    raw_bytes,
+                    [&header, &reservations, &body],
+                    Some(&stored_tag),
+                )
+            };
+            let Ok(tag) = verified_tag else {
+                return Ok(Load::Lost(Reason::Invalid));
+            };
+            cursor.tag = tag;
+            let Ok(Header {
+                frontier,
+                generation,
+                usage,
+            }) = serde_json::from_slice(&header)
+            else {
+                return Ok(Load::Lost(Reason::Invalid));
+            };
+            if !valid(frontier, cursor.attempt) || generation == 0 {
+                return Ok(Load::Lost(Reason::Invalid));
+            }
+            if guard_check.is_revoked() {
+                return Err(Fault::Stale);
+            }
+            Ok(Load::Clean(
+                cursor,
+                Verified(
+                    frontier,
+                    ResumeMeta {
+                        generation,
+                        usage,
+                        reservations,
+                    },
+                    body,
+                ),
+            ))
         })
         .await
+        .map_err(|_| Fault::Store)?
     }
 
     pub(crate) async fn begin(
@@ -391,10 +937,15 @@ impl StateStore {
             return Err(Fault::Stale);
         }
         let next = cursor.clone();
-        self.checkpoint(guard, move |tx, seal, _| {
-            next.advance(tx, seal, "flight", [&[]; 3]).map(Flight)
-        })
-        .await
+        let (flight_cursor, old_blob) = self
+            .checkpoint(guard, move |tx, _, seal, _| {
+                next.advance_empty(tx, seal, "flight")
+            })
+            .await?;
+        if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
+            let _ = sidecar::delete_sidecar(&dir, &blob_id);
+        }
+        Ok(Flight(flight_cursor))
     }
 
     pub(crate) async fn finish(
@@ -406,84 +957,241 @@ impl StateStore {
         if !guard.same_epoch(&cursor.guard) {
             return Err(Fault::Stale);
         }
-        self.checkpoint(guard, move |tx, seal, cap| {
-            if let Save::Image {
-                offer,
-                frontier,
-                meta,
-                body,
-            } = save
-            {
-                if offer != cursor.offer
-                    || !valid(frontier, cursor.attempt)
-                    || meta.generation == 0
-                    || !(1..=MAX_BODY).contains(&body.len())
-                {
-                    return Err(Fault::Invalid);
-                }
-                let used: u64 = tx.query_row(
-                    // A malformed payload closes the byte budget; never discount it
-                    // as NULL, a count of Unicode characters, or a prefix before NUL.
-                    "SELECT coalesce(sum(CASE
-                         WHEN typeof(reservations)!='blob' OR typeof(body)!='blob' THEN ?1
-                         WHEN octet_length(reservations)>?2 OR octet_length(body)>?3 THEN ?1
-                         ELSE octet_length(reservations)+octet_length(body) END),0)
-                     FROM janet_checkpoints",
-                    params![cap, MAX_RESERVATIONS, MAX_BODY],
-                    |r| r.get(0),
-                )?;
-                if meta.reservations.len() <= MAX_RESERVATIONS
-                    && (body.len() + meta.reservations.len()) as u64 <= cap.saturating_sub(used)
-                {
-                    let header = serde_json::to_vec(&Header {
-                        frontier,
-                        generation: meta.generation,
-                        usage: meta.usage,
-                    })
-                    .map_err(|_| Fault::Invalid)?;
-                    if header.len() > MAX_HEADER {
-                        return Err(Fault::Invalid);
-                    }
-                    return cursor
-                        .advance(tx, seal, "clean", [&header, &meta.reservations, &body])
-                        .map(Outcome::Clean);
-                }
-                let attempted = used.saturating_add((body.len() + meta.reservations.len()) as u64);
-                return cursor
-                    .advance(tx, seal, "unavailable", [&[]; 3])
-                    .map(|cursor| Outcome::LiveOnly {
-                        cursor,
-                        quota: Some((attempted, cap)),
-                    });
-            }
-            cursor
-                .advance(tx, seal, "unavailable", [&[]; 3])
-                .map(|cursor| Outcome::LiveOnly {
-                    cursor,
-                    quota: None,
+        let Save::Image {
+            offer,
+            frontier,
+            meta,
+            body,
+        } = save
+        else {
+            let (next, old_blob) = self
+                .checkpoint(guard, move |tx, _, seal, _| {
+                    cursor.advance_empty(tx, seal, "unavailable")
                 })
+                .await?;
+            if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
+                let _ = sidecar::delete_sidecar(&dir, &blob_id);
+            }
+            return Ok(Outcome::LiveOnly {
+                cursor: next,
+                quota: None,
+            });
+        };
+
+        if offer != cursor.offer
+            || !valid(frontier, cursor.attempt)
+            || meta.generation == 0
+            || !(1..=MAX_BODY).contains(&body.len())
+        {
+            return Err(Fault::Invalid);
+        }
+
+        // If reservations exceed the per-row cap, transition cleanly to LiveOnly without writing a sidecar.
+        if meta.reservations.len() > MAX_RESERVATIONS {
+            let raw_plus_res = (body.len() + meta.reservations.len()) as u64;
+            let (next, cap, old_blob) = self
+                .checkpoint(guard, move |tx, _, seal, cfg| {
+                    let cap = effective_checkpoint_cap(cfg);
+                    let (next, old_blob) = cursor.advance_empty(tx, seal, "unavailable")?;
+                    Ok((next, cap, old_blob))
+                })
+                .await?;
+            if let (Some(dir), Some(blob_id)) = (self.checkpoints_dir(), old_blob) {
+                let _ = sidecar::delete_sidecar(&dir, &blob_id);
+            }
+            return Ok(Outcome::LiveOnly {
+                cursor: next,
+                quota: Some((raw_plus_res, cap)),
+            });
+        }
+
+        let header = serde_json::to_vec(&Header {
+            frontier,
+            generation: meta.generation,
+            usage: meta.usage,
+        })
+        .map_err(|_| Fault::Invalid)?;
+        if header.len() > MAX_HEADER {
+            return Err(Fault::Invalid);
+        }
+
+        let next_revision = cursor.revision.checked_add(1).ok_or(Fault::Invalid)?;
+        let raw_bytes = body.len() as u64;
+        let blob_id = sidecar::fresh_blob_id();
+        let checkpoints_dir = self.checkpoints_dir().ok_or(Fault::Private)?;
+        let registry = std::sync::Arc::clone(&self.janet);
+        let guard_bg = guard.clone();
+        let cursor_bg = cursor.clone();
+        let header_bg = header.clone();
+        let reservations_bg = meta.reservations.clone();
+        let blob_id_bg = blob_id.clone();
+        let dir_bg = checkpoints_dir.clone();
+
+        // Off-actor: streaming HMAC + zstd compression + fsync + atomic rename.
+        let (new_tag, compressed_bytes) = tokio::task::spawn_blocking(move || {
+            if guard_bg.is_revoked() {
+                return Err(Fault::Stale);
+            }
+            let seal = registry.seal().ok_or(Fault::Private)?;
+            let tag = seal.authenticate(
+                AuthV3Fields {
+                    language: JANET_LANGUAGE,
+                    scope: cursor_bg.guard.scope(),
+                    offer: cursor_bg.offer,
+                    epoch: cursor_bg.epoch,
+                    revision: next_revision,
+                    phase: "clean",
+                    attempt: cursor_bg.attempt,
+                    blob_id: Some(&blob_id_bg),
+                    raw_bytes,
+                },
+                [&header_bg, &reservations_bg, &body],
+                None,
+            )?;
+            let compressed = sidecar::write_sidecar(&dir_bg, &blob_id_bg, &body)?;
+            drop(body);
+            if guard_bg.is_revoked() {
+                let _ = sidecar::delete_sidecar(&dir_bg, &blob_id_bg);
+                return Err(Fault::Stale);
+            }
+            Ok((tag, compressed))
         })
         .await
+        .map_err(|_| Fault::Store)??;
+
+        // Fast metadata-only transaction on the SQLite actor with commit-time 4-tier LRU eviction.
+        let blob_id_tx = blob_id.clone();
+        let commit_res = self
+            .checkpoint(guard, move |tx, reg, seal, cfg| {
+                let cap = effective_checkpoint_cap(cfg);
+                let used: u64 = tx.query_row(
+                    // Malformed rows close the budget safely so damaged SQLite storage classes
+                    // can never be discounted as zero bytes.
+                    "SELECT coalesce(sum(CASE
+                         WHEN typeof(reservations)!='blob' OR octet_length(reservations)>?2 THEN ?1
+                         WHEN typeof(compressed_bytes)!='integer' OR compressed_bytes<0 THEN ?1
+                         WHEN typeof(raw_bytes)!='integer' OR raw_bytes<0 OR raw_bytes>?3 THEN ?1
+                         WHEN phase='clean' AND (typeof(blob_id)!='text' OR octet_length(blob_id)>?4) THEN ?1
+                         WHEN phase='clean' THEN compressed_bytes
+                         ELSE 0 END), 0)
+                     FROM repl_checkpoints",
+                    params![cap as i64, MAX_RESERVATIONS, MAX_BODY as i64, MAX_BLOB_ID],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .max(0) as u64;
+
+                let mut evicted_blobs: Vec<String> = Vec::new();
+                let mut effective_used = used;
+
+                if compressed_bytes > cap.saturating_sub(effective_used) {
+                    let needed = effective_used
+                        .saturating_add(compressed_bytes)
+                        .saturating_sub(cap);
+                    let candidates = collect_evictable_candidates(tx, reg, now_ms())?;
+                    let total_evictable: u64 = candidates
+                        .iter()
+                        .map(|c| c.compressed_bytes)
+                        .fold(0u64, u64::saturating_add);
+                    if total_evictable >= needed {
+                        let mut freed = 0u64;
+                        for cand in candidates {
+                            if freed >= needed {
+                                break;
+                            }
+                            if cand.tier == 1 {
+                                if let Some(b) = mark_hibernated_evicted(
+                                    tx,
+                                    Some(seal),
+                                    &cand,
+                                    "checkpoint pruned after disk cap",
+                                )
+                                .map_err(|_| Fault::Store)?
+                                {
+                                    evicted_blobs.push(b);
+                                }
+                            } else {
+                                tx.execute(
+                                    "DELETE FROM repl_checkpoints WHERE rowid = ?1",
+                                    params![cand.rowid],
+                                )?;
+                                if let Some(b) = cand.blob_id {
+                                    evicted_blobs.push(b);
+                                }
+                            }
+                            freed = freed.saturating_add(cand.compressed_bytes);
+                        }
+                        effective_used = effective_used.saturating_sub(freed);
+                    }
+                }
+
+                if compressed_bytes <= cap.saturating_sub(effective_used) {
+                    let next = cursor.commit_clean(
+                        tx,
+                        &header,
+                        &meta.reservations,
+                        new_tag,
+                        &blob_id_tx,
+                        raw_bytes,
+                        compressed_bytes,
+                    )?;
+                    Ok((Outcome::Clean(next), evicted_blobs, false))
+                } else {
+                    let attempted = effective_used.saturating_add(compressed_bytes);
+                    let (next, prev_blob) = cursor.advance_empty(tx, seal, "unavailable")?;
+                    if let Some(b) = prev_blob {
+                        evicted_blobs.push(b);
+                    }
+                    Ok((
+                        Outcome::LiveOnly {
+                            cursor: next,
+                            quota: Some((attempted, cap)),
+                        },
+                        evicted_blobs,
+                        true,
+                    ))
+                }
+            })
+            .await;
+
+        match commit_res {
+            Ok((outcome, evicted_blobs, discard_new)) => {
+                if discard_new {
+                    let _ = sidecar::delete_sidecar(&checkpoints_dir, &blob_id);
+                }
+                sidecar::delete_sidecars(Some(&checkpoints_dir), &evicted_blobs);
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = sidecar::delete_sidecar(&checkpoints_dir, &blob_id);
+                Err(err)
+            }
+        }
     }
 
     pub(crate) async fn forget(&self, guard: &ScopeGuard) -> Result<()> {
         let guard = guard.clone();
         let (reply, rx) = oneshot::channel();
+        let checkpoints_dir = self.checkpoints_dir();
         self.janet_command(move |db, _, _, _| {
             let result = guard.transaction(db, |tx| {
                 let s = guard.scope();
-                super::revoke_all(
+                super::revoke_checkpoints(
                     tx,
-                    "janet_checkpoints WHERE sid=?1 AND cwd=?2 AND home IS ?3",
-                    params![s.sid, s.cwd, s.partition.channel()],
+                    "language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
+                    params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
                 )
                 .map_err(|_| Fault::Store)
             });
-            if result.is_ok() {
-                // All queued users share this epoch. Never retire a later reattachment.
-                guard.retire();
-            }
-            let _ = reply.send(result);
+            let res = match result {
+                Ok(blobs) => {
+                    sidecar::delete_sidecars(checkpoints_dir.as_deref(), &blobs);
+                    // All queued users share this epoch. Never retire a later reattachment.
+                    guard.retire();
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            let _ = reply.send(res);
         })?;
         rx.await.map_err(|_| Fault::Store)?
     }

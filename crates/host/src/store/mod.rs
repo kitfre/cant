@@ -355,6 +355,7 @@ enum StoreCmd {
     Gc {
         dry_run: bool,
         include_ephemeral: bool,
+        full_vacuum: bool,
         reply: Sender<Result<GcReport, String>>,
     },
     Search {
@@ -670,14 +671,20 @@ impl StateStore {
         self.ask(|reply| StoreCmd::Gc {
             dry_run,
             include_ephemeral: true,
+            full_vacuum: true,
             reply,
         })
     }
 
-    pub(crate) fn run_gc_without_ephemeral(&self, dry_run: bool) -> Result<GcReport, String> {
+    pub(crate) fn run_gc_without_ephemeral(
+        &self,
+        dry_run: bool,
+        full_vacuum: bool,
+    ) -> Result<GcReport, String> {
         self.ask(|reply| StoreCmd::Gc {
             dry_run,
             include_ephemeral: false,
+            full_vacuum,
             reply,
         })
     }
@@ -897,6 +904,10 @@ fn run_actor(
     rx: Receiver<StoreCmd>,
     janet: std::sync::Arc<janet::Registry>,
 ) {
+    let checkpoints_dir = db_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|d| d.join("checkpoints"));
     while let Ok(cmd) = rx.recv() {
         match cmd {
             StoreCmd::Write(first_op) => {
@@ -913,16 +924,18 @@ fn run_actor(
                         Err(_) => break,
                     }
                 }
-                if let Err(e) = apply_batch(
+                match apply_batch_collecting(
                     &mut conn,
                     &blobs,
                     &batch,
                     cfg.max_context_frames_per_session,
                 ) {
-                    eprintln!("cant-store write error: {e}");
-                } else {
-                    for op in &batch {
-                        janet.committed(&conn, op);
+                    Err(e) => eprintln!("cant-store write error: {e}"),
+                    Ok(revoked_blobs) => {
+                        janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &revoked_blobs);
+                        for op in &batch {
+                            janet.committed(&conn, op);
+                        }
                     }
                 }
                 if let Some(next) = deferred {
@@ -931,6 +944,7 @@ fn run_actor(
                         &mut conn,
                         db_path.as_deref(),
                         &blobs,
+                        checkpoints_dir.as_deref(),
                         driver_sessions_dir.as_deref(),
                         &cfg,
                         &janet,
@@ -945,6 +959,7 @@ fn run_actor(
                     &mut conn,
                     db_path.as_deref(),
                     &blobs,
+                    checkpoints_dir.as_deref(),
                     driver_sessions_dir.as_deref(),
                     &cfg,
                     &janet,
@@ -956,11 +971,13 @@ fn run_actor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control(
     cmd: StoreCmd,
     conn: &mut Connection,
     db_path: Option<&Path>,
     blobs: &BlobStore,
+    checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
     janet: &janet::Registry,
@@ -973,15 +990,19 @@ fn handle_control(
         // run_actor always handles Write itself, including deferred batches.
         StoreCmd::Write(_) => unreachable!("batched by run_actor"),
         StoreCmd::Commit { op, reply } => {
-            let result = apply_batch(
+            let result = match apply_batch_collecting(
                 conn,
                 blobs,
                 std::slice::from_ref(&op),
                 cfg.max_context_frames_per_session,
-            );
-            if result.is_ok() {
-                janet.committed(conn, &op);
-            }
+            ) {
+                Ok(revoked_blobs) => {
+                    janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
+                    janet.committed(conn, &op);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
             let _ = reply.send(result);
             false
         }
@@ -1040,17 +1061,21 @@ fn handle_control(
             let _ = reply.send(compute_stats(
                 conn,
                 db_path,
-                blobs.blobs_dir(),
+                blobs,
+                checkpoints_dir,
                 driver_sessions_dir,
                 cfg,
+                Some(janet),
+                now_ms(),
             ));
             false
         }
         StoreCmd::DeleteChannel { id, reply } => {
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
-                gc::delete_channel_and_fts(&tx, &id)?;
+                let revoked_blobs = gc::delete_channel_and_fts(&tx, &id)?;
                 tx.commit().map_err(|e| e.to_string())?;
+                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1065,8 +1090,10 @@ fn handle_control(
         } => {
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
-                gc::reset_session_tx(&tx, &session_id, status_to_str(status), updated_at)?;
+                let revoked_blobs =
+                    gc::reset_session_tx(&tx, &session_id, status_to_str(status), updated_at)?;
                 tx.commit().map_err(|e| e.to_string())?;
+                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_owner(&session_id);
                 Ok(())
             })();
@@ -1084,7 +1111,7 @@ fn handle_control(
             let result = (|| {
                 let tx = conn.transaction().map_err(|e| e.to_string())?;
                 let id = channel.id.clone();
-                gc::reset_channel_tx(
+                let mut revoked_blobs = gc::reset_channel_tx(
                     &tx,
                     &channel,
                     retained.as_ref(),
@@ -1092,13 +1119,15 @@ fn handle_control(
                     &reset_session_ids,
                     status_to_str(reset_status),
                 )?;
-                apply_op(
+                apply_op_collecting(
                     &tx,
                     blobs,
                     &StoreOp::UpsertChannel(*channel),
                     cfg.max_context_frames_per_session,
+                    &mut revoked_blobs,
                 )?;
                 tx.commit().map_err(|e| e.to_string())?;
+                janet::sidecar::delete_sidecars(checkpoints_dir, &revoked_blobs);
                 janet.revoke_home(&id);
                 Ok(())
             })();
@@ -1108,18 +1137,22 @@ fn handle_control(
         StoreCmd::Gc {
             dry_run,
             include_ephemeral,
+            full_vacuum,
             reply,
         } => {
             let result = run_gc_with_options(
                 conn,
                 db_path,
                 blobs,
+                checkpoints_dir,
                 driver_sessions_dir,
                 cfg,
+                Some(janet),
                 GcOptions {
                     now_ms: now_ms(),
                     dry_run,
                     include_ephemeral,
+                    full_vacuum,
                 },
             );
             if !dry_run {
@@ -1143,9 +1176,14 @@ fn handle_control(
         StoreCmd::Shutdown(reply) => {
             janet.revoke_all();
             if db_path.is_some() {
+                let freelist: u64 = conn
+                    .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let pages = freelist.min(gc::PERIODIC_VACUUM_MAX_PAGES);
+                gc::run_incremental_vacuum(conn, Some(pages));
                 let _ = conn.execute_batch(
                     "PRAGMA wal_checkpoint(TRUNCATE);
-                     PRAGMA incremental_vacuum(256);
                      PRAGMA optimize;",
                 );
             }
@@ -1165,20 +1203,31 @@ fn record_blob_meta(conn: &Connection, hash: &str, raw_bytes: usize, compressed_
     );
 }
 
+fn apply_batch_collecting(
+    conn: &mut Connection,
+    blobs: &BlobStore,
+    ops: &[StoreOp],
+    max_context_frames: usize,
+) -> Result<Vec<String>, String> {
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("begin write tx: {e}"))?;
+    let mut revoked_blobs = Vec::new();
+    for op in ops {
+        apply_op_collecting(&tx, blobs, op, max_context_frames, &mut revoked_blobs)?;
+    }
+    tx.commit().map_err(|e| format!("commit write tx: {e}"))?;
+    Ok(revoked_blobs)
+}
+
+#[cfg(test)]
 fn apply_batch(
     conn: &mut Connection,
     blobs: &BlobStore,
     ops: &[StoreOp],
     max_context_frames: usize,
 ) -> Result<(), String> {
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("begin write tx: {e}"))?;
-    for op in ops {
-        apply_op(&tx, blobs, op, max_context_frames)?;
-    }
-    tx.commit().map_err(|e| format!("commit write tx: {e}"))?;
-    Ok(())
+    apply_batch_collecting(conn, blobs, ops, max_context_frames).map(|_| ())
 }
 
 impl ChannelRow {
@@ -1286,11 +1335,62 @@ fn revoke_all(
     Ok(())
 }
 
+/// Delete matching rows from `repl_checkpoints`, verifying the postcondition so a
+/// trigger cannot silently ignore revocation, and return their sidecar `blob_id`s
+/// for post-commit file cleanup.
+fn revoke_checkpoints(
+    conn: &Connection,
+    where_clause: &'static str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<String>, String> {
+    let mut blob_ids = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT blob_id FROM repl_checkpoints WHERE blob_id IS NOT NULL AND ({where_clause})"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(args, |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for id in rows.flatten() {
+            blob_ids.push(id);
+        }
+    }
+    conn.execute(
+        &format!("DELETE FROM repl_checkpoints WHERE {where_clause}"),
+        args,
+    )
+    .map_err(|e| e.to_string())?;
+    let remaining: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM repl_checkpoints WHERE {where_clause})"),
+            args,
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if remaining {
+        return Err("Revocation rejected".into());
+    }
+    Ok(blob_ids)
+}
+
 fn apply_op(
     conn: &Connection,
     blobs: &BlobStore,
     op: &StoreOp,
     max_context_frames: usize,
+) -> Result<(), String> {
+    let mut ignored = Vec::new();
+    apply_op_collecting(conn, blobs, op, max_context_frames, &mut ignored)
+}
+
+fn apply_op_collecting(
+    conn: &Connection,
+    blobs: &BlobStore,
+    op: &StoreOp,
+    max_context_frames: usize,
+    revoked_blobs: &mut Vec<String>,
 ) -> Result<(), String> {
     match op {
         StoreOp::MountPrelude(p) => {
@@ -1319,7 +1419,7 @@ fn apply_op(
         }
         StoreOp::LeaveRoom(row, sid) => {
             gc::prune_recovery_child(conn, sid, Some(&row.id))?;
-            apply_op(
+            apply_op_collecting(
                 conn,
                 blobs,
                 &if row.protected() {
@@ -1328,6 +1428,7 @@ fn apply_op(
                     StoreOp::UpsertChannel(row.clone())
                 },
                 max_context_frames,
+                revoked_blobs,
             )?;
             conn.execute(
                 "UPDATE sessions SET left_room=1 WHERE id=?1 AND channel_id=?2",
@@ -1342,11 +1443,11 @@ fn apply_op(
                 )
                 .map_err(|e| e.to_string())?;
             if home {
-                revoke_all(
+                revoked_blobs.extend(revoke_checkpoints(
                     conn,
-                    "janet_checkpoints WHERE home=?1 AND owner=?2",
+                    "home=?1 AND owner=?2",
                     params![row.id, sid],
-                )?;
+                )?);
             }
             let room = (!home).then_some(row.id.as_str());
             revoke_all(
@@ -1362,12 +1463,12 @@ fn apply_op(
         } => {
             gc::prune_recovery_child(conn, session_id, None)?;
             // A managed home requires membership even in a public room.
-            revoke_all(
+            revoked_blobs.extend(revoke_checkpoints(
                 conn,
-                "janet_checkpoints WHERE owner=?1 AND home IS NOT NULL AND
+                "owner=?1 AND home IS NOT NULL AND
                  (NOT ?2 OR home IN (SELECT id FROM channels WHERE private=0))",
                 params![session_id, public_only],
-            )?;
+            )?);
             revoke_all(
                 conn,
                 "room_env_watches WHERE watcher_session_id=?1 AND
@@ -1382,7 +1483,7 @@ fn apply_op(
         }
         StoreOp::Atomic(ops) => {
             for op in ops {
-                apply_op(conn, blobs, op, max_context_frames)?;
+                apply_op_collecting(conn, blobs, op, max_context_frames, revoked_blobs)?;
             }
         }
         StoreOp::DisarmWatch(key) => {
@@ -1533,7 +1634,7 @@ fn apply_op(
             .map_err(|e| format!("upsert channel {}: {e}", row.id))?;
             require_one(n, "upsert channel")?;
             if row.closed {
-                revoke_all(conn, "janet_checkpoints WHERE home = ?1", params![row.id])?;
+                revoked_blobs.extend(revoke_checkpoints(conn, "home = ?1", params![row.id])?);
                 revoke_all(conn, "room_env_watches WHERE managed_session_id IN (SELECT id FROM sessions WHERE channel_id=?1)", params![row.id])?;
                 revoke_all(
                     conn,
@@ -1549,13 +1650,13 @@ fn apply_op(
             {
                 // The original viewer and (for aliases) the managed home owner
                 // must both still be admitted. Never revive an image on rejoin.
-                revoke_all(
+                revoked_blobs.extend(revoke_checkpoints(
                     conn,
-                    "janet_checkpoints WHERE home=?1 AND
+                    "home=?1 AND
                      (sid NOT IN (SELECT value FROM json_each(?2)) OR
                      (owner IS NOT NULL AND owner NOT IN (SELECT value FROM json_each(?2))))",
                     params![row.id, members_json],
-                )?;
+                )?);
             }
             if matches!(op, StoreOp::PrivatizeChannel(_)) {
                 revoke_all(
@@ -1832,6 +1933,7 @@ fn apply_op(
             require_one(n, "stop session")?;
         }
         StoreOp::DeleteSession(session_id) => {
+            revoked_blobs.extend(revoke_checkpoints(conn, "owner = ?1", params![session_id])?);
             let n = conn
                 .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
                 .map_err(|e| format!("delete session {session_id}: {e}"))?;
@@ -2920,7 +3022,7 @@ mod tests {
              VALUES ('orchard','room',1,1,json_array('chief','guest'));
              INSERT INTO sessions(id,driver,cwd,channel_id,created_at,updated_at)
              VALUES ('chief','demo','/workspace/demo','orchard',1,1);
-             INSERT INTO janet_checkpoints(sid,cwd,home,owner) VALUES
+             INSERT INTO repl_checkpoints(sid,cwd,home,owner) VALUES
              ('guest','/workspace/demo',NULL,NULL),
              ('guest','/workspace/demo','orchard',NULL),
              ('codex-demo','/workspace/demo','orchard','chief'),
@@ -2928,17 +3030,17 @@ mod tests {
         )
         .unwrap();
         for home in [None, Some("orchard")] {
-            assert!(db.execute("INSERT INTO janet_checkpoints(sid,cwd,home) VALUES ('guest','/workspace/demo',?1)", [home]).is_err());
+            assert!(db.execute("INSERT INTO repl_checkpoints(sid,cwd,home) VALUES ('guest','/workspace/demo',?1)", [home]).is_err());
         }
         let count = |db: &Connection| {
-            db.query_row("SELECT count(*) FROM janet_checkpoints", [], |r| {
+            db.query_row("SELECT count(*) FROM repl_checkpoints", [], |r| {
                 r.get::<_, usize>(0)
             })
             .unwrap()
         };
         let mut row = load_comms(&db, &blobs).unwrap().channels.remove(0).row;
         row.visibility = ChannelVisibility::Private;
-        db.execute_batch("CREATE TRIGGER reject BEFORE DELETE ON janet_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        db.execute_batch("CREATE TRIGGER reject BEFORE DELETE ON repl_checkpoints BEGIN SELECT RAISE(IGNORE); END;").unwrap();
         assert!(apply_batch(
             &mut db,
             &blobs,
@@ -2980,7 +3082,7 @@ mod tests {
         .unwrap();
         assert_eq!(count(&db), 1);
         assert!(db
-            .query_row("SELECT home IS NULL FROM janet_checkpoints", [], |r| r
+            .query_row("SELECT home IS NULL FROM repl_checkpoints", [], |r| r
                 .get::<_, bool>(0))
             .unwrap());
     }
@@ -3651,7 +3753,7 @@ mod tests {
             conn.execute_batch(
                 "DROP INDEX idx_channels_ephemeral_updated;
                  ALTER TABLE channels DROP COLUMN ephemeral;
-                 DROP TABLE janet_checkpoints;
+                 DROP TABLE repl_checkpoints;
                  ALTER TABLE session_activities DROP COLUMN display_json;
                  ALTER TABLE session_activities DROP COLUMN language;
                  DROP TABLE context_compaction_ceilings;
@@ -4073,5 +4175,293 @@ mod tests {
             .iter()
             .any(|c| c.row.id == "ch-no-ttl"));
         store_disabled.shutdown();
+    }
+
+    #[test]
+    fn gc_fixes_all_four_disk_leaks_and_dry_run_is_non_mutating() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let data_dir = dir.path().canonicalize().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(data_dir.clone()),
+            max_total_mb: 256,
+            repl_snapshots_max_mb: 64,
+            stopped_session_ttl_days: 14,
+            hibernated_checkpoint_ttl_days: 7,
+            standalone_checkpoint_ttl_days: 3,
+            blob_ttl_days: 365, // isolate stopped-session pruning from blob_ttl
+            ..Default::default()
+        };
+        let (store, _) = StateStore::open(&cfg).expect("open store");
+        store.enable_janet().unwrap();
+
+        let now = now_ms();
+        let old_20d = now.saturating_sub(20 * 24 * 60 * 60 * 1000) as i64;
+        let old_10d = now.saturating_sub(10 * 24 * 60 * 60 * 1000) as i64;
+        let old_5d = now.saturating_sub(5 * 24 * 60 * 60 * 1000) as i64;
+
+        // Seed rooms, sessions, chat messages, turns, and large activities with blobs.
+        let db = Connection::open(data_dir.join("cant.db")).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO channels(id,kind,closed,pinned,members_json,created_at,updated_at) VALUES
+             ('ch-open','room',0,0,json_array('sess-stop-open','sess-hib-old'),1,{now}),
+             ('ch-pin','room',0,1,json_array('sess-stop-pin'),1,{now});
+             INSERT INTO sessions(id,driver,cwd,channel_id,status,created_at,updated_at) VALUES
+             ('sess-stop-open','pi','/workspace/demo','ch-open','stopped',1,{old_20d}),
+             ('sess-stop-pin','pi','/workspace/demo','ch-pin','stopped',1,{old_20d}),
+             ('sess-hib-old','pi','/workspace/demo','ch-open','hibernated',1,{old_10d});
+             INSERT INTO channel_messages(channel_id,seq,from_id,from_handle,body,timestamp_ms) VALUES
+             ('ch-open',1,'guide','guide','keep this chat',{old_20d});
+             INSERT INTO session_turns(session_id,seq,role,text,timestamp_ms) VALUES
+             ('sess-stop-open',1,'user','keep this turn',{old_20d});"
+        ))
+        .unwrap();
+
+        // Leak 1: create a sizable SQLite freelist (> 200 pages) by inserting & deleting rows.
+        db.execute_batch(
+            "CREATE TABLE _tmp_bloat(id INTEGER PRIMARY KEY, payload BLOB);
+             WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 300)
+             INSERT INTO _tmp_bloat SELECT x, randomblob(4096) FROM cnt;
+             DROP TABLE _tmp_bloat;",
+        )
+        .unwrap();
+        let freelist_before: u64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+            .unwrap() as u64;
+        assert!(
+            freelist_before >= 200,
+            "expected substantial freelist, got {freelist_before}"
+        );
+
+        // Leak 2: stopped open-room session vs stopped pinned-room session artifacts.
+        let long_out = "x".repeat(40_000);
+        store.send(StoreOp::InsertActivity {
+            session_id: "sess-stop-open".into(),
+            turn_seq: 1,
+            call_id: Some("c1".into()),
+            kind: "repl".into(),
+            summary: "big".into(),
+            code: Some("1".into()),
+            language: Some("janet".into()),
+            output: Some(long_out.clone()),
+            display: None,
+            is_error: false,
+            timestamp_ms: now,
+        });
+        store.send(StoreOp::InsertActivity {
+            session_id: "sess-stop-pin".into(),
+            turn_seq: 1,
+            call_id: Some("c2".into()),
+            kind: "repl".into(),
+            summary: "big".into(),
+            code: Some("1".into()),
+            language: Some("janet".into()),
+            output: Some(long_out),
+            display: None,
+            is_error: false,
+            timestamp_ms: now,
+        });
+        store.flush();
+
+        let pi_dir = data_dir.join("driver-sessions").join("pi");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let pi_stop_open = pi_dir.join("sess-stop-open.jsonl");
+        let pi_stop_pin = pi_dir.join("sess-stop-pin.jsonl");
+        let pi_ghost_old = pi_dir.join("ghost-old.jsonl");
+        let pi_ghost_fresh = pi_dir.join("ghost-fresh.jsonl");
+        std::fs::write(&pi_stop_open, vec![b'a'; 8192]).unwrap();
+        std::fs::write(&pi_stop_pin, vec![b'b'; 8192]).unwrap();
+        std::fs::write(&pi_ghost_old, vec![b'c'; 8192]).unwrap();
+        std::fs::write(&pi_ghost_fresh, vec![b'd'; 4096]).unwrap();
+
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pi_ghost_old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        // Leak 4: expired unowned checkpoint, expired hibernated checkpoint, stopped checkpoint,
+        // pinned checkpoint, plus orphan >1h and fresh <1h `.ckpt.zst` files.
+        let ckpt_dir = data_dir.join("checkpoints");
+        let mk_ckpt = |sid: &str,
+                       owner: Option<&str>,
+                       home: Option<&str>,
+                       ts: i64|
+         -> (String, PathBuf) {
+            let bid = janet::sidecar::fresh_blob_id();
+            let comp = janet::sidecar::write_sidecar(&ckpt_dir, &bid, &vec![0x33u8; 8192]).unwrap();
+            db.execute(
+                "INSERT INTO repl_checkpoints(
+                    language,sid,cwd,owner,home,epoch,revision,phase,attempt,header,reservations,tag,
+                    blob_id,raw_bytes,compressed_bytes,created_at_ms,last_used_at_ms
+                 ) VALUES ('janet',?1,'/workspace/demo',?2,?3,zeroblob(16),1,'clean',1,x'',x'',zeroblob(32),?4,8192,?5,?6,?6)",
+                params![sid, owner, home, bid, comp as i64, ts],
+            )
+            .unwrap();
+            let p = janet::sidecar::blob_path(&ckpt_dir, &bid).unwrap();
+            (bid, p)
+        };
+        let (_b1, ckpt_stop_open) = mk_ckpt(
+            "sess-stop-open",
+            Some("sess-stop-open"),
+            Some("ch-open"),
+            old_20d,
+        );
+        let (_b2, ckpt_stop_pin) = mk_ckpt(
+            "sess-stop-pin",
+            Some("sess-stop-pin"),
+            Some("ch-pin"),
+            old_20d,
+        );
+        let (_b3, ckpt_hib_old) = mk_ckpt(
+            "sess-hib-old",
+            Some("sess-hib-old"),
+            Some("ch-open"),
+            old_10d,
+        );
+        let (_b4, ckpt_unowned_old) = mk_ckpt("standalone-old", None, None, old_5d);
+
+        let orphan_old_id = janet::sidecar::fresh_blob_id();
+        janet::sidecar::write_sidecar(&ckpt_dir, &orphan_old_id, b"orphan-old").unwrap();
+        let orphan_old_path = janet::sidecar::blob_path(&ckpt_dir, &orphan_old_id).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan_old_path)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        let orphan_fresh_id = janet::sidecar::fresh_blob_id();
+        janet::sidecar::write_sidecar(&ckpt_dir, &orphan_fresh_id, b"orphan-fresh").unwrap();
+        let orphan_fresh_path = janet::sidecar::blob_path(&ckpt_dir, &orphan_fresh_id).unwrap();
+
+        // Check upgraded `storage_stats()`.
+        let stats = store.storage_stats().expect("storage_stats");
+        assert!(stats.db_freelist_bytes > 0);
+        assert!(stats.reclaimable_bytes > stats.db_freelist_bytes);
+        assert_eq!(stats.repl_checkpoints.active_count, 1); // pinned checkpoint
+        assert_eq!(stats.repl_checkpoints.hibernated_count, 1);
+        assert_eq!(stats.repl_checkpoints.stopped_count, 1);
+        assert_eq!(stats.repl_checkpoints.standalone_count, 1);
+        assert!(!stats.repl_checkpoints.top_largest.is_empty());
+        assert_eq!(stats.driver_sessions.orphan_files, 2);
+        assert_eq!(stats.driver_sessions.stopped_files, 2);
+
+        let freelist_before_dry: u64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+            .unwrap() as u64;
+        assert!(freelist_before_dry >= 200);
+        // Dry-run GC previews accurately and mutates ZERO files/rows.
+        let dry = store.run_gc(true).expect("gc dry-run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.pruned_stopped_sessions, 1);
+        assert_eq!(dry.pruned_checkpoints, 3); // stop-open + hib-old + standalone-old
+        assert_eq!(dry.orphan_driver_session_files, 1); // only >1h ghost-old
+        assert_eq!(dry.orphan_checkpoint_files, 1); // only >1h orphan_old
+        assert!(dry.freelist_reclaimed_bytes > 0);
+        assert!(dry.freed_bytes > dry.freelist_reclaimed_bytes);
+        assert!(pi_stop_open.exists() && pi_ghost_old.exists() && pi_ghost_fresh.exists());
+        assert!(ckpt_stop_open.exists() && ckpt_hib_old.exists() && ckpt_unowned_old.exists());
+        assert!(orphan_old_path.exists() && orphan_fresh_path.exists());
+        let freelist_after_dry: u64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+            .unwrap() as u64;
+        assert_eq!(freelist_after_dry, freelist_before_dry);
+
+        // Real GC executes full reclaim cleanly!
+        let applied = store.run_gc(false).expect("gc apply");
+        assert!(!applied.dry_run);
+        assert_eq!(applied.pruned_stopped_sessions, 1);
+        assert_eq!(applied.pruned_checkpoints, 3);
+        assert_eq!(applied.orphan_driver_session_files, 1);
+        assert_eq!(applied.orphan_checkpoint_files, 1);
+        assert!(applied.freelist_reclaimed_bytes > 0);
+
+        // 1) Freelist reclaimed completely!
+        let freelist_after: u64 = db
+            .pragma_query_value(None, "freelist_count", |r| r.get::<_, i64>(0))
+            .unwrap() as u64;
+        assert_eq!(
+            freelist_after, 0,
+            "explicit gc must reclaim entire freelist"
+        );
+
+        // 2) Stopped open-room artifacts pruned while session row, chat messages, and turns survive;
+        //    pinned channel artifacts stay completely untouched!
+        assert!(!pi_stop_open.exists());
+        assert!(!ckpt_stop_open.exists());
+        assert!(pi_stop_pin.exists());
+        assert!(ckpt_stop_pin.exists());
+        let open_sess_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id='sess-stop-open')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let chat_count: u64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM channel_messages WHERE channel_id='ch-open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let turn_count: u64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM session_turns WHERE session_id='sess-stop-open'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (open_blob, open_preview_len): (Option<String>, usize) = db
+            .query_row(
+                "SELECT output_blob_hash, octet_length(output_preview) FROM session_activities WHERE session_id='sess-stop-open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let pin_blob: Option<String> = db
+            .query_row(
+                "SELECT output_blob_hash FROM session_activities WHERE session_id='sess-stop-pin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(open_sess_exists && chat_count == 1 && turn_count == 1);
+        assert!(open_blob.is_none());
+        assert!(open_preview_len <= 1024);
+        assert!(pin_blob.is_some());
+
+        // 3) Hibernated expired checkpoint marked phase='evicted' and sidecar deleted.
+        let hib_phase: String = db
+            .query_row(
+                "SELECT phase FROM repl_checkpoints WHERE sid='sess-hib-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hib_phase, "evicted");
+        assert!(!ckpt_hib_old.exists());
+
+        // 4) Unowned expired checkpoint & >1h orphans deleted; <1h fresh orphans preserved!
+        assert!(!ckpt_unowned_old.exists());
+        assert!(!pi_ghost_old.exists());
+        assert!(
+            pi_ghost_fresh.exists(),
+            "fresh <1h orphan .jsonl must be preserved"
+        );
+        assert!(!orphan_old_path.exists());
+        assert!(
+            orphan_fresh_path.exists(),
+            "fresh <1h orphan .ckpt.zst must be preserved"
+        );
+
+        store.shutdown();
     }
 }

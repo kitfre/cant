@@ -261,6 +261,8 @@ impl Stage {
                 ws.generation = generation;
                 *ws.meta.contracts.lock().unwrap() = locks;
                 d.restored = true;
+            } else if let Some(reason) = opened.evicted_reason {
+                d.pending_notice = Some(DurabilityNotice::Evicted(reason));
             }
             ws.executor = Some(opened.executor);
             ws.next_submission = opened.frontier.submission;
