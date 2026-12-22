@@ -126,8 +126,7 @@ pub(super) fn check_files(dir: &Path, require_db: bool) -> Result<()> {
 }
 
 impl Seal {
-    pub(super) fn open(dir: &Path, db: &Connection) -> Result<Self> {
-        check_files(dir, true)?;
+    fn host_identity() -> Result<([u8; 32], Vec<[u8; 32]>)> {
         static HOST: OnceLock<Option<[u8; 32]>> = OnceLock::new();
         let host = HOST
             .get_or_init(|| {
@@ -141,6 +140,36 @@ impl Seal {
             })
             .ok_or(Fault::Private)?;
         let previous = previous_hosts(host, option_env!("CANT_BUILD_JANET_PRODUCERS"))?;
+        Ok((host, previous))
+    }
+
+    /// Read-only open of an existing private `janet.key` without ever creating
+    /// one. Used by GC when `enable_janet()` has not been invoked on this store.
+    pub(in crate::store) fn try_open_existing(dir: &Path) -> Option<Self> {
+        check_files(dir, false).ok()?;
+        let (host, previous) = Self::host_identity().ok()?;
+        let path = dir.join("janet.key");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !private_key(&meta) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        file.read_exact(&mut bytes).ok()?;
+        Some(Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
+            host,
+            previous,
+        })
+    }
+
+    pub(super) fn open(dir: &Path, db: &Connection) -> Result<Self> {
+        check_files(dir, true)?;
+        let (host, previous) = Self::host_identity()?;
         let path = dir.join("janet.key");
         let mut bytes = [0; 32];
         match OpenOptions::new()

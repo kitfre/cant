@@ -68,18 +68,80 @@ fn file_mtime_ms(meta: &fs::Metadata) -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-fn pi_filename_matches_sid(name: &str, sid: &str) -> bool {
-    if !name.ends_with(".jsonl") {
-        return false;
+struct PiSessionInfo {
+    id: String,
+    status: String,
+    explicit_file: Option<String>,
+}
+
+/// Non-following symlink guard on `<driver_sessions_dir>` and `<driver_sessions_dir>/pi`.
+fn verified_pi_dir(driver_sessions_dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    let dir = driver_sessions_dir?;
+    if !fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
     }
-    let stem = &name[..name.len() - ".jsonl".len()];
-    stem == sid
-        || (stem.len() > sid.len() && stem.starts_with(sid) && stem.as_bytes()[sid.len()] == b'-')
+    let pi_dir = dir.join("pi");
+    if !fs::symlink_metadata(&pi_dir).ok()?.is_dir() {
+        return None;
+    }
+    Some(pi_dir)
+}
+
+fn load_all_sessions_for_pi(conn: &Connection) -> Vec<PiSessionInfo> {
+    let mut out = Vec::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, status, json_extract(driver_handle_json, '$.piSessionFile') FROM sessions",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok(PiSessionInfo {
+            id: r.get::<_, String>(0)?,
+            status: r.get::<_, String>(1)?,
+            explicit_file: r.get::<_, Option<String>>(2)?,
+        })
+    }) else {
+        return out;
+    };
+    out.extend(rows.flatten());
+    out
+}
+
+/// Resolve the owning session for a `.jsonl` file across ALL rows in `sessions`:
+/// 1) Explicit `driver_handle_json.piSessionFile` match,
+/// 2) Exact `<sid>.jsonl` stem match,
+/// 3) Longest `<sid>-` prefix match (preventing session `foo` from claiming `foo-bar.jsonl`).
+fn resolve_pi_file_owner<'a>(
+    name: &str,
+    path: &Path,
+    sessions: &'a [PiSessionInfo],
+) -> Option<&'a PiSessionInfo> {
+    let stem = name.strip_suffix(".jsonl")?;
+    if let Some(exact_handle) = sessions.iter().find(|s| {
+        s.explicit_file.as_deref().is_some_and(|p| {
+            let hp = Path::new(p);
+            hp == path || hp.file_name().and_then(|f| f.to_str()) == Some(name)
+        })
+    }) {
+        return Some(exact_handle);
+    }
+    if let Some(exact_stem) = sessions.iter().find(|s| s.id == stem) {
+        return Some(exact_stem);
+    }
+    sessions
+        .iter()
+        .filter(|s| {
+            stem.len() > s.id.len()
+                && stem.starts_with(s.id.as_str())
+                && stem.as_bytes()[s.id.len()] == b'-'
+        })
+        .max_by_key(|s| s.id.len())
 }
 
 fn compute_repl_checkpoint_stats(
     conn: &Connection,
     cfg: &PersistenceConfig,
+    janet: Option<&Registry>,
 ) -> Result<ReplCheckpointStats, String> {
     let mut stats = ReplCheckpointStats {
         max_bytes: cfg.repl_snapshots_max_bytes(),
@@ -87,10 +149,18 @@ fn compute_repl_checkpoint_stats(
     };
     let mut stmt = conn
         .prepare(
-            "SELECT rc.language, rc.sid, rc.owner, rc.raw_bytes, rc.compressed_bytes,
-                    rc.last_used_at_ms, s.status,
+            "SELECT rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.raw_bytes,
+                    rc.compressed_bytes, rc.last_used_at_ms, s.status,
                     COALESCE(ch_home.pinned, 0),
-                    COALESCE(ch_sess.pinned, 0)
+                    COALESCE(ch_sess.pinned, 0),
+                    EXISTS(
+                        SELECT 1 FROM pool_slots ps
+                        WHERE rc.slot IS NOT NULL
+                          AND rc.lease IS NOT NULL
+                          AND ps.slot_id = rc.slot
+                          AND ps.version = rc.lease
+                          AND json_extract(ps.record_json, '$.state.kind') = 'leased'
+                    )
              FROM repl_checkpoints rc
              LEFT JOIN sessions s ON s.id = rc.owner
              LEFT JOIN channels ch_home ON ch_home.id = rc.home
@@ -98,62 +168,72 @@ fn compute_repl_checkpoint_stats(
              WHERE rc.phase = 'clean'",
         )
         .map_err(|e| format!("prepare repl checkpoint stats: {e}"))?;
+    struct CkptStatRow {
+        language: String,
+        sid: String,
+        cwd: String,
+        owner: Option<String>,
+        home: Option<String>,
+        raw_bytes: u64,
+        compressed_bytes: u64,
+        last_used_at_ms: u64,
+        status: Option<String>,
+        home_pinned: i64,
+        sess_pinned: i64,
+        active_lease: i64,
+    }
     let rows = stmt
         .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?.max(0) as u64,
-                r.get::<_, i64>(5)?.max(0) as u64,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
-            ))
+            Ok(CkptStatRow {
+                language: r.get(0)?,
+                sid: r.get(1)?,
+                cwd: r.get(2)?,
+                owner: r.get(3)?,
+                home: r.get(4)?,
+                raw_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                compressed_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                last_used_at_ms: r.get::<_, i64>(7)?.max(0) as u64,
+                status: r.get(8)?,
+                home_pinned: r.get(9)?,
+                sess_pinned: r.get(10)?,
+                active_lease: r.get(11)?,
+            })
         })
         .map_err(|e| format!("query repl checkpoint stats: {e}"))?;
 
     let mut entries: Vec<ReplCheckpointEntry> = Vec::new();
     for row in rows.flatten() {
-        let (
-            language,
-            sid,
-            owner,
-            raw_bytes,
-            compressed_bytes,
-            last_used_at_ms,
-            status,
-            home_pinned,
-            sess_pinned,
-        ) = row;
-        let tier = if home_pinned != 0
-            || sess_pinned != 0
+        let live_scope =
+            janet.is_some_and(|r| r.has_live_scope(&row.sid, &row.cwd, row.home.as_deref()));
+        let tier = if row.home_pinned != 0
+            || row.sess_pinned != 0
+            || row.active_lease != 0
+            || live_scope
             || matches!(
-                status.as_deref(),
+                row.status.as_deref(),
                 Some("starting" | "running" | "idle" | "waiting_permission" | "interrupted")
             ) {
             stats.active_count += 1;
             "active"
-        } else if owner.is_some() && status.as_deref() == Some("hibernated") {
+        } else if row.owner.is_some() && row.status.as_deref() == Some("hibernated") {
             stats.hibernated_count += 1;
             "hibernated"
-        } else if owner.is_some() {
+        } else if row.owner.is_some() {
             stats.stopped_count += 1;
             "stopped"
         } else {
             stats.standalone_count += 1;
             "standalone"
         };
-        stats.raw_bytes = stats.raw_bytes.saturating_add(raw_bytes);
-        stats.compressed_bytes = stats.compressed_bytes.saturating_add(compressed_bytes);
+        stats.raw_bytes = stats.raw_bytes.saturating_add(row.raw_bytes);
+        stats.compressed_bytes = stats.compressed_bytes.saturating_add(row.compressed_bytes);
         entries.push(ReplCheckpointEntry {
-            language,
-            sid,
+            language: row.language,
+            sid: row.sid,
             tier: tier.into(),
-            raw_bytes,
-            compressed_bytes,
-            last_used_at_ms,
+            raw_bytes: row.raw_bytes,
+            compressed_bytes: row.compressed_bytes,
+            last_used_at_ms: row.last_used_at_ms,
         });
     }
     entries.sort_by(|a, b| {
@@ -173,21 +253,13 @@ fn compute_driver_session_stats(
     driver_sessions_dir: Option<&Path>,
 ) -> DriverSessionStorageStats {
     let mut stats = DriverSessionStorageStats::default();
-    let Some(dir) = driver_sessions_dir else {
+    let Some(pi_dir) = verified_pi_dir(driver_sessions_dir) else {
         return stats;
     };
-    let pi_dir = dir.join("pi");
     let Ok(entries) = fs::read_dir(&pi_dir) else {
         return stats;
     };
-    let mut sessions: Vec<(String, String)> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id, status FROM sessions") {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            sessions.extend(rows.flatten());
-        }
-    }
+    let sessions = load_all_sessions_for_pi(conn);
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -203,11 +275,8 @@ fn compute_driver_session_stats(
             continue;
         }
         let sz = meta.len();
-        match sessions
-            .iter()
-            .find(|(sid, _)| pi_filename_matches_sid(name, sid))
-        {
-            Some((_, status)) if matches!(status.as_str(), "stopped" | "error") => {
+        match resolve_pi_file_owner(name, &path, &sessions) {
+            Some(owner) if matches!(owner.status.as_str(), "stopped" | "error") => {
                 stats.stopped_files += 1;
                 stats.stopped_bytes = stats.stopped_bytes.saturating_add(sz);
             }
@@ -231,6 +300,7 @@ fn compute_stats_base(
     checkpoints_dir: Option<&Path>,
     driver_sessions_dir: Option<&Path>,
     cfg: &PersistenceConfig,
+    janet: Option<&Registry>,
 ) -> Result<StorageStats, String> {
     let db_bytes = db_files_size(db_path);
     let (page_size, freelist_count) = db_freelist_metrics(conn, db_path);
@@ -270,7 +340,7 @@ fn compute_stats_base(
         message_count: q("SELECT COUNT(*) FROM channel_messages")?,
         session_count: q("SELECT COUNT(*) FROM sessions")?,
         blob_count: q("SELECT COUNT(*) FROM blobs")?,
-        repl_checkpoints: compute_repl_checkpoint_stats(conn, cfg)?,
+        repl_checkpoints: compute_repl_checkpoint_stats(conn, cfg, janet)?,
         driver_sessions: compute_driver_session_stats(conn, driver_sessions_dir),
         reclaimable_bytes: 0,
         repl_restarts: super::restarts::totals(conn, None)
@@ -296,6 +366,7 @@ pub(crate) fn compute_stats(
         checkpoints_dir,
         driver_sessions_dir,
         cfg,
+        janet,
     )?;
     if let Ok(dry) = run_gc_inner(
         conn,
@@ -365,23 +436,24 @@ fn collect_blob_ref_counts(conn: &Connection) -> Result<HashMap<String, usize>, 
     Ok(counts)
 }
 
-fn remove_pi_session_files_for_sids(
+/// Resolve the exact Pi `.jsonl` files owned by `target_sids` across ALL known sessions
+/// (so session `foo` can never match active/pinned session `foo-bar.jsonl`). Does NOT unlink.
+fn resolve_pi_files_for_sids(
+    conn: &Connection,
     driver_sessions_dir: Option<&Path>,
-    sids: &[String],
-    dry_run: bool,
-) -> (usize, u64) {
-    if sids.is_empty() {
-        return (0, 0);
+    target_sids: &HashSet<String>,
+) -> Vec<(std::path::PathBuf, u64)> {
+    if target_sids.is_empty() {
+        return Vec::new();
     }
-    let Some(dir) = driver_sessions_dir else {
-        return (0, 0);
+    let Some(pi_dir) = verified_pi_dir(driver_sessions_dir) else {
+        return Vec::new();
     };
-    let pi_dir = dir.join("pi");
     let Ok(entries) = fs::read_dir(&pi_dir) else {
-        return (0, 0);
+        return Vec::new();
     };
-    let mut count = 0usize;
-    let mut freed = 0u64;
+    let all_sessions = load_all_sessions_for_pi(conn);
+    let mut matched = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -393,31 +465,71 @@ fn remove_pi_session_files_for_sids(
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if sids.iter().any(|sid| pi_filename_matches_sid(name, sid)) {
-            let sz = meta.len();
-            if dry_run || fs::remove_file(&path).is_ok() {
-                count += 1;
-                freed = freed.saturating_add(sz);
+        if !name.ends_with(".jsonl") {
+            continue;
+        }
+        if let Some(owner) = resolve_pi_file_owner(name, &path, &all_sessions) {
+            if target_sids.contains(&owner.id) {
+                matched.push((path, meta.len()));
             }
+        }
+    }
+    matched
+}
+
+fn resolve_pi_files_for_channel(
+    conn: &Connection,
+    driver_sessions_dir: Option<&Path>,
+    channel_id: &str,
+) -> Vec<(std::path::PathBuf, u64)> {
+    let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE channel_id = ?1") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![channel_id], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    let sids: HashSet<String> = rows.flatten().collect();
+    resolve_pi_files_for_sids(conn, driver_sessions_dir, &sids)
+}
+
+fn unlink_pi_files(files: &[(std::path::PathBuf, u64)], dry_run: bool) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut freed = 0u64;
+    for (path, sz) in files {
+        if dry_run
+            || (fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+                && fs::remove_file(path).is_ok())
+        {
+            count += 1;
+            freed = freed.saturating_add(*sz);
         }
     }
     (count, freed)
 }
 
-fn remove_pi_session_files_for_channel(
-    conn: &Connection,
-    driver_sessions_dir: Option<&Path>,
-    channel_id: &str,
-    dry_run: bool,
-) -> u64 {
-    let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions WHERE channel_id = ?1") else {
-        return 0;
-    };
-    let Ok(rows) = stmt.query_map(params![channel_id], |r| r.get::<_, String>(0)) else {
-        return 0;
-    };
-    let sids: Vec<String> = rows.flatten().collect();
-    remove_pi_session_files_for_sids(driver_sessions_dir, &sids, dry_run).1
+fn estimate_channel_blob_bytes(conn: &Connection, channel_id: &str) -> u64 {
+    conn.query_row(
+        "SELECT COALESCE(SUM(b.compressed_bytes), 0)
+         FROM blobs b
+         WHERE b.hash IN (
+             SELECT body_blob_hash FROM channel_messages WHERE channel_id = ?1 AND body_blob_hash IS NOT NULL
+             UNION
+             SELECT value_blob_hash FROM room_env_bindings WHERE channel_id = ?1 AND value_blob_hash IS NOT NULL
+             UNION
+             SELECT t.text_blob_hash FROM session_turns t JOIN sessions s ON s.id = t.session_id
+              WHERE s.channel_id = ?1 AND t.text_blob_hash IS NOT NULL
+             UNION
+             SELECT a.output_blob_hash FROM session_activities a JOIN sessions s ON s.id = a.session_id
+              WHERE s.channel_id = ?1 AND a.output_blob_hash IS NOT NULL
+             UNION
+             SELECT f.body_blob_hash FROM context_frames f JOIN sessions s ON s.id = f.session_id
+              WHERE s.channel_id = ?1 AND f.body_blob_hash IS NOT NULL
+         )",
+        params![channel_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+    .max(0) as u64
 }
 
 fn checkpoint_sidecar_size(checkpoints_dir: Option<&Path>, blob_id: &str, fallback: u64) -> u64 {
@@ -701,19 +813,13 @@ fn sweep_orphan_pi_files(
     now_ms: u64,
     dry_run: bool,
 ) -> (usize, u64) {
-    let Some(dir) = driver_sessions_dir else {
+    let Some(pi_dir) = verified_pi_dir(driver_sessions_dir) else {
         return (0, 0);
     };
-    let pi_dir = dir.join("pi");
     let Ok(entries) = fs::read_dir(&pi_dir) else {
         return (0, 0);
     };
-    let mut sids: Vec<String> = Vec::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id FROM sessions") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            sids.extend(rows.flatten());
-        }
-    }
+    let sessions = load_all_sessions_for_pi(conn);
     let mut removed = 0usize;
     let mut freed = 0u64;
     for entry in entries.flatten() {
@@ -731,7 +837,7 @@ fn sweep_orphan_pi_files(
         if !name.ends_with(".jsonl") {
             continue;
         }
-        if sids.iter().any(|sid| pi_filename_matches_sid(name, sid)) {
+        if resolve_pi_file_owner(name, &path, &sessions).is_some() {
             continue;
         }
         let Some(mtime_ms) = file_mtime_ms(&meta) else {
@@ -987,6 +1093,8 @@ fn run_gc_inner(
         }
     }
 
+    let mut dry_evicted_channels: HashSet<String> = HashSet::new();
+
     // 2) Expire unpinned closed rooms older than `closed_room_ttl_days` (0 = keep forever).
     if cfg.closed_room_ttl_days > 0 {
         let cutoff = now_ms
@@ -1009,22 +1117,30 @@ fn run_gc_inner(
         };
         report.expired_closed_rooms = expired_rooms.len();
         for cid in expired_rooms {
-            let pi_freed =
-                remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
-            report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
+            let pi_files = resolve_pi_files_for_channel(conn, driver_sessions_dir, &cid);
             let ckpts = collect_channel_checkpoint_blobs(conn, &cid)?;
+            let mut ckpt_bytes = 0u64;
             for (bid, comp) in &ckpts {
                 report.pruned_checkpoints += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(checkpoint_sidecar_size(
-                    checkpoints_dir,
-                    bid,
-                    *comp,
-                ));
+                ckpt_bytes =
+                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(checkpoints_dir, bid, *comp));
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
-            if !dry_run {
+            if dry_run {
+                dry_evicted_channels.insert(cid.clone());
+                let (_, pi_freed) = unlink_pi_files(&pi_files, true);
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(pi_freed)
+                    .saturating_add(ckpt_bytes);
+            } else {
                 let removed_blobs = evict_channel(conn, &cid)?;
+                let (_, pi_freed) = unlink_pi_files(&pi_files, false);
                 sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(pi_freed)
+                    .saturating_add(ckpt_bytes);
             }
         }
     }
@@ -1063,22 +1179,30 @@ fn run_gc_inner(
         };
         report.expired_ephemeral_rooms = expired_ephemeral.len();
         for cid in expired_ephemeral {
-            let pi_freed =
-                remove_pi_session_files_for_channel(conn, driver_sessions_dir, &cid, dry_run);
-            report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
+            let pi_files = resolve_pi_files_for_channel(conn, driver_sessions_dir, &cid);
             let ckpts = collect_channel_checkpoint_blobs(conn, &cid)?;
+            let mut ckpt_bytes = 0u64;
             for (bid, comp) in &ckpts {
                 report.pruned_checkpoints += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(checkpoint_sidecar_size(
-                    checkpoints_dir,
-                    bid,
-                    *comp,
-                ));
+                ckpt_bytes =
+                    ckpt_bytes.saturating_add(checkpoint_sidecar_size(checkpoints_dir, bid, *comp));
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
-            if !dry_run {
+            if dry_run {
+                dry_evicted_channels.insert(cid.clone());
+                let (_, pi_freed) = unlink_pi_files(&pi_files, true);
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(pi_freed)
+                    .saturating_add(ckpt_bytes);
+            } else {
                 let removed_blobs = evict_channel(conn, &cid)?;
+                let (_, pi_freed) = unlink_pi_files(&pi_files, false);
                 sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(pi_freed)
+                    .saturating_add(ckpt_bytes);
             }
         }
     }
@@ -1114,58 +1238,81 @@ fn run_gc_inner(
         for sid in stopped_sids {
             let mut pruned_any = false;
 
-            // (a) REPL checkpoints + sidecar files owned by this stopped session.
-            let ckpts: Vec<(i64, Option<String>, u64)> = {
+            // (a) Clean, unpinned, non-leased, non-live REPL checkpoints owned by this stopped session.
+            struct StoppedCkptRow {
+                rowid: i64,
+                sid: String,
+                cwd: String,
+                home: Option<String>,
+                blob_id: Option<String>,
+                compressed_bytes: u64,
+            }
+            let ckpts: Vec<StoppedCkptRow> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT rowid, blob_id, compressed_bytes FROM repl_checkpoints WHERE owner = ?1",
+                        "SELECT rc.rowid, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
+                         FROM repl_checkpoints rc
+                         LEFT JOIN channels ch_home ON ch_home.id = rc.home
+                         WHERE rc.owner = ?1
+                           AND rc.phase = 'clean'
+                           AND COALESCE(ch_home.pinned, 0) = 0
+                           AND NOT EXISTS(
+                               SELECT 1 FROM pool_slots ps
+                               WHERE rc.slot IS NOT NULL
+                                 AND rc.lease IS NOT NULL
+                                 AND ps.slot_id = rc.slot
+                                 AND ps.version = rc.lease
+                                 AND json_extract(ps.record_json, '$.state.kind') = 'leased'
+                           )",
                     )
                     .map_err(|e| format!("prepare stopped session ckpts: {e}"))?;
                 let out = stmt
                     .query_map(params![sid], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, i64>(2)?.max(0) as u64,
-                        ))
+                        Ok(StoppedCkptRow {
+                            rowid: r.get(0)?,
+                            sid: r.get(1)?,
+                            cwd: r.get(2)?,
+                            home: r.get(3)?,
+                            blob_id: r.get(4)?,
+                            compressed_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                        })
                     })
                     .map_err(|e| format!("query stopped session ckpts: {e}"))?
                     .flatten()
                     .collect();
                 out
             };
-            if !ckpts.is_empty() {
+            for row in ckpts {
+                if janet.is_some_and(|r| r.has_live_scope(&row.sid, &row.cwd, row.home.as_deref()))
+                {
+                    continue;
+                }
                 pruned_any = true;
-                for (rowid, blob_id, comp) in ckpts {
-                    report.pruned_checkpoints += 1;
-                    if let Some(bid) = blob_id {
-                        let sz = checkpoint_sidecar_size(checkpoints_dir, &bid, comp);
-                        report.freed_bytes = report.freed_bytes.saturating_add(sz);
-                        dry_counted_ckpt_blobs.insert(bid.clone());
-                        if !dry_run {
-                            let _ = conn.execute(
-                                "DELETE FROM repl_checkpoints WHERE rowid = ?1",
-                                params![rowid],
-                            );
-                            if let Some(dir) = checkpoints_dir {
-                                let _ = sidecar::delete_sidecar(dir, &bid);
-                            }
+                report.pruned_checkpoints += 1;
+                if let Some(ref bid) = row.blob_id {
+                    let sz = checkpoint_sidecar_size(checkpoints_dir, bid, row.compressed_bytes);
+                    report.freed_bytes = report.freed_bytes.saturating_add(sz);
+                    dry_counted_ckpt_blobs.insert(bid.clone());
+                }
+                if !dry_run {
+                    let deleted = conn
+                        .execute(
+                            "DELETE FROM repl_checkpoints WHERE rowid = ?1 AND phase = 'clean'",
+                            params![row.rowid],
+                        )
+                        .map_err(|e| format!("delete stopped session checkpoint: {e}"))?;
+                    if deleted == 1 {
+                        if let (Some(dir), Some(bid)) = (checkpoints_dir, row.blob_id) {
+                            let _ = sidecar::delete_sidecar(dir, &bid);
                         }
-                    } else if !dry_run {
-                        let _ = conn.execute(
-                            "DELETE FROM repl_checkpoints WHERE rowid = ?1",
-                            params![rowid],
-                        );
                     }
                 }
             }
 
-            // (b) Pi JSONL driver-session files for this stopped session.
-            let (pi_count, pi_freed) = remove_pi_session_files_for_sids(
-                driver_sessions_dir,
-                std::slice::from_ref(&sid),
-                dry_run,
-            );
+            // (b) Pi JSONL driver-session files strictly owned by this stopped session.
+            let target: HashSet<String> = std::iter::once(sid.clone()).collect();
+            let pi_files = resolve_pi_files_for_sids(conn, driver_sessions_dir, &target);
+            let (pi_count, pi_freed) = unlink_pi_files(&pi_files, dry_run);
             if pi_count > 0 {
                 pruned_any = true;
                 report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
@@ -1246,74 +1393,95 @@ fn run_gc_inner(
 
     // 2d) Expire Tier-1 hibernated checkpoints & Tier-3 unowned/standalone checkpoints by TTL.
     if cfg.hibernated_checkpoint_ttl_days > 0 {
-        let cutoff = now_ms.saturating_sub(
-            u64::from(cfg.hibernated_checkpoint_ttl_days).saturating_mul(MS_PER_DAY),
-        ) as i64;
-        let expired_hibernated: Vec<EvictionCandidate> = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
-                            rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes
-                     FROM repl_checkpoints rc
-                     JOIN sessions s ON s.id = rc.owner
-                     LEFT JOIN channels ch_home ON ch_home.id = rc.home
-                     LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
-                     WHERE rc.phase = 'clean'
-                       AND s.status = 'hibernated'
-                       AND COALESCE(ch_home.pinned, 0) = 0
-                       AND COALESCE(ch_sess.pinned, 0) = 0
-                       AND rc.last_used_at_ms < ?1
-                     ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
-                )
-                .map_err(|e| format!("prepare hibernated ckpt gc: {e}"))?;
-            let out = stmt
-                .query_map(params![cutoff], |r| {
-                    Ok(EvictionCandidate {
-                        rowid: r.get(0)?,
-                        language: r.get(1)?,
-                        sid: r.get(2)?,
-                        cwd: r.get(3)?,
-                        owner: r.get(4)?,
-                        home: r.get(5)?,
-                        slot: r.get(6)?,
-                        lease: r
-                            .get::<_, Option<i64>>(7)?
-                            .and_then(|v| u64::try_from(v).ok()),
-                        epoch: r
-                            .get::<_, Option<Vec<u8>>>(8)?
-                            .unwrap_or_else(|| vec![0u8; 16]),
-                        revision: r
-                            .get::<_, Option<i64>>(9)?
-                            .and_then(|v| u64::try_from(v).ok())
-                            .unwrap_or(0),
-                        blob_id: r.get(10)?,
-                        compressed_bytes: r.get::<_, i64>(11)?.max(0) as u64,
-                        tier: 1,
-                    })
-                })
-                .map_err(|e| format!("query hibernated ckpt gc: {e}"))?
-                .flatten()
-                .collect();
-            out
+        let lazy_seal = if janet.and_then(|r| r.seal()).is_none() {
+            db_path
+                .and_then(Path::parent)
+                .and_then(janet::Seal::try_open_existing)
+        } else {
+            None
         };
-        let reason = format!(
-            "checkpoint pruned after {}d TTL",
-            cfg.hibernated_checkpoint_ttl_days
-        );
-        let seal = janet.and_then(|r| r.seal());
-        for cand in expired_hibernated {
-            report.pruned_checkpoints += 1;
-            if let Some(ref bid) = cand.blob_id {
-                let sz = checkpoint_sidecar_size(checkpoints_dir, bid, cand.compressed_bytes);
-                report.freed_bytes = report.freed_bytes.saturating_add(sz);
-                dry_counted_ckpt_blobs.insert(bid.clone());
-            }
-            if !dry_run {
-                let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-                let old_blob = janet::mark_hibernated_evicted(&tx, seal, &cand, &reason)?;
-                tx.commit().map_err(|e| e.to_string())?;
-                if let (Some(dir), Some(bid)) = (checkpoints_dir, old_blob) {
-                    let _ = sidecar::delete_sidecar(dir, &bid);
+        if let Some(seal) = janet.and_then(|r| r.seal()).or(lazy_seal.as_ref()) {
+            let cutoff = now_ms.saturating_sub(
+                u64::from(cfg.hibernated_checkpoint_ttl_days).saturating_mul(MS_PER_DAY),
+            ) as i64;
+            let expired_hibernated: Vec<EvictionCandidate> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.owner, rc.home, rc.slot, rc.lease,
+                                rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes
+                         FROM repl_checkpoints rc
+                         JOIN sessions s ON s.id = rc.owner
+                         LEFT JOIN channels ch_home ON ch_home.id = rc.home
+                         LEFT JOIN channels ch_sess ON ch_sess.id = s.channel_id
+                         WHERE rc.phase = 'clean'
+                           AND s.status = 'hibernated'
+                           AND COALESCE(ch_home.pinned, 0) = 0
+                           AND COALESCE(ch_sess.pinned, 0) = 0
+                           AND NOT EXISTS(
+                               SELECT 1 FROM pool_slots ps
+                               WHERE rc.slot IS NOT NULL
+                                 AND rc.lease IS NOT NULL
+                                 AND ps.slot_id = rc.slot
+                                 AND ps.version = rc.lease
+                                 AND json_extract(ps.record_json, '$.state.kind') = 'leased'
+                           )
+                           AND rc.last_used_at_ms < ?1
+                         ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
+                    )
+                    .map_err(|e| format!("prepare hibernated ckpt gc: {e}"))?;
+                let out = stmt
+                    .query_map(params![cutoff], |r| {
+                        Ok(EvictionCandidate {
+                            rowid: r.get(0)?,
+                            language: r.get(1)?,
+                            sid: r.get(2)?,
+                            cwd: r.get(3)?,
+                            owner: r.get(4)?,
+                            home: r.get(5)?,
+                            slot: r.get(6)?,
+                            lease: r
+                                .get::<_, Option<i64>>(7)?
+                                .and_then(|v| u64::try_from(v).ok()),
+                            epoch: r
+                                .get::<_, Option<Vec<u8>>>(8)?
+                                .unwrap_or_else(|| vec![0u8; 16]),
+                            revision: r
+                                .get::<_, Option<i64>>(9)?
+                                .and_then(|v| u64::try_from(v).ok())
+                                .unwrap_or(0),
+                            blob_id: r.get(10)?,
+                            compressed_bytes: r.get::<_, i64>(11)?.max(0) as u64,
+                            tier: 1,
+                        })
+                    })
+                    .map_err(|e| format!("query hibernated ckpt gc: {e}"))?
+                    .flatten()
+                    .collect();
+                out
+            };
+            let reason = format!(
+                "checkpoint pruned after {}d TTL",
+                cfg.hibernated_checkpoint_ttl_days
+            );
+            for cand in expired_hibernated {
+                if janet
+                    .is_some_and(|r| r.has_live_scope(&cand.sid, &cand.cwd, cand.home.as_deref()))
+                {
+                    continue;
+                }
+                report.pruned_checkpoints += 1;
+                if let Some(ref bid) = cand.blob_id {
+                    let sz = checkpoint_sidecar_size(checkpoints_dir, bid, cand.compressed_bytes);
+                    report.freed_bytes = report.freed_bytes.saturating_add(sz);
+                    dry_counted_ckpt_blobs.insert(bid.clone());
+                }
+                if !dry_run {
+                    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                    let old_blob = janet::mark_hibernated_evicted(&tx, seal, &cand, &reason)?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                    if let (Some(dir), Some(bid)) = (checkpoints_dir, old_blob) {
+                        let _ = sidecar::delete_sidecar(dir, &bid);
+                    }
                 }
             }
         }
@@ -1338,7 +1506,16 @@ fn run_gc_inner(
                      FROM repl_checkpoints rc
                      LEFT JOIN channels ch_home ON ch_home.id = rc.home
                      WHERE rc.owner IS NULL
+                       AND rc.phase = 'clean'
                        AND COALESCE(ch_home.pinned, 0) = 0
+                       AND NOT EXISTS(
+                           SELECT 1 FROM pool_slots ps
+                           WHERE rc.slot IS NOT NULL
+                             AND rc.lease IS NOT NULL
+                             AND ps.slot_id = rc.slot
+                             AND ps.version = rc.lease
+                             AND json_extract(ps.record_json, '$.state.kind') = 'leased'
+                       )
                        AND rc.last_used_at_ms < ?1
                      ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
                 )
@@ -1378,12 +1555,16 @@ fn run_gc_inner(
                 dry_counted_ckpt_blobs.insert(bid.clone());
             }
             if !dry_run {
-                let _ = conn.execute(
-                    "DELETE FROM repl_checkpoints WHERE rowid = ?1",
-                    params![rowid],
-                );
-                if let (Some(dir), Some(bid)) = (checkpoints_dir, blob_id) {
-                    let _ = sidecar::delete_sidecar(dir, &bid);
+                let deleted = conn
+                    .execute(
+                        "DELETE FROM repl_checkpoints WHERE rowid = ?1 AND phase = 'clean'",
+                        params![rowid],
+                    )
+                    .map_err(|e| format!("delete expired standalone checkpoint: {e}"))?;
+                if deleted == 1 {
+                    if let (Some(dir), Some(bid)) = (checkpoints_dir, blob_id) {
+                        let _ = sidecar::delete_sidecar(dir, &bid);
+                    }
                 }
             }
         }
@@ -1415,16 +1596,22 @@ fn run_gc_inner(
     // 4) Enforce `max_total_mb` hard disk budget (evict unpinned cold blobs first, then oldest closed unpinned rooms).
     let max_bytes = cfg.max_total_bytes();
     if max_bytes > 0 {
-        let mut stats = compute_stats_base(
+        let stats = compute_stats_base(
             conn,
             db_path,
             blobs.blobs_dir(),
             checkpoints_dir,
             driver_sessions_dir,
             cfg,
+            janet,
         )?;
-        if stats.total_bytes > max_bytes {
-            let mut excess = stats.total_bytes - max_bytes;
+        let projected_total = if dry_run {
+            stats.total_bytes.saturating_sub(report.freed_bytes)
+        } else {
+            stats.total_bytes
+        };
+        if projected_total > max_bytes {
+            let mut excess = projected_total - max_bytes;
             // 4a) Oldest unpinned activity blobs (closed rooms first, then open rooms).
             let candidates: Vec<(i64, String, u64)> = {
                 let mut stmt = conn
@@ -1456,8 +1643,14 @@ fn run_gc_inner(
                 if excess == 0 {
                     break;
                 }
+                if dry_run && dry_counted_act_ids.contains(&act_id) {
+                    continue;
+                }
                 report.budget_evicted_blobs += 1;
-                if !dry_run {
+                if dry_run {
+                    dry_counted_act_ids.insert(act_id);
+                    report.freed_bytes = report.freed_bytes.saturating_add(comp_bytes);
+                } else {
                     let _ = conn.execute(
                         "UPDATE session_activities SET output_blob_hash = NULL WHERE id = ?1",
                         params![act_id],
@@ -1472,15 +1665,22 @@ fn run_gc_inner(
             }
 
             // 4b) If still over budget, evict oldest unpinned closed rooms (never open or pinned).
-            stats = compute_stats_base(
-                conn,
-                db_path,
-                blobs.blobs_dir(),
-                checkpoints_dir,
-                driver_sessions_dir,
-                cfg,
-            )?;
-            if stats.total_bytes > max_bytes {
+            let still_excess = if dry_run {
+                excess
+            } else {
+                let cur = compute_stats_base(
+                    conn,
+                    db_path,
+                    blobs.blobs_dir(),
+                    checkpoints_dir,
+                    driver_sessions_dir,
+                    cfg,
+                    janet,
+                )?;
+                cur.total_bytes.saturating_sub(max_bytes)
+            };
+            if still_excess > 0 {
+                let mut remaining_excess = still_excess;
                 let closed_rooms: Vec<String> = {
                     let mut stmt = conn
                         .prepare(
@@ -1497,28 +1697,58 @@ fn run_gc_inner(
                     out
                 };
                 for cid in closed_rooms {
-                    let cur = compute_stats_base(
-                        conn,
-                        db_path,
-                        blobs.blobs_dir(),
-                        checkpoints_dir,
-                        driver_sessions_dir,
-                        cfg,
-                    )?;
-                    if cur.total_bytes <= max_bytes {
-                        break;
+                    if dry_run {
+                        if remaining_excess == 0 {
+                            break;
+                        }
+                        if dry_evicted_channels.contains(&cid) {
+                            continue;
+                        }
+                    } else {
+                        let cur = compute_stats_base(
+                            conn,
+                            db_path,
+                            blobs.blobs_dir(),
+                            checkpoints_dir,
+                            driver_sessions_dir,
+                            cfg,
+                            janet,
+                        )?;
+                        if cur.total_bytes <= max_bytes {
+                            break;
+                        }
                     }
                     report.budget_evicted_rooms += 1;
-                    let pi_freed = remove_pi_session_files_for_channel(
-                        conn,
-                        driver_sessions_dir,
-                        &cid,
-                        dry_run,
-                    );
-                    report.freed_bytes = report.freed_bytes.saturating_add(pi_freed);
-                    if !dry_run {
+                    // Resolve Pi files and checkpoints BEFORE deleting channel rows;
+                    // unlink only AFTER `evict_channel` commits!
+                    let pi_files = resolve_pi_files_for_channel(conn, driver_sessions_dir, &cid);
+                    let ckpts = collect_channel_checkpoint_blobs(conn, &cid)?;
+                    let mut ckpt_bytes = 0u64;
+                    for (bid, comp) in &ckpts {
+                        report.pruned_checkpoints += 1;
+                        ckpt_bytes = ckpt_bytes.saturating_add(checkpoint_sidecar_size(
+                            checkpoints_dir,
+                            bid,
+                            *comp,
+                        ));
+                        dry_counted_ckpt_blobs.insert(bid.clone());
+                    }
+                    if dry_run {
+                        dry_evicted_channels.insert(cid.clone());
+                        let (_, pi_freed) = unlink_pi_files(&pi_files, true);
+                        let ch_blobs = estimate_channel_blob_bytes(conn, &cid);
+                        let room_freed =
+                            pi_freed.saturating_add(ckpt_bytes).saturating_add(ch_blobs);
+                        report.freed_bytes = report.freed_bytes.saturating_add(room_freed);
+                        remaining_excess = remaining_excess.saturating_sub(room_freed.max(1));
+                    } else {
                         let removed_blobs = evict_channel(conn, &cid)?;
+                        let (_, pi_freed) = unlink_pi_files(&pi_files, false);
                         sidecar::delete_sidecars(checkpoints_dir, &removed_blobs);
+                        report.freed_bytes = report
+                            .freed_bytes
+                            .saturating_add(pi_freed)
+                            .saturating_add(ckpt_bytes);
                         let (_n, freed) = sweep_unreferenced_blobs_with_dropped(
                             conn,
                             blobs,

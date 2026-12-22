@@ -732,9 +732,53 @@ async fn sidecar_tampering_cross_workspace_swap_and_zstd_bomb_fail_closed() {
         }
         enc.finish().unwrap();
     }
-    let err =
-        sidecar::read_sidecar_bounded(&ckpt_dir, &huge_id, MAX_BODY as u64, MAX_BODY).unwrap_err();
+    let err = sidecar::read_sidecar_bounded(&ckpt_dir, &huge_id, MAX_BODY as u64, None, MAX_BODY)
+        .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 4) Skippable-frame compressed padding DoS & compressed_bytes tampering fail closed.
+    let gc = scope(&store, "ws-c");
+    let fc = first(&store, &gc).await;
+    let Outcome::Clean(_) = store
+        .finish(&gc, fc, image_bytes(1, b"workspace-c-payload".to_vec()))
+        .await
+        .unwrap()
+    else {
+        panic!("ws-c save failed");
+    };
+    let blob_c: String = db
+        .query_row(
+            "SELECT blob_id FROM repl_checkpoints WHERE sid='ws-c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let path_c = sidecar::blob_path(&ckpt_dir, &blob_c).unwrap();
+    let mut padded = fs::read(&path_c).unwrap();
+    // Append a valid zstd skippable frame (magic 0x184D2A50 LE, 4 KiB payload).
+    padded.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+    padded.extend_from_slice(&4096u32.to_le_bytes());
+    padded.extend_from_slice(&vec![0u8; 4096]);
+    fs::write(&path_c, &padded).unwrap();
+    fs::set_permissions(&path_c, fs::Permissions::from_mode(0o600)).unwrap();
+    // Fails because on-disk compressed length != authenticated compressed_bytes.
+    assert!(matches!(
+        store.load(&gc, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+    // Even if attacker edits SQLite `compressed_bytes` to match padded length, v3 HMAC rejects!
+    db.execute(
+        "UPDATE repl_checkpoints SET compressed_bytes=?1 WHERE sid='ws-c'",
+        [padded.len() as i64],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(&gc, OFFER).await.unwrap(),
+        Load::Lost(Reason::Invalid)
+    ));
+    // Direct bound check: compressed file larger than max_compressed_bytes(small_max) is rejected.
+    let err_comp = sidecar::read_sidecar_bounded(&ckpt_dir, &blob_c, 19, None, 1024).unwrap_err();
+    assert_eq!(err_comp.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]
@@ -803,18 +847,22 @@ async fn four_tier_eviction_protects_tier0_and_resumes_evicted_hibernated_cleanl
         save_chunk(g_pin.clone(), 2, 220 * 1024).await,
         Outcome::Clean(_)
     ));
-    // Tier 1: unpinned hibernated session (200 KiB)
-    let g_hib = owned_guard("hib-s", "ch-open");
-    assert!(matches!(
-        save_chunk(g_hib.clone(), 3, 200 * 1024).await,
-        Outcome::Clean(_)
-    ));
-    // Tier 2: unpinned stopped session (180 KiB)
-    let g_stop = owned_guard("stop-s", "ch-open");
-    assert!(matches!(
-        save_chunk(g_stop.clone(), 4, 180 * 1024).await,
-        Outcome::Clean(_)
-    ));
+    // Tier 1: unpinned hibernated session (200 KiB) — drop guard so it is cold/evictable.
+    {
+        let g_hib = owned_guard("hib-s", "ch-open");
+        assert!(matches!(
+            save_chunk(g_hib, 3, 200 * 1024).await,
+            Outcome::Clean(_)
+        ));
+    }
+    // Tier 2: unpinned stopped session (180 KiB) — drop guard so it is cold/evictable.
+    {
+        let g_stop = owned_guard("stop-s", "ch-open");
+        assert!(matches!(
+            save_chunk(g_stop, 4, 180 * 1024).await,
+            Outcome::Clean(_)
+        ));
+    }
     // Tier 3: unowned standalone checkpoint (180 KiB) — drop guard & backdate past 5m grace.
     {
         let g_unowned = scope(&store, "unowned-s");
@@ -906,22 +954,31 @@ async fn four_tier_eviction_protects_tier0_and_resumes_evicted_hibernated_cleanl
         "Tier 0b protected"
     );
 
-    // Resuming Tier-1 evicted hibernated workspace returns Load::Evicted cleanly (not corruption!).
-    match store.load(&g_hib, OFFER).await.unwrap() {
-        Load::Evicted { cursor, reason } => {
-            assert!(
-                reason.contains("checkpoint pruned"),
-                "unexpected evicted reason: {reason}"
-            );
-            // Can immediately begin/finish a brand-new clean checkpoint on the resumed cursor.
-            let f = store.begin(&g_hib, &cursor, 1).await.unwrap();
-            assert!(matches!(
-                store.finish(&g_hib, f, image(1, 32)).await.unwrap(),
-                Outcome::Clean(_)
-            ));
+    // Resuming Tier-1 evicted hibernated workspace returns Load::Evicted cleanly (not corruption!),
+    // AND preserves the `phase='evicted'` row across retries until `begin()` transitions it via CAS!
+    let g_hib = owned_guard("hib-s", "ch-open");
+    for _ in 0..2 {
+        match store.load(&g_hib, OFFER).await.unwrap() {
+            Load::Evicted { reason, .. } => {
+                assert!(
+                    reason.contains("checkpoint pruned"),
+                    "unexpected evicted reason: {reason}"
+                );
+            }
+            _ => panic!("expected Load::Evicted to persist until begin()"),
         }
-        _ => panic!("expected Load::Evicted, got non-evicted load variant"),
+        assert_eq!(phase_of("hib-s").as_deref(), Some("evicted"));
     }
+    let Load::Evicted { cursor, .. } = store.load(&g_hib, OFFER).await.unwrap() else {
+        panic!("expected Load::Evicted");
+    };
+    let f = store.begin(&g_hib, &cursor, 1).await.unwrap();
+    assert_eq!(phase_of("hib-s").as_deref(), Some("flight"));
+    assert!(matches!(
+        store.finish(&g_hib, f, image(1, 32)).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+    drop(g_hib);
 
     // Forging phase='evicted' on an in-flight row without Seal fails closed to Lost(Invalid)!
     let f_active = store
@@ -939,7 +996,7 @@ async fn four_tier_eviction_protects_tier0_and_resumes_evicted_hibernated_cleanl
         .unwrap();
     drop(f_active);
     db.execute(
-        "UPDATE repl_checkpoints SET phase='evicted', evicted_reason='forged' WHERE sid='active-s'",
+        "UPDATE repl_checkpoints SET phase='evicted', attempt=0, evicted_reason='forged' WHERE sid='active-s'",
         [],
     )
     .unwrap();
@@ -982,4 +1039,262 @@ async fn four_tier_eviction_protects_tier0_and_resumes_evicted_hibernated_cleanl
         Some("clean"),
         "Tier 0b still intact"
     );
+}
+
+#[tokio::test]
+async fn active_pool_lease_and_live_scope_are_tier0_protected_and_gc_uses_authenticated_eviction() {
+    let disk = Disk::new();
+    let store = disk.open_with(PersistenceConfig {
+        max_total_mb: 16,
+        repl_snapshots_max_mb: 1,
+        hibernated_checkpoint_ttl_days: 7,
+        ..Default::default()
+    });
+    store.enable_janet().unwrap();
+    let db = disk.db();
+    db.execute_batch(
+        "INSERT INTO channels(id,kind,pinned,members_json,created_at,updated_at) VALUES
+         ('ch-open','room',0,json_array('leased-hib','live-hib','cold-hib','writer'),1,1);
+         INSERT INTO sessions(id,driver,cwd,channel_id,status,created_at,updated_at) VALUES
+         ('leased-hib','demo','/workspace/demo','ch-open','hibernated',1,1),
+         ('live-hib','demo','/workspace/demo','ch-open','hibernated',1,1),
+         ('cold-hib','demo','/workspace/demo','ch-open','hibernated',1,1),
+         ('writer','demo','/workspace/demo','ch-open','running',1,1);",
+    )
+    .unwrap();
+
+    // 1) Give `leased-hib` an active leased pool slot.
+    let mut slot: crate::pool::SlotRecord = serde_json::from_value(serde_json::json!({
+        "id": "slot-1",
+        "repo": "demo",
+        "index": 1,
+        "path": CWD,
+        "version": 0,
+        "state": {
+            "kind": "leased",
+            "owner": {"kind": "session", "session_id": "leased-hib"},
+            "task": "demo",
+            "base_ref": "main",
+            "base_rev": "base",
+            "leased_at_ms": 1
+        },
+        "overlay_manifest": {},
+        "sccache": "off"
+    }))
+    .unwrap();
+    store
+        .pool_cas(&mut slot, Some("leased-hib".into()))
+        .await
+        .unwrap();
+
+    let leased_guard = store
+        .janet_guard(
+            Scope {
+                sid: "leased-hib".into(),
+                cwd: CWD.into(),
+                owner: Some("leased-hib".into()),
+                partition: Partition::Channel("ch-open".into()),
+                lease: Some(("slot-1".into(), slot.version.0)),
+            },
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let f = first(&store, &leased_guard).await;
+    assert!(matches!(
+        store
+            .finish(
+                &leased_guard,
+                f,
+                image_bytes(1, incompressible(101, 400 * 1024))
+            )
+            .await
+            .unwrap(),
+        Outcome::Clean(_)
+    ));
+    drop(leased_guard); // Even when detached, active pool lease keeps it Tier 0!
+
+    // 2) Keep `live-hib` attached via a live ScopeGuard in Registry.
+    let live_hib_guard = store
+        .janet_guard(
+            Scope {
+                sid: "live-hib".into(),
+                cwd: CWD.into(),
+                owner: Some("live-hib".into()),
+                partition: Partition::Channel("ch-open".into()),
+                lease: None,
+            },
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let f = first(&store, &live_hib_guard).await;
+    assert!(matches!(
+        store
+            .finish(
+                &live_hib_guard,
+                f,
+                image_bytes(1, incompressible(102, 400 * 1024))
+            )
+            .await
+            .unwrap(),
+        Outcome::Clean(_)
+    ));
+
+    // 3) Save `cold-hib` and detach it so it is genuinely cold Tier 1.
+    {
+        let cold_guard = store
+            .janet_guard(
+                Scope {
+                    sid: "cold-hib".into(),
+                    cwd: CWD.into(),
+                    owner: Some("cold-hib".into()),
+                    partition: Partition::Channel("ch-open".into()),
+                    lease: None,
+                },
+                Default::default(),
+                None,
+            )
+            .unwrap();
+        let f = first(&store, &cold_guard).await;
+        assert!(matches!(
+            store
+                .finish(
+                    &cold_guard,
+                    f,
+                    image_bytes(1, incompressible(103, 64 * 1024))
+                )
+                .await
+                .unwrap(),
+            Outcome::Clean(_)
+        ));
+    }
+
+    // Backdate all three past 7d TTL.
+    let old_10d = crate::now_ms().saturating_sub(10 * 24 * 60 * 60 * 1000) as i64;
+    db.execute(
+        "UPDATE repl_checkpoints SET last_used_at_ms = ?1",
+        [old_10d],
+    )
+    .unwrap();
+
+    // `storage_stats` must classify both leased-hib and live-hib as `active`, and cold-hib as `hibernated`.
+    let stats = store.storage_stats().unwrap();
+    assert_eq!(stats.repl_checkpoints.active_count, 2);
+    assert_eq!(stats.repl_checkpoints.hibernated_count, 1);
+
+    // Commit-time quota pressure (400 + 400 + 64 + 350 > 1024 KiB):
+    // Neither `leased-hib` nor `live-hib` may be evicted, so `writer` degrades cleanly to LiveOnly!
+    let writer_guard = store
+        .janet_guard(
+            Scope {
+                sid: "writer".into(),
+                cwd: CWD.into(),
+                owner: Some("writer".into()),
+                partition: Partition::Channel("ch-open".into()),
+                lease: None,
+            },
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let fw = first(&store, &writer_guard).await;
+    assert!(matches!(
+        store
+            .finish(
+                &writer_guard,
+                fw,
+                image_bytes(1, incompressible(104, 350 * 1024))
+            )
+            .await
+            .unwrap(),
+        Outcome::LiveOnly { quota: Some(_), .. }
+    ));
+
+    // Close store and reopen WITHOUT calling `enable_janet()`, then run GC:
+    // - `leased-hib` is STILL Tier-0 protected by its active `pool_slots` lease!
+    // - `cold-hib` (detached, expired >7d) is evicted using lazily opened `Seal` with a valid non-zero tag!
+    drop(live_hib_guard);
+    drop(writer_guard);
+    store.shutdown();
+
+    let non_janet_store = disk.open_with(PersistenceConfig {
+        max_total_mb: 16,
+        repl_snapshots_max_mb: 1,
+        hibernated_checkpoint_ttl_days: 7,
+        ..Default::default()
+    });
+    let report = non_janet_store.run_gc(false).unwrap();
+    assert_eq!(report.pruned_checkpoints, 2); // cold-hib + detached live-hib, NOT leased-hib!
+    non_janet_store.shutdown();
+
+    let phase_and_tag = |sid: &str| -> (String, Vec<u8>) {
+        db.query_row(
+            "SELECT phase, tag FROM repl_checkpoints WHERE sid=?1",
+            [sid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(phase_and_tag("leased-hib").0, "clean");
+    let (cold_phase, cold_tag) = phase_and_tag("cold-hib");
+    assert_eq!(cold_phase, "evicted");
+    assert_ne!(
+        cold_tag,
+        vec![0u8; 32],
+        "evicted tag must be authenticated, never all-zero"
+    );
+
+    // Reopen WITH `enable_janet()`: `cold-hib` loads cleanly as `Load::Evicted` (not Invalid)!
+    let reopened = disk.open();
+    reopened.enable_janet().unwrap();
+    let cold_guard = reopened
+        .janet_guard(
+            Scope {
+                sid: "cold-hib".into(),
+                cwd: CWD.into(),
+                owner: Some("cold-hib".into()),
+                partition: Partition::Channel("ch-open".into()),
+                lease: None,
+            },
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        reopened.load(&cold_guard, OFFER).await.unwrap(),
+        Load::Evicted { .. }
+    ));
+    reopened.shutdown();
+}
+
+#[tokio::test]
+async fn unbounded_cap_with_multiple_malformed_rows_closes_budget_without_overflow() {
+    let disk = Disk::new();
+    // Both caps = 0 => effective_checkpoint_cap == u64::MAX.
+    let store = disk.open_with(PersistenceConfig {
+        max_total_mb: 0,
+        repl_snapshots_max_mb: 0,
+        ..Default::default()
+    });
+    store.enable_janet().unwrap();
+    let db = disk.db();
+
+    // Seed two rows and damage both so a naive `sum(cap as i64)` would cast to -1 or overflow i64.
+    let b1 = scope(&store, "bad-1");
+    saved(&store, &b1).await;
+    let b2 = scope(&store, "bad-2");
+    saved(&store, &b2).await;
+    db.execute_batch(
+        "UPDATE repl_checkpoints SET reservations = CAST(zeroblob(1048577) AS TEXT) WHERE sid IN ('bad-1','bad-2');",
+    )
+    .unwrap();
+
+    let g = scope(&store, "good");
+    let f = first(&store, &g).await;
+    assert!(matches!(
+        store.finish(&g, f, image(1, 32)).await.unwrap(),
+        Outcome::LiveOnly { quota: Some(_), .. }
+    ));
+    store.shutdown();
 }

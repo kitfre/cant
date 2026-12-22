@@ -4464,4 +4464,107 @@ mod tests {
 
         store.shutdown();
     }
+
+    #[test]
+    fn gc_preserves_pi_prefix_siblings_flight_fences_no_key_hibernated_and_dry_run_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().canonicalize().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(data_dir.clone()),
+            max_total_mb: 1, // 1 MiB budget to exercise Step 4b dry-run
+            stopped_session_ttl_days: 14,
+            hibernated_checkpoint_ttl_days: 7,
+            standalone_checkpoint_ttl_days: 3,
+            closed_room_ttl_days: 90,
+            ..Default::default()
+        };
+        // Note: intentionally do NOT call `enable_janet()` and do NOT create `janet.key`.
+        let (store, _) = StateStore::open(&cfg).expect("open store");
+        let now = now_ms();
+        let old_20d = now.saturating_sub(20 * 24 * 60 * 60 * 1000) as i64;
+        let old_10d = now.saturating_sub(10 * 24 * 60 * 60 * 1000) as i64;
+
+        let db = Connection::open(data_dir.join("cant.db")).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO channels(id,kind,closed,pinned,members_json,created_at,updated_at) VALUES
+             ('ch-open','room',0,0,json_array('foo','foo-bar','hib-nokey'),1,{now}),
+             ('ch-closed-1','room',1,0,json_array('s-c1'),1,{old_10d}),
+             ('ch-closed-2','room',1,0,json_array('s-c2'),1,{now});
+             INSERT INTO sessions(id,driver,cwd,channel_id,status,created_at,updated_at) VALUES
+             ('foo','pi','/workspace/demo','ch-open','stopped',1,{old_20d}),
+             ('foo-bar','pi','/workspace/demo','ch-open','running',1,{now}),
+             ('hib-nokey','pi','/workspace/demo','ch-open','hibernated',1,{old_10d}),
+             ('s-c1','pi','/workspace/demo','ch-closed-1','stopped',1,{old_10d}),
+             ('s-c2','pi','/workspace/demo','ch-closed-2','stopped',1,{now});"
+        ))
+        .unwrap();
+
+        // 1) Pi filename prefix collision: `foo` (stopped) vs `foo-bar` (active).
+        let pi_dir = data_dir.join("driver-sessions").join("pi");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let foo_main = pi_dir.join("foo.jsonl");
+        let foo_rot = pi_dir.join("foo-cp1.jsonl");
+        let foobar_main = pi_dir.join("foo-bar.jsonl");
+        let foobar_rot = pi_dir.join("foo-bar-cp1.jsonl");
+        let c1_pi = pi_dir.join("s-c1.jsonl");
+        let c2_pi = pi_dir.join("s-c2.jsonl");
+        std::fs::write(&foo_main, vec![b'a'; 4096]).unwrap();
+        std::fs::write(&foo_rot, vec![b'a'; 4096]).unwrap();
+        std::fs::write(&foobar_main, vec![b'b'; 4096]).unwrap();
+        std::fs::write(&foobar_rot, vec![b'b'; 4096]).unwrap();
+        // Make ch-closed-1 large (1.2 MiB) and ch-closed-2 small (8 KiB) so evicting ONLY ch-closed-1
+        // brings total back under 1 MiB!
+        std::fs::write(&c1_pi, vec![b'c'; 1200 * 1024]).unwrap();
+        std::fs::write(&c2_pi, vec![b'd'; 8192]).unwrap();
+
+        // 2) Standalone `phase='flight'` crash fence (>3d old) must NEVER be deleted by standalone TTL.
+        // 3) Hibernated checkpoint with no `janet.key` must be skipped (never written with all-zero tag).
+        db.execute_batch(&format!(
+            "INSERT INTO repl_checkpoints(
+                language,sid,cwd,owner,home,epoch,revision,phase,attempt,header,reservations,tag,
+                blob_id,raw_bytes,compressed_bytes,created_at_ms,last_used_at_ms
+             ) VALUES
+             ('janet','standalone-flight','/workspace/demo',NULL,NULL,zeroblob(16),1,'flight',1,x'',x'',zeroblob(32),NULL,0,0,{old_10d},{old_10d}),
+             ('janet','hib-nokey','/workspace/demo','hib-nokey','ch-open',zeroblob(16),1,'clean',1,x'',x'',zeroblob(32),NULL,64,64,{old_10d},{old_10d});"
+        ))
+        .unwrap();
+
+        // Dry-run Step 4b must evict ONLY 1 closed room (ch-closed-1), NOT both closed rooms!
+        let dry = store.run_gc(true).expect("gc dry-run");
+        assert_eq!(dry.budget_evicted_rooms, 1);
+        assert_eq!(dry.pruned_checkpoints, 0); // flight preserved, no-key hibernated skipped!
+        assert!(foo_main.exists() && foobar_main.exists() && c1_pi.exists() && c2_pi.exists());
+
+        // Apply GC.
+        let applied = store.run_gc(false).expect("gc apply");
+        assert_eq!(applied.budget_evicted_rooms, 1);
+        assert_eq!(applied.pruned_checkpoints, 0);
+        // `foo`'s files deleted; `foo-bar`'s files untouched!
+        assert!(!foo_main.exists() && !foo_rot.exists());
+        assert!(foobar_main.exists() && foobar_rot.exists());
+        // `ch-closed-1` evicted; `ch-closed-2` preserved!
+        assert!(!c1_pi.exists() && c2_pi.exists());
+        // Standalone `flight` fence preserved!
+        let flight_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM repl_checkpoints WHERE sid='standalone-flight' AND phase='flight')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(flight_exists);
+        // No `janet.key` created and `hib-nokey` stayed untouched (never stamped with all-zero evicted tag)!
+        assert!(!data_dir.join("janet.key").exists());
+        let hib_phase: String = db
+            .query_row(
+                "SELECT phase FROM repl_checkpoints WHERE sid='hib-nokey'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hib_phase, "clean");
+
+        store.shutdown();
+    }
 }

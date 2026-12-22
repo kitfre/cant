@@ -76,20 +76,24 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            let created = match DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
                 Err(err) => return Err(err),
-            }
+            };
             let meta = fs::symlink_metadata(dir)?;
-            if owned_private_dir(&meta) {
-                Ok(())
-            } else {
-                Err(io::Error::new(
+            if !owned_private_dir(&meta) {
+                return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "checkpoint directory must be a private 0700 directory",
-                ))
+                ));
             }
+            if created {
+                if let Some(parent) = dir.parent() {
+                    let _ = File::open(parent).and_then(|f| f.sync_all());
+                }
+            }
+            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -134,13 +138,20 @@ pub(crate) fn write_sidecar(checkpoints_dir: &Path, blob_id: &str, body: &[u8]) 
     write_res
 }
 
+/// Upper bound on valid zstd compressed bytes for a payload of at most `max_raw_bytes`.
+pub(crate) fn max_compressed_bytes(max_raw_bytes: usize) -> u64 {
+    (zstd::zstd_safe::compress_bound(max_raw_bytes) as u64).saturating_add(1024)
+}
+
 /// Open `<checkpoints_dir>/<2-hex>/<blob_id>.ckpt.zst` without following symlinks and
-/// stream-decompress with a hard byte bound (`expected_raw_bytes <= max_bytes`), aborting
-/// immediately on zstd decompression bombs before OOM.
+/// stream-decompress with strict bounds on BOTH compressed file size (defending against
+/// skippable/empty-frame padding DoS) and decompressed output size (defending against
+/// zstd decompression bombs before OOM).
 pub(crate) fn read_sidecar_bounded(
     checkpoints_dir: &Path,
     blob_id: &str,
     expected_raw_bytes: u64,
+    expected_compressed_bytes: Option<u64>,
     max_bytes: usize,
 ) -> io::Result<Vec<u8>> {
     if expected_raw_bytes == 0 || expected_raw_bytes > max_bytes as u64 {
@@ -148,6 +159,15 @@ pub(crate) fn read_sidecar_bounded(
             io::ErrorKind::InvalidData,
             "invalid expected checkpoint byte length",
         ));
+    }
+    let max_comp = max_compressed_bytes(max_bytes);
+    if let Some(exp_comp) = expected_compressed_bytes {
+        if exp_comp == 0 || exp_comp > max_comp {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid expected compressed checkpoint byte length",
+            ));
+        }
     }
     let path = blob_path(checkpoints_dir, blob_id)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid blob_id"))?;
@@ -162,8 +182,25 @@ pub(crate) fn read_sidecar_bounded(
             "checkpoint sidecar must be an owned private single-link file",
         ));
     }
+    let file_len = meta.len();
+    if file_len == 0 || file_len > max_comp {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "checkpoint sidecar compressed size exceeds limit",
+        ));
+    }
+    if let Some(exp_comp) = expected_compressed_bytes {
+        if file_len != exp_comp {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint sidecar compressed length mismatch",
+            ));
+        }
+    }
+    let read_cap = expected_compressed_bytes.unwrap_or(max_comp).min(max_comp);
+    let capped_file = file.take(read_cap);
     let limit = expected_raw_bytes as usize;
-    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let decoder = zstd::stream::read::Decoder::new(capped_file)?;
     let mut limited = decoder.take((limit as u64).saturating_add(1));
     let mut out = Vec::with_capacity(limit.min(1024 * 1024));
     let mut buf = [0u8; 64 * 1024];

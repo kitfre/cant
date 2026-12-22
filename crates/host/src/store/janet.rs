@@ -131,6 +131,7 @@ fn effective_checkpoint_cap(cfg: &PersistenceConfig) -> u64 {
 // typeof and octet_length on bare columns use SQLite record metadata, even for
 // TEXT containing embedded NULs. SQLite 3.43+ (workspace uses bundled SQLite).
 fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
+    let max_comp = sidecar::max_compressed_bytes(MAX_BODY) as i64;
     Ok(tx
         .query_row(
             "SELECT CASE
@@ -148,7 +149,7 @@ fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
                   OR octet_length(phase)>11 OR octet_length(epoch)!=16 OR octet_length(tag)!=32
                   OR octet_length(header)>?4 OR octet_length(reservations)>?5
                   OR octet_length(blob_id)>?6
-                  OR raw_bytes<0 OR raw_bytes>?7 OR compressed_bytes<0
+                  OR raw_bytes<0 OR raw_bytes>?7 OR compressed_bytes<0 OR compressed_bytes>?10
                   OR octet_length(evicted_reason)>?8 THEN 0
                 ELSE 1 END
              FROM repl_checkpoints
@@ -162,7 +163,8 @@ fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
                 MAX_BLOB_ID,
                 MAX_BODY as i64,
                 MAX_EVICTED_REASON,
-                s.partition.channel()
+                s.partition.channel(),
+                max_comp
             ],
             |r| r.get(0),
         )
@@ -180,6 +182,7 @@ struct AuthV3Fields<'a> {
     attempt: u64,
     blob_id: Option<&'a str>,
     raw_bytes: u64,
+    compressed_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -215,51 +218,56 @@ pub(super) struct EvictionCandidate {
 
 /// Mark a Tier-1 hibernated checkpoint as `phase = 'evicted'` with an authenticated
 /// tombstone so resuming starts cleanly with a one-line explanation.
+/// Resets `attempt = 0` so the preserved `'evicted'` row can transition via CAS on
+/// the first `begin()` after resume.
 pub(super) fn mark_hibernated_evicted(
     tx: &Transaction<'_>,
-    seal: Option<&Seal>,
+    seal: &Seal,
     cand: &EvictionCandidate,
     reason: &str,
 ) -> std::result::Result<Option<String>, String> {
     let next_revision = cand.revision.saturating_add(1).max(1);
-    let tag: Vec<u8> = match seal {
-        Some(s) => s
-            .authenticate_evicted(
-                EvictedAuthFields {
-                    language: &cand.language,
-                    sid: &cand.sid,
-                    cwd: &cand.cwd,
-                    owner: cand.owner.as_deref(),
-                    home: cand.home.as_deref(),
-                    slot: cand.slot.as_deref(),
-                    lease: cand.lease,
-                    epoch: &cand.epoch,
-                    revision: next_revision,
-                    phase: "evicted",
-                    reason,
-                },
-                None,
-            )
-            .map_err(|e| e.to_string())?
-            .to_vec(),
-        None => vec![0u8; 32],
-    };
-    tx.execute(
-        "UPDATE repl_checkpoints
-         SET revision = ?1,
-             phase = 'evicted',
-             header = x'',
-             reservations = x'',
-             tag = ?2,
-             blob_id = NULL,
-             raw_bytes = 0,
-             compressed_bytes = 0,
-             evicted_reason = ?3
-         WHERE rowid = ?4",
-        params![next_revision as i64, tag, reason, cand.rowid],
-    )
-    .map_err(|e| format!("mark checkpoint evicted: {e}"))?;
-    Ok(cand.blob_id.clone())
+    let tag: Vec<u8> = seal
+        .authenticate_evicted(
+            EvictedAuthFields {
+                language: &cand.language,
+                sid: &cand.sid,
+                cwd: &cand.cwd,
+                owner: cand.owner.as_deref(),
+                home: cand.home.as_deref(),
+                slot: cand.slot.as_deref(),
+                lease: cand.lease,
+                epoch: &cand.epoch,
+                revision: next_revision,
+                phase: "evicted",
+                reason,
+            },
+            None,
+        )
+        .map_err(|e| e.to_string())?
+        .to_vec();
+    let changed = tx
+        .execute(
+            "UPDATE repl_checkpoints
+             SET revision = ?1,
+                 phase = 'evicted',
+                 attempt = 0,
+                 header = x'',
+                 reservations = x'',
+                 tag = ?2,
+                 blob_id = NULL,
+                 raw_bytes = 0,
+                 compressed_bytes = 0,
+                 evicted_reason = ?3
+             WHERE rowid = ?4 AND phase = 'clean'",
+            params![next_revision as i64, tag, reason, cand.rowid],
+        )
+        .map_err(|e| format!("mark checkpoint evicted: {e}"))?;
+    if changed == 1 {
+        Ok(cand.blob_id.clone())
+    } else {
+        Ok(None)
+    }
 }
 
 fn collect_evictable_candidates(
@@ -273,7 +281,15 @@ fn collect_evictable_candidates(
                 rc.epoch, rc.revision, rc.blob_id, rc.compressed_bytes, rc.last_used_at_ms,
                 s.status,
                 COALESCE(ch_home.pinned, 0),
-                COALESCE(ch_sess.pinned, 0)
+                COALESCE(ch_sess.pinned, 0),
+                EXISTS(
+                    SELECT 1 FROM pool_slots ps
+                    WHERE rc.slot IS NOT NULL
+                      AND rc.lease IS NOT NULL
+                      AND ps.slot_id = rc.slot
+                      AND ps.version = rc.lease
+                      AND json_extract(ps.record_json, '$.state.kind') = 'leased'
+                )
          FROM repl_checkpoints rc
          LEFT JOIN sessions s ON s.id = rc.owner
          LEFT JOIN channels ch_home ON ch_home.id = rc.home
@@ -281,25 +297,45 @@ fn collect_evictable_candidates(
          WHERE rc.phase = 'clean'
          ORDER BY rc.last_used_at_ms ASC, rc.rowid ASC",
     )?;
+    struct CandidateRow {
+        rowid: i64,
+        language: String,
+        sid: String,
+        cwd: String,
+        owner: Option<String>,
+        home: Option<String>,
+        slot: Option<String>,
+        lease: Option<i64>,
+        epoch: Option<Vec<u8>>,
+        revision: Option<i64>,
+        blob_id: Option<String>,
+        compressed_bytes: i64,
+        last_used_at_ms: i64,
+        session_status: Option<String>,
+        home_pinned: i64,
+        sess_pinned: i64,
+        active_lease: i64,
+    }
     let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<i64>>(7)?,
-            r.get::<_, Option<Vec<u8>>>(8)?,
-            r.get::<_, Option<i64>>(9)?,
-            r.get::<_, Option<String>>(10)?,
-            r.get::<_, i64>(11)?,
-            r.get::<_, i64>(12)?,
-            r.get::<_, Option<String>>(13)?,
-            r.get::<_, i64>(14)?,
-            r.get::<_, i64>(15)?,
-        ))
+        Ok(CandidateRow {
+            rowid: r.get(0)?,
+            language: r.get(1)?,
+            sid: r.get(2)?,
+            cwd: r.get(3)?,
+            owner: r.get(4)?,
+            home: r.get(5)?,
+            slot: r.get(6)?,
+            lease: r.get(7)?,
+            epoch: r.get(8)?,
+            revision: r.get(9)?,
+            blob_id: r.get(10)?,
+            compressed_bytes: r.get(11)?,
+            last_used_at_ms: r.get(12)?,
+            session_status: r.get(13)?,
+            home_pinned: r.get(14)?,
+            sess_pinned: r.get(15)?,
+            active_lease: r.get(16)?,
+        })
     })?;
 
     let mut tier3 = Vec::new();
@@ -307,31 +343,19 @@ fn collect_evictable_candidates(
     let mut tier1 = Vec::new();
 
     for row in rows {
-        let (
-            rowid,
-            language,
-            sid,
-            cwd,
-            owner,
-            home,
-            slot,
-            lease,
-            epoch,
-            revision,
-            blob_id,
-            compressed_bytes,
-            last_used_at_ms,
-            session_status,
-            home_pinned,
-            sess_pinned,
-        ) = row?;
+        let row = row?;
 
-        // Tier 0: pinned channels are NEVER auto-evicted.
-        if home_pinned != 0 || sess_pinned != 0 {
+        // Tier 0: pinned channels, active workspace pool leases, and live-attached
+        // scopes (including a resuming hibernated workspace) are NEVER auto-evicted.
+        if row.home_pinned != 0
+            || row.sess_pinned != 0
+            || row.active_lease != 0
+            || reg.has_live_scope(&row.sid, &row.cwd, row.home.as_deref())
+        {
             continue;
         }
 
-        let tier = match (&owner, session_status.as_deref()) {
+        let tier = match (&row.owner, row.session_status.as_deref()) {
             // Tier 0: active / live sessions are NEVER auto-evicted.
             (
                 Some(_),
@@ -341,11 +365,9 @@ fn collect_evictable_candidates(
             (Some(_), Some("hibernated")) => 1,
             // Tier 2: stopped or errored sessions (evicted second).
             (Some(_), Some("stopped" | "error")) | (Some(_), _) => 2,
-            // Unowned/standalone: Tier 0 if actively attached in Registry or within grace window;
-            // otherwise Tier 3 (evicted first).
+            // Unowned/standalone: Tier 0 within grace window; otherwise Tier 3 (evicted first).
             (None, _) => {
-                if reg.has_live_scope(&sid, &cwd, home.as_deref()) || last_used_at_ms > grace_cutoff
-                {
+                if row.last_used_at_ms > grace_cutoff {
                     continue;
                 }
                 3
@@ -353,18 +375,21 @@ fn collect_evictable_candidates(
         };
 
         let cand = EvictionCandidate {
-            rowid,
-            language,
-            sid,
-            cwd,
-            owner,
-            home,
-            slot,
-            lease: lease.and_then(|v| u64::try_from(v).ok()),
-            epoch: epoch.unwrap_or_else(|| vec![0u8; 16]),
-            revision: revision.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-            blob_id,
-            compressed_bytes: compressed_bytes.max(0) as u64,
+            rowid: row.rowid,
+            language: row.language,
+            sid: row.sid,
+            cwd: row.cwd,
+            owner: row.owner,
+            home: row.home,
+            slot: row.slot,
+            lease: row.lease.and_then(|v| u64::try_from(v).ok()),
+            epoch: row.epoch.unwrap_or_else(|| vec![0u8; 16]),
+            revision: row
+                .revision
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0),
+            blob_id: row.blob_id,
+            compressed_bytes: row.compressed_bytes.max(0) as u64,
             tier,
         };
         match tier {
@@ -386,6 +411,7 @@ impl Cursor {
         seal: &Seal,
         blob_id: Option<&str>,
         raw_bytes: u64,
+        compressed_bytes: u64,
         parts: [&[u8]; 3],
         tag: Option<&[u8]>,
     ) -> Result<[u8; 32]> {
@@ -400,6 +426,7 @@ impl Cursor {
                 attempt: self.attempt,
                 blob_id,
                 raw_bytes,
+                compressed_bytes,
             },
             parts,
             tag,
@@ -421,7 +448,7 @@ impl Cursor {
         }
         self.revision = self.revision.checked_add(1).ok_or(Fault::Invalid)?;
         self.phase = phase;
-        self.tag = self.auth_v3(seal, None, 0, [&[]; 3], None)?;
+        self.tag = self.auth_v3(seal, None, 0, 0, [&[]; 3], None)?;
         let s = self.guard.scope();
         let ts = now_ms() as i64;
         let old_blob: Option<String> = if revision == 0 {
@@ -569,6 +596,7 @@ struct CleanMeta {
     stored_tag: [u8; 32],
     blob_id: String,
     raw_bytes: u64,
+    compressed_bytes: u64,
 }
 
 enum LoadMeta {
@@ -700,7 +728,7 @@ impl StateStore {
                 let mut stmt = tx.prepare(
                     "SELECT owner IS ?3 AND slot IS ?5 AND lease IS ?6,
                         phase, epoch, revision, attempt, header, reservations, tag,
-                        blob_id, raw_bytes, evicted_reason
+                        blob_id, raw_bytes, compressed_bytes, evicted_reason
                      FROM repl_checkpoints
                      WHERE language=?7 AND sid=?1 AND cwd=?2 AND home IS ?4",
                 )?;
@@ -726,20 +754,37 @@ impl StateStore {
                     "flight" => return Ok(LoadMeta::Ready(Load::Lost(Reason::InFlight))),
                     "unavailable" => return Ok(LoadMeta::Ready(Load::Lost(Reason::Unavailable))),
                     "evicted" => {
-                        let epoch: Vec<u8> = match row.get(2) {
+                        let epoch: [u8; 16] = match row.get(2) {
                             Ok(v) => v,
                             Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                         };
-                        let revision: u64 = match row.get::<_, i64>(3).ok().and_then(|v| u64::try_from(v).ok()) {
+                        let revision: u64 = match row
+                            .get::<_, i64>(3)
+                            .ok()
+                            .and_then(|v| u64::try_from(v).ok())
+                        {
                             Some(v) if v > 0 => v,
                             _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                         };
-                        let tag = match row.get_ref(7)?.as_blob() {
-                            Ok(t) if t.len() == 32 => t,
+                        let attempt: u64 = match row
+                            .get::<_, i64>(4)
+                            .ok()
+                            .and_then(|v| u64::try_from(v).ok())
+                        {
+                            Some(0) => 0,
                             _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                         };
+                        let stored_tag: [u8; 32] = match row
+                            .get_ref(7)?
+                            .as_blob()
+                            .ok()
+                            .and_then(|b| b.try_into().ok())
+                        {
+                            Some(t) => t,
+                            None => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                        };
                         let reason: String = row
-                            .get::<_, Option<String>>(10)?
+                            .get::<_, Option<String>>(11)?
                             .unwrap_or_else(|| "checkpoint pruned".into());
                         if seal
                             .authenticate_evicted(
@@ -756,21 +801,22 @@ impl StateStore {
                                     phase: "evicted",
                                     reason: &reason,
                                 },
-                                Some(tag),
+                                Some(&stored_tag),
                             )
                             .is_err()
                         {
                             return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid)));
                         }
-                        drop(rows);
-                        drop(stmt);
-                        tx.execute(
-                            "DELETE FROM repl_checkpoints
-                             WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4 AND phase='evicted'",
-                            params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
-                        )?;
+                        // Preserve the verified `phase='evicted'` row until the first `begin()`
+                        // transitions it via CAS so transient launch retries still report the notice.
+                        let mut evicted_cursor = fresh_cursor;
+                        evicted_cursor.epoch = epoch;
+                        evicted_cursor.revision = revision;
+                        evicted_cursor.phase = "evicted";
+                        evicted_cursor.attempt = attempt;
+                        evicted_cursor.tag = stored_tag;
                         return Ok(LoadMeta::Ready(Load::Evicted {
-                            cursor: fresh_cursor,
+                            cursor: evicted_cursor,
                             reason,
                         }));
                     }
@@ -784,11 +830,19 @@ impl StateStore {
                     Ok(v) => v,
                     Err(_) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
-                cursor.revision = match row.get::<_, i64>(3).ok().and_then(|v| u64::try_from(v).ok()) {
+                cursor.revision = match row
+                    .get::<_, i64>(3)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                {
                     Some(v) if v > 0 => v,
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
-                cursor.attempt = match row.get::<_, i64>(4).ok().and_then(|v| u64::try_from(v).ok()) {
+                cursor.attempt = match row
+                    .get::<_, i64>(4)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                {
                     Some(v) if v > 0 => v,
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
@@ -800,7 +854,12 @@ impl StateStore {
                     Ok(b) if b.len() <= MAX_RESERVATIONS => b.to_vec(),
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
-                let stored_tag: [u8; 32] = match row.get_ref(7)?.as_blob().ok().and_then(|b| b.try_into().ok()) {
+                let stored_tag: [u8; 32] = match row
+                    .get_ref(7)?
+                    .as_blob()
+                    .ok()
+                    .and_then(|b| b.try_into().ok())
+                {
                     Some(t) => t,
                     None => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
@@ -808,8 +867,21 @@ impl StateStore {
                     Some(id) if sidecar::valid_blob_id(&id) => id,
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
-                let raw_bytes: u64 = match row.get::<_, i64>(9).ok().and_then(|v| u64::try_from(v).ok()) {
+                let raw_bytes: u64 = match row
+                    .get::<_, i64>(9)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                {
                     Some(n) if (1..=MAX_BODY as u64).contains(&n) => n,
+                    _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
+                };
+                let max_comp = sidecar::max_compressed_bytes(MAX_BODY);
+                let compressed_bytes: u64 = match row
+                    .get::<_, i64>(10)
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                {
+                    Some(n) if (1..=max_comp).contains(&n) => n,
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
                 drop(rows);
@@ -836,6 +908,7 @@ impl StateStore {
                     stored_tag,
                     blob_id,
                     raw_bytes,
+                    compressed_bytes,
                 }))
             })
             .await?;
@@ -847,6 +920,7 @@ impl StateStore {
             stored_tag,
             blob_id,
             raw_bytes,
+            compressed_bytes,
         } = match meta {
             LoadMeta::Ready(load) => return Ok(load),
             LoadMeta::NeedSidecar(clean) => clean,
@@ -865,12 +939,18 @@ impl StateStore {
             let Some(seal) = registry.seal() else {
                 return Err(Fault::Private);
             };
-            let Ok(body) =
-                sidecar::read_sidecar_bounded(&checkpoints_dir, &blob_id, raw_bytes, MAX_BODY)
-            else {
+            let is_legacy_v2 = sidecar::is_legacy_v2_blob_id(&blob_id);
+            let expected_comp = (!is_legacy_v2).then_some(compressed_bytes);
+            let Ok(body) = sidecar::read_sidecar_bounded(
+                &checkpoints_dir,
+                &blob_id,
+                raw_bytes,
+                expected_comp,
+                MAX_BODY,
+            ) else {
                 return Ok(Load::Lost(Reason::Invalid));
             };
-            let verified_tag = if sidecar::is_legacy_v2_blob_id(&blob_id) {
+            let verified_tag = if is_legacy_v2 {
                 seal.verify_v2(
                     (
                         cursor.guard.scope(),
@@ -888,6 +968,7 @@ impl StateStore {
                     seal,
                     Some(&blob_id),
                     raw_bytes,
+                    compressed_bytes,
                     [&header, &reservations, &body],
                     Some(&stored_tag),
                 )
@@ -1027,13 +1108,15 @@ impl StateStore {
         let blob_id_bg = blob_id.clone();
         let dir_bg = checkpoints_dir.clone();
 
-        // Off-actor: streaming HMAC + zstd compression + fsync + atomic rename.
+        // Off-actor: zstd compression + fsync + atomic rename FIRST so exact compressed_bytes
+        // is authenticated into the streaming v3 HMAC.
         let (new_tag, compressed_bytes) = tokio::task::spawn_blocking(move || {
             if guard_bg.is_revoked() {
                 return Err(Fault::Stale);
             }
             let seal = registry.seal().ok_or(Fault::Private)?;
-            let tag = seal.authenticate(
+            let compressed = sidecar::write_sidecar(&dir_bg, &blob_id_bg, &body)?;
+            let tag_res = seal.authenticate(
                 AuthV3Fields {
                     language: JANET_LANGUAGE,
                     scope: cursor_bg.guard.scope(),
@@ -1044,12 +1127,19 @@ impl StateStore {
                     attempt: cursor_bg.attempt,
                     blob_id: Some(&blob_id_bg),
                     raw_bytes,
+                    compressed_bytes: compressed,
                 },
                 [&header_bg, &reservations_bg, &body],
                 None,
-            )?;
-            let compressed = sidecar::write_sidecar(&dir_bg, &blob_id_bg, &body)?;
+            );
             drop(body);
+            let tag = match tag_res {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = sidecar::delete_sidecar(&dir_bg, &blob_id_bg);
+                    return Err(e);
+                }
+            };
             if guard_bg.is_revoked() {
                 let _ = sidecar::delete_sidecar(&dir_bg, &blob_id_bg);
                 return Err(Fault::Stale);
@@ -1064,21 +1154,47 @@ impl StateStore {
         let commit_res = self
             .checkpoint(guard, move |tx, reg, seal, cfg| {
                 let cap = effective_checkpoint_cap(cfg);
-                let used: u64 = tx.query_row(
-                    // Malformed rows close the budget safely so damaged SQLite storage classes
-                    // can never be discounted as zero bytes.
-                    "SELECT coalesce(sum(CASE
-                         WHEN typeof(reservations)!='blob' OR octet_length(reservations)>?2 THEN ?1
-                         WHEN typeof(compressed_bytes)!='integer' OR compressed_bytes<0 THEN ?1
-                         WHEN typeof(raw_bytes)!='integer' OR raw_bytes<0 OR raw_bytes>?3 THEN ?1
-                         WHEN phase='clean' AND (typeof(blob_id)!='text' OR octet_length(blob_id)>?4) THEN ?1
-                         WHEN phase='clean' THEN compressed_bytes
-                         ELSE 0 END), 0)
-                     FROM repl_checkpoints",
-                    params![cap as i64, MAX_RESERVATIONS, MAX_BODY as i64, MAX_BLOB_ID],
-                    |r| r.get::<_, i64>(0),
-                )?
-                .max(0) as u64;
+                let max_comp = sidecar::max_compressed_bytes(MAX_BODY) as i64;
+                // Any malformed row closes the budget immediately without casting `cap` to i64
+                // or risking SQLite integer sum overflow.
+                let has_malformed: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM repl_checkpoints
+                         WHERE typeof(reservations)!='blob' OR octet_length(reservations)>?1
+                            OR typeof(compressed_bytes)!='integer' OR compressed_bytes<0 OR compressed_bytes>?2
+                            OR typeof(raw_bytes)!='integer' OR raw_bytes<0 OR raw_bytes>?3
+                            OR (phase='clean' AND (typeof(blob_id)!='text' OR octet_length(blob_id)>?4))
+                     )",
+                    params![MAX_RESERVATIONS, max_comp, MAX_BODY as i64, MAX_BLOB_ID],
+                    |r| r.get(0),
+                )?;
+                if has_malformed {
+                    let mut evicted_blobs = Vec::new();
+                    let (next, prev_blob) = cursor.advance_empty(tx, seal, "unavailable")?;
+                    if let Some(b) = prev_blob {
+                        evicted_blobs.push(b);
+                    }
+                    return Ok((
+                        Outcome::LiveOnly {
+                            cursor: next,
+                            quota: Some((compressed_bytes, cap)),
+                        },
+                        evicted_blobs,
+                        true,
+                    ));
+                }
+
+                let used: u64 = {
+                    let mut stmt = tx.prepare(
+                        "SELECT compressed_bytes FROM repl_checkpoints WHERE phase='clean'",
+                    )?;
+                    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                    let mut sum = 0u64;
+                    for row in rows {
+                        sum = sum.saturating_add(row?.max(0) as u64);
+                    }
+                    sum
+                };
 
                 let mut evicted_blobs: Vec<String> = Vec::new();
                 let mut effective_used = used;
@@ -1101,7 +1217,7 @@ impl StateStore {
                             if cand.tier == 1 {
                                 if let Some(b) = mark_hibernated_evicted(
                                     tx,
-                                    Some(seal),
+                                    seal,
                                     &cand,
                                     "checkpoint pruned after disk cap",
                                 )
@@ -1110,12 +1226,14 @@ impl StateStore {
                                     evicted_blobs.push(b);
                                 }
                             } else {
-                                tx.execute(
-                                    "DELETE FROM repl_checkpoints WHERE rowid = ?1",
+                                let deleted = tx.execute(
+                                    "DELETE FROM repl_checkpoints WHERE rowid = ?1 AND phase = 'clean'",
                                     params![cand.rowid],
                                 )?;
-                                if let Some(b) = cand.blob_id {
-                                    evicted_blobs.push(b);
+                                if deleted == 1 {
+                                    if let Some(b) = cand.blob_id {
+                                        evicted_blobs.push(b);
+                                    }
                                 }
                             }
                             freed = freed.saturating_add(cand.compressed_bytes);

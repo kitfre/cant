@@ -1371,6 +1371,7 @@ mod tests {
             &ckpt_dir,
             &blob_id,
             raw_bytes,
+            None,
             64 << 20,
         )
         .unwrap();
