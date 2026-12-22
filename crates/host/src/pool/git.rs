@@ -805,6 +805,24 @@ pub(super) async fn checked_out(repo: &Repository, name: &str, t: &Revision) -> 
     }
     Ok(found)
 }
+pub(super) async fn ensure_branch_absent(source: &Path, name: &str) -> Result<()> {
+    check_ref_paths(source, &format!("refs/heads/{name}"))?;
+    match target(source, name).await {
+        Err(PoolError::NotFound) => Ok(()),
+        Ok(_) => Err(PoolError::Changed),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) async fn publish_new(repo: &Repository, name: &str, c: &Revision) -> Result<()> {
+    let p = &repo.source;
+    let branch = format!("refs/heads/{name}");
+    check_ref_paths(p, &branch)?;
+    git(p, &["update-ref", "--no-deref", &branch, &c.0, ""]).await?;
+    ensure(target(p, name).await? == *c)?;
+    Ok(())
+}
+
 pub(super) async fn publish(
     repo: &Repository,
     name: &str,
@@ -879,7 +897,16 @@ async fn candidate(p: &Path, name: &str, t: &Revision, h: &Revision) -> Result<R
 }
 pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed> {
     let s = j.slot().clone();
-    let name = &anchor(&s)?.base_ref;
+    let base_name = anchor(&s)?.base_ref.clone();
+    let target_ref = s
+        .pending
+        .as_ref()
+        .and_then(|i| i.target_ref.clone())
+        .filter(|name| name != &base_name);
+    if let Some(dest) = target_ref {
+        return land_to_branch(repo, j, &base_name, &dest).await;
+    }
+    let name = &base_name;
     let obs = previous(&s)?;
     let t = &obs.target;
     let h = &obs.head;
@@ -905,6 +932,84 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
     checkout(&s, &c, &held).await?;
     unpin(&s, h, &held).await?;
     repo.observe(&s, name, Some(&held)).await
+}
+
+async fn land_to_branch(
+    repo: &Repository,
+    j: &mut Journal,
+    base_name: &str,
+    dest: &str,
+) -> Result<Observed> {
+    if !crate::config::valid_base_ref(dest) {
+        return Err(PoolError::InvalidRequest);
+    }
+    let s = j.slot().clone();
+    let obs = previous(&s)?;
+    let t = &obs.target;
+    let h = &obs.head;
+    let existing_dest = match target(&repo.source, dest).await {
+        Ok(rev) => Some(rev),
+        Err(PoolError::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    match &existing_dest {
+        Some(dest_rev) => {
+            checked_out(repo, dest, dest_rev).await?;
+            // Strict fast-forward safety: refuse to clobber unrelated or divergent commits.
+            if !ancestor(&s.path, dest_rev, h).await? {
+                return Err(PoolError::Conflict);
+            }
+        }
+        None => {
+            ensure_branch_absent(&repo.source, dest).await?;
+        }
+    }
+    j.checkpoint(Phase::Prepared, t.clone(), None).await?;
+    overlay::incoming(repo, h, false).await?;
+    overlay::incoming(repo, t, false).await?;
+    repo.recheck(&s).await?;
+    match &existing_dest {
+        Some(dest_rev) => {
+            checked_out(repo, dest, dest_rev).await?;
+        }
+        None => {
+            ensure_branch_absent(&repo.source, dest).await?;
+        }
+    }
+    j.checkpoint(Phase::Publishing, t.clone(), Some(h.clone()))
+        .await?;
+    match &existing_dest {
+        None => publish_new(repo, dest, h).await?,
+        Some(dest_rev) if dest_rev != h => publish(repo, dest, dest_rev, h).await?,
+        Some(_) => (),
+    }
+    j.checkpoint(Phase::Published, t.clone(), Some(h.clone()))
+        .await?;
+    repo.registration(&s)?;
+    ensure(
+        head(&s.path).await? == *h
+            && status(&s.path, repo.config.external_git.is_some())
+                .await?
+                .is_empty(),
+    )?;
+    let held = overlay::Reservation::existing(&s)?;
+    checkout(&s, t, &held).await?;
+    unpin(&s, h, &held).await?;
+    repo.observe(&s, base_name, Some(&held)).await
+}
+
+pub(super) async fn reclaim_clean_merged(
+    repo: &Repository,
+    s: &SlotRecord,
+    obs: Observed,
+) -> Result<Observed> {
+    if obs.head == obs.target {
+        return Ok(obs);
+    }
+    let held = overlay::Reservation::existing(s)?;
+    overlay::incoming(repo, &obs.target, false).await?;
+    checkout(s, &obs.target, &held).await?;
+    repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
 }
 // Use literal file pathspecs, never `clean .` or a directory preview that
 // implicitly grants permission to remove an entire unreviewed subtree.
@@ -950,7 +1055,11 @@ pub(super) async fn reset(
     // Ignore the old lineage, not admin-file safety, index flags, or the
     // inventory. A restore must never touch tracked target/ or overlay files.
     reflog(&s, &current, true)?;
-    let pinned = discard_pin(&s, &current).await?;
+    let pinned = if reconcile_overlays {
+        read_pin(&s.path, &pin_name(&s)).await?
+    } else {
+        discard_pin(&s, &current).await?
+    };
     if repo.config.external_git.is_some() {
         overlay::incoming(repo, &current, false).await?;
         let st = status(p, true).await?;
@@ -974,22 +1083,27 @@ pub(super) async fn reset(
         plan.apply(held, p).await?;
         j.checkpoint_overlay_manifest(plan.active.manifest.clone())
             .await?;
+        j.record_failure(
+            overlay::purge_stray_for_reset(repo, &s, held, &plan.active, &protected).await,
+        )?;
         plan.active
     } else {
         let active = overlay::ActiveOverlays::strict(repo, &s);
         overlay::incoming_for(repo, &active.entries, &current, false).await?;
         active
     };
-    overlay::inventory_for(
-        repo,
-        p,
-        &active,
-        &current,
-        None,
-        overlay::Inventory::Dirty,
-        "",
-    )
-    .await?;
+    j.record_failure(
+        overlay::inventory_for_detailed(
+            repo,
+            p,
+            &active,
+            &current,
+            None,
+            overlay::Inventory::Dirty,
+            "",
+        )
+        .await,
+    )?;
     let allowed = removals(&active.entries, p).await?;
     repo.registration(&s)?;
     ensure(head(p).await? == current && repo.target(&base.name).await? == base.rev)?;

@@ -192,15 +192,21 @@ impl SlotRecord {
         let Ok(obs) = backend.inspect(repo, self).await else {
             return false;
         };
-        if matches!(intent.phase, Phase::Publishing | Phase::Published)
-            && intent.candidate.as_ref() == Some(&obs.head)
+        let separate_branch = intent.target_ref.as_deref().is_some_and(|dest| {
+            self.anchor
+                .as_ref()
+                .is_some_and(|anchor| dest != anchor.base_ref)
+        });
+        let published_clean = matches!(intent.phase, Phase::Publishing | Phase::Published)
             && obs.target == obs.head
             && obs.ahead == 0
             && obs.dirty.is_none()
-        {
+            && (separate_branch || intent.candidate.as_ref() == Some(&obs.head));
+        if published_clean {
             let Some(anchor) = self.anchor.as_mut() else {
                 return false;
             };
+            anchor.base_rev = obs.head.clone();
             anchor.expected_head = obs.head.clone();
             anchor.cursor = obs.cursor.clone();
         } else if intent.phase == Phase::Published
@@ -759,7 +765,7 @@ impl Actor {
                 }
                 (id, Operation::Release)
             }
-            Action::Land(fence, _) | Action::Discard(fence) => {
+            Action::Land(fence, _, _) | Action::Discard(fence) => {
                 let slot = &self.slots[self.locate(&fence.slot)?];
                 match &fence.credential {
                     command::Credential::Lease(lease) => slot.check(lease)?,
@@ -785,7 +791,7 @@ impl Actor {
                             .ok_or(PoolError::RecoveryRequired)?;
                         Operation::Discard
                     }
-                    (Action::Land(_, head), SlotState::ReadyToLand { head_rev, .. })
+                    (Action::Land(_, head, _), SlotState::ReadyToLand { head_rev, .. })
                         if head == head_rev =>
                     {
                         Operation::Land
@@ -807,7 +813,12 @@ impl Actor {
                 if slot.busy {
                     return Err(PoolError::Busy);
                 }
-                if slot.version != *version || !matches!(slot.state, SlotState::Dirty { .. }) {
+                if slot.version != *version
+                    || !matches!(
+                        slot.state,
+                        SlotState::Dirty { .. } | SlotState::ReadyToLand { .. }
+                    )
+                {
                     return Err(PoolError::Changed);
                 }
                 // An external return can legitimately remove the checkout.
@@ -873,6 +884,10 @@ impl Actor {
             old_head: slot.observed.as_ref().map(|o| o.head.clone()),
             target: base.map(|b| b.rev.clone()),
             candidate: None,
+            target_ref: match action {
+                Action::Land(_, _, target_ref) => target_ref.clone(),
+                _ => None,
+            },
             staged_op: None,
             phase: if base.is_some() {
                 Phase::Prepared
@@ -955,13 +970,22 @@ impl Actor {
                     .find(|s| &s.id == id && s.state == SlotState::Idle && s.anchor.is_none())
                 {
                     let result = if expected.is_some_and(|version| version != slot.version) {
-                        Err(PoolError::Changed)
+                        Err(PoolFailure::new(PoolError::Changed))
                     } else {
                         Ok(Reply::Updated(slot.summary()))
                     };
                     let _ = reply.send(result);
                     continue;
                 }
+            }
+            if matches!(action, Action::Acquire(_))
+                && !self.slots.iter().any(|s| {
+                    s.index <= self.repo.limit
+                        && matches!(s.state, SlotState::Idle)
+                        && s.pending.is_none()
+                })
+            {
+                self.reclaim_clean_merged_slots(&mut renewals, &tx).await?;
             }
             let base = if needs_base {
                 if reply.is_closed() {
@@ -1000,7 +1024,7 @@ impl Actor {
                     Ok(Ok(_)) if reply.is_closed() => continue,
                     Ok(Ok(base)) => Some(base),
                     Ok(Err(err)) => {
-                        let _ = reply.send(Err(err));
+                        let _ = reply.send(Err(PoolFailure::from(err)));
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1011,18 +1035,103 @@ impl Actor {
             let i = match self.reserve(&action, base.as_ref(), &tx).await {
                 Ok(i) => i,
                 Err(err) => {
-                    let _ = reply.send(Err(err));
+                    let _ = reply.send(Err(PoolFailure::from(err)));
                     continue;
                 }
             };
             let mut journal = Journal {
                 store: self.store.clone(),
                 slot: self.slots[i].clone(),
+                failure_detail: None,
             };
             let worker = journal.perform(&repo, backend.as_ref(), &root, action, base);
             let outcome = self.during(worker, &mut renewals, &tx).await?;
+            let failure_detail = journal.take_failure_detail();
+            let outcome = outcome.map_err(|code| PoolFailure {
+                code,
+                detail: failure_detail,
+            });
             self.finish(i, journal.slot, outcome, reply, &mut renewals, &tx)
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn reclaim_clean_merged_slots(
+        &mut self,
+        renewals: &mut mpsc::Receiver<Renewal>,
+        tx: &Latest,
+    ) -> Result<()> {
+        let candidates: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let eligible = s.index <= self.repo.limit
+                    && !s.busy
+                    && s.pending.is_none()
+                    && s.anchor.is_some()
+                    && !s.returning()
+                    && matches!(
+                        s.state,
+                        SlotState::ReadyToLand { .. }
+                            | SlotState::Dirty {
+                                reason: DirtyReason::Drift
+                                    | DirtyReason::Edits
+                                    | DirtyReason::Conflict
+                                    | DirtyReason::Unsafe,
+                                ..
+                            }
+                    );
+                eligible.then_some(i)
+            })
+            .collect();
+        for i in candidates {
+            let candidate = self.slots[i].clone();
+            if candidate
+                .verify(&self.root, &self.repo, self.backend.as_ref())
+                .is_err()
+            {
+                continue;
+            }
+            let repo = self.repo.clone();
+            let backend = self.backend.clone();
+            let inspect = async {
+                let obs = backend.inspect(&repo, &candidate).await?;
+                if obs.ahead != 0 || obs.dirty.is_some() {
+                    return Ok::<_, PoolError>(None);
+                }
+                let reclaimed = backend.reclaim_clean_merged(&repo, &candidate, obs).await?;
+                if reclaimed.ahead != 0 || reclaimed.dirty.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(reclaimed))
+            };
+            let Ok(Some(reclaimed)) = self.during(inspect, renewals, tx).await? else {
+                continue;
+            };
+            // Re-verify the slot wasn't mutated while we inspected.
+            if self.slots[i].version != candidate.version
+                || self.slots[i].busy
+                || self.slots[i].pending.is_some()
+                || matches!(self.slots[i].state, SlotState::Leased { .. })
+            {
+                continue;
+            }
+            let mut slot = self.slots[i].clone();
+            if let Some(anchor) = slot.anchor.as_mut() {
+                anchor.base_rev = reclaimed.head.clone();
+                anchor.expected_head = reclaimed.head.clone();
+                anchor.cursor = reclaimed.cursor.clone();
+            }
+            slot.lease_hash = None;
+            slot.observe(reclaimed);
+            slot.release_if_idle(&self.repo, self.backend.as_ref(), &self.store)
+                .await?;
+            slot.commit(&self.repo, &self.store, None).await?;
+            self.slots[i] = slot;
+            self.publish(tx);
+            break;
         }
         Ok(())
     }
@@ -1063,8 +1172,8 @@ impl Actor {
         &mut self,
         i: usize,
         mut slot: SlotRecord,
-        mut outcome: Result<Option<Grant>>,
-        reply: oneshot::Sender<Result<Reply>>,
+        mut outcome: std::result::Result<Option<Grant>, PoolFailure>,
+        reply: oneshot::Sender<std::result::Result<Reply, PoolFailure>>,
         renewals: &mut mpsc::Receiver<Renewal>,
         tx: &Latest,
     ) -> Result<()> {
@@ -1086,9 +1195,9 @@ impl Actor {
                 }
             );
             let unchanged = (matches!(
-                err,
+                err.code,
                 PoolError::Changed | PoolError::Conflict | PoolError::Unsupported
-            ) || (*err == PoolError::StaleLease
+            ) || (err.code == PoolError::StaleLease
                 && intent.kind == Operation::Reacquire))
                 && matches!(intent.phase, Phase::Reserved | Phase::Prepared)
                 && slot.anchor.is_some();
@@ -1113,7 +1222,7 @@ impl Actor {
                 } else {
                     self.retract(&mut slot, renewals, tx).await?;
                 }
-                outcome = Err(PoolError::StaleLease);
+                outcome = Err(PoolFailure::new(PoolError::StaleLease));
             }
         }
         let binding = match &outcome {
@@ -1153,12 +1262,12 @@ impl Actor {
                     slot.dirty(DirtyReason::Incomplete);
                 }
                 _ => {
-                    let _ = reply.send(Err(err));
+                    let _ = reply.send(Err(PoolFailure::from(err)));
                     return Err(err);
                 }
             }
             slot.commit(&self.repo, &self.store, None).await?;
-            outcome = Err(err);
+            outcome = Err(PoolFailure::from(err));
         }
         self.slots[i] = slot;
         match outcome {
@@ -1175,7 +1284,7 @@ impl Actor {
         &mut self,
         i: usize,
         grant: Grant,
-        reply: oneshot::Sender<Result<Reply>>,
+        reply: oneshot::Sender<std::result::Result<Reply, PoolFailure>>,
         renewals: &mut mpsc::Receiver<Renewal>,
         tx: &Latest,
     ) -> Result<()> {
@@ -1206,7 +1315,7 @@ impl Actor {
                 }
             }
         } else {
-            let _ = reply.send(Err(PoolError::RecoveryRequired));
+            let _ = reply.send(Err(PoolFailure::new(PoolError::RecoveryRequired)));
         }
         // Only retract the exact committed generation. If expiry won,
         // leave the quarantine in place rather than overriding it.
@@ -1411,8 +1520,42 @@ impl Journal {
                     return Err(PoolError::Changed);
                 }
             };
+            let was_idle = matches!(self.slot.state, SlotState::Idle);
+            let was_idle_move = jj::idle_move(&self.slot, &obs);
             let changed = self.slot.record_inspection(obs);
             if matches!(action, Action::Release(..) | Action::Refresh(..)) {
+                if !was_idle
+                    && !was_idle_move
+                    && matches!(self.slot.state, SlotState::Idle)
+                    && self
+                        .slot
+                        .observed
+                        .as_ref()
+                        .is_some_and(|o| o.ahead == 0 && o.dirty.is_none())
+                {
+                    if let Some(current_obs) = self.slot.observed.clone() {
+                        let needs_reclaim = current_obs.head != current_obs.target
+                            || self
+                                .slot
+                                .anchor
+                                .as_ref()
+                                .is_some_and(|a| a.expected_head != current_obs.head);
+                        if needs_reclaim {
+                            let reclaimed = backend
+                                .reclaim_clean_merged(repo, &self.slot, current_obs)
+                                .await?;
+                            if reclaimed.ahead == 0 && reclaimed.dirty.is_none() {
+                                if let Some(anchor) = self.slot.anchor.as_mut() {
+                                    anchor.base_rev = reclaimed.head.clone();
+                                    anchor.expected_head = reclaimed.head.clone();
+                                    anchor.cursor = reclaimed.cursor.clone();
+                                }
+                                self.slot.lease_hash = None;
+                                self.slot.observe(reclaimed);
+                            }
+                        }
+                    }
+                }
                 return Ok(None);
             }
             if changed && !matches!(action, Action::Reacquire(..)) {
@@ -1618,14 +1761,27 @@ impl Journal {
             return Ok(grant);
         }
         let observed = match action {
-            Action::Land(..) => {
+            Action::Land(_, _, ref target_ref) => {
                 let observed = backend.land(repo, self).await?;
-                if observed.target != observed.head
-                    || !self.slot.pending.as_ref().is_some_and(|intent| {
-                        intent.phase == Phase::Published
-                            && intent.candidate.as_ref() == Some(&observed.head)
-                    })
-                {
+                let separate_branch = target_ref.as_deref().is_some_and(|dest| {
+                    self.slot
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|a| dest != a.base_ref)
+                });
+                let valid_post = if separate_branch {
+                    observed.target == observed.head
+                        && self.slot.pending.as_ref().is_some_and(|intent| {
+                            intent.phase == Phase::Published && intent.candidate.is_some()
+                        })
+                } else {
+                    observed.target == observed.head
+                        && self.slot.pending.as_ref().is_some_and(|intent| {
+                            intent.phase == Phase::Published
+                                && intent.candidate.as_ref() == Some(&observed.head)
+                        })
+                };
+                if !valid_post {
                     return Err(PoolError::RecoveryRequired);
                 }
                 observed

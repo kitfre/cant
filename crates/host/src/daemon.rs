@@ -1133,24 +1133,14 @@ pub(crate) async fn handle_client(
             },
             DaemonRequest::WorkspacePool { request } => {
                 use crate::capabilities::workspaces::{dispatch, Caller};
-                use cant_protocol::pool::{PoolReply, PoolRequest};
+                use cant_protocol::pool::PoolReply;
                 let sessions = manager.sessions();
-                let reply = match request {
-                    PoolRequest::Reset {
-                        slot_id,
-                        expected_version,
-                        confirmed,
-                    } => sessions
-                        .pool()
-                        .reset(sessions, slot_id, expected_version, confirmed)
-                        .await
-                        .map(|slot| PoolReply::Updated { slot }),
-                    request => dispatch(sessions, manager.comms(), Caller::Admin, request).await,
-                }
-                .unwrap_or_else(|code| PoolReply::Failed {
-                    code,
-                    message: code.to_string(),
-                });
+                let reply = dispatch(sessions, manager.comms(), Caller::Admin, request)
+                    .await
+                    .unwrap_or_else(|failure| PoolReply::Failed {
+                        code: failure.code,
+                        message: failure.message(),
+                    });
                 DaemonResponse::WorkspacePool { reply }
             }
             DaemonRequest::SessionPrompt { session_id, prompt } => {

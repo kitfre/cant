@@ -1,7 +1,10 @@
 //! Jujutsu operations share one store, not a working copy. All graph queries
 //! are pinned; the only staged operation ever integrated is the verified Q.
 use super::{vcs::*, *};
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
 
 async fn jj(p: &Path, args: &[&str]) -> Result<String> {
     run(p, Vcs::Jj, args).await?.success()
@@ -267,7 +270,19 @@ struct Step<'a> {
     local: bool,
 }
 
-// Require a single, gap-free interval back to the last verified shared op.
+struct OpNode<'a> {
+    op: &'a str,
+    parents: Vec<&'a str>,
+    local: bool,
+}
+
+struct OpDag<'a> {
+    nodes: BTreeMap<&'a str, OpNode<'a>>,
+    /// Operations in `(checkpoint..op]` ordered from oldest to newest.
+    order: Vec<&'a str>,
+}
+
+// Require a gap-free subgraph back to the last verified shared op.
 // Compare the workspace in the template, never parse free-form command text.
 async fn interval(p: &Path, op: &str, w: &str, checkpoint: &str) -> Result<String> {
     if op == checkpoint {
@@ -276,30 +291,97 @@ async fn interval(p: &Path, op: &str, w: &str, checkpoint: &str) -> Result<Strin
     let template = format!(
         r#"id ++ " " ++ parents.map(|p| p.id()).join(",") ++ " " ++ (workspace_name == "{w}@") ++ "\n""#,
     );
-    at(p, op, &["op", "log", "-G", "-n1025", "-T", &template]).await
+    at(p, op, &["op", "log", "-G", "-n4096", "-T", &template]).await
 }
 
-fn steps<'a>(ops: &'a str, op: &str, checkpoint: &str) -> Result<Vec<Step<'a>>> {
-    let mut chain = Vec::new();
-    let mut expected = op;
+fn op_dag<'a>(ops: &'a str, op: &'a str, checkpoint: &'a str) -> Result<OpDag<'a>> {
+    if op == checkpoint {
+        return Ok(OpDag {
+            nodes: BTreeMap::new(),
+            order: Vec::new(),
+        });
+    }
+    let mut all = BTreeMap::new();
+    let mut rows = Vec::new();
     for row in ops.lines() {
         let (current, rest) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
-        ensure(expected == current)?;
-        if current == checkpoint {
-            chain.reverse();
-            return Ok(chain);
-        }
-        let (parent, local) = rest.split_once(' ').ok_or(PoolError::Unsafe)?;
-        hex_op(parent)?; // rejects merged operations
-        chain.push(Step {
-            op: current,
-            parent,
-            local: safe(local.parse())?,
-        });
-        expected = parent;
+        hex_op(current)?;
+        let (parents_raw, local) = rest.split_once(' ').ok_or(PoolError::Unsafe)?;
+        let parents = if parents_raw.is_empty() {
+            Vec::new()
+        } else {
+            let mut list = Vec::new();
+            for parent in parents_raw.split(',') {
+                hex_op(parent)?;
+                list.push(parent);
+            }
+            list
+        };
+        let local = safe(local.parse())?;
+        rows.push(current);
+        all.insert(
+            current,
+            OpNode {
+                op: current,
+                parents,
+                local,
+            },
+        );
     }
-    ensure(op == checkpoint)?;
-    Ok(chain)
+    ensure(all.contains_key(op))?;
+    // First collect ancestors of `op` stopping at `checkpoint`.
+    let mut ancestors = BTreeSet::new();
+    let mut stack = vec![op];
+    while let Some(cur) = stack.pop() {
+        if cur == checkpoint || !ancestors.insert(cur) {
+            continue;
+        }
+        let Some(node) = all.get(cur) else {
+            continue;
+        };
+        for &parent in &node.parents {
+            stack.push(parent);
+        }
+    }
+    // Now mark which ancestors descend from `checkpoint`, walking oldest -> newest.
+    let mut reaches = BTreeSet::new();
+    reaches.insert(checkpoint);
+    let mut order = Vec::new();
+    for &cur in rows.iter().rev() {
+        if !ancestors.contains(cur) {
+            continue;
+        }
+        let node = all.get(cur).ok_or(PoolError::Unsafe)?;
+        if node.parents.iter().any(|par| reaches.contains(par)) {
+            reaches.insert(cur);
+            order.push(cur);
+        }
+    }
+    ensure(reaches.contains(op))?;
+    let nodes = order
+        .iter()
+        .filter_map(|&id| all.remove(id).map(|n| (id, n)))
+        .collect();
+    Ok(OpDag { nodes, order })
+}
+
+async fn verify_unchanged_ops(
+    p: &Path,
+    w: &str,
+    from: &str,
+    to: &str,
+    expected_wc: &Revision,
+) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let ops = interval(p, to, w, from).await?;
+    let dag = op_dag(&ops, to, from)?;
+    for op_id in dag.order {
+        let current = log(p, op_id, "@", "commit_id").await?;
+        ensure(current == expected_wc.0)?;
+    }
+    Ok(())
 }
 
 // A change ID alone isn't provenance: a slot can check out someone else's
@@ -396,14 +478,14 @@ async fn idle_rewrite(
     repo: &Repository,
     s: &SlotRecord,
     w: &str,
-    chain: &[Step<'_>],
+    dag: &OpDag<'_>,
 ) -> Result<String> {
     let p = &s.path;
     let a = anchor(s)?;
     let old = previous(s)?;
-    ensure(!chain.is_empty())?;
+    ensure(!dag.order.is_empty())?;
     let checkpoint = old.verified_op.as_deref().ok_or(PoolError::Unsafe)?;
-    let mut wc = scratch(p, checkpoint).await?;
+    let wc = scratch(p, checkpoint).await?;
     ensure(wc.dirty.is_none() && wc.head == old.head)?;
     let mut disk = old.clone();
     disk.fingerprint = wc.wc.0.clone();
@@ -425,14 +507,39 @@ async fn idle_rewrite(
     );
     let tip = r#"commit_id ++ " " ++ working_copies.map(|w| w.name()).join(",")"#;
     let mut cursor = old.cursor.clone();
-    for step in chain {
-        let row = log(p, step.op, &set, tip).await?;
+    let mut state_at: BTreeMap<&str, Scratch> = BTreeMap::new();
+    state_at.insert(checkpoint, wc);
+    for op_id in &dag.order {
+        let node = dag.nodes.get(op_id).ok_or(PoolError::Unsafe)?;
+        let row = log(p, node.op, &set, tip).await?;
         let (commit, copies) = row.split_once(' ').ok_or(PoolError::Unsafe)?;
         ensure(copies == w)?;
-        if commit != wc.wc.0 {
-            let next = scratch(p, step.op).await?;
-            ensure(next.dirty.is_none() && log(p, step.op, &parent, identity).await? == original)?;
-            ensure(!step.local && next.head != wc.head)?;
+        let reached_parents: Vec<&str> = node
+            .parents
+            .iter()
+            .copied()
+            .filter(|par| state_at.contains_key(par))
+            .collect();
+        ensure(!reached_parents.is_empty())?;
+        if reached_parents.len() > 1 {
+            // Merged op: accept only if it preserved a verified parent's scratch unchanged.
+            let matched = reached_parents
+                .iter()
+                .find_map(|par| state_at.get(par).filter(|prev| prev.wc.0 == commit))
+                .ok_or(PoolError::Unsafe)?;
+            let next = Scratch {
+                wc: matched.wc.clone(),
+                head: matched.head.clone(),
+                dirty: matched.dirty,
+            };
+            state_at.insert(node.op, next);
+            continue;
+        }
+        let prev = state_at.get(reached_parents[0]).ok_or(PoolError::Unsafe)?;
+        if commit != prev.wc.0 {
+            let next = scratch(p, node.op).await?;
+            ensure(next.dirty.is_none() && log(p, node.op, &parent, identity).await? == original)?;
+            ensure(!node.local && next.head != prev.head)?;
             let template = concat!(
                 r#"operation.id() ++ " " ++ commit.commit_id() ++ " " ++ predecessors.map(|c| "#,
                 r#"if(stringify(c.change_id()) == stringify(commit.change_id()), c.commit_id(), "!"))"#,
@@ -440,12 +547,12 @@ async fn idle_rewrite(
             );
             let rows = at(
                 p,
-                step.op,
+                node.op,
                 &["evolog", "-G", "-r", "@ | @-", "-n2", "-T", template],
             )
             .await?;
-            for (new, prior) in [(&next.wc, &wc.wc), (&next.head, &wc.head)] {
-                let expected = format!("{} {} {}", step.op, new.0, prior.0);
+            for (new, prior) in [(&next.wc, &prev.wc), (&next.head, &prev.head)] {
+                let expected = format!("{} {} {}", node.op, new.0, prior.0);
                 ensure(rows.lines().any(|row| row == expected))?;
             }
             // Both scratch commits are empty, so matching the parent trees
@@ -456,15 +563,22 @@ async fn idle_rewrite(
                 &[
                     &dir,
                     "rev-parse",
-                    &format!("{}^{{tree}}", wc.head.0),
+                    &format!("{}^{{tree}}", prev.head.0),
                     &format!("{}^{{tree}}", next.head.0),
                 ],
             )
             .await?;
             let (left, right) = trees.trim_end().split_once('\n').ok_or(PoolError::Unsafe)?;
             ensure(revision(left)? == revision(right)?)?;
-            cursor = step.op.to_owned();
-            wc = next;
+            cursor = node.op.to_owned();
+            state_at.insert(node.op, next);
+        } else {
+            let same = Scratch {
+                wc: prev.wc.clone(),
+                head: prev.head.clone(),
+                dirty: prev.dirty,
+            };
+            state_at.insert(node.op, same);
         }
     }
     Ok(cursor)
@@ -482,28 +596,99 @@ async fn lineage(
     let old = previous(s)?;
     let checkpoint = old.verified_op.as_deref().unwrap_or(&a.cursor);
     let ops = interval(p, op, w, checkpoint).await?;
-    let chain = steps(&ops, op, checkpoint)?;
+    let dag = op_dag(&ops, op, checkpoint)?;
     if idle_move(s, obs) {
-        return idle_rewrite(repo, s, w, &chain).await;
+        return idle_rewrite(repo, s, w, &dag).await;
     }
     // The land range must be exactly the audited stack, not a suffix or a
-    // range extended by a rewind of the destination bookmark.
+    // range extended by a rewind of the destination bookmark. An already-merged
+    // clean released slot (`ahead == 0`, `dirty == None`, not previously `Idle`)
+    // is allowed when its head sits cleanly between `expected_head` and `target`.
     let t = &obs.target;
-    let root = format!("roots({}..@)-", id(t));
-    ensure(log(p, op, &root, "commit_id").await? == a.expected_head.0)?;
+    let merged_clean = obs.ahead == 0
+        && obs.dirty.is_none()
+        && !matches!(s.state, SlotState::Idle)
+        && obs.head != a.expected_head;
+    if merged_clean {
+        ensure(
+            !log(
+                p,
+                op,
+                &format!("{} & ::{}", id(&a.expected_head), id(&obs.head)),
+                "commit_id",
+            )
+            .await?
+            .is_empty()
+                && !log(
+                    p,
+                    op,
+                    &format!("{} & ::{}", id(&obs.head), id(t)),
+                    "commit_id",
+                )
+                .await?
+                .is_empty(),
+        )?;
+    } else {
+        let root = format!("roots({}..@)-", id(t));
+        ensure(log(p, op, &root, "commit_id").await? == a.expected_head.0)?;
+    }
     let base = id(&a.base_rev);
     ensure(
         log(p, op, &format!("{base} & ::@- & ::{}", id(t)), "commit_id").await? == a.base_rev.0,
     )?;
     let mut cursor = old.cursor.clone();
-    if !chain.is_empty() {
-        let mut tip = log(p, checkpoint, "@", "commit_id").await?;
-        for step in chain {
-            let current = log(p, step.op, "@", "commit_id").await?;
-            if current != tip {
-                rewrite(p, &step, &a.expected_head, w).await?;
-                cursor = step.op.to_owned();
-                tip = current;
+    if !dag.order.is_empty() {
+        let checkpoint_tip = log(p, checkpoint, "@", "commit_id").await?;
+        let mut tip_at: BTreeMap<&str, String> = BTreeMap::new();
+        let mut changed_at: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        tip_at.insert(checkpoint, checkpoint_tip);
+        changed_at.insert(checkpoint, None);
+        for op_id in &dag.order {
+            let node = dag.nodes.get(op_id).ok_or(PoolError::Unsafe)?;
+            let current = log(p, node.op, "@", "commit_id").await?;
+            let reached_parents: Vec<&str> = node
+                .parents
+                .iter()
+                .copied()
+                .filter(|par| tip_at.contains_key(par))
+                .collect();
+            ensure(!reached_parents.is_empty())?;
+            if reached_parents.len() > 1 {
+                // Concurrent merge op in shared jj store: ensure this slot's `@`
+                // did not diverge across parents and matches the winning branch.
+                let mut distinct_changes: BTreeSet<&str> = BTreeSet::new();
+                for par in &reached_parents {
+                    if let Some(ch) = changed_at.get(par).copied().flatten() {
+                        distinct_changes.insert(ch);
+                    }
+                }
+                ensure(distinct_changes.len() <= 1)?;
+                let winning = reached_parents
+                    .iter()
+                    .copied()
+                    .find(|par| changed_at.get(par).copied().flatten().is_some())
+                    .unwrap_or(reached_parents[0]);
+                ensure(tip_at.get(winning) == Some(&current))?;
+                let inherited_change = changed_at.get(winning).copied().flatten();
+                tip_at.insert(node.op, current);
+                changed_at.insert(node.op, inherited_change);
+            } else {
+                let par = reached_parents[0];
+                let prev = tip_at.get(par).ok_or(PoolError::Unsafe)?;
+                if &current != prev {
+                    let step = Step {
+                        op: node.op,
+                        parent: par,
+                        local: node.local,
+                    };
+                    rewrite(p, &step, &a.expected_head, w).await?;
+                    cursor = node.op.to_owned();
+                    changed_at.insert(node.op, Some(node.op));
+                } else {
+                    let inherited_change = changed_at.get(par).copied().flatten();
+                    changed_at.insert(node.op, inherited_change);
+                }
+                tip_at.insert(node.op, current);
             }
         }
     }
@@ -543,6 +728,27 @@ async fn exclusive(p: &Path, op: &str, t: &Revision, w: &str) -> Result<Vec<Entr
         })
         .collect()
 }
+pub(super) async fn verify_slot_live(
+    repo: &Repository,
+    s: &SlotRecord,
+    name: &str,
+    op: &str,
+    wc: &Revision,
+    target: &Revision,
+) -> Result<String> {
+    let p = &s.path;
+    let now = live(p).await?;
+    if now == op {
+        return Ok(now);
+    }
+    let w = workspace(repo, s);
+    let current = scratch(p, &now).await?;
+    ensure(current.wc == *wc && bookmark(p, &now, name).await? == *target)?;
+    exclusive(p, &now, target, &w).await?;
+    verify_unchanged_ops(p, &w, op, &now, wc).await?;
+    Ok(now)
+}
+
 pub(super) async fn inspect(
     repo: &Repository,
     s: &SlotRecord,
@@ -561,13 +767,22 @@ pub(super) async fn inspect(
     }
     // Snapshotting can rebase descendants and move refs,
     // so establish private ownership and overlay safety *before* it runs.
-    let proof = prove(repo, s, name, fresh, before.clone()).await?;
+    let mut proof = prove(repo, s, name, fresh, before.clone()).await?;
     if !repo.config.overlay.is_empty() {
         overlay::tracked(repo, p, Some(&before)).await?;
         overlay::check_rules(repo, p, true).await?;
     }
     repo.registration(s)?;
-    ensure(live(p).await? == before)?;
+    let pinned_before = verify_slot_live(
+        repo,
+        s,
+        name,
+        &before,
+        &Revision(proof.fingerprint.clone()),
+        &proof.target,
+    )
+    .await?;
+    proof.verified_op = Some(pinned_before.clone());
     let existing;
     let held = match reservation {
         Some(held) => held,
@@ -579,9 +794,24 @@ pub(super) async fn inspect(
     snapshotting(repo, s, held, &["util", "snapshot"]).await?;
     repo.registration(s)?;
     let op = live(p).await?;
-    // An identical pinned operation proves the graph is unchanged. If jj
-    // rewrote the private WC, repeat the whole proof at its new operation.
-    let mut obs = if op == before {
+    // An identical pinned operation proves the graph is unchanged. If only
+    // unrelated sibling operations advanced the shared log, verify this slot's
+    // working copy stayed untouched. If jj rewrote the private WC, repeat the
+    // whole proof at its new operation.
+    let mut obs = if op == pinned_before {
+        proof
+    } else if verify_slot_live(
+        repo,
+        s,
+        name,
+        &pinned_before,
+        &Revision(proof.fingerprint.clone()),
+        &proof.target,
+    )
+    .await
+    .is_ok()
+    {
+        proof.verified_op = Some(op.clone());
         proof
     } else {
         ensure(!fresh && !idle_move(s, &proof))?;
@@ -655,7 +885,16 @@ async fn prove(
     if !fresh {
         obs.cursor = lineage(repo, s, &op, &w, &obs).await?;
     }
-    ensure(live(p).await? == op)?;
+    let live_op = verify_slot_live(
+        repo,
+        s,
+        name,
+        &op,
+        &Revision(obs.fingerprint.clone()),
+        &obs.target,
+    )
+    .await?;
+    obs.verified_op = Some(live_op);
     Ok(obs)
 }
 
@@ -735,7 +974,16 @@ async fn peers(p: &Path, op: &str, w: &str, name: &str) -> Result<(String, Strin
 pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed> {
     let s = j.slot().clone();
     let p = &s.path;
-    let name = &anchor(&s)?.base_ref;
+    let base_name = anchor(&s)?.base_ref.clone();
+    let target_ref = s
+        .pending
+        .as_ref()
+        .and_then(|i| i.target_ref.clone())
+        .filter(|name| name != &base_name);
+    if let Some(dest) = target_ref {
+        return land_to_branch(repo, j, &base_name, &dest).await;
+    }
+    let name = &base_name;
     let obs = previous(&s)?;
     let t = &obs.target;
     let w = workspace(repo, &s);
@@ -826,6 +1074,149 @@ pub(super) async fn land(repo: &Repository, j: &mut Journal) -> Result<Observed>
     ensure(live(p).await? == q)?;
     repo.observe(&s, name, Some(&held)).await
 }
+
+async fn land_to_branch(
+    repo: &Repository,
+    j: &mut Journal,
+    base_name: &str,
+    dest: &str,
+) -> Result<Observed> {
+    if !crate::config::valid_base_ref(dest) {
+        return Err(PoolError::InvalidRequest);
+    }
+    let s = j.slot().clone();
+    let p = &s.path;
+    let obs = previous(&s)?;
+    let t = &obs.target;
+    let w = workspace(repo, &s);
+    let o = live(p).await?;
+    let existing_dest = match bookmark(p, &o, dest).await {
+        Ok(rev) => Some(rev),
+        Err(PoolError::NotFound) => None,
+        Err(e) => return Err(e),
+    };
+    let mirror = repo.git_dir()? == repo.source.join(".git");
+    if mirror {
+        match &existing_dest {
+            Some(dest_rev) => {
+                git::checked_out(repo, dest, dest_rev).await?;
+            }
+            None => {
+                git::ensure_branch_absent(&repo.source, dest).await?;
+            }
+        }
+    }
+    j.checkpoint(Phase::Prepared, t.clone(), None).await?;
+    let stack = exclusive(p, &o, t, &w).await?;
+    ensure(stack.len() > 1)?;
+    if !log(
+        p,
+        &o,
+        &format!("({}..@) & (conflicts() | divergent())", id(t)),
+        "commit_id",
+    )
+    .await?
+    .is_empty()
+    {
+        return Err(PoolError::Conflict);
+    }
+    let candidate = scratch(p, &o).await?;
+    let c = candidate.head;
+    ensure(candidate.dirty.is_none() && c == obs.head)?;
+    if let Some(dest_rev) = &existing_dest {
+        // Strict fast-forward safety: refuse to clobber unrelated or divergent commits.
+        if log(
+            p,
+            &o,
+            &format!("{} & ::{}", id(dest_rev), id(&c)),
+            "commit_id",
+        )
+        .await?
+        .is_empty()
+        {
+            return Err(PoolError::Conflict);
+        }
+    }
+    overlay::incoming(repo, &c, false).await?;
+    overlay::incoming(repo, t, false).await?;
+    let q = match &existing_dest {
+        None => stage(p, &o, &["bookmark", "create", dest, "-r", &id(&c)]).await?,
+        Some(dest_rev) if dest_rev != &c => {
+            stage(
+                p,
+                &o,
+                &[
+                    "bookmark",
+                    "move",
+                    &format!("exact:{dest}"),
+                    "--from",
+                    &id(dest_rev),
+                    "--to",
+                    &id(&c),
+                ],
+            )
+            .await?
+        }
+        Some(_) => o.clone(),
+    };
+    ensure(
+        bookmark(p, &q, dest).await? == c
+            && bookmark(p, &q, base_name).await? == *t
+            && scratch(p, &q).await?.wc == candidate.wc
+            && peers(p, &o, &w, dest).await? == peers(p, &q, &w, dest).await?,
+    )?;
+    repo.recheck(&s).await?;
+    if mirror {
+        match &existing_dest {
+            Some(dest_rev) => {
+                git::checked_out(repo, dest, dest_rev).await?;
+            }
+            None => {
+                git::ensure_branch_absent(&repo.source, dest).await?;
+            }
+        }
+    }
+    ensure(live(p).await? == o)?;
+    j.slot.pending.as_mut().ok_or(PoolError::Unsafe)?.staged_op = Some(q.clone());
+    j.checkpoint(Phase::Publishing, t.clone(), Some(c.clone()))
+        .await?;
+    ensure(live(p).await? == o)?;
+    if q != o {
+        jj(p, &["--ignore-working-copy", "op", "integrate", &q]).await?;
+    }
+    ensure(
+        live(p).await? == q
+            && bookmark(p, &q, dest).await? == c
+            && bookmark(p, &q, base_name).await? == *t,
+    )?;
+    if mirror {
+        match &existing_dest {
+            None => git::publish_new(repo, dest, &c).await?,
+            Some(dest_rev) if dest_rev != &c => git::publish(repo, dest, dest_rev, &c).await?,
+            Some(_) => (),
+        }
+    }
+    j.checkpoint(Phase::Published, t.clone(), Some(c.clone()))
+        .await?;
+    repo.registration(&s)?;
+    let held = overlay::Reservation::existing(&s)?;
+    snapshotting(repo, &s, &held, &["new", &id(t)]).await?;
+    repo.observe(&s, base_name, Some(&held)).await
+}
+
+pub(super) async fn reclaim_clean_merged(
+    repo: &Repository,
+    s: &SlotRecord,
+    obs: Observed,
+) -> Result<Observed> {
+    if obs.head == obs.target {
+        return Ok(obs);
+    }
+    let held = overlay::Reservation::existing(s)?;
+    overlay::incoming(repo, &obs.target, false).await?;
+    snapshotting(repo, s, &held, &["new", &id(&obs.target)]).await?;
+    repo.observe(s, &anchor(s)?.base_ref, Some(&held)).await
+}
 // Snapshotting a shared @ can rewrite another workspace or move a bookmark.
 // Reset needs no proof of its ancestry, but it must still be a private tip.
 async fn private_tip(p: &Path, op: &str, w: &str) -> Result<Revision> {
@@ -898,10 +1289,15 @@ pub(super) async fn reset(
             overlay::protect_cache(repo, p, &tip).await?;
         }
         repo.registration(&s)?;
-        ensure(bookmark(p, &op, &base.name).await? == base.rev && live(p).await? == op)?;
+        ensure(bookmark(p, &op, &base.name).await? == base.rev)?;
+        let op_after = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
         plan.apply(held, p).await?;
         j.checkpoint_overlay_manifest(plan.active.manifest.clone())
             .await?;
+        j.record_failure(
+            overlay::purge_stray_for_reset(repo, &s, held, &plan.active, &protected).await,
+        )?;
+        let _ = op_after;
         plan.active
     } else {
         let active = overlay::ActiveOverlays::strict(repo, &s);
@@ -911,39 +1307,43 @@ pub(super) async fn reset(
     if old != tip {
         // update-stale snapshots at the checkout operation *and* at the
         // current operation. Never merge edits from a stale checkout.
-        overlay::inventory_for(
-            repo,
-            p,
-            &active,
-            &old,
-            Some(&checkout),
-            overlay::Inventory::Clean,
-            "",
-        )
-        .await?;
+        j.record_failure(
+            overlay::inventory_for_detailed(
+                repo,
+                p,
+                &active,
+                &old,
+                Some(&checkout),
+                overlay::Inventory::Clean,
+                "",
+            )
+            .await,
+        )?;
         if !reconcile_overlays {
             overlay::incoming_for(repo, &active.entries, &tip, false).await?;
             overlay::protect_cache(repo, p, &tip).await?;
         }
         repo.registration(&s)?;
-        ensure(live(p).await? == op)?;
+        let op_pre_stale = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
         snapshotting(repo, &s, held, &["workspace", "update-stale"]).await?;
         repo.registration(&s)?;
-        ensure(live(p).await? == op)?;
+        let _ = verify_slot_live(repo, &s, &base.name, &op_pre_stale, &tip, &base.rev).await?;
         overlay::check_rules_for(&active.entries, p, true).await?;
     }
-    overlay::inventory_for(
-        repo,
-        p,
-        &active,
-        &tip,
-        Some(&op),
-        overlay::Inventory::BeforeSnapshot,
-        "",
-    )
-    .await?;
+    j.record_failure(
+        overlay::inventory_for_detailed(
+            repo,
+            p,
+            &active,
+            &tip,
+            Some(&op),
+            overlay::Inventory::BeforeSnapshot,
+            "",
+        )
+        .await,
+    )?;
     repo.registration(&s)?;
-    ensure(bookmark(p, &op, &base.name).await? == base.rev && live(p).await? == op)?;
+    let _ = verify_slot_live(repo, &s, &base.name, &op, &tip, &base.rev).await?;
     // Never abandon the previous stack. A new scratch establishes the next
     // proof interval without moving any shared bookmark.
     snapshotting(repo, &s, held, &["new", &id(&base.rev)]).await

@@ -473,6 +473,7 @@ impl PoolRuntime {
         Ok(grant)
     }
 
+    #[cfg(test)]
     pub(crate) async fn reset(
         &self,
         sessions: &crate::sessions::SessionManager,
@@ -480,6 +481,21 @@ impl PoolRuntime {
         version: SlotVersion,
         confirmed: bool,
     ) -> Result<SlotSummary> {
+        self.reset_detailed(sessions, slot, version, confirmed)
+            .await
+            .map_err(|e| e.code)
+    }
+
+    pub(crate) async fn reset_detailed(
+        &self,
+        sessions: &crate::sessions::SessionManager,
+        slot: SlotId,
+        version: SlotVersion,
+        confirmed: bool,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if !confirmed {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
         let manager = self.manager()?;
         // Fence the generation *before* checking writers. Installing another
         // supervisor would require a new grant, invalidating the actor fence.
@@ -491,16 +507,21 @@ impl PoolRuntime {
             .find(|s| s.id == slot)
             .ok_or(PoolError::NotFound)?;
         if current.busy {
-            return Err(PoolError::Busy);
+            return Err(PoolFailure::new(PoolError::Busy));
         }
-        if current.version != version || !matches!(current.state, SlotState::Dirty { .. }) {
-            return Err(PoolError::Changed);
+        if current.version != version
+            || !matches!(
+                current.state,
+                SlotState::Dirty { .. } | SlotState::ReadyToLand { .. }
+            )
+        {
+            return Err(PoolFailure::new(PoolError::Changed));
         }
         let bindings: Vec<_> = {
             let mut state = self.state.lock().unwrap();
             state.draining.retain(|_, writers| !writers.is_empty());
             if state.active.contains_key(&slot) || state.draining.contains_key(&slot) {
-                return Err(PoolError::Busy);
+                return Err(PoolFailure::new(PoolError::Busy));
             }
             state
                 .bindings
@@ -515,9 +536,9 @@ impl PoolRuntime {
             .iter()
             .any(|sid| sessions.live_summary(sid).is_some())
         {
-            return Err(PoolError::Busy);
+            return Err(PoolFailure::new(PoolError::Busy));
         }
-        let updated = manager.reset(slot, version, confirmed).await?;
+        let updated = manager.reset_detailed(slot, version, confirmed).await?;
         self.prune_idle_alias(&updated);
         Ok(updated)
     }

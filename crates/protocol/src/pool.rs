@@ -250,6 +250,8 @@ pub enum PoolRequest {
         lease_id: Option<LeaseId>,
         session_id: Option<String>,
         expected_version: SlotVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ref: Option<String>,
     },
     Discard {
         slot_id: SlotId,
@@ -261,6 +263,7 @@ pub enum PoolRequest {
     Reset {
         slot_id: SlotId,
         expected_version: SlotVersion,
+        #[serde(alias = "confirm")]
         confirmed: bool,
     },
     Refresh {

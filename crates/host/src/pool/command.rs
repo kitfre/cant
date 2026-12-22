@@ -62,7 +62,7 @@ pub(super) enum Action {
     Acquire(Acquire),
     Reacquire(SlotId, String),
     Release(SlotId, LeaseId, WriterStatus),
-    Land(Cleanup, Revision),
+    Land(Cleanup, Revision, Option<String>),
     Discard(Cleanup),
     Reset(SlotId, SlotVersion),
     Refresh(SlotId, Option<SlotVersion>),
@@ -72,7 +72,10 @@ pub(super) enum Reply {
     Granted(LeaseGrant, oneshot::Sender<()>),
     Updated(SlotSummary),
 }
-pub(super) type Request = (Action, oneshot::Sender<Result<Reply>>);
+pub(super) type Request = (
+    Action,
+    oneshot::Sender<std::result::Result<Reply, PoolFailure>>,
+);
 pub(super) type Renewal = (SlotId, LeaseId, u64, oneshot::Sender<Result<SlotSummary>>);
 
 struct Lane {
@@ -223,13 +226,24 @@ impl WorkspacePoolManager {
         self.lanes.get(&repo.id).ok_or(PoolError::NotFound)
     }
 
-    async fn request(&self, lane: &Lane, action: Action) -> Result<Reply> {
+    async fn request_detailed(
+        &self,
+        lane: &Lane,
+        action: Action,
+    ) -> std::result::Result<Reply, PoolFailure> {
         let (tx, rx) = oneshot::channel();
         lane.work
             .send((action, tx))
             .await
-            .map_err(|_| PoolError::RecoveryRequired)?;
-        rx.await.map_err(|_| PoolError::RecoveryRequired)?
+            .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?;
+        rx.await
+            .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
+    }
+
+    async fn request(&self, lane: &Lane, action: Action) -> Result<Reply> {
+        self.request_detailed(lane, action)
+            .await
+            .map_err(|e| e.code)
     }
 
     pub async fn acquire(&self, args: Acquire) -> Result<LeaseGrant> {
@@ -292,16 +306,23 @@ impl WorkspacePoolManager {
         rx.await.map_err(|_| PoolError::RecoveryRequired)?
     }
 
-    async fn update(&self, action: Action) -> Result<SlotSummary> {
+    async fn update_detailed(
+        &self,
+        action: Action,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
         let slot = match &action {
             Action::Release(id, ..) | Action::Refresh(id, _) | Action::Reset(id, _) => id,
-            Action::Land(fence, _) | Action::Discard(fence) => &fence.slot,
+            Action::Land(fence, ..) | Action::Discard(fence) => &fence.slot,
             Action::Acquire(_) | Action::Reacquire(..) => unreachable!(),
         };
-        match self.request(self.lane(slot)?, action).await? {
+        match self.request_detailed(self.lane(slot)?, action).await? {
             Reply::Updated(slot) => Ok(slot),
-            _ => Err(PoolError::RecoveryRequired),
+            _ => Err(PoolFailure::new(PoolError::RecoveryRequired)),
         }
+    }
+
+    async fn update(&self, action: Action) -> Result<SlotSummary> {
+        self.update_detailed(action).await.map_err(|e| e.code)
     }
 
     pub async fn release(
@@ -314,43 +335,95 @@ impl WorkspacePoolManager {
     }
 
     pub async fn land(&self, fence: Fence, head: Revision) -> Result<SlotSummary> {
-        self.update(Action::Land(fence.into(), head)).await
+        self.land_to(fence, head, None).await
+    }
+
+    pub async fn land_to(
+        &self,
+        fence: Fence,
+        head: Revision,
+        target_ref: Option<String>,
+    ) -> Result<SlotSummary> {
+        self.land_to_detailed(fence, head, target_ref)
+            .await
+            .map_err(|e| e.code)
+    }
+
+    pub async fn land_to_detailed(
+        &self,
+        fence: Fence,
+        head: Revision,
+        target_ref: Option<String>,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if target_ref
+            .as_deref()
+            .is_some_and(|s| !valid_base_ref(s) || runtime::has_credential(s))
+        {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
+        self.update_detailed(Action::Land(fence.into(), head, target_ref))
+            .await
     }
 
     pub async fn discard(&self, fence: Fence, confirmed: bool) -> Result<SlotSummary> {
+        self.discard_detailed(fence, confirmed)
+            .await
+            .map_err(|e| e.code)
+    }
+
+    pub async fn discard_detailed(
+        &self,
+        fence: Fence,
+        confirmed: bool,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
         if !confirmed {
-            return Err(PoolError::InvalidRequest);
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
         }
-        self.update(Action::Discard(fence.into())).await
+        self.update_detailed(Action::Discard(fence.into())).await
     }
 
     // Production callers must go through PoolRuntime's writer fence.
+    pub(super) async fn reset_detailed(
+        &self,
+        slot: SlotId,
+        version: SlotVersion,
+        confirmed: bool,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if !confirmed {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
+        self.update_detailed(Action::Reset(slot, version)).await
+    }
+
+    // Production callers must go through PoolRuntime's writer fence.
+    #[cfg(test)]
     pub(super) async fn reset(
         &self,
         slot: SlotId,
         version: SlotVersion,
         confirmed: bool,
     ) -> Result<SlotSummary> {
-        if !confirmed {
-            return Err(PoolError::InvalidRequest);
-        }
-        self.update(Action::Reset(slot, version)).await
+        self.reset_detailed(slot, version, confirmed)
+            .await
+            .map_err(|e| e.code)
     }
 
     pub async fn refresh(&self, slot: SlotId) -> Result<SlotSummary> {
         self.update(Action::Refresh(slot, None)).await
     }
 
-    pub(crate) async fn refresh_at(
+    pub(crate) async fn refresh_at_detailed(
         &self,
         slot: SlotId,
         version: SlotVersion,
-    ) -> Result<SlotSummary> {
-        self.update(Action::Refresh(slot, Some(version))).await
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        self.update_detailed(Action::Refresh(slot, Some(version)))
+            .await
     }
 
     /// Only for an authorized workbench or bound-room steward. The actor
     /// checks provenance and the exact owner again in the mutation lane.
+    #[cfg(test)]
     pub(crate) async fn cleanup_bound(
         &self,
         slot: SlotId,
@@ -358,13 +431,30 @@ impl WorkspacePoolManager {
         version: SlotVersion,
         land: Option<Revision>,
     ) -> Result<SlotSummary> {
+        self.cleanup_bound_detailed(slot, session, version, land.map(|head| (head, None)))
+            .await
+            .map_err(|e| e.code)
+    }
+
+    pub(crate) async fn cleanup_bound_detailed(
+        &self,
+        slot: SlotId,
+        session: String,
+        version: SlotVersion,
+        land: Option<(Revision, Option<String>)>,
+    ) -> std::result::Result<SlotSummary, PoolFailure> {
+        if let Some((_, Some(ref target_ref))) = land {
+            if !valid_base_ref(target_ref) || runtime::has_credential(target_ref) {
+                return Err(PoolFailure::new(PoolError::InvalidRequest));
+            }
+        }
         let f = Cleanup {
             slot,
             credential: Credential::BoundSession(session),
             version,
         };
-        self.update(match land {
-            Some(head) => Action::Land(f, head),
+        self.update_detailed(match land {
+            Some((head, target_ref)) => Action::Land(f, head, target_ref),
             None => Action::Discard(f),
         })
         .await

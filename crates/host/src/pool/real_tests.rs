@@ -4005,3 +4005,369 @@ async fn btrfs_reboot_dev_shift_preserves_external_git_slot_and_rejects_swap() {
     );
     pool.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn auto_reclaim_clean_merged_slots_and_protect_unpreserved_work() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (mut f, r) = init(kind);
+        f.config.pool.slots = 1;
+        let pool = start(&f).await;
+
+        // 1. Commit in slot -> release (ReadyToLand) -> merge onto trunk -> refresh auto-reclaims to Idle preserving target/.
+        let g = grant(&pool).await.unwrap();
+        sentinel(&g.path);
+        put(&g.path, "merged_one.txt", "one\n");
+        if kind == "git" {
+            cmd(&g.path, "git add merged_one.txt");
+            cmd(&g.path, "git commit -m merged-one");
+        } else {
+            cmd(&g.path, "jj commit -m merged-one");
+        }
+        let ready_slot = release(&pool, &g).await.unwrap();
+        let c1 = ready(&ready_slot);
+        if kind == "git" {
+            cmd(&r, &format!("git merge --ff-only {}", c1.0));
+            put(&r, "upstream.txt", "after\n");
+            cmd(&r, "git add upstream.txt");
+            cmd(&r, "git commit -m upstream");
+        } else {
+            cmd(&r, &format!("jj bookmark move trunk --to {}", c1.0));
+            cmd(&r, "jj new trunk");
+            put(&r, "upstream.txt", "after\n");
+            cmd(&r, "jj commit -m upstream");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+        let reclaimed = pool.refresh(g.slot_id.clone()).await.unwrap();
+        assert_eq!(
+            reclaimed.state,
+            SlotState::Idle,
+            "{kind}: refresh auto-reclaim"
+        );
+        assert_eq!(reclaimed.ahead, Some(0));
+        assert_eq!(get(&g.path, "target/warm"), "kept");
+        assert_eq!(get(&g.path, "upstream.txt"), "after\n");
+
+        // 2. Commit in slot -> release -> merge onto trunk -> acquire scans & auto-reclaims without manual refresh.
+        let g2 = grant(&pool).await.unwrap();
+        assert_eq!(g2.slot_id, g.slot_id);
+        put(&g2.path, "merged_two.txt", "two\n");
+        if kind == "git" {
+            cmd(&g2.path, "git add merged_two.txt");
+            cmd(&g2.path, "git commit -m merged-two");
+        } else {
+            cmd(&g2.path, "jj commit -m merged-two");
+        }
+        let ready2 = release(&pool, &g2).await.unwrap();
+        let c2 = ready(&ready2);
+        if kind == "git" {
+            cmd(&r, &format!("git merge --ff-only {}", c2.0));
+        } else {
+            cmd(&r, &format!("jj bookmark move trunk --to {}", c2.0));
+        }
+        let g3 = grant(&pool).await.unwrap();
+        assert_eq!(g3.slot_id, g.slot_id, "{kind}: acquire auto-reclaimed slot");
+        assert_eq!(get(&g3.path, "target/warm"), "kept");
+
+        // 3. Safety invariant: 1 unmerged commit (ahead == 1) is NEVER auto-reclaimed.
+        put(&g3.path, "unmerged.txt", "keep-me\n");
+        if kind == "git" {
+            cmd(&g3.path, "git add unmerged.txt");
+            cmd(&g3.path, "git commit -m unmerged");
+        } else {
+            cmd(&g3.path, "jj commit -m unmerged");
+        }
+        let unmerged = release(&pool, &g3).await.unwrap();
+        assert!(matches!(unmerged.state, SlotState::ReadyToLand { .. }));
+        assert_eq!(grant(&pool).await, Err(PoolError::Exhausted));
+        let refreshed_unmerged = pool.refresh(g3.slot_id.clone()).await.unwrap();
+        assert!(matches!(
+            refreshed_unmerged.state,
+            SlotState::ReadyToLand { .. }
+        ));
+        assert_eq!(get(&g3.path, "unmerged.txt"), "keep-me\n");
+        pool.discard(fence(&g3, refreshed_unmerged.version), true)
+            .await
+            .unwrap();
+
+        // 4. Safety invariant: 1 uncommitted/untracked file (ahead == 0) is NEVER auto-reclaimed.
+        let g4 = grant(&pool).await.unwrap();
+        put(&g4.path, "untracked.txt", "precious\n");
+        let dirty = release(&pool, &g4).await.unwrap();
+        assert_eq!(dirty_reason(&dirty.state), DirtyReason::Edits);
+        assert_eq!(grant(&pool).await, Err(PoolError::Exhausted));
+        let refreshed_dirty = pool.refresh(g4.slot_id.clone()).await.unwrap();
+        assert_eq!(dirty_reason(&refreshed_dirty.state), DirtyReason::Edits);
+        assert_eq!(get(&g4.path, "untracked.txt"), "precious\n");
+
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reset_cleans_stray_ignored_files_in_one_call_and_refuses_symlink_escape_with_path() {
+    for kind in ["git", "no-colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (f, r) = init(kind);
+        put(&r, ".gitignore", "/target/\n.cargo/\n**/target/\n.env\n");
+        if kind == "git" {
+            cmd(&r, "git add .gitignore");
+            cmd(&r, "git commit -m ignore-strays");
+        } else {
+            cmd(&r, "jj commit -m ignore-strays");
+            cmd(&r, "jj bookmark move trunk --to @-");
+        }
+        let pool = start(&f).await;
+
+        // Dirty slot with stray gitignored .cargo/config.toml & nested crates/foo/target/
+        // resets cleanly in ONE call while preserving root target/warm.
+        let g = grant(&pool).await.unwrap();
+        sentinel(&g.path);
+        fs::create_dir_all(g.path.join(".cargo")).unwrap();
+        put(&g.path, ".cargo/config.toml", "[build]\njobs = 2\n");
+        fs::create_dir_all(g.path.join("crates/foo/target/debug")).unwrap();
+        put(&g.path, "crates/foo/target/debug/artifact", "nested-cache");
+        put(&g.path, "dirty.txt", "uncommitted");
+        let _ = release(&pool, &g).await;
+        let reviewed = pool.snapshot().repos[0].slots[0].clone();
+        assert!(matches!(reviewed.state, SlotState::Dirty { .. }));
+
+        let idle = pool
+            .reset_detailed(g.slot_id.clone(), reviewed.version, true)
+            .await
+            .unwrap();
+        assert_eq!(idle.state, SlotState::Idle, "{kind}: single-call reset");
+        assert!(!g.path.join(".cargo/config.toml").exists());
+        assert!(!g.path.join("crates/foo/target").exists());
+        assert!(!g.path.join("dirty.txt").exists());
+        assert_eq!(get(&g.path, "target/warm"), "kept");
+
+        // ReadyToLand slot with stray .cargo/config.toml also resets in ONE call.
+        let g_ready = grant(&pool).await.unwrap();
+        put(&g_ready.path, "feature.txt", "work\n");
+        if kind == "git" {
+            cmd(&g_ready.path, "git add feature.txt");
+            cmd(&g_ready.path, "git commit -m feature");
+        } else {
+            cmd(&g_ready.path, "jj commit -m feature");
+        }
+        let ready_slot = release(&pool, &g_ready).await.unwrap();
+        assert!(matches!(ready_slot.state, SlotState::ReadyToLand { .. }));
+        fs::create_dir_all(g_ready.path.join(".cargo")).unwrap();
+        put(&g_ready.path, ".cargo/config.toml", "[build]\n");
+        let idle2 = pool
+            .reset_detailed(g_ready.slot_id.clone(), ready_slot.version, true)
+            .await
+            .unwrap();
+        assert_eq!(idle2.state, SlotState::Idle);
+        assert!(!g_ready.path.join(".cargo/config.toml").exists());
+        assert_eq!(get(&g_ready.path, "target/warm"), "kept");
+
+        // Symlink escaping outside slot root is refused with exact relative path in message.
+        let g_sym = grant(&pool).await.unwrap();
+        let outside = f.dir.path().join(format!("outside-{kind}.txt"));
+        fs::write(&outside, "secret-outside").unwrap();
+        put(&g_sym.path, "edit.txt", "dirty");
+        let dirty_sym = release(&pool, &g_sym).await.unwrap();
+        symlink(&outside, g_sym.path.join("escape_link")).unwrap();
+        let err = pool
+            .reset_detailed(g_sym.slot_id.clone(), dirty_sym.version, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, PoolError::Unsafe, "{kind}: symlink escape code");
+        let msg = err.message();
+        assert!(
+            msg.contains("escape_link"),
+            "{kind}: expected offending path in error message, got: {msg}"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret-outside");
+
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn land_target_ref_creates_fast_forwards_and_rejects_divergent_or_invalid() {
+    for kind in ["git", "no-colocate", "colocate"] {
+        if kind != "git" && !jj_available() {
+            continue;
+        }
+        let (f, r) = init(kind);
+        let pool = start(&f).await;
+        let trunk_before = if kind == "git" {
+            cmd(&r, "git rev-parse refs/heads/trunk")
+        } else {
+            jj_rev(&r, "trunk")
+        };
+
+        // 1. Land onto new feature branch feat/demo without touching trunk.
+        let g1 = grant(&pool).await.unwrap();
+        sentinel(&g1.path);
+        put(&g1.path, "m1.txt", "milestone-1\n");
+        if kind == "git" {
+            cmd(&g1.path, "git add m1.txt");
+            cmd(&g1.path, "git commit -m m1");
+        } else {
+            cmd(&g1.path, "jj commit -m m1");
+        }
+        let s1 = release(&pool, &g1).await.unwrap();
+        let h1 = ready(&s1);
+
+        // Reject invalid target_ref names before touching state.
+        for bad in ["--evil", "../bad", "bad name", ""] {
+            assert_eq!(
+                pool.land_to(fence(&g1, s1.version), h1.clone(), Some(bad.into()))
+                    .await,
+                Err(PoolError::InvalidRequest),
+                "{kind}: invalid target_ref {bad:?}"
+            );
+        }
+
+        let landed1 = pool
+            .land_to(fence(&g1, s1.version), h1.clone(), Some("feat/demo".into()))
+            .await
+            .unwrap();
+        assert_eq!(landed1.state, SlotState::Idle, "{kind}: landed1 idle");
+        assert_eq!(get(&g1.path, "target/warm"), "kept");
+        if kind == "git" {
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/trunk"), trunk_before);
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/feat/demo"), h1.0);
+        } else {
+            assert_eq!(jj_rev(&r, "trunk"), trunk_before);
+            assert_eq!(jj_rev(&r, "feat/demo"), h1.0);
+            if kind == "colocate" {
+                assert_eq!(cmd(&r, "git rev-parse refs/heads/feat/demo"), h1.0);
+            }
+        }
+
+        // 2. Stack a second milestone onto existing feat/demo (fast-forward) without touching trunk.
+        let g2 = pool
+            .acquire(Acquire {
+                repo: pool.snapshot().repos[0].id.clone(),
+                base_ref: Some("feat/demo".into()),
+                ..acquire()
+            })
+            .await
+            .unwrap();
+        put(&g2.path, "m2.txt", "milestone-2\n");
+        if kind == "git" {
+            cmd(&g2.path, "git add m2.txt");
+            cmd(&g2.path, "git commit -m m2");
+        } else {
+            cmd(&g2.path, "jj commit -m m2");
+        }
+        let s2 = release(&pool, &g2).await.unwrap();
+        let h2 = ready(&s2);
+        let landed2 = pool
+            .land_to(fence(&g2, s2.version), h2.clone(), Some("feat/demo".into()))
+            .await
+            .unwrap();
+        assert_eq!(landed2.state, SlotState::Idle, "{kind}: landed2 idle");
+        if kind == "git" {
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/trunk"), trunk_before);
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/feat/demo"), h2.0);
+        } else {
+            assert_eq!(jj_rev(&r, "trunk"), trunk_before);
+            assert_eq!(jj_rev(&r, "feat/demo"), h2.0);
+        }
+
+        // 3. Reject non-fast-forward onto divergent feat/demo without clobbering feat/demo or trunk.
+        let g3 = grant(&pool).await.unwrap();
+        put(&g3.path, "divergent.txt", "diverge\n");
+        if kind == "git" {
+            cmd(&g3.path, "git add divergent.txt");
+            cmd(&g3.path, "git commit -m divergent");
+        } else {
+            cmd(&g3.path, "jj commit -m divergent");
+        }
+        let s3 = release(&pool, &g3).await.unwrap();
+        let h3 = ready(&s3);
+        assert_eq!(
+            pool.land_to(fence(&g3, s3.version), h3, Some("feat/demo".into()))
+                .await,
+            Err(PoolError::Conflict),
+            "{kind}: divergent target_ref must be rejected"
+        );
+        if kind == "git" {
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/trunk"), trunk_before);
+            assert_eq!(cmd(&r, "git rev-parse refs/heads/feat/demo"), h2.0);
+        } else {
+            assert_eq!(jj_rev(&r, "trunk"), trunk_before);
+            assert_eq!(jj_rev(&r, "feat/demo"), h2.0);
+        }
+
+        pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn jj_sibling_bookmark_isolation_and_concurrent_op_merge() {
+    if !jj_available() {
+        return;
+    }
+    for kind in ["no-colocate", "colocate"] {
+        for action in ["land", "discard"] {
+            let (mut f, r) = init(kind);
+            f.config.pool.slots = 2;
+            let pool = start(&f).await;
+
+            // Acquire two slots: slot-A becomes ready_to_land, slot-B stays idle.
+            let a = grant(&pool).await.unwrap();
+            let b = grant(&pool).await.unwrap();
+            assert_ne!(a.slot_id, b.slot_id);
+            assert_eq!(release(&pool, &b).await.unwrap().state, SlotState::Idle);
+
+            put(&a.path, "slot_a.txt", "work-a\n");
+            cmd(&a.path, "jj commit -m slot-a-work");
+            let ready_a = release(&pool, &a).await.unwrap();
+            let head_a = ready(&ready_a);
+
+            // Create an unrelated commit + move unrelated bookmark feat/other in the main repo.
+            let base_op = jj::live(&r).await.unwrap();
+            cmd(&r, "jj new trunk");
+            put(&r, "unrelated.txt", "other\n");
+            cmd(&r, "jj commit -m unrelated");
+            cmd(&r, "jj bookmark create feat/other -r @-");
+
+            // Also simulate a real concurrent merged operation in jj's shared op log
+            // (e.g., another workspace mutating concurrently with the main repo).
+            let op_before_branch = jj::live(&r).await.unwrap();
+            cmd(
+                &r,
+                &format!("jj --at-op {base_op} bookmark create feat/concurrent -r trunk"),
+            );
+            // Trigger jj op-head reconciliation (creates a 2-parent merged operation).
+            let _ = cmd(&r, "jj op log -n 1 -T id");
+            let op_after_merge = jj::live(&r).await.unwrap();
+            assert_ne!(op_after_merge, op_before_branch);
+
+            // slot-A MUST NOT flip to dirty (unsafe) or fail observation on refresh/land/discard!
+            let refreshed = pool.refresh(a.slot_id.clone()).await.unwrap();
+            assert_eq!(
+                ready(&refreshed),
+                head_a,
+                "{kind}/{action}: slot-A stayed ready_to_land"
+            );
+            let final_slot = if action == "land" {
+                pool.land(fence(&a, refreshed.version), head_a.clone())
+                    .await
+                    .unwrap()
+            } else {
+                pool.discard(fence(&a, refreshed.version), true)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(
+                final_slot.state,
+                SlotState::Idle,
+                "{kind}/{action}: completed cleanly"
+            );
+
+            pool.shutdown().await.unwrap();
+        }
+    }
+}

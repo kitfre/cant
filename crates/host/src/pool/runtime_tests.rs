@@ -102,7 +102,7 @@ async fn reset_waits_for_timed_out_writer_and_live_binding_not_historical_proven
     assert!(ctx
         .catalog
         .get_by_tool_name("__cant_workspaces_reset")
-        .is_none());
+        .is_some());
     let sessions = mgr.sessions();
     let runtime = sessions.pool();
     runtime.boot(&mgr, &f.config).await.unwrap();
@@ -2169,6 +2169,230 @@ async fn sessions_stop_settles_standalone_acquired_lease_and_plain_session_has_z
     assert!(sessions.pool().close_session_waiters(&plain.id).is_empty());
     let plain_stopped = call(&ctx, "sessions_stop", json!({ "sessionId": plain.id })).await;
     assert_eq!(plain_stopped["stopped"], true);
+
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspaces_reset_and_target_ref_land_repl_surface() {
+    let (f, r) = init("git");
+    put(&r, ".gitignore", "/target/\n.cargo/\n**/target/\n.env\n");
+    cmd(&r, "git add .gitignore");
+    cmd(&r, "git commit -m ignore-strays");
+    let (mgr, mut ctx) = manager(&f);
+    let sessions = mgr.sessions();
+    sessions.pool().boot(&mgr, &f.config).await.unwrap();
+    let mut events = sessions.subscribe_events();
+
+    // Verify workspaces/reset and workspaces/land :target-ref schemas are registered.
+    let reset_cap = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "reset".into()])
+        .expect("workspaces.reset capability registered");
+    assert_eq!(reset_cap.meta().tool_name, "__cant_workspaces_reset");
+    let reset_props = &reset_cap.meta().params_schema["properties"];
+    assert!(reset_props.get("slotId").is_some());
+    assert!(reset_props.get("expectedVersion").is_some());
+    assert!(reset_props.get("confirm").is_some());
+
+    let land_cap = ctx
+        .catalog
+        .get_by_api_path(&["workspaces".into(), "land".into()])
+        .expect("workspaces.land capability registered");
+    assert!(land_cap.meta().params_schema["properties"]
+        .get("targetRef")
+        .is_some());
+
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli-demo",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("reset-repl-room".into()),
+                topic: Some("N23 test".into()),
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: r.to_string_lossy().into_owned(),
+                    label: None,
+                    added_by: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+
+    let steward = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("steward".into()),
+            role: cant_protocol::daemon::AgentRole::Steward,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &steward.id, SessionStatus::Idle).await;
+
+    let peer = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                channel: Some(room.clone()),
+                handle: Some("worker".into()),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("n23-repl-reset".into()),
+                base_ref: None,
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+    let slot_path = PathBuf::from(&peer.cwd);
+    sentinel(&slot_path);
+    fs::create_dir_all(slot_path.join(".cargo")).unwrap();
+    put(&slot_path, ".cargo/config.toml", "[build]\n");
+    fs::create_dir_all(slot_path.join("crates/foo/target/debug")).unwrap();
+    put(&slot_path, "crates/foo/target/debug/bin", "artifact");
+    put(&slot_path, "dirty.txt", "edits");
+
+    let onlooker = sessions
+        .start_session(StartSessionOpts {
+            driver: "pi".into(),
+            cwd: r.to_string_lossy().into_owned(),
+            channel: Some(room.clone()),
+            handle: Some("onlooker".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &onlooker.id, SessionStatus::Idle).await;
+
+    ctx.session_id = steward.id.clone();
+    // Stopping a peer whose slot has stray gitignored files marks the slot dirty (unsafe).
+    let stop_cap = ctx
+        .catalog
+        .get_by_tool_name("__cant_sessions_stop")
+        .unwrap();
+    let _ = stop_cap.call(&ctx, json!({ "sessionId": peer.id })).await;
+
+    let list = call(&ctx, "workspaces_list", json!({})).await;
+    let slot = &list["repos"][0]["slots"][0];
+    let slot_id = slot["id"].as_str().unwrap().to_string();
+    let version = slot["version"].as_u64().unwrap();
+
+    // Non-steward peer cannot invoke workspaces/reset.
+    ctx.session_id = onlooker.id.clone();
+    let err = reset_cap
+        .call(
+            &ctx,
+            json!({ "slotId": slot_id, "expectedVersion": version, "confirm": true }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("unsafe"));
+
+    // confirm=false is rejected for steward.
+    ctx.session_id = steward.id.clone();
+    let err = reset_cap
+        .call(
+            &ctx,
+            json!({ "slotId": slot_id, "expectedVersion": version, "confirm": false }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message().contains("invalid"));
+
+    // Symlink escape inside the slot is refused via REPL with the exact relative path.
+    let outside = f.dir.path().join("outside-repl.txt");
+    fs::write(&outside, "keep-outside").unwrap();
+    symlink(&outside, slot_path.join("escape_link")).unwrap();
+    let sym_err = reset_cap
+        .call(
+            &ctx,
+            json!({ "slotId": slot_id, "expectedVersion": version, "confirm": true }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        sym_err.message().contains("escape_link"),
+        "expected offending path in REPL WorkspaceError, got: {}",
+        sym_err.message()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-outside");
+    fs::remove_file(slot_path.join("escape_link")).unwrap();
+
+    // After removing the symlink, steward resets the dirty/incomplete slot with stray
+    // .cargo/config.toml & nested target in ONE call while preserving root target/warm.
+    let list_after_sym = call(&ctx, "workspaces_list", json!({})).await;
+    let ver_after_sym = list_after_sym["repos"][0]["slots"][0]["version"]
+        .as_u64()
+        .unwrap();
+    let reset_ok = call(
+        &ctx,
+        "workspaces_reset",
+        json!({ "slotId": slot_id, "expectedVersion": ver_after_sym, "confirm": true }),
+    )
+    .await;
+    assert_eq!(reset_ok["state"]["kind"], "idle");
+    assert!(!slot_path.join(".cargo/config.toml").exists());
+    assert!(!slot_path.join("crates/foo/target").exists());
+    assert_eq!(get(&slot_path, "target/warm"), "kept");
+
+    // Start a second bound peer, commit, stop, and land via REPL onto :target-ref feat/repl!
+    let peer2 = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_string_lossy().into_owned(),
+                channel: Some(room.clone()),
+                handle: Some("worker2".into()),
+                ..Default::default()
+            },
+            WorkspaceOptions {
+                task: Some("n23-repl-land".into()),
+                base_ref: None,
+            },
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&mut events, &peer2.id, SessionStatus::Idle).await;
+    let trunk_before = cmd(&r, "git rev-parse refs/heads/trunk");
+    let slot2_path = PathBuf::from(&peer2.cwd);
+    put(&slot2_path, "repl_feature.txt", "hi\n");
+    cmd(&slot2_path, "git add repl_feature.txt");
+    cmd(&slot2_path, "git commit -m repl-feature");
+    let expected_head = cmd(&slot2_path, "git rev-parse HEAD");
+
+    ctx.session_id = steward.id.clone();
+    call(&ctx, "sessions_stop", json!({ "sessionId": peer2.id })).await;
+    let list2 = call(&ctx, "workspaces_list", json!({})).await;
+    let slot2 = &list2["repos"][0]["slots"][0];
+    let slot2_id = slot2["id"].as_str().unwrap().to_string();
+    let slot2_ver = slot2["version"].as_u64().unwrap();
+
+    let landed = call(
+        &ctx,
+        "workspaces_land",
+        json!({
+            "slotId": slot2_id,
+            "sessionId": peer2.id,
+            "expectedVersion": slot2_ver,
+            "targetRef": "feat/repl",
+        }),
+    )
+    .await;
+    assert_eq!(landed["state"]["kind"], "idle");
+    assert_eq!(cmd(&r, "git rev-parse refs/heads/trunk"), trunk_before);
+    assert_eq!(cmd(&r, "git rev-parse refs/heads/feat/repl"), expected_head);
 
     mgr.shutdown().await;
 }

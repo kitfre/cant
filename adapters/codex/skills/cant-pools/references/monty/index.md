@@ -63,7 +63,7 @@ Only external operators can set `ttl_ms` or renew with `workspaces.renew(slot, l
 ## Finish and review
 
 - Never rebase a pooled slot off `baseRev`. In Git, make follow-up commits instead of `git commit --amend`. In jj, keep a private linear stack with a clean empty `@` on top.
-- After release, inspect `workspaces.list()` and review the changes and exact slot version. Clean slots without pending commits return to `idle`; edits stay `dirty`. For `ready_to_land`, use `workspaces.land(slot, session_id=sid, expected_version=version)`. For standalone work replace `session_id=sid` with `lease_id=lease`; never pass both.
+- After release, inspect `workspaces.list()` and review the changes and exact slot version. Clean slots without pending commits (or already merged onto `baseRef`) auto-reclaim to `idle`; edits stay `dirty`. For `ready_to_land`, use `workspaces.land(slot, session_id=sid, expected_version=version)` — or pass `target_ref="feat/demo"` to create or fast-forward a local feature branch without touching `baseRef`. For standalone work replace `session_id=sid` with `lease_id=lease`; never pass both.
 - To abandon reviewed work, use `workspaces.discard(slot, session_id=sid, expected_version=version, confirm=True)` with the same owner rules. If the version changes, review again.
 - For a PR instead of local land, push the branch from the slot when authorized, verify the remote tip, then release, review and discard.
 
@@ -76,6 +76,6 @@ Preserve needed work and check the slot state:
 
 An `acquireCmd` failure before Cant claims a path quarantines the slot until confirmed `reset`.
 
-For a released, non-busy `dirty` slot that cannot be discarded normally, an operator can review `cant pool status --json` and run `cant pool reset "$slot" --version "$version" --confirm` **only** after all writers stop and loss of the slot’s work is approved. Reset needs no lease and does not undo a land. If verification fails, preserve the tree for manual recovery; never retry blindly.
+For a released, non-busy `dirty` or `ready_to_land` slot that cannot be discarded normally, an operator or authorized room steward can review the slot version and run `cant pool reset "$slot" --version "$version" --confirm` or `workspaces.reset(slot, expected_version=version, confirm=True)` **only** after all writers stop and loss of the slot’s work is approved. Confirmed reset removes stray untracked/ignored files outside root `target/` while preserving `target/` caches, needs no lease, and does not undo a land. If verification fails, inspect the reported offending path and preserve the tree for manual recovery; never retry blindly.
 
 For external pools, if a return has started (`returning`) or the worktree is missing, confirmed `reset` reconciles only Cant’s journal and the slot’s shared Git pin. It neither modifies the path nor replays hooks: the pool may already have reassigned the worktree in place.

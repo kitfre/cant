@@ -98,7 +98,18 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         unreachable!()
     };
     let checked = validate_snapshot(&bindings).unwrap();
-    assert_eq!(checked.len(), 96);
+    assert_eq!(checked.len(), 97);
+    let reset = checked
+        .iter()
+        .find(|b| b.name() == "workspaces/reset")
+        .expect("workspaces/reset registered in Janet catalog");
+    assert!(reset.signature().contains(":confirm boolean"));
+    assert!(reset.signature().contains(":expected-version integer"));
+    let land = checked
+        .iter()
+        .find(|b| b.name() == "workspaces/land")
+        .expect("workspaces/land registered in Janet catalog");
+    assert!(land.signature().contains(":target-ref string"));
     assert_eq!(checked.len(), plan.discovery().len());
     // vm.install: serial and two u32-prefixed strings per binding. Docs are
     // rendered after Execute is decoded, not included in its wire budget.

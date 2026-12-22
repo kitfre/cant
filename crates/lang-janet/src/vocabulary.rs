@@ -8,7 +8,7 @@ pub(super) const REVIEWED: &[(&str, &str)] = &[
     ("scripts", "run"),
     ("output", "tail lines search"),
     ("workspace", "pin unpin pins stats"),
-    ("workspaces", "list acquire renew release land discard refresh"),
+    ("workspaces", "list acquire renew release land discard reset refresh"),
     ("http", "request"),
     ("web", "search fetch"),
     ("llm", "ask map"),

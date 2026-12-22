@@ -44,7 +44,13 @@ pub(super) enum PoolCommand {
     /// Recheck a slot after manual cleanup
     Refresh { slot_id: String },
     /// Land the reviewed version of a released slot
-    Land(Review),
+    Land {
+        #[command(flatten)]
+        review: Review,
+        /// Optional local branch or bookmark to create/fast-forward instead of baseRef
+        #[arg(long)]
+        target_ref: Option<String>,
+    },
     /// Discard changes in the reviewed version of a released slot
     Discard {
         #[command(flatten)]
@@ -278,13 +284,14 @@ async fn execute(
             expected_version: SlotVersion(version),
             confirmed: confirm,
         },
-        PoolCommand::Land(review) => {
+        PoolCommand::Land { review, target_ref } => {
             let (session_id, lease_id) = review.owner.credentials()?;
             PoolRequest::Land {
                 slot_id: SlotId(review.slot_id),
                 expected_version: SlotVersion(review.version),
                 session_id,
                 lease_id,
+                target_ref,
             }
         }
         PoolCommand::Discard { review, confirm } => {
@@ -366,7 +373,13 @@ async fn execute(
         } if listing => Err(
             "No workspace pool configured in the running daemon. Check `cant pool config`.".into(),
         ),
-        PoolReply::Failed { code, .. } => Err(code.to_string()),
+        PoolReply::Failed { code, message } => {
+            if message.is_empty() {
+                Err(code.to_string())
+            } else {
+                Err(message)
+            }
+        }
         _ => Err("Unexpected pool response.".into()),
     }
 }
@@ -485,4 +498,41 @@ fn slot_table(slots: &[SlotSummary]) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct CliHarness {
+        #[command(subcommand)]
+        cmd: PoolCommand,
+    }
+
+    #[test]
+    fn pool_land_parses_optional_target_ref() {
+        let parsed = CliHarness::try_parse_from([
+            "pool",
+            "land",
+            "slot-1",
+            "--version",
+            "7",
+            "--session-id",
+            "sess-1",
+            "--target-ref",
+            "feat/demo",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            PoolCommand::Land { review, target_ref } => {
+                assert_eq!(review.slot_id, "slot-1");
+                assert_eq!(review.version, 7);
+                assert_eq!(review.owner.session_id.as_deref(), Some("sess-1"));
+                assert_eq!(target_ref.as_deref(), Some("feat/demo"));
+            }
+            _ => panic!("expected Land command"),
+        }
+    }
 }

@@ -117,6 +117,7 @@ fn slot(path: &str) -> bool {
             | "workspaces.refresh"
             | "workspaces.land"
             | "workspaces.discard"
+            | "workspaces.reset"
             | "workspaces.renew"
             | "workspaces.release"
     )

@@ -33,6 +33,66 @@ use std::{
 
 type Result<T> = std::result::Result<T, PoolError>;
 
+/// Pool error code paired with an optional safe, relative-path diagnostic
+/// message surfaced to CLI and REPL callers without breaking wire `PoolError`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolFailure {
+    pub code: PoolError,
+    pub detail: Option<String>,
+}
+
+impl PoolFailure {
+    pub const fn new(code: PoolError) -> Self {
+        Self { code, detail: None }
+    }
+
+    pub fn with_detail(code: PoolError, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn unsafe_path(path: &Path, reason: impl std::fmt::Display) -> Self {
+        let display = path.display();
+        Self::with_detail(
+            PoolError::Unsafe,
+            if path.as_os_str().is_empty() {
+                reason.to_string()
+            } else {
+                format!("{reason} at '{display}'")
+            },
+        )
+    }
+
+    pub fn message(&self) -> String {
+        match &self.detail {
+            Some(detail) if !detail.is_empty() => format!("{}: {detail}", self.code),
+            _ => self.code.to_string(),
+        }
+    }
+}
+
+impl From<PoolError> for PoolFailure {
+    fn from(code: PoolError) -> Self {
+        Self::new(code)
+    }
+}
+
+impl PartialEq<PoolError> for PoolFailure {
+    fn eq(&self, other: &PoolError) -> bool {
+        self.code == *other
+    }
+}
+
+impl std::fmt::Display for PoolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for PoolFailure {}
+
 type ExternalClaims = Arc<std::sync::Mutex<std::collections::BTreeSet<PathBuf>>>;
 
 pub struct Repository {
@@ -173,6 +233,8 @@ pub struct Intent {
     pub old_head: Option<Revision>,
     pub target: Option<Revision>,
     pub candidate: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
     #[serde(default)]
     pub staged_op: Option<String>,
     pub phase: Phase,
@@ -221,11 +283,32 @@ pub struct SlotRecord {
 pub struct Journal {
     store: Arc<StateStore>,
     slot: SlotRecord,
+    failure_detail: Option<String>,
 }
 
 impl Journal {
     pub fn slot(&self) -> &SlotRecord {
         &self.slot
+    }
+
+    pub(super) fn set_failure_detail(&mut self, detail: impl Into<String>) {
+        self.failure_detail = Some(detail.into());
+    }
+
+    pub(super) fn take_failure_detail(&mut self) -> Option<String> {
+        self.failure_detail.take()
+    }
+
+    pub(super) fn record_failure<T>(
+        &mut self,
+        result: std::result::Result<T, PoolFailure>,
+    ) -> Result<T> {
+        result.map_err(|failure| {
+            if let Some(detail) = failure.detail {
+                self.set_failure_detail(detail);
+            }
+            failure.code
+        })
     }
 
     pub async fn checkpoint(
@@ -425,6 +508,16 @@ pub trait PoolBackend: Send + Sync + 'static {
         journal: &mut Journal,
         base: &Base,
     ) -> Result<Provisioned>;
+    /// Cleanly advance a verified clean, already-merged (`ahead == 0`) slot to
+    /// its current `baseRef` while preserving `target/` build caches.
+    async fn reclaim_clean_merged(
+        &self,
+        _repo: &Repository,
+        _slot: &SlotRecord,
+        observed: Observed,
+    ) -> Result<Observed> {
+        Ok(observed)
+    }
     async fn land(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
     async fn discard(&self, repo: &Repository, journal: &mut Journal) -> Result<Observed>;
 }

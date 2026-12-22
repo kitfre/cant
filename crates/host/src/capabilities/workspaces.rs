@@ -4,7 +4,7 @@ use crate::{
         Arguments, CallContext, Capability, CapabilityCatalog, CapabilityError, CapabilityMeta,
     },
     comms::CommsHub,
-    pool::{Acquire, Claimant, Fence, WriterStatus},
+    pool::{Acquire, Claimant, Fence, PoolFailure, WriterStatus},
     sessions::{CleanupAuthority, SessionManager},
 };
 use cant_protocol::pool::*;
@@ -118,7 +118,7 @@ pub(crate) async fn dispatch(
     comms: &CommsHub,
     caller: Caller,
     request: PoolRequest,
-) -> Result<PoolReply> {
+) -> std::result::Result<PoolReply, PoolFailure> {
     let runtime = sessions.pool();
     if matches!(request, PoolRequest::Acquire { .. }) {
         drop(sessions.admit().map_err(|_| PoolError::Busy)?);
@@ -134,7 +134,6 @@ pub(crate) async fn dispatch(
             .find(|s| s.id == *slot && caller.visible(s))
             .ok_or(PoolError::NotFound)
     };
-    let landing = matches!(request, PoolRequest::Land { .. });
     let slot = match request {
         PoolRequest::List { repo } => {
             let mut snapshot = (*snapshot).clone();
@@ -163,7 +162,7 @@ pub(crate) async fn dispatch(
                     sid, room, handle, ..
                 } => {
                     if client.is_some() || run_id.is_some() || ttl_ms.is_some() {
-                        return Err(PoolError::InvalidRequest);
+                        return Err(PoolError::InvalidRequest.into());
                     }
                     Claimant::Session {
                         session_id: sid.clone(),
@@ -190,7 +189,7 @@ pub(crate) async fn dispatch(
                     runtime
                         .release(sid, &grant.slot_id, &grant.lease_id)
                         .await?;
-                    return Err(PoolError::Unsafe);
+                    return Err(PoolError::Unsafe.into());
                 }
             }
             if sessions.admit().is_err() {
@@ -205,7 +204,7 @@ pub(crate) async fn dispatch(
                             .await?;
                     }
                 }
-                return Err(PoolError::Busy);
+                return Err(PoolError::Busy.into());
             }
             return Ok(PoolReply::Granted { grant });
         }
@@ -215,7 +214,7 @@ pub(crate) async fn dispatch(
             ttl_ms,
         } => {
             if !matches!(caller, Caller::Admin) {
-                return Err(PoolError::Unsafe);
+                return Err(PoolError::Unsafe.into());
             }
             manager.renew(slot_id, lease_id, ttl_ms).await?
         }
@@ -225,7 +224,7 @@ pub(crate) async fn dispatch(
                     find(&slot_id)?.state.owner(),
                     Some(LeaseOwner::External { .. })
                 ) {
-                    return Err(PoolError::StaleLease);
+                    return Err(PoolError::StaleLease.into());
                 }
                 // External release is an explicit attestation: all writers exited.
                 manager
@@ -237,37 +236,47 @@ pub(crate) async fn dispatch(
                 runtime.release(sid, &slot_id, &lease_id).await?
             }
         },
-        // Reset is handled only at the local operator socket boundary.
-        PoolRequest::Reset { .. } => return Err(PoolError::Unsafe),
+        PoolRequest::Reset {
+            slot_id,
+            expected_version,
+            confirmed,
+        } => {
+            if !confirmed {
+                return Err(PoolFailure::new(PoolError::InvalidRequest));
+            }
+            let slot = find(&slot_id)?;
+            if !caller.cleanup(slot) {
+                return Err(PoolFailure::new(PoolError::Unsafe));
+            }
+            drop(manager);
+            runtime
+                .reset_detailed(sessions, slot_id, expected_version, confirmed)
+                .await?
+        }
         PoolRequest::Refresh { slot_id } => {
             let slot = find(&slot_id)?;
             if !caller.cleanup(slot)
                 && !matches!((&caller,slot.state.owner()),(Caller::Member{sid,..},Some(LeaseOwner::Session{session_id,..})) if session_id==sid)
             {
-                return Err(PoolError::Unsafe);
+                return Err(PoolFailure::new(PoolError::Unsafe));
             }
-            manager.refresh_at(slot_id, slot.version).await?
+            manager.refresh_at_detailed(slot_id, slot.version).await?
         }
-        PoolRequest::Discard { confirm: false, .. } => return Err(PoolError::InvalidRequest),
+        PoolRequest::Discard { confirm: false, .. } => {
+            return Err(PoolFailure::new(PoolError::InvalidRequest));
+        }
         PoolRequest::Land {
             slot_id,
             lease_id,
             session_id,
             expected_version: version,
-        }
-        | PoolRequest::Discard {
-            slot_id,
-            lease_id,
-            session_id,
-            expected_version: version,
-            ..
+            target_ref,
         } => {
             let slot = find(&slot_id)?;
-            let head = if landing {
-                Some(slot.head_rev.clone().ok_or(PoolError::Changed)?)
-            } else {
-                None
-            };
+            let head = slot
+                .head_rev
+                .clone()
+                .ok_or_else(|| PoolFailure::new(PoolError::Changed))?;
             match (lease_id, session_id) {
                 (Some(id), None) => {
                     let lease = match &caller {
@@ -279,16 +288,43 @@ pub(crate) async fn dispatch(
                         lease,
                         version,
                     };
-                    if let Some(head) = head {
-                        manager.land(fence, head).await?
-                    } else {
-                        manager.discard(fence, true).await?
-                    }
+                    manager.land_to_detailed(fence, head, target_ref).await?
                 }
                 (None, Some(sid)) if caller.cleanup(slot) => {
-                    manager.cleanup_bound(slot_id, sid, version, head).await?
+                    manager
+                        .cleanup_bound_detailed(slot_id, sid, version, Some((head, target_ref)))
+                        .await?
                 }
-                _ => return Err(PoolError::InvalidRequest),
+                _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
+            }
+        }
+        PoolRequest::Discard {
+            slot_id,
+            lease_id,
+            session_id,
+            expected_version: version,
+            ..
+        } => {
+            let slot = find(&slot_id)?;
+            match (lease_id, session_id) {
+                (Some(id), None) => {
+                    let lease = match &caller {
+                        Caller::Admin => id,
+                        Caller::Member { sid, .. } => runtime.credential(sid, &slot_id, &id)?,
+                    };
+                    let fence = Fence {
+                        slot: slot_id,
+                        lease,
+                        version,
+                    };
+                    manager.discard_detailed(fence, true).await?
+                }
+                (None, Some(sid)) if caller.cleanup(slot) => {
+                    manager
+                        .cleanup_bound_detailed(slot_id, sid, version, None)
+                        .await?
+                }
+                _ => return Err(PoolFailure::new(PoolError::InvalidRequest)),
             }
         }
     };
@@ -320,12 +356,14 @@ impl Capability for WorkspaceOp {
         ctx: &CallContext,
         mut args: Value,
     ) -> std::result::Result<Value, CapabilityError> {
-        let error = |e: PoolError| CapabilityError::exec("WorkspaceError", e.to_string());
-        let caller = Caller::resolve(&ctx.sessions, &ctx.comms, &ctx.session_id).map_err(error)?;
+        let error = |e: PoolFailure| CapabilityError::exec("WorkspaceError", e.message());
+        let caller = Caller::resolve(&ctx.sessions, &ctx.comms, &ctx.session_id)
+            .map_err(|e| error(PoolFailure::from(e)))?;
         args.as_object_mut()
-            .ok_or_else(|| error(PoolError::InvalidRequest))?
+            .ok_or_else(|| error(PoolFailure::new(PoolError::InvalidRequest)))?
             .insert("op".into(), json!(self.0.api_path[1]));
-        let request = serde_json::from_value(args).map_err(|_| error(PoolError::InvalidRequest))?;
+        let request = serde_json::from_value(args)
+            .map_err(|_| error(PoolFailure::new(PoolError::InvalidRequest)))?;
         let reply = dispatch(&ctx.sessions, &ctx.comms, caller, request)
             .await
             .map_err(error)?;
@@ -333,7 +371,16 @@ impl Capability for WorkspaceOp {
             PoolReply::Snapshot { snapshot } => json!(snapshot),
             PoolReply::Granted { grant } => json!(grant),
             PoolReply::Updated { slot } => json!(slot),
-            PoolReply::Failed { code, .. } => return Err(error(code)),
+            PoolReply::Failed { code, message } => {
+                return Err(CapabilityError::exec(
+                    "WorkspaceError",
+                    if message.is_empty() {
+                        code.to_string()
+                    } else {
+                        message
+                    },
+                ));
+            }
         })
     }
 }
@@ -361,14 +408,20 @@ pub fn register(catalog: &CapabilityCatalog) {
         ),
         (
             "land",
-            "Land a released version using leaseId or authorized bound sessionId.",
-            "slotId leaseId sessionId expectedVersion",
+            "Land a released version onto baseRef or an optional local targetRef using leaseId or authorized bound sessionId.",
+            "slotId leaseId sessionId expectedVersion targetRef",
             "slotId expectedVersion",
         ),
         (
             "discard",
             "Discard a released version with explicit confirmation.",
             "slotId leaseId sessionId expectedVersion confirm",
+            "slotId expectedVersion confirm",
+        ),
+        (
+            "reset",
+            "Reclaim a released dirty, quarantined, or ready slot as idle at current baseRef with explicit confirmation.",
+            "slotId expectedVersion confirm",
             "slotId expectedVersion confirm",
         ),
         (
@@ -562,7 +615,7 @@ fn slot_schemas_match_pool_replies() {
         busy: false,
         sccache: SccacheStatus::Off,
     });
-    for op in ["renew", "release", "refresh", "land", "discard"] {
+    for op in ["renew", "release", "refresh", "land", "discard", "reset"] {
         for slot in &slots {
             result(op).check(&json!(slot)).unwrap();
         }

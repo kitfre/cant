@@ -821,36 +821,74 @@ fn walk(
     mut known: Option<&mut Paths>,
     expected: Option<&Blobs>,
     h: &mut blake3::Hasher,
-) -> Result<()> {
-    ensure(path.components().count() < 128)?;
+) -> std::result::Result<(), PoolFailure> {
+    if path.components().count() >= 128 {
+        return Err(PoolFailure::unsafe_path(path, "path nesting exceeds limit"));
+    }
     for name in names(dir)? {
         let p = path.join(&name);
         if p == Path::new(".git") || p == Path::new(".jj") || entries.iter().any(|e| e.path == p) {
             continue;
         }
-        let mut f = open(dir, &name, OFlags::RDONLY)?;
-        let m = safe(f.metadata())?;
+        let st = at::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
+            PoolFailure::unsafe_path(&p, "cannot inspect entry without following symlinks")
+        })?;
+        if at::FileType::from_raw_mode(st.st_mode) == at::FileType::Symlink {
+            return Err(PoolFailure::unsafe_path(
+                &p,
+                "symlink outside managed overlays is not allowed",
+            ));
+        }
+        let mut f = open(dir, &name, OFlags::RDONLY)
+            .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open workspace entry safely"))?;
+        let m = f
+            .metadata()
+            .map_err(|_| PoolFailure::unsafe_path(&p, "cannot read entry metadata"))?;
         if p == Path::new("target") {
-            ensure(m.is_dir())?;
+            if !m.is_dir() {
+                return Err(PoolFailure::unsafe_path(&p, "target must be a directory"));
+            }
             continue;
         }
-        valid(&p)?;
+        if valid(&p).is_err() {
+            return Err(PoolFailure::unsafe_path(&p, "invalid workspace path"));
+        }
         hash_field(h, p.as_os_str().as_encoded_bytes());
         h.update(&m.mode().to_le_bytes());
         if m.is_dir() {
             walk(&f, &p, entries, known.as_deref_mut(), expected, h)?;
         } else {
-            ensure(
-                m.is_file()
-                    && m.nlink() == 1
-                    && known.as_mut().is_none_or(|paths| paths.remove(&p)),
-            )?;
+            if !m.is_file() {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "non-regular file is not allowed",
+                ));
+            }
+            if m.nlink() != 1 {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    format!("hardlinked file (nlink={})", m.nlink()),
+                ));
+            }
+            if !known.as_mut().is_none_or(|paths| paths.remove(&p)) {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "unexpected untracked or ignored file",
+                ));
+            }
             h.update(&m.len().to_le_bytes());
             if let Some(expected) = expected {
                 // jj may trust cached stat information. Hash the actual bytes
                 // through the same held fd used for the disk fingerprint.
-                let (oid, executable) = expected.get(&p).ok_or(PoolError::Unsafe)?;
-                ensure(*executable == (m.mode() & 0o111 != 0))?;
+                let (oid, executable) = expected.get(&p).ok_or_else(|| {
+                    PoolFailure::unsafe_path(&p, "file missing from expected commit tree")
+                })?;
+                if *executable != (m.mode() & 0o111 != 0) {
+                    return Err(PoolFailure::unsafe_path(
+                        &p,
+                        "file executable bit does not match commit tree",
+                    ));
+                }
                 let mut blob = Sha1::new();
                 blob.update(format!("blob {}\0", m.len()));
                 let mut buf = [0; 16384];
@@ -862,7 +900,12 @@ fn walk(
                     blob.update(&buf[..n]);
                     h.update(&buf[..n]);
                 }
-                ensure(format!("{:x}", blob.finalize()) == oid.0)?;
+                if format!("{:x}", blob.finalize()) != oid.0 {
+                    return Err(PoolFailure::unsafe_path(
+                        &p,
+                        "file contents do not match commit tree",
+                    ));
+                }
             } else {
                 safe(std::io::copy(&mut f, h))?;
             }
@@ -1284,6 +1327,171 @@ pub(super) async fn inventory(
     inventory_for(repo, &s.path, &active, head, op, mode, seed).await
 }
 
+pub(super) async fn blocking_detailed<T: Send + 'static>(
+    f: impl FnOnce() -> std::result::Result<T, PoolFailure> + Send + 'static,
+) -> std::result::Result<T, PoolFailure> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| PoolFailure::new(PoolError::RecoveryRequired))?
+}
+
+fn collect_stray_removals(
+    dir: &File,
+    path: &Path,
+    entries: &[OverlayEntry],
+    protected: &Paths,
+    uid: u32,
+    removals: &mut BTreeMap<PathBuf, bool>,
+) -> std::result::Result<(), PoolFailure> {
+    if path.components().count() >= 128 {
+        return Err(PoolFailure::unsafe_path(path, "path nesting exceeds limit"));
+    }
+    for name in names(dir)? {
+        let p = path.join(&name);
+        if p == Path::new(".git") || p == Path::new(".jj") || entries.iter().any(|e| e.path == p) {
+            continue;
+        }
+        let st = at::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
+            PoolFailure::unsafe_path(&p, "cannot inspect entry without following symlinks")
+        })?;
+        let ftype = at::FileType::from_raw_mode(st.st_mode);
+        if ftype == at::FileType::Symlink {
+            return Err(PoolFailure::unsafe_path(
+                &p,
+                "symlink outside managed overlays is not allowed",
+            ));
+        }
+        if p == Path::new("target") {
+            if ftype != at::FileType::Directory {
+                return Err(PoolFailure::unsafe_path(&p, "target must be a directory"));
+            }
+            if st.st_uid != uid {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "target directory is not owned by current user",
+                ));
+            }
+            continue;
+        }
+        if valid(&p).is_err() {
+            return Err(PoolFailure::unsafe_path(&p, "invalid workspace path"));
+        }
+        if st.st_uid != uid {
+            return Err(PoolFailure::unsafe_path(
+                &p,
+                "entry is not owned by current user",
+            ));
+        }
+        match ftype {
+            at::FileType::Directory => {
+                let child = open(dir, &name, OFlags::RDONLY | OFlags::DIRECTORY)
+                    .map_err(|_| PoolFailure::unsafe_path(&p, "cannot open directory safely"))?;
+                collect_stray_removals(&child, &p, entries, protected, uid, removals)?;
+                let has_protected = protected.iter().any(|t| t.starts_with(&p))
+                    || entries.iter().any(|e| e.path.starts_with(&p));
+                if !has_protected {
+                    removals.insert(p, true);
+                }
+            }
+            at::FileType::RegularFile => {
+                if st.st_nlink != 1 {
+                    return Err(PoolFailure::unsafe_path(
+                        &p,
+                        format!("hardlinked file (nlink={})", st.st_nlink),
+                    ));
+                }
+                if !protected.contains(&p) {
+                    removals.insert(p, false);
+                }
+            }
+            _ => {
+                return Err(PoolFailure::unsafe_path(
+                    &p,
+                    "non-regular file type is not allowed",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// For an explicit confirmed operator reset, validate the entire slot tree
+/// before removing stray untracked/ignored files and empty directories outside
+/// `.git`, `.jj`, root `target/`, active overlays, and `protected_tracked`.
+/// Never follows symlinks or escapes the slot root.
+pub(super) async fn purge_stray_for_reset(
+    _repo: &Repository,
+    s: &SlotRecord,
+    held: &Reservation,
+    active: &ActiveOverlays,
+    protected_tracked: &Paths,
+) -> std::result::Result<(), PoolFailure> {
+    held.verify(&s.path)?;
+    let root_fd: File = at::openat(
+        &held.dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| PoolFailure::unsafe_path(Path::new(""), "cannot open slot root"))?
+    .into();
+    let entries = active.entries.clone();
+    let protected = protected_tracked.clone();
+    blocking_detailed(move || {
+        let uid = unsafe { libc::geteuid() };
+        let mut removals = BTreeMap::new();
+        collect_stray_removals(
+            &root_fd,
+            Path::new(""),
+            &entries,
+            &protected,
+            uid,
+            &mut removals,
+        )?;
+        for (entry_path, is_dir) in removals.iter().rev() {
+            let (d, n) = parent(&root_fd, entry_path, false).map_err(|_| {
+                PoolFailure::unsafe_path(entry_path, "cannot resolve parent directory safely")
+            })?;
+            if *is_dir {
+                match at::unlinkat(&d, n, AtFlags::REMOVEDIR) {
+                    Ok(())
+                    | Err(
+                        rustix::io::Errno::NOTEMPTY
+                        | rustix::io::Errno::EXIST
+                        | rustix::io::Errno::NOENT,
+                    ) => (),
+                    Err(_) => {
+                        return Err(PoolFailure::unsafe_path(
+                            entry_path,
+                            "cannot remove stray directory",
+                        ));
+                    }
+                }
+            } else {
+                let st = at::statat(&d, n, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| {
+                    PoolFailure::unsafe_path(entry_path, "cannot re-verify stray file")
+                })?;
+                if at::FileType::from_raw_mode(st.st_mode) != at::FileType::RegularFile
+                    || st.st_nlink != 1
+                    || st.st_uid != uid
+                {
+                    return Err(PoolFailure::unsafe_path(
+                        entry_path,
+                        "stray file failed safety re-verification before removal",
+                    ));
+                }
+                at::unlinkat(&d, n, AtFlags::empty()).map_err(|_| {
+                    PoolFailure::unsafe_path(entry_path, "cannot unlink stray file")
+                })?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    held.verify(&s.path)?;
+    Ok(())
+}
+
 pub(super) async fn inventory_for(
     repo: &Repository,
     slot_path: &Path,
@@ -1293,6 +1501,20 @@ pub(super) async fn inventory_for(
     mode: Inventory,
     seed: &str,
 ) -> Result<String> {
+    inventory_for_detailed(repo, slot_path, active, head, op, mode, seed)
+        .await
+        .map_err(|failure| failure.code)
+}
+
+pub(super) async fn inventory_for_detailed(
+    repo: &Repository,
+    slot_path: &Path,
+    active: &ActiveOverlays,
+    head: &Revision,
+    op: Option<&str>,
+    mode: Inventory,
+    seed: &str,
+) -> std::result::Result<String, PoolFailure> {
     // Validate HEAD separately from the index (which may contain staged
     // deletions). Never restore a tracked file over a managed destination.
     let head = tree_for(repo, head, &active.entries).await?;
@@ -1319,7 +1541,7 @@ pub(super) async fn inventory_for(
     let manifest = active.manifest.clone();
     let mut h = blake3::Hasher::new();
     hash_field(&mut h, seed.as_bytes());
-    blocking(move || {
+    blocking_detailed(move || {
         let dest = root(&slot)?;
         ensure(entries.len() == manifest.len())?;
         for e in &entries {

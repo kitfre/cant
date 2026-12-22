@@ -421,9 +421,14 @@ impl Repository {
             Vcs::Git => git::inspect(self, slot, name, fresh.is_some()).await?,
             Vcs::Jj => jj::inspect(self, slot, name, fresh).await?,
         };
+        let jj_wc = obs
+            .verified_op
+            .as_ref()
+            .map(|_| Revision(obs.fingerprint.clone()));
         overlay::inspect(self, slot, &mut obs).await?;
-        if let Some(op) = &obs.verified_op {
-            ensure(jj::live(&slot.path).await? == *op)?;
+        if let (Some(op), Some(wc)) = (&obs.verified_op, &jj_wc) {
+            let live_op = jj::verify_slot_live(self, slot, name, op, wc, &obs.target).await?;
+            obs.verified_op = Some(live_op);
         }
         self.registration(slot)?;
         Ok(obs)
@@ -635,6 +640,17 @@ impl PoolBackend for VcsBackend {
     async fn inspect(&self, repo: &Repository, slot: &SlotRecord) -> Result<Observed> {
         repo.validate().await?;
         repo.observe(slot, &anchor(slot)?.base_ref, None).await
+    }
+    async fn reclaim_clean_merged(
+        &self,
+        repo: &Repository,
+        slot: &SlotRecord,
+        observed: Observed,
+    ) -> Result<Observed> {
+        match repo.vcs {
+            Vcs::Git => git::reclaim_clean_merged(repo, slot, observed).await,
+            Vcs::Jj => jj::reclaim_clean_merged(repo, slot, observed).await,
+        }
     }
     async fn land(&self, repo: &Repository, j: &mut Journal) -> Result<Observed> {
         match repo.vcs {

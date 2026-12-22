@@ -738,24 +738,45 @@ async fn reset_only_accepts_confirmed_exact_dirty_version() {
         .insert(g.slot_id.clone(), observation("work", 1));
     let ready = release(&pool, &g).await.unwrap();
     assert!(matches!(ready.state, SlotState::ReadyToLand { .. }));
-    assert_eq!(reset(ready.version, true).await, Err(PoolError::Changed));
+    assert_eq!(
+        reset(ready.version, false).await,
+        Err(PoolError::InvalidRequest)
+    );
+    let idle_from_ready = reset(ready.version, true).await.unwrap();
+    assert_eq!(idle_from_ready.state, SlotState::Idle);
+    assert_eq!(
+        reset(idle_from_ready.version, true).await,
+        Err(PoolError::Changed)
+    );
+    assert!(f.record().lease_hash.is_none());
+
+    let g2 = pool.acquire(acquire()).await.unwrap();
+    let mut dirty_obs = observation("work2", 1);
+    dirty_obs.dirty = Some(DirtyReason::Edits);
     f.backend
         .tree
         .lock()
         .unwrap()
-        .get_mut(&g.slot_id)
-        .unwrap()
-        .dirty = Some(DirtyReason::Edits);
-    let dirty = pool.refresh(g.slot_id.clone()).await.unwrap();
+        .insert(g2.slot_id.clone(), dirty_obs);
+    let dirty = release(&pool, &g2).await.unwrap();
     assert_eq!(
-        reset(dirty.version, false).await,
+        pool.reset(g2.slot_id.clone(), dirty.version, false).await,
         Err(PoolError::InvalidRequest)
     );
-    assert_eq!(reset(ready.version, true).await, Err(PoolError::Changed));
+    assert_eq!(
+        pool.reset(g2.slot_id.clone(), ready.version, true).await,
+        Err(PoolError::Changed)
+    );
     assert_eq!(pool.snapshot().repos[0].slots[0], dirty);
-    let idle = reset(dirty.version, true).await.unwrap();
+    let idle = pool
+        .reset(g2.slot_id.clone(), dirty.version, true)
+        .await
+        .unwrap();
     assert_eq!(idle.state, SlotState::Idle);
-    assert_eq!(reset(idle.version, true).await, Err(PoolError::Changed));
+    assert_eq!(
+        pool.reset(g2.slot_id.clone(), idle.version, true).await,
+        Err(PoolError::Changed)
+    );
     assert!(f.record().lease_hash.is_none());
 }
 
@@ -851,6 +872,7 @@ async fn interrupted_land() -> (Fixture, LeaseGrant) {
         old_head: Some(Revision("pending".into())),
         target: Some(Revision("base".into())),
         candidate: Some(Revision("candidate".into())),
+        target_ref: None,
         staged_op: None,
         phase: Phase::Publishing,
     });

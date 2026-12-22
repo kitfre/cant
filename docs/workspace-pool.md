@@ -95,7 +95,7 @@ Live commands never start a daemon or return lease credentials:
 cant pool                            # same as status or list
 cant pool status --repo /workspace/demo --json
 cant pool refresh "$slot"
-cant pool land "$slot" --version "$version" --session-id "$session"
+cant pool land "$slot" --version "$version" --session-id "$session" [--target-ref feat/demo]
 cant pool discard "$slot" --version "$version" --lease-id-stdin --confirm < "$lease_file"
 ```
 
@@ -127,11 +127,11 @@ If you intend to **discard the slot's work**, stop all writers (including extern
 cant pool reset "$slot" --version "$version" --confirm
 ```
 
-Reset needs no lease token. The admin boundary is access to the daemon’s trusted local Unix socket, not verification of a human identity. Neither REPL guest nor the MCP tools expose pool reset; a process with socket access can still send an admin request directly. Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts only released, non-busy `dirty` slots, including those with a missing lease ref. Live bindings and managed writer guards block it. A missing identity, replaced directory, unsafe registration, shared jj scratch, or unverifiable overlay still requires manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
+Reset needs no lease token. It is available to local operators via `cant pool reset` and to authorized room stewards via `(workspaces/reset slot :expected-version version :confirm true)` (Monty: `workspaces.reset(slot, expected_version=version, confirm=True)`). Confirmation attests that external writers have stopped; expiry alone is not proof. Reset accepts released, non-busy `dirty` or `ready_to_land` slots, including those with a missing lease ref or stray untracked/ignored files outside root `target/`. Live bindings and managed writer guards block it. Genuine path-safety refusals (such as unmanaged symlinks, hardlinks, replaced directories, or shared jj scratches) report the offending relative path and still require manual recovery. If the version changes or reset fails, inspect again rather than retrying blindly.
 
 For external pools, if a return has started (`returning`) or the worktree is missing, confirmed `reset` reconciles only Cant’s journal and the slot’s shared Git pin. It neither modifies the path nor replays hooks: the pool may already have reassigned the worktree in place.
 
-For native pools, reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays and keeping the ignored `target/` build cache. Git restores tracked files and removes non-ignored untracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
+For native pools, reset returns the slot to `idle` on the repository's **current** `baseRef` (or normal automatic selection), refreshing managed overlays, removing stray untracked/ignored files outside root `target/` (after validating the full tree without following symlinks), and keeping the ignored root `target/` build cache. Git restores tracked files before switching the detached checkout. jj creates a fresh empty `@`; old commits remain recoverable through the operation log. Reset never abandons shared history.
 
 ## Local socket
 
