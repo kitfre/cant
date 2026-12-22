@@ -340,6 +340,10 @@ impl ReplWorkspace {
         offset: Option<usize>,
         limit: Option<usize>,
     ) -> ReplToolResponse {
+        let suffix = self
+            .durable
+            .as_ref()
+            .map_or("", janet::Durable::header_suffix);
         if let Some(target_id) = id {
             if let Some(entry) = self.history.iter().find(|e| e.id == target_id) {
                 let (source, truncated) =
@@ -353,7 +357,7 @@ impl ReplWorkspace {
                     "sourceTruncated": truncated,
                 });
                 let text = format!(
-                    "repl · {} · g{} · ok\n\n{}\n\nSource:\n{}",
+                    "repl · {} · g{} · ok{suffix}\n\n{}\n\nSource:\n{}",
                     self.workspace_id,
                     self.generation,
                     self.language.format_metadata(&meta),
@@ -370,7 +374,7 @@ impl ReplWorkspace {
                 };
             } else {
                 let text = format!(
-                    "repl · {} · g{} · error\n\nReplHistoryError: Submission #{target_id} is not retained in this workspace.",
+                    "repl · {} · g{} · error{suffix}\n\nReplHistoryError: Submission #{target_id} is not retained in this workspace.",
                     self.workspace_id, self.generation
                 );
                 return ReplToolResponse {
@@ -413,7 +417,7 @@ impl ReplWorkspace {
             "workspaceActive": self.executor.as_ref().is_some_and(|e| e.is_alive()),
         });
         let text = format!(
-            "repl · {} · g{} · ok\n\n{}",
+            "repl · {} · g{} · ok{suffix}\n\n{}",
             self.workspace_id,
             self.generation,
             self.language.format_metadata(&value)
@@ -797,25 +801,32 @@ impl ReplWorkspace {
             Ok(prepared) => Ok(prepared),
         };
         let is_eval = submission_id.is_some();
-        let attempt = if self.durable.is_some() && is_eval {
+        let (attempt, readonly_ticket) = if self.durable.is_some() && is_eval {
             let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
             let Some(attempt) = self.begin_janet(run, reservations, submission_id).await else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
-            Some(attempt)
-        } else {
-            if let Some(d) = &self.durable {
-                let idle = self
-                    .executor
-                    .as_mut()
-                    .is_some_and(RunnerExecutor::janet_idle);
-                if d.scope.is_revoked() || self.catalog.version() != d.version || !idle {
-                    return self.janet_loss(WorkspaceLoss::Cancelled);
-                }
+            (Some(attempt), None)
+        } else if self.durable.is_some() {
+            let idle = self
+                .executor
+                .as_mut()
+                .is_some_and(RunnerExecutor::janet_idle);
+            let d = self.durable.as_ref().unwrap();
+            if d.scope.is_revoked() || self.catalog.version() != d.version || !idle {
+                return self.janet_loss(WorkspaceLoss::Cancelled);
             }
-            None
+            let Ok(ticket) = self.sessions.janet_ticket(&d.scope) else {
+                return self.janet_loss(WorkspaceLoss::Cancelled);
+            };
+            if d.scope.is_revoked() {
+                return self.janet_loss(WorkspaceLoss::Cancelled);
+            }
+            (None, Some(ticket))
+        } else {
+            (None, None)
         };
         let dispatch = self.bind_catalog(catalog, contracts, env);
         let projection = Arc::clone(&dispatch.ctx.bindings);
@@ -855,6 +866,7 @@ impl ReplWorkspace {
             Ok(run) => executor.execute_prepared(run, dispatch).await,
             Err(error) => Err(error),
         };
+        drop(readonly_ticket);
         if !executor.additive_bindings() {
             self.meta.contracts.lock().unwrap().sealed = true;
         }

@@ -1931,3 +1931,81 @@ fn snapshot_diagnostics_attribute_offending_and_largest_bindings() {
         other => panic!("expected Unsupported for NaN, got {other:?}"),
     }
 }
+
+#[test]
+fn collect_top_bindings_handles_many_bindings_without_quadratic_memset() {
+    let mut vm = vm();
+    eval(
+        &mut vm,
+        r#"(for i 0 6000 (eval (tuple 'def (symbol "k" i) i)))
+           (def biggest_binding (string/repeat "b" 200000))
+           nil"#,
+    );
+    let tight = SnapshotLimits {
+        max_image_bytes: 64 * 1024,
+        max_heap_bytes: 128 * 1024,
+        ..SnapshotLimits::default()
+    };
+    let started = std::time::Instant::now();
+    match vm.snapshot_with_limits(tight).unwrap() {
+        Snapshot::Unavailable {
+            issue: SaveIssue::LimitBytes { top_bindings, .. },
+            ..
+        } => {
+            assert_eq!(
+                top_bindings.first().map(|(k, _)| k.as_str()),
+                Some("biggest_binding")
+            );
+        }
+        other => panic!("expected LimitBytes, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "collect_top_bindings took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn marshal_overflow_reclaims_scratch_and_recovers_cleanly() {
+    let mut vm = vm();
+    // Pass image_graph under 512 KiB heap cap while overflowing 64 KiB pinned marshal buffer.
+    eval(
+        &mut vm,
+        r#"(def keep 99)
+           (def big_payload (string/repeat "q" 150000))
+           nil"#,
+    );
+    let overflow_limits = SnapshotLimits {
+        max_image_bytes: 64 * 1024,
+        max_heap_bytes: 512 * 1024,
+        ..SnapshotLimits::default()
+    };
+    for _ in 0..5 {
+        match vm.snapshot_with_limits(overflow_limits).unwrap() {
+            Snapshot::Unavailable {
+                issue: SaveIssue::LimitBytes { top_bindings, .. },
+                ..
+            } => {
+                assert_eq!(
+                    top_bindings.first().map(|(k, _)| k.as_str()),
+                    Some("big_payload")
+                );
+            }
+            other => panic!("expected LimitBytes from marshal overflow, got {other:?}"),
+        }
+    }
+    // Subsequent full-limit snapshot + restore works cleanly with lean VM buffer.
+    let Snapshot::Saved { bytes, .. } = vm.snapshot().unwrap() else {
+        panic!("expected clean snapshot after repeated marshal overflows");
+    };
+    assert!(vm.buffer_capacity() <= CAP + CONSOLE);
+    drop(vm);
+    let mut restored = Vm::new().unwrap();
+    // SAFETY: exact unmodified output of vm.snapshot() from this process.
+    unsafe { restored.restore_verified(&bytes) }.unwrap();
+    assert_eq!(
+        eval(&mut restored, "[keep (length big_payload)]"),
+        "(99 150000)"
+    );
+}

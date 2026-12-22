@@ -99,6 +99,8 @@ static uint64_t ptr_hash(const void *p) {
  * rank accurately even when recursive traversal stops at max_nodes. */
 typedef struct {
     const void **keys;
+    uint32_t *gens;
+    uint32_t gen;
     size_t cap, count;
     size_t nodes_left;
     uint64_t bytes;
@@ -108,17 +110,30 @@ static int est_seen(Estimator *e, const void *obj) {
     if (!obj || !e->cap) return 1;
     size_t mask = e->cap - 1;
     size_t idx = (size_t)ptr_hash(obj) & mask;
-    for (;;) {
-        const void *k = e->keys[idx];
-        if (k == obj) return 1;
-        if (!k) {
-            if ((e->count + 1) * 2 > e->cap) return 0;
-            e->keys[idx] = obj;
-            e->count++;
-            return 0;
+    for (size_t probes = 0; probes < e->cap; probes++) {
+        if (e->gens) {
+            if (e->gens[idx] == e->gen) {
+                if (e->keys[idx] == obj) return 1;
+            } else {
+                if ((e->count + 1) * 2 > e->cap) return 0;
+                e->keys[idx] = obj;
+                e->gens[idx] = e->gen;
+                e->count++;
+                return 0;
+            }
+        } else {
+            const void *k = e->keys[idx];
+            if (k == obj) return 1;
+            if (!k) {
+                if ((e->count + 1) * 2 > e->cap) return 0;
+                e->keys[idx] = obj;
+                e->count++;
+                return 0;
+            }
         }
         idx = (idx + 1) & mask;
     }
+    return 1;
 }
 
 static void est_add(Estimator *e, uint64_t n) {
@@ -230,6 +245,8 @@ static uint64_t estimate_entry_bytes(JanetTable *entry, const Fields *keys, size
     memset(stack_keys, 0, sizeof(stack_keys));
     Estimator e = {
         .keys = stack_keys,
+        .gens = NULL,
+        .gen = 0,
         .cap = 512,
         .count = 0,
         .nodes_left = max_nodes,
@@ -251,21 +268,35 @@ static uint64_t collect_top_bindings(Bridge *b, TopBinding *top, size_t max_top,
         janet_ckeywordv("doc"), janet_ckeywordv("ref"), janet_ckeywordv("macro"),
         janet_ckeywordv("redef"), janet_ckeywordv("value"), janet_ckeywordv("serial")
     };
-    const size_t table_cap = 32768;
+    /* Generation-stamped seen table: O(1) reset between bindings (no per-binding memset). */
+    const size_t table_cap = 16384;
     const void **seen_buf = janet_scalloc(table_cap, sizeof(const void *));
+    uint32_t *seen_gens = janet_scalloc(table_cap, sizeof(uint32_t));
+    uint32_t gen = 0;
     uint64_t total = 0;
     size_t remaining_total = 65536;
-    for (int32_t i = 0; i < b->env->capacity; i++) {
+    int32_t scan_limit = b->env->capacity;
+    if (scan_limit > 262144) scan_limit = 262144;
+    for (int32_t i = 0; i < scan_limit; i++) {
         Janet key = b->env->data[i].key;
         Janet val = b->env->data[i].value;
         if (!janet_checktype(key, JANET_SYMBOL) || !janet_checktype(val, JANET_TABLE)) continue;
         JanetSymbol sym = janet_unwrap_symbol(key);
         if (sym == janet_unwrap_symbol(b->inputs_key)) continue;
-        memset(seen_buf, 0, table_cap * sizeof(const void *));
-        size_t budget = remaining_total < 8192 ? remaining_total : 8192;
-        if (budget < 64) budget = 64;
+        /* When the deep-walk budget is exhausted, still perform an O(1) shallow
+         * top-level charge (budget = 1) so huge strings/arrays/tables still rank. */
+        size_t budget = 1;
+        if (remaining_total > 0) {
+            budget = remaining_total < 4096 ? remaining_total : 4096;
+        }
+        if (++gen == 0) {
+            memset(seen_gens, 0, table_cap * sizeof(uint32_t));
+            gen = 1;
+        }
         Estimator e = {
             .keys = seen_buf,
+            .gens = seen_gens,
+            .gen = gen,
             .cap = table_cap,
             .count = 0,
             .nodes_left = budget,
@@ -273,8 +304,10 @@ static uint64_t collect_top_bindings(Bridge *b, TopBinding *top, size_t max_top,
         };
         est_walk(&e, entry_bound_value(janet_unwrap_table(val), &keys), 0);
         size_t spent_nodes = budget - e.nodes_left;
-        if (spent_nodes >= remaining_total) remaining_total = 0;
-        else remaining_total -= spent_nodes;
+        if (remaining_total > 0) {
+            if (spent_nodes >= remaining_total) remaining_total = 0;
+            else remaining_total -= spent_nodes;
+        }
         if (UINT64_MAX - total < e.bytes) total = UINT64_MAX;
         else total += e.bytes;
         /* Insert into descending top-K list. */
@@ -289,6 +322,7 @@ static uint64_t collect_top_bindings(Bridge *b, TopBinding *top, size_t max_top,
             if (*out_count < max_top) (*out_count)++;
         }
     }
+    janet_sfree(seen_gens);
     janet_sfree(seen_buf);
     return total;
 }
@@ -449,18 +483,23 @@ static int image_seen_grow(Graph *g) {
 /* Identity only, never guest hashing/equality. Never return a raw slot pointer
  * across recursive calls since seen_keys/seen_marks can grow dynamically. */
 static int image_find_or_insert(Graph *g, const void *object, uint8_t *mark_out) {
-    if (!object) return FATAL;
+    if (!object || !g->seen_cap) return FATAL;
     size_t mask = g->seen_cap - 1;
     size_t idx = (size_t)ptr_hash(object) & mask;
-    for (;;) {
+    int found_empty = 0;
+    for (size_t probes = 0; probes < g->seen_cap; probes++) {
         const void *k = g->seen_keys[idx];
         if (k == object) {
             *mark_out = g->seen_marks[idx];
             return OK;
         }
-        if (!k) break;
+        if (!k) {
+            found_empty = 1;
+            break;
+        }
         idx = (idx + 1) & mask;
     }
+    if (!found_empty) return FATAL;
     if (g->seen_count >= g->limits.max_nodes) {
         return record_fail(g, LIMIT, FAIL_LIMIT_NODES, NULL);
     }
@@ -469,7 +508,15 @@ static int image_find_or_insert(Graph *g, const void *object, uint8_t *mark_out)
         if (rc != OK) return rc;
         mask = g->seen_cap - 1;
         idx = (size_t)ptr_hash(object) & mask;
-        while (g->seen_keys[idx]) idx = (idx + 1) & mask;
+        found_empty = 0;
+        for (size_t probes = 0; probes < g->seen_cap; probes++) {
+            if (!g->seen_keys[idx]) {
+                found_empty = 1;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if (!found_empty) return FATAL;
     }
     g->seen_keys[idx] = object;
     g->seen_marks[idx] = NEW;
@@ -478,16 +525,20 @@ static int image_find_or_insert(Graph *g, const void *object, uint8_t *mark_out)
     return OK;
 }
 
-static void image_set_mark(Graph *g, const void *object, uint8_t mark) {
+static int image_set_mark(Graph *g, const void *object, uint8_t mark) {
+    if (!object || !g->seen_cap) return FATAL;
     size_t mask = g->seen_cap - 1;
     size_t idx = (size_t)ptr_hash(object) & mask;
-    for (;;) {
-        if (g->seen_keys[idx] == object) {
+    for (size_t probes = 0; probes < g->seen_cap; probes++) {
+        const void *k = g->seen_keys[idx];
+        if (k == object) {
             g->seen_marks[idx] = mark;
-            return;
+            return OK;
         }
+        if (!k) return FATAL;
         idx = (idx + 1) & mask;
     }
+    return FATAL;
 }
 
 #define IMAGE_CHECK(expr) do { int status_ = (expr); if (status_ != OK) return status_; } while (0)
@@ -497,7 +548,7 @@ static int image_block(Graph *g, const void *object) {
     g->nodes--;
     uint8_t mark = NEW;
     IMAGE_CHECK(image_find_or_insert(g, object, &mark));
-    image_set_mark(g, object, BLOCKED);
+    IMAGE_CHECK(image_set_mark(g, object, BLOCKED));
     return OK;
 }
 
@@ -572,7 +623,7 @@ static int check_def(Graph *g, JanetFuncDef *d, int depth) {
     if (d->environments_length > 255) return record_fail(g, UNSUPPORTED, FAIL_UNSUPPORTED, "too many closure environments (> 255)");
     if (d->bytecode_length < 0 || d->slotcount < 0 || d->environments_length < 0 ||
         d->defs_length < 0 || d->symbolmap_length < 0 || d->constants_length < 0) return FATAL;
-    image_set_mark(g, d, g->use_queue ? VISITED : BLOCKED);
+    IMAGE_CHECK(image_set_mark(g, d, g->use_queue ? VISITED : BLOCKED));
     g->defs--;
     IMAGE_CHECK(spend(g, 1, sizeof(*d)));
     IMAGE_CHECK(spend(g, (size_t)d->bytecode_length, sizeof(uint32_t)));
@@ -589,7 +640,7 @@ static int check_def(Graph *g, JanetFuncDef *d, int depth) {
         IMAGE_CHECK(image_value(g, janet_wrap_symbol(d->symbolmap[i].symbol), depth + 1));
     for (int32_t i = 0; i < d->defs_length; i++)
         IMAGE_CHECK(image_def(g, d->defs[i], depth + 1));
-    image_set_mark(g, d, VISITED);
+    IMAGE_CHECK(image_set_mark(g, d, VISITED));
     return OK;
 }
 
@@ -617,7 +668,7 @@ static int check_env(Graph *g, JanetFuncEnv *env, int depth) {
     if (env->offset || env->length <= 0)
         return record_fail(g, UNSUPPORTED, FAIL_UNSUPPORTED, "closure captures live fiber stack");
     IMAGE_CHECK(spend(g, 1, sizeof(*env)));
-    image_set_mark(g, env, VISITED);
+    IMAGE_CHECK(image_set_mark(g, env, VISITED));
     for (int32_t j = 0; j < env->length; j++)
         IMAGE_CHECK(image_value(g, env->as.values[j], depth + 1));
     return OK;
@@ -752,7 +803,7 @@ static int check_value(Graph *g, Janet x, int depth) {
      * open immutable backedge rather than duplicating it. On adoption the
      * table order may differ; check each decoded object once by identity. */
     int immutable = janet_checktypes(x, JANET_TFLAG_TUPLE | JANET_TFLAG_STRUCT);
-    image_set_mark(g, object, (immutable && !g->use_queue) ? IMMUTABLE_OPEN : VISITED);
+    IMAGE_CHECK(image_set_mark(g, object, (immutable && !g->use_queue) ? IMMUTABLE_OPEN : VISITED));
     if (janet_checktype(x, JANET_FUNCTION)) return image_function(g, janet_unwrap_function(x), depth);
     if (janet_checktypes(x, JANET_TFLAG_INDEXED)) {
         const Janet *items;
@@ -770,7 +821,7 @@ static int check_value(Graph *g, Janet x, int depth) {
         IMAGE_CHECK(spend(g, 1, immutable ? sizeof(JanetStructHead) : sizeof(JanetTable)));
         IMAGE_CHECK(image_dictionary(g, x, depth));
     }
-    if (immutable && !g->use_queue) image_set_mark(g, object, NEW);
+    if (immutable && !g->use_queue) IMAGE_CHECK(image_set_mark(g, object, NEW));
     return OK;
 }
 
@@ -921,7 +972,8 @@ int cant_janet_snapshot(Bridge *b, const ImageLimits *limits,
         return FATAL;
     }
     janet_collect();
-    janet_gclock();
+    int lock = janet_gclock();
+    int marshal_panicked = 0;
 
     Graph g = {
         .vm = b,
@@ -963,12 +1015,23 @@ int cant_janet_snapshot(Bridge *b, const ImageLimits *limits,
             uint8_t *mbuf = janet_smalloc(cap);
             size_t written = 0;
             int mrc = try_marshal_into(value, g.reverse, mbuf, cap, &written);
+            if (mrc != OK) marshal_panicked = 1;
             if (mrc == LIMIT && cap < limits->max_image_bytes) {
                 janet_sfree(mbuf);
+                /* Reclaim janet_marshal's orphaned scratch tables/vectors before retrying. */
+                Janet rev_val = janet_wrap_table(g.reverse);
+                janet_gcroot(value);
+                janet_gcroot(rev_val);
+                janet_gcunlock(lock);
+                janet_collect();
+                lock = janet_gclock();
+                janet_gcunroot(rev_val);
+                janet_gcunroot(value);
                 cap = limits->max_image_bytes;
                 mbuf = janet_smalloc(cap);
                 written = 0;
                 mrc = try_marshal_into(value, g.reverse, mbuf, cap, &written);
+                marshal_panicked = (mrc != OK);
             }
             if (mrc == OK && written >= 1 && written <= limits->max_image_bytes) {
                 uint8_t *exact = malloc(written);
@@ -1008,6 +1071,9 @@ int cant_janet_snapshot(Bridge *b, const ImageLimits *limits,
     }
     image_scratch_free(&g);
     janet_restore(&b->trap);
+    if (marshal_panicked) {
+        janet_collect();
+    }
     return status;
 }
 

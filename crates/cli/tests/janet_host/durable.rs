@@ -428,6 +428,45 @@ async fn attributed_live_only_warnings_are_transition_only_and_report_stats() {
         e2.text
     );
     assert!(!e2.text.contains("Warning:"), "{}", e2.text);
+    // History (list, existing id, missing id) shows compact live-only pill without warning spam.
+    let h_list = d
+        .run(ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(
+        h_list.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        h_list.text
+    );
+    assert!(!h_list.text.contains("Warning:"), "{}", h_list.text);
+    let h_one = d
+        .run(ReplRequest::History {
+            id: Some(1),
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(
+        h_one.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        h_one.text
+    );
+    let h_miss = d
+        .run(ReplRequest::History {
+            id: Some(999),
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(
+        h_miss.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        h_miss.text
+    );
+
     // WorkspaceSummary (backing workspace/stats) reflects live_only durability and approx_bytes.
     let live_summary = d.mgr.list_workspaces().await;
     assert_eq!(live_summary.len(), 1);
@@ -469,6 +508,14 @@ async fn attributed_live_only_warnings_are_transition_only_and_report_stats() {
         "{}",
         e5.text
     );
+    let h_clean = d
+        .run(ReplRequest::History {
+            id: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(!h_clean.text.contains("live-only"), "{}", h_clean.text);
     let durable_summary = d.mgr.list_workspaces().await;
     assert_eq!(durable_summary[0].durability.as_deref(), Some("durable"));
     assert!(durable_summary[0].approx_bytes.unwrap_or(0) > 0);
@@ -573,5 +620,56 @@ async fn readonly_metadata_ops_skip_checkpoint_writes() {
     d.mgr.store().flush();
     let after = counters();
     assert_eq!(after.1, before.1 + 1);
+    d.close().await;
+}
+
+#[tokio::test]
+async fn readonly_metadata_op_respects_drain_ticket_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Disk::open(dir.path());
+    assert_eq!(
+        envelope(&d.run(eval("(def answer 42) answer")).await)["preview"],
+        "42"
+    );
+    {
+        let call = d.mgr.run(d.key.clone(), eval("(tools/demo/read {})"));
+        tokio::pin!(call);
+        let msg = tokio::select! {
+            _ = &mut call => panic!("call finished before capability reply"),
+            msg = timeout(Duration::from_secs(10), d.rx.recv()) => msg.unwrap().unwrap(),
+        };
+        let DaemonResponse::InvokeCapability { call_id, .. } = msg else {
+            panic!()
+        };
+        // Queue inspect while eval holds the workspace lock so select_janet admits it first.
+        let inspect = d.mgr.run(
+            d.key.clone(),
+            ReplRequest::Inspect {
+                name: Some("answer".into()),
+                origin: None,
+                offset: None,
+                limit: None,
+            },
+        );
+        tokio::pin!(inspect);
+        tokio::select! {
+            biased;
+            _ = &mut inspect => panic!("inspect overtook suspended eval"),
+            _ = std::future::ready(()) => (),
+        }
+        // Transition SessionManager out of Running before inspect reaches execute().
+        d.mgr.sessions().shutdown_all();
+        d.session
+            .resolve_result(&call_id, true, Some(json!({})), None);
+        let (call_res, inspect_res) = timeout(Duration::from_secs(10), async {
+            tokio::join!(call, inspect)
+        })
+        .await
+        .unwrap();
+        assert!(!call_res.unwrap().is_error);
+        let inspect_reply = inspect_res.unwrap();
+        assert!(inspect_reply.is_error, "{}", inspect_reply.text);
+        assert_eq!(inspect_reply.status, "lost", "{}", inspect_reply.text);
+    }
     d.close().await;
 }
