@@ -2,7 +2,7 @@
 //! u32 byte lengths / element counts. See bridge.c for the other direction.
 use super::{
     CAP, DEPTH, Discovery, Error, Key, NODES, Origin, Prefix, Presentation, Retention, Sample,
-    Value, Visible,
+    SaveIssue, Value, Visible,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -338,15 +338,21 @@ impl<'a> Reader<'a> {
                 [b'H'] if !shadow => Origin::Host(u32::from_le_bytes(self.fixed()?)),
                 _ => return Err(Error("bad Janet binding layer")),
             };
-            let (doc, sample) = if matches!(origin, Origin::Host(_)) {
-                (None, Sample::Other("function"))
+            let (doc, sample, approx_bytes) = if matches!(origin, Origin::Host(_)) {
+                (None, Sample::Other("function"), None)
             } else {
                 let doc = match self.fixed()? {
                     [b'n'] => None,
                     [b's'] => Some(self.prefix()?),
                     _ => return Err(Error("bad Janet doc")),
                 };
-                (doc, self.sample()?)
+                let sample = self.sample()?;
+                let approx_bytes = if matches!(origin, Origin::User { .. }) {
+                    Some(u64::from_le_bytes(self.fixed()?))
+                } else {
+                    None
+                };
+                (doc, sample, approx_bytes)
             };
             rows.insert(
                 name,
@@ -355,6 +361,7 @@ impl<'a> Reader<'a> {
                     origin,
                     doc,
                     sample,
+                    approx_bytes,
                 },
             );
         }
@@ -394,6 +401,100 @@ impl<'a> Reader<'a> {
             }
             _ => return Err(Error("bad Janet value tag")),
         })
+    }
+    fn diag_string(&mut self) -> Result<String, Error> {
+        let raw = self.bytes()?;
+        Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+    fn diag_opt_binding(&mut self) -> Result<Option<String>, Error> {
+        let s = self.diag_string()?;
+        Ok((!s.is_empty()).then_some(s))
+    }
+    fn diag_top_bindings(&mut self) -> Result<Vec<(String, u64)>, Error> {
+        let count = self.len()?;
+        if count > 16 {
+            return Err(Error("too many diagnostic bindings"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let name = self.diag_string()?;
+            let bytes = u64::from_le_bytes(self.fixed()?);
+            out.push((name, bytes));
+        }
+        Ok(out)
+    }
+    pub fn save_issue(mut self) -> Result<(SaveIssue, u64), Error> {
+        let [tag] = self.fixed()?;
+        let (issue, approx) = match tag {
+            b'B' => {
+                let limit_bytes = u64::from_le_bytes(self.fixed()?);
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                let top_bindings = self.diag_top_bindings()?;
+                (
+                    SaveIssue::LimitBytes {
+                        limit_bytes,
+                        approx_bytes,
+                        top_bindings,
+                    },
+                    approx_bytes,
+                )
+            }
+            b'N' => {
+                let limit_nodes = u64::from_le_bytes(self.fixed()?);
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                let top_bindings = self.diag_top_bindings()?;
+                (
+                    SaveIssue::LimitNodes {
+                        limit_nodes,
+                        top_bindings,
+                    },
+                    approx_bytes,
+                )
+            }
+            b'S' => {
+                let limit_slots = u64::from_le_bytes(self.fixed()?);
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                let top_bindings = self.diag_top_bindings()?;
+                (
+                    SaveIssue::LimitSlots {
+                        limit_slots,
+                        top_bindings,
+                    },
+                    approx_bytes,
+                )
+            }
+            b'D' => {
+                let limit_depth = u64::from_le_bytes(self.fixed()?);
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                let binding = self.diag_opt_binding()?;
+                (
+                    SaveIssue::LimitDepth {
+                        binding,
+                        limit_depth,
+                    },
+                    approx_bytes,
+                )
+            }
+            b'F' => {
+                let kind = match self.fixed()? {
+                    [b'd'] => "defs".to_owned(),
+                    [b'e'] => "envs".to_owned(),
+                    _ => return Err(Error("bad Janet limit kind")),
+                };
+                let limit = u64::from_le_bytes(self.fixed()?);
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                (SaveIssue::LimitDefsOrEnvs { kind, limit }, approx_bytes)
+            }
+            b'U' => {
+                let approx_bytes = u64::from_le_bytes(self.fixed()?);
+                let binding = self.diag_opt_binding()?;
+                let detail = self.diag_string()?;
+                (SaveIssue::Unsupported { binding, detail }, approx_bytes)
+            }
+            _ => return Err(Error("bad Janet save diagnostic")),
+        };
+        self.finish()?;
+        Ok((issue, approx))
     }
     pub fn finish(self) -> Result<(), Error> {
         if self.bytes.is_empty() {

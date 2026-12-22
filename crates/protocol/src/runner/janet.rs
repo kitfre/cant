@@ -11,8 +11,8 @@ use std::{
 pub const VERSION: u32 = 2;
 pub const FD_ARG: &str = "--janet-image-fd=";
 /// Includes the big-endian u16 length prefix.
-pub const MAX_HEADER: usize = 1024;
-pub const MAX_BODY: usize = 1 << 20;
+pub const MAX_HEADER: usize = 4096;
+pub const MAX_BODY: usize = 64 << 20;
 pub const MAX_MOUNTS: usize = 512 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,8 @@ pub struct Report {
     pub run_id: String,
     pub frontier: Frontier,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub approx_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,10 +77,39 @@ pub enum Outcome {
     Unavailable(Issue),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Issue {
-    Unsupported,
-    Limit,
+    LimitBytes {
+        limit_bytes: u64,
+        approx_bytes: u64,
+        #[serde(default)]
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitNodes {
+        limit_nodes: u64,
+        #[serde(default)]
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitSlots {
+        limit_slots: u64,
+        #[serde(default)]
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitDepth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
+        limit_depth: u64,
+    },
+    LimitDefsOrEnvs {
+        kind: String,
+        limit: u64,
+    },
+    Unsupported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<String>,
+        detail: String,
+    },
 }
 
 /// One absolute deadline for a whole exchange, including short reads/writes.
@@ -187,7 +218,26 @@ fn maximum_admission_and_ack_fit_the_header_budget() {
         mounts,
         frontier,
     };
-    for header in [serde_json::to_vec(&admission), serde_json::to_vec(&ack)] {
+    let report = Report {
+        launch: u64::MAX,
+        run_id: "r18446744073709551615".into(),
+        frontier,
+        outcome: Outcome::Unavailable(Issue::LimitBytes {
+            limit_bytes: MAX_BODY as u64,
+            approx_bytes: u64::MAX,
+            top_bindings: vec![
+                ("x".repeat(64), u64::MAX),
+                ("y".repeat(64), u64::MAX),
+                ("z".repeat(64), u64::MAX),
+            ],
+        }),
+        approx_bytes: u64::MAX,
+    };
+    for header in [
+        serde_json::to_vec(&admission),
+        serde_json::to_vec(&ack),
+        serde_json::to_vec(&report),
+    ] {
         assert!(header.unwrap().len() + 2 <= MAX_HEADER);
     }
 }

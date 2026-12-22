@@ -254,10 +254,14 @@ impl Wire {
             }
             let is_eval = matches!(op, RunnerReplOp::Eval { .. });
             if let Some(port) = &mut images {
-                if is_eval && id.is_none() {
-                    return Err(io::Error::other("Missing Janet submission ID"));
+                if is_eval {
+                    if id.is_none() {
+                        return Err(io::Error::other("Missing Janet submission ID"));
+                    }
+                    port.begin(&run_id)?;
+                } else {
+                    port.note_readonly(&run_id)?;
                 }
-                port.begin(&run_id)?;
             }
             registry.sync(&mut vm, checked)?;
             let reply = match op {
@@ -283,9 +287,11 @@ impl Wire {
             } else {
                 self.send(&message)?;
             }
-            if let Some(port) = &images {
-                port.save(&mut vm, registry.high_water(), last_submission)
-                    .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+            if is_eval {
+                if let Some(port) = &images {
+                    port.save(&mut vm, registry.high_water(), last_submission)
+                        .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+                }
             }
         }
     }

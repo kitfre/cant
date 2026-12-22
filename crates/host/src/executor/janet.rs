@@ -210,7 +210,13 @@ pub(crate) struct Opened<T> {
 pub(crate) struct Snapshot {
     pub offer: Offer,
     pub frontier: Frontier,
-    pub image: Option<Vec<u8>>,
+    pub outcome: SnapshotOutcome,
+    pub approx_bytes: u64,
+}
+
+pub(crate) enum SnapshotOutcome {
+    Image(Vec<u8>),
+    Unavailable(Issue),
 }
 
 impl PreparedRun {
@@ -341,7 +347,7 @@ impl RunnerExecutor {
     ) -> Option<Snapshot> {
         let child = self.child.as_mut()?;
         let link = child.link.take()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let (link, snapshot) = timeout_at(
             deadline,
             tokio::task::spawn_blocking(move || {
@@ -357,19 +363,20 @@ impl RunnerExecutor {
                 {
                     return None;
                 }
-                let image = match report.outcome {
-                    Outcome::Unavailable(_) => None,
+                let outcome = match report.outcome {
+                    Outcome::Unavailable(issue) => SnapshotOutcome::Unavailable(issue),
                     Outcome::Image { length } if (1..=MAX_BODY).contains(&(length as usize)) => {
                         let mut buf = vec![0; length as usize];
                         wire.read_exact(&mut buf).ok()?;
-                        Some(buf)
+                        SnapshotOutcome::Image(buf)
                     }
                     _ => return None,
                 };
                 let snapshot = Snapshot {
                     offer: link.offer,
                     frontier: f,
-                    image,
+                    outcome,
+                    approx_bytes: report.approx_bytes,
                 };
                 Some((link, snapshot))
             }),

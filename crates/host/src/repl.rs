@@ -55,6 +55,8 @@ struct WorkspaceLiveState {
     generation: u64,
     active: bool,
     usage: Option<RunnerUsage>,
+    durability: Option<&'static str>,
+    approx_bytes: Option<u64>,
 }
 
 impl Default for WorkspaceLiveState {
@@ -63,6 +65,8 @@ impl Default for WorkspaceLiveState {
             generation: 1,
             active: false,
             usage: None,
+            durability: None,
+            approx_bytes: None,
         }
     }
 }
@@ -98,11 +102,20 @@ impl WorkspaceMeta {
         self.managed.as_ref().map(|(id, scope)| (id, scope))
     }
 
-    fn set_state(&self, generation: u64, active: bool, usage: Option<RunnerUsage>) {
+    fn set_state(
+        &self,
+        generation: u64,
+        active: bool,
+        usage: Option<RunnerUsage>,
+        durability: Option<&'static str>,
+        approx_bytes: Option<u64>,
+    ) {
         let mut state = self.state.lock().unwrap();
         state.generation = generation;
         state.active = active;
         state.usage = usage;
+        state.durability = durability;
+        state.approx_bytes = approx_bytes;
     }
 
     pub(crate) fn snapshot(&self) -> WorkspaceSummary {
@@ -115,6 +128,8 @@ impl WorkspaceMeta {
             generation: state.generation,
             active: state.active,
             usage: state.usage,
+            durability: state.durability.map(str::to_owned),
+            approx_bytes: state.approx_bytes,
         }
     }
 }
@@ -251,7 +266,17 @@ impl ReplWorkspace {
         if let Some(usage) = executor.and_then(RunnerExecutor::usage) {
             self.usage = Some(usage);
         }
-        self.meta.set_state(self.generation, active, self.usage);
+        let (durability, approx_bytes) = match &self.durable {
+            Some(d) => (Some(d.durability_label()), d.approx_bytes()),
+            None => (None, None),
+        };
+        self.meta.set_state(
+            self.generation,
+            active,
+            self.usage,
+            durability,
+            approx_bytes,
+        );
     }
 
     fn record_restart(&self, reason: RestartReason, usage: Option<RunnerUsage>) {
@@ -771,7 +796,8 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
-        let attempt = if self.durable.is_some() {
+        let is_eval = submission_id.is_some();
+        let attempt = if self.durable.is_some() && is_eval {
             let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
@@ -780,6 +806,15 @@ impl ReplWorkspace {
             };
             Some(attempt)
         } else {
+            if let Some(d) = &self.durable {
+                let idle = self
+                    .executor
+                    .as_mut()
+                    .is_some_and(RunnerExecutor::janet_idle);
+                if d.scope.is_revoked() || self.catalog.version() != d.version || !idle {
+                    return self.janet_loss(WorkspaceLoss::Cancelled);
+                }
+            }
             None
         };
         let dispatch = self.bind_catalog(catalog, contracts, env);
@@ -804,6 +839,18 @@ impl ReplWorkspace {
                     .unwrap()
                     .execute(self, &mut executor, run, dispatch)
                     .await
+            }
+            Ok(run) if self.durable.is_some() => {
+                let scope = self.durable.as_ref().unwrap().scope.clone();
+                tokio::select! {
+                    biased;
+                    _ = scope.revoked() => Err(ExecutorError::Runtime {
+                        name: "WorkspaceExpired".into(),
+                        message: janet::STALE.into(),
+                        console: vec![],
+                    }),
+                    result = executor.execute_prepared(run, dispatch) => result,
+                }
             }
             Ok(run) => executor.execute_prepared(run, dispatch).await,
             Err(error) => Err(error),
@@ -868,22 +915,26 @@ impl ReplWorkspace {
         }
     }
 
-    fn header(&self, submission_id: Option<u64>, status: &str) -> String {
+    fn header(&mut self, submission_id: Option<u64>, status: &str) -> String {
         let sub = submission_id
             .map(|id| format!("/#{id}"))
             .unwrap_or_default();
+        let suffix = self
+            .durable
+            .as_ref()
+            .map_or("", janet::Durable::header_suffix);
         let header = format!(
-            "repl · {} · g{}{sub} · {status}",
+            "repl · {} · g{}{sub} · {status}{suffix}",
             self.workspace_id, self.generation
         );
-        if let Some(d) = &self.durable {
-            return header + &d.notice();
+        if let Some(d) = &mut self.durable {
+            return header + &d.take_notice();
         }
         header
     }
 
     fn error_reply(
-        &self,
+        &mut self,
         submission_id: Option<u64>,
         name: &str,
         message: &str,
@@ -911,7 +962,7 @@ impl ReplWorkspace {
     }
 
     fn format_ok_reply(
-        &self,
+        &mut self,
         submission_id: Option<u64>,
         mut value: Value,
         console: &[ConsoleEntry],
@@ -2539,6 +2590,8 @@ mod tests {
         assert_eq!(stats["sourceBytes"], json!(0));
         assert_eq!(stats["maxEvaluations"], Value::Null);
         assert_eq!(stats["maxSources"], Value::Null);
+        assert_eq!(stats["durability"], Value::Null);
+        assert_eq!(stats["approxBytes"], Value::Null);
         assert_eq!(stats["restarts"]["budgetEvaluations"], json!(1));
         assert_eq!(stats["restarts"]["budgetSources"], json!(1));
         assert_eq!(stats["restarts"]["reset"], json!(1));

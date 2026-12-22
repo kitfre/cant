@@ -1423,8 +1423,8 @@ struct TestImage(Vec<u8>);
 impl TestImage {
     fn save(vm: &mut Vm) -> Self {
         match vm.snapshot().unwrap() {
-            Snapshot::Saved(bytes) => Self(bytes.to_vec()),
-            Snapshot::Unavailable(reason) => panic!("image unavailable: {reason:?}"),
+            Snapshot::Saved { bytes, .. } => Self(bytes),
+            Snapshot::Unavailable { issue, .. } => panic!("image unavailable: {issue:?}"),
         }
     }
     fn restore(&self, vm: &mut Vm) -> Result<(), Error> {
@@ -1621,23 +1621,41 @@ fn image_refusals_preserve_the_live_graph_and_later_saves() {
     reply(&mut vm, &Value::F64(-0.0));
     assert!(matches!(
         vm.snapshot().unwrap(),
-        Snapshot::Unavailable(SaveIssue::Unsupported)
+        Snapshot::Unavailable {
+            issue: SaveIssue::Unsupported { ref binding, ref detail },
+            ..
+        } if binding.as_deref() == Some("bad") && detail.contains("-0.0")
     ));
     assert!(
         matches!(exact(&mut vm, "bad").unwrap().sample, Sample::Number(n) if n == 0.0 && n.is_sign_negative())
     );
+    let tight = SnapshotLimits {
+        max_image_bytes: 1 << 20,
+        max_heap_bytes: 4 << 20,
+        max_nodes: 65536,
+        max_slots: 1 << 17,
+        max_depth: 64,
+        max_defs: 1024,
+        max_envs: 1024,
+    };
     for code in [
-        format!("(def bad \"{}\") nil", "x".repeat(MAX_IMAGE_BYTES)),
+        "(def bad (string/repeat \"x\" 1048576)) nil".to_owned(),
         format!("(def bad {}1{}) nil", "(twice ".repeat(35), ")".repeat(35)),
-        "(def bad (range 100000)) nil".into(),
+        "(def bad (range 100000)) nil".to_owned(),
         "(def bad @[]) (var cursor bad)
          (for i 0 70 (array/push cursor @[]) (set cursor (first cursor))) nil"
-            .into(),
+            .to_owned(),
     ] {
         eval(&mut vm, &code);
         assert!(matches!(
-            vm.snapshot().unwrap(),
-            Snapshot::Unavailable(SaveIssue::Limit)
+            vm.snapshot_with_limits(tight).unwrap(),
+            Snapshot::Unavailable {
+                issue: SaveIssue::LimitBytes { .. }
+                    | SaveIssue::LimitNodes { .. }
+                    | SaveIssue::LimitSlots { .. }
+                    | SaveIssue::LimitDepth { .. },
+                ..
+            }
         ));
         assert_eq!(exact(&mut vm, "demo/read").unwrap().origin, Origin::Host(1));
         assert_eq!(
@@ -1667,7 +1685,7 @@ fn image_rehash_keeps_shared_tails_and_cycles() {
         let setup = format!(
             "(def state (let [t @{{}}]
                (for i 0 6 (put t i i)) (for i 0 6 (put t i nil))
-               (var xs @[]) (for i 0 40 (set xs @[xs])) (put t :tail xs)
+               (var xs @[]) (for i 0 104 (set xs @[xs])) (put t :tail xs)
                (for i 0 {extra} (set xs @[xs])) (put t :head xs) t)) (keys state)"
         );
         eval(&mut vm, &setup);
@@ -1691,11 +1709,17 @@ fn image_rehash_keeps_shared_tails_and_cycles() {
             );
         }
         // A *new* marshal must still respect the native depth bound in the
-        // new order. At 43 + 22 edges this is a recoverable refusal.
+        // new order. At 107 + 22 edges (> 128) this is a recoverable refusal.
         if extra > 21 {
             assert!(matches!(
                 vm.snapshot().unwrap(),
-                Snapshot::Unavailable(SaveIssue::Limit)
+                Snapshot::Unavailable {
+                    issue: SaveIssue::LimitDepth {
+                        ref binding,
+                        limit_depth: 128,
+                    },
+                    ..
+                } if binding.as_deref() == Some("state")
             ));
             assert_eq!(eval(&mut vm, &check), "true");
             eval(&mut vm, "(def state @{:head 42}) nil");
@@ -1756,7 +1780,10 @@ fn image_rejects_unserializable_live_handles_cleanly() {
     eval(&mut vm, r#"(def fh (file/open "/dev/null" :r)) nil"#);
     assert!(matches!(
         vm.snapshot().unwrap(),
-        Snapshot::Unavailable(SaveIssue::Unsupported)
+        Snapshot::Unavailable {
+            issue: SaveIssue::Unsupported { ref binding, ref detail },
+            ..
+        } if binding.as_deref() == Some("fh") && detail.contains("core/file")
     ));
     eval(&mut vm, "(file/close fh) (def fh nil)");
     let img = TestImage::save(&mut vm);
@@ -1767,7 +1794,10 @@ fn image_rejects_unserializable_live_handles_cleanly() {
     eval(&mut vm, r#"(def compiled (peg/compile '(* "a" "b"))) nil"#);
     assert!(matches!(
         vm.snapshot().unwrap(),
-        Snapshot::Unavailable(SaveIssue::Unsupported)
+        Snapshot::Unavailable {
+            issue: SaveIssue::Unsupported { ref binding, ref detail },
+            ..
+        } if binding.as_deref() == Some("compiled") && detail.contains("core/peg")
     ));
     eval(&mut vm, "(def compiled nil)");
     let img = TestImage::save(&mut vm);
@@ -1794,4 +1824,110 @@ fn sandboxed_vm_does_not_poison_subsequent_live_vm() {
     let mut live = Vm::new().unwrap();
     assert_eq!(eval(&mut live, "(number? (os/clock))"), "true");
     assert_eq!(eval(&mut live, "(eval '(+ 20 22))"), "42");
+}
+
+#[test]
+fn large_multimegabyte_and_deep_node_snapshot_roundtrips_with_lean_vm_buffer() {
+    let mut vm = vm();
+    // >2.5 MiB string AND >80,000-node nested structure (25k structs with nested tuples).
+    eval(
+        &mut vm,
+        r#"(def big_str (string/repeat "a" 2500000))
+           (def big_nested (map (fn [i] {:id i :pair [i (+ i 1)]}) (range 25000)))
+           (def tiny 7)
+           nil"#,
+    );
+    let Snapshot::Saved {
+        bytes,
+        approx_bytes,
+    } = vm.snapshot().unwrap()
+    else {
+        panic!("expected large multi-MiB + >80k-node snapshot to succeed");
+    };
+    assert!(bytes.len() > 2_500_000, "encoded len={}", bytes.len());
+    assert!(approx_bytes > 2_500_000, "approx_bytes={approx_bytes}");
+    // Idle VM keeps its compact eval buffer (never retains a 64 MiB marshal buffer).
+    assert!(
+        vm.buffer_capacity() <= CAP + CONSOLE,
+        "buffer_capacity={}",
+        vm.buffer_capacity()
+    );
+    let big_info = exact(&mut vm, "big_str").unwrap();
+    let tiny_info = exact(&mut vm, "tiny").unwrap();
+    assert!(big_info.approx_bytes.unwrap() >= 2_500_000);
+    assert!(tiny_info.approx_bytes.unwrap() < 256);
+
+    drop(vm);
+    let mut restored = Vm::new().unwrap();
+    // SAFETY: exact unmodified output of vm.snapshot() from this process.
+    unsafe { restored.restore_verified(&bytes) }.unwrap();
+    assert_eq!(eval(&mut restored, "(length big_str)"), "2500000");
+    assert_eq!(eval(&mut restored, "(length big_nested)"), "25000");
+    assert_eq!(
+        eval(&mut restored, "(get-in big_nested [24999 :pair])"),
+        "(24999 25000)"
+    );
+    assert_eq!(eval(&mut restored, "tiny"), "7");
+    assert!(restored.buffer_capacity() <= CAP + CONSOLE);
+}
+
+#[test]
+fn snapshot_diagnostics_attribute_offending_and_largest_bindings() {
+    let mut vm = vm();
+    eval(
+        &mut vm,
+        r#"(def small_num 42)
+           (def huge_text (string/repeat "z" 300000))
+           nil"#,
+    );
+    let tight_bytes = SnapshotLimits {
+        max_image_bytes: 128 * 1024,
+        max_heap_bytes: 256 * 1024,
+        ..SnapshotLimits::default()
+    };
+    match vm.snapshot_with_limits(tight_bytes).unwrap() {
+        Snapshot::Unavailable {
+            issue: SaveIssue::LimitBytes { top_bindings, .. },
+            ..
+        } => {
+            assert_eq!(
+                top_bindings.first().map(|(k, _)| k.as_str()),
+                Some("huge_text")
+            );
+        }
+        other => panic!("expected LimitBytes, got {other:?}"),
+    }
+
+    eval(
+        &mut vm,
+        "(def huge_text nil) (def many_nodes (range 5000)) nil",
+    );
+    let tight_nodes = SnapshotLimits {
+        max_nodes: 2000,
+        ..SnapshotLimits::default()
+    };
+    match vm.snapshot_with_limits(tight_nodes).unwrap() {
+        Snapshot::Unavailable {
+            issue: SaveIssue::LimitNodes { top_bindings, .. },
+            ..
+        } => {
+            assert_eq!(
+                top_bindings.first().map(|(k, _)| k.as_str()),
+                Some("many_nodes")
+            );
+        }
+        other => panic!("expected LimitNodes, got {other:?}"),
+    }
+
+    eval(&mut vm, "(def many_nodes nil) (def my_nan (/ 0.0 0.0)) nil");
+    match vm.snapshot().unwrap() {
+        Snapshot::Unavailable {
+            issue: SaveIssue::Unsupported { binding, detail },
+            ..
+        } => {
+            assert_eq!(binding.as_deref(), Some("my_nan"));
+            assert!(detail.contains("non-finite"), "detail={detail}");
+        }
+        other => panic!("expected Unsupported for NaN, got {other:?}"),
+    }
 }

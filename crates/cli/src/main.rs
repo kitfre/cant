@@ -1270,6 +1270,8 @@ mod tests {
             generation: 1,
             active,
             usage: None,
+            durability: None,
+            approx_bytes: None,
         }
     }
 

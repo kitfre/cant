@@ -319,7 +319,7 @@ async fn malformed_storage_classes_and_oversize_fields_block_restore_cas_and_quo
             let flight = first(&store, &g).await;
             assert!(matches!(
                 store.finish(&g, flight, image(1, 1)).await.unwrap(),
-                Outcome::LiveOnly(_)
+                Outcome::LiveOnly { .. }
             ));
         }
         store.forget(&guard).await.unwrap();
@@ -400,10 +400,12 @@ async fn quota_and_refusal_fence_cold_recovery_but_permit_next_live_save() {
     store.enable_janet().unwrap();
     let g = scope(&store, "a");
     let mut flight = first(&store, &g).await;
-    for (n, save) in [(1, image(1, MAX_BODY)), (2, Save::Unavailable)] {
-        let Outcome::LiveOnly(c) = store.finish(&g, flight, save).await.unwrap() else {
+    for (n, save, expect_quota) in [(1, image(1, 2 << 20), true), (2, Save::Unavailable, false)] {
+        let Outcome::LiveOnly { cursor: c, quota } = store.finish(&g, flight, save).await.unwrap()
+        else {
             panic!()
         };
+        assert_eq!(quota.is_some(), expect_quota);
         assert!(matches!(
             store.load(&g, OFFER).await.unwrap(),
             Load::Lost(Reason::Unavailable)

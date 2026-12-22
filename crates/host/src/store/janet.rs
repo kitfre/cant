@@ -20,8 +20,8 @@ pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
 // 16 byte incarnation, 32 byte tag, ≤6144 bytes for cwd + four identities,
 // plus SQLite counters, phase and index bookkeeping.
 const MAX_HEADER: usize = 512;
-const MAX_ROWS: usize = 128;
-const MAX_BYTES: u64 = 32 << 20;
+const MAX_ROWS: usize = 1024;
+const MAX_BYTES: u64 = 256 << 20;
 
 type Result<T> = std::result::Result<T, Fault>;
 #[derive(Debug, thiserror::Error)]
@@ -95,7 +95,10 @@ pub(crate) enum Save {
 }
 pub(crate) enum Outcome {
     Clean(Cursor),
-    LiveOnly(Cursor),
+    LiveOnly {
+        cursor: Cursor,
+        quota: Option<(u64, u64)>,
+    },
 }
 
 #[derive(Clone)]
@@ -445,10 +448,20 @@ impl StateStore {
                         .advance(tx, seal, "clean", [&header, &meta.reservations, &body])
                         .map(Outcome::Clean);
                 }
+                let attempted = used.saturating_add((body.len() + meta.reservations.len()) as u64);
+                return cursor
+                    .advance(tx, seal, "unavailable", [&[]; 3])
+                    .map(|cursor| Outcome::LiveOnly {
+                        cursor,
+                        quota: Some((attempted, cap)),
+                    });
             }
             cursor
                 .advance(tx, seal, "unavailable", [&[]; 3])
-                .map(Outcome::LiveOnly)
+                .map(|cursor| Outcome::LiveOnly {
+                    cursor,
+                    quota: None,
+                })
         })
         .await
     }

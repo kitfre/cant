@@ -263,6 +263,9 @@ fn row(item: &Visible, owner: Owner<'_>, inspect: bool) -> Value {
             }
             if user && inspect {
                 preview(&mut row, &item.sample);
+                if let Some(bytes) = item.approx_bytes {
+                    row["approxBytes"] = json!(bytes);
+                }
             }
             row
         }

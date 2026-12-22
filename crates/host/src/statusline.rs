@@ -385,6 +385,8 @@ mod tests {
                 generation: 3,
                 active: true,
                 usage: None,
+                durability: None,
+                approx_bytes: None,
             }),
             jobs: vec![
                 JobSummary {

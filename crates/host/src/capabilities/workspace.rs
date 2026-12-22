@@ -103,6 +103,8 @@ async fn stats(ctx: &CallContext) -> Result<Value, CapabilityError> {
         "maxEvaluations": usage.map(|u| u.max_evaluations),
         "sourceBytes": usage.map_or(0, |u| u.source_bytes),
         "maxSources": usage.map(|u| u.max_sources),
+        "durability": summary.durability,
+        "approxBytes": summary.approx_bytes,
         "restarts": restarts,
     }))
 }
@@ -143,6 +145,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                             "maxEvaluations": cap,
                             "sourceBytes": count,
                             "maxSources": cap,
+                            "durability": { "type": ["string", "null"] },
+                            "approxBytes": cap,
                             "restarts": {
                                 "type": "object",
                                 "required": ["total", "budgetEvaluations", "budgetSources", "runtimeFailure", "catalogChanged", "cancelled", "reset"],

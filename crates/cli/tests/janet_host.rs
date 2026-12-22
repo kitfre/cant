@@ -760,17 +760,35 @@ async fn presentation_is_not_data_or_authority() {
          (= (get row 6) (int/u64 "18446744073709551615"))]"#
     );
     assert_eq!(g.ok(&check).await, r#"(true true false :x ":x" 1 2 true)"#);
-    for source in [
-        "[files/read]",
-        "(def live @[]) [live]",
-        "(array/push live live) live",
+    for (source, expect_truncated) in [
+        ("[files/read]", true),
+        ("(def live @[]) [live]", false),
+        ("(array/push live live) live", true),
     ] {
         let r = g.eval(source).await;
         let v = envelope(&r);
         assert_eq!(v["retained"], false);
-        assert!(v["retentionReason"].is_string() && r.text.contains("Use def"));
+        assert_eq!(v["truncated"], expect_truncated);
+        assert!(v["retentionReason"].is_string());
+        assert_eq!(v.get("resultHint").is_some(), expect_truncated);
+        assert_eq!(r.text.contains("Result not retained"), expect_truncated);
     }
     assert_eq!(g.ok("(length live)").await, "1");
+    let small_mut = g.eval("@[1 2 3]").await;
+    assert_eq!(envelope(&small_mut)["retained"], false);
+    assert_eq!(envelope(&small_mut)["truncated"], false);
+    assert!(envelope(&small_mut).get("resultHint").is_none());
+    assert!(!small_mut.text.contains("Result not retained"));
+    let big_mut = g.eval("(range 50000)").await;
+    assert_eq!(envelope(&big_mut)["retained"], false);
+    assert_eq!(envelope(&big_mut)["truncated"], true);
+    assert!(
+        big_mut
+            .text
+            .contains("Result not retained: mutable value. Use def to keep live values."),
+        "{}",
+        big_mut.text
+    );
     g.ok("(def results/get 7)").await;
     assert_eq!(
         g.meta(json!({"op":"describe","name":"results/get"})).await["origin"],
@@ -829,9 +847,9 @@ fn assert_isolation(pid: u32) {
     }
     let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
     for (name, max) in [
-        ("Max address space", 512 * 1024 * 1024),
+        ("Max address space", 2u64 * 1024 * 1024 * 1024),
         ("Max stack size", 16 * 1024 * 1024),
-        ("Max cpu time", 120),
+        ("Max cpu time", 3600),
         ("Max core file size", 0),
     ] {
         let line = limits

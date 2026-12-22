@@ -137,12 +137,12 @@ impl ReplWorkspace {
         let d = self.durable.as_ref().unwrap();
         let Intent { rows, encoded } = intent;
         let id = encoded.id;
-        let expected = match d.phase {
+        let expected = match &d.phase {
             Phase::Idle {
-                live_only: true, ..
+                live_only: Some(_), ..
             } if !live => return Ok(Stage::Lost(None)),
             Phase::Lost => return Ok(Stage::Lost(None)),
-            Phase::Idle { mounts, .. } | Phase::Cold(Some((_, mounts))) => Some(mounts),
+            Phase::Idle { mounts, .. } | Phase::Cold(Some((_, mounts))) => Some(*mounts),
             Phase::Cold(None) => None,
         };
         if expected.is_some_and(|mounts| mounts != id) || !self.sessions.preludes.matches(&rows) {
@@ -268,7 +268,7 @@ impl Stage {
                 cursor: opened.cursor,
                 frontier: opened.frontier,
                 mounts,
-                live_only: false,
+                live_only: None,
             };
             ws.sync_meta();
         }

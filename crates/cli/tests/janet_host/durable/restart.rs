@@ -325,15 +325,15 @@ async fn seed(d: &mut Disk, case: Case) {
         return;
     }
     let reply = d
-        .run(eval(&format!("{effect} (var data (range 100000)) 7")))
+        .run(eval(&format!(
+            "{effect} (var data (peg/compile '(* \"a\" \"b\"))) 7"
+        )))
         .await;
     assert_eq!(envelope(&reply)["preview"], "7");
     let (header, _) = reply.text.split_once("⇒ 7").unwrap();
     assert!(header.contains("Warning: this workspace is live only"));
     if case == Case::Repaired {
-        let repaired = d
-            .run(eval("(def size (length data)) (set data nil) size"))
-            .await;
+        let repaired = d.run(eval("(def size 100000) (set data nil) size")).await;
         assert_eq!(envelope(&repaired)["preview"], "100000");
         assert!(!repaired.text.contains("Warning:"));
     }

@@ -180,15 +180,13 @@ pub fn complete(result: Presentation, id: Option<NonZeroU64>, mounts: &Frozen) -
                 Retention::Unavailable(reason) => reason,
                 Retention::Stored => "no submission ID",
             };
-            let prefix = if result.truncated {
-                "Preview truncated. "
-            } else {
-                ""
-            };
             value["retentionReason"] = reason.into();
-            value["resultHint"] =
-                format!("{prefix}Result not retained: {reason}. Use def to keep live values.")
-                    .into();
+            if result.truncated {
+                value["resultHint"] = format!(
+                    "Preview truncated. Result not retained: {reason}. Use def to keep live values."
+                )
+                .into();
+            }
         }
     }
     if let (Some(_), Some(candidate)) = (id, result.candidate) {

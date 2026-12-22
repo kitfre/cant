@@ -28,11 +28,11 @@ pub fn private_protocol() -> io::Result<(File, File)> {
 pub fn resource_limits() -> io::Result<()> {
     for (resource, limit) in [
         #[cfg(target_os = "linux")] // Darwin aliases RLIMIT_AS to RLIMIT_RSS.
-        (libc::RLIMIT_AS, 512 * 1024 * 1024),
+        (libc::RLIMIT_AS, 2u64 * 1024 * 1024 * 1024),
         #[cfg(target_os = "linux")]
         (libc::RLIMIT_STACK, 16 * 1024 * 1024),
         (libc::RLIMIT_CORE, 0),
-        (libc::RLIMIT_CPU, 120),
+        (libc::RLIMIT_CPU, 3600),
     ] {
         let mut limits = libc::rlimit {
             rlim_cur: 0,

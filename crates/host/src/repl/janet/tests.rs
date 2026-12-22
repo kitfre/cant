@@ -167,7 +167,10 @@ impl Idle {
                 cursor,
                 frontier: LAST,
                 mounts,
-                live_only,
+                live_only: live_only.then(|| LiveOnlyReason::Unsupported {
+                    binding: Some("test".into()),
+                    detail: "test".into(),
+                }),
             };
             let owner = d.scope.clone();
             ws.next_submission = LAST.submission;
@@ -182,7 +185,13 @@ impl Idle {
                 executable: dir.path().join("absent").into(),
                 args: vec![],
             }));
-            ws.meta.set_state(1, true, None);
+            ws.meta.set_state(
+                1,
+                true,
+                None,
+                Some(if live_only { "live_only" } else { "durable" }),
+                None,
+            );
             owner
         };
         Self {
@@ -316,7 +325,7 @@ async fn managed_rotation_preserves_caller_without_sid_fallback_or_discovery() {
         cursor: f.empty_candidate().await.cursor,
         frontier: LAST,
         mounts: MountId([0; 32]),
-        live_only: false,
+        live_only: None,
     };
     let old = ws.meta.clone();
     ws.rotate_dead();
@@ -787,7 +796,7 @@ async fn warm_including_live_only_can_retry_the_exact_snapshot() {
         assert!(retry.publish(&mut ws).unwrap().is_some());
         f.unchanged(&ws);
         assert!(
-            matches!(ws.durable.as_ref().unwrap().phase, Phase::Idle { live_only: flag, .. } if flag == live_only)
+            matches!(ws.durable.as_ref().unwrap().phase, Phase::Idle { live_only: ref flag, .. } if flag.is_some() == live_only)
         );
         drop(ws);
         f.mgr.shutdown().await;
@@ -943,6 +952,22 @@ async fn reservation_overflow_does_not_downgrade_or_publish_a_turn() {
         matches!(ws.stage(f.intent(), true, &Default::default(), &[]).await, Err(e) if e == admission::OVERFLOW)
     );
     f.unchanged(&ws);
+    drop(ws);
+    f.mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_pins_survive_rotate_dead_and_clear_on_reset() {
+    let f = Idle::new(false).await;
+    let mut ws = f.slot.lock().await;
+    ws.pins.set_for_test("checkpoint_note", json!({"step": 7}));
+    let pins_arc = ws.pins.clone();
+    ws.rotate_dead();
+    assert!(Arc::ptr_eq(&pins_arc, &ws.pins));
+    assert_eq!(ws.pins.snapshot()["checkpoint_note"], json!({"step": 7}));
+    // Explicit reset (`clear_workspace`) discards pins.
+    ws.clear_workspace().await;
+    assert!(ws.pins.snapshot().is_empty());
     drop(ws);
     f.mgr.shutdown().await;
 }

@@ -8,22 +8,269 @@ pub(super) use admission::{Intent, Pending};
 
 use super::*;
 use crate::{
-    executor::{ExecutionOutput, PreparedRun},
+    executor::{janet::SnapshotOutcome, ExecutionOutput, PreparedRun},
     sessions::JanetObservation,
     store::janet::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
 };
-use cant_protocol::runner::janet::{Frontier, MountId};
+use cant_protocol::runner::janet::{Frontier, Issue, MountId};
 use tokio_util::task::AbortOnDropHandle;
 
 pub(super) const STALE: &str = "Janet workspace expired; check the current attachment.";
 const LOST: &str = "Janet workspace unavailable. External effects may remain. Nothing was replayed. Reset explicitly before continuing.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiveOnlyReason {
+    LimitBytes {
+        limit_bytes: u64,
+        approx_bytes: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitNodes {
+        limit_nodes: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitSlots {
+        limit_slots: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitDepth {
+        binding: Option<String>,
+        limit_depth: u64,
+    },
+    LimitDefsOrEnvs {
+        kind: String,
+        limit: u64,
+    },
+    Unsupported {
+        binding: Option<String>,
+        detail: String,
+    },
+    GlobalQuota {
+        used_bytes: u64,
+        cap_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveOnlyKey {
+    LimitBytes(u64, Vec<String>),
+    LimitNodes(u64, Vec<String>),
+    LimitSlots(u64, Vec<String>),
+    LimitDepth(Option<String>, u64),
+    LimitDefsOrEnvs(String, u64),
+    Unsupported(Option<String>, String),
+    GlobalQuota(u64),
+}
+
+impl From<Issue> for LiveOnlyReason {
+    fn from(issue: Issue) -> Self {
+        match issue {
+            Issue::LimitBytes {
+                limit_bytes,
+                approx_bytes,
+                top_bindings,
+            } => Self::LimitBytes {
+                limit_bytes,
+                approx_bytes,
+                top_bindings,
+            },
+            Issue::LimitNodes {
+                limit_nodes,
+                top_bindings,
+            } => Self::LimitNodes {
+                limit_nodes,
+                top_bindings,
+            },
+            Issue::LimitSlots {
+                limit_slots,
+                top_bindings,
+            } => Self::LimitSlots {
+                limit_slots,
+                top_bindings,
+            },
+            Issue::LimitDepth {
+                binding,
+                limit_depth,
+            } => Self::LimitDepth {
+                binding,
+                limit_depth,
+            },
+            Issue::LimitDefsOrEnvs { kind, limit } => Self::LimitDefsOrEnvs { kind, limit },
+            Issue::Unsupported { binding, detail } => Self::Unsupported { binding, detail },
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_top_bindings(top: &[(String, u64)]) -> String {
+    top.iter()
+        .take(3)
+        .map(|(name, bytes)| format!("`{name}` (~{})", format_bytes(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl LiveOnlyReason {
+    fn key(&self) -> LiveOnlyKey {
+        match self {
+            Self::LimitBytes {
+                limit_bytes,
+                top_bindings,
+                ..
+            } => LiveOnlyKey::LimitBytes(
+                *limit_bytes,
+                top_bindings.iter().map(|(n, _)| n.clone()).collect(),
+            ),
+            Self::LimitNodes {
+                limit_nodes,
+                top_bindings,
+            } => LiveOnlyKey::LimitNodes(
+                *limit_nodes,
+                top_bindings.iter().map(|(n, _)| n.clone()).collect(),
+            ),
+            Self::LimitSlots {
+                limit_slots,
+                top_bindings,
+            } => LiveOnlyKey::LimitSlots(
+                *limit_slots,
+                top_bindings.iter().map(|(n, _)| n.clone()).collect(),
+            ),
+            Self::LimitDepth {
+                binding,
+                limit_depth,
+            } => LiveOnlyKey::LimitDepth(binding.clone(), *limit_depth),
+            Self::LimitDefsOrEnvs { kind, limit } => {
+                LiveOnlyKey::LimitDefsOrEnvs(kind.clone(), *limit)
+            }
+            Self::Unsupported { binding, detail } => {
+                LiveOnlyKey::Unsupported(binding.clone(), detail.clone())
+            }
+            Self::GlobalQuota { cap_bytes, .. } => LiveOnlyKey::GlobalQuota(*cap_bytes),
+        }
+    }
+
+    fn format_warning(&self) -> String {
+        match self {
+            Self::LimitBytes {
+                limit_bytes,
+                approx_bytes,
+                top_bindings,
+            } => {
+                let mut msg = format!(
+                    "Warning: this workspace is live only (snapshot size ~{} exceeds {} limit). Its latest state cannot survive worker exit.",
+                    format_bytes(*approx_bytes),
+                    format_bytes(*limit_bytes),
+                );
+                if !top_bindings.is_empty() {
+                    msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
+                    msg.push_str(&format!(
+                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
+                        top_bindings[0].0
+                    ));
+                } else {
+                    msg.push_str(" Clear large bindings to restore durability.");
+                }
+                msg
+            }
+            Self::LimitNodes {
+                limit_nodes,
+                top_bindings,
+            } => {
+                let mut msg = format!(
+                    "Warning: this workspace is live only (graph node count exceeds {limit_nodes} limit). Its latest state cannot survive worker exit."
+                );
+                if !top_bindings.is_empty() {
+                    msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
+                    msg.push_str(&format!(
+                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
+                        top_bindings[0].0
+                    ));
+                } else {
+                    msg.push_str(" Clear large bindings to restore durability.");
+                }
+                msg
+            }
+            Self::LimitSlots {
+                limit_slots,
+                top_bindings,
+            } => {
+                let mut msg = format!(
+                    "Warning: this workspace is live only (dictionary slot count exceeds {limit_slots} limit). Its latest state cannot survive worker exit."
+                );
+                if !top_bindings.is_empty() {
+                    msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
+                    msg.push_str(&format!(
+                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
+                        top_bindings[0].0
+                    ));
+                } else {
+                    msg.push_str(" Clear large bindings to restore durability.");
+                }
+                msg
+            }
+            Self::LimitDepth {
+                binding,
+                limit_depth,
+            } => match binding {
+                Some(name) => format!(
+                    "Warning: this workspace is live only (nesting depth in `{name}` exceeds {limit_depth} limit). Its latest state cannot survive worker exit. Flatten or clear it to restore durability, e.g. `(def {name} nil)`."
+                ),
+                None => format!(
+                    "Warning: this workspace is live only (nesting depth exceeds {limit_depth} limit). Its latest state cannot survive worker exit. Flatten deeply nested bindings to restore durability."
+                ),
+            },
+            Self::LimitDefsOrEnvs { kind, limit } => format!(
+                "Warning: this workspace is live only (closure {kind} count exceeds {limit} limit). Its latest state cannot survive worker exit. Clear unused functions or closures to restore durability."
+            ),
+            Self::Unsupported { binding, detail } => match binding {
+                Some(name) => format!(
+                    "Warning: this workspace is live only (unsupported value in `{name}`: {detail}). Its latest state cannot survive worker exit. Clear or replace it to restore durability, e.g. `(def {name} nil)`."
+                ),
+                None => format!(
+                    "Warning: this workspace is live only (unsupported value: {detail}). Its latest state cannot survive worker exit. Clear or replace it to restore durability."
+                ),
+            },
+            Self::GlobalQuota {
+                used_bytes,
+                cap_bytes,
+            } => format!(
+                "Warning: this workspace is live only (global checkpoint quota reached: {} / {}). Its latest state cannot survive worker exit. Close unused workspaces or clear large bindings to free space.",
+                format_bytes(*used_bytes),
+                format_bytes(*cap_bytes),
+            ),
+        }
+    }
+}
+
+enum DurabilityNotice {
+    EnteredLiveOnly(LiveOnlyReason),
+    Restored,
+}
+
 pub(super) struct Durable {
     pub scope: ScopeGuard,
     phase: Phase,
-    version: u64,
+    pub(super) version: u64,
     restored: bool,
     failure: Option<String>,
+    announced_live_only: Option<LiveOnlyReason>,
+    pending_notice: Option<DurabilityNotice>,
+    approx_bytes: Option<u64>,
 }
 
 enum Phase {
@@ -32,7 +279,7 @@ enum Phase {
         cursor: Cursor,
         frontier: Frontier,
         mounts: MountId,
-        live_only: bool,
+        live_only: Option<LiveOnlyReason>,
     },
     // Also the cancellation default while a fence or commit is outstanding.
     Lost,
@@ -42,26 +289,61 @@ impl Durable {
     pub fn lost(&self) -> bool {
         matches!(self.phase, Phase::Lost)
     }
-    pub fn notice(&self) -> String {
+    pub fn is_live_only(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Idle {
+                live_only: Some(_),
+                ..
+            }
+        )
+    }
+    pub fn durability_label(&self) -> &'static str {
+        match &self.phase {
+            Phase::Lost => "lost",
+            Phase::Idle {
+                live_only: Some(_), ..
+            } => "live_only",
+            Phase::Idle {
+                live_only: None, ..
+            }
+            | Phase::Cold(_) => "durable",
+        }
+    }
+    pub fn approx_bytes(&self) -> Option<u64> {
+        self.approx_bytes
+    }
+    pub fn header_suffix(&self) -> &'static str {
+        if self.is_live_only() {
+            " · live-only"
+        } else {
+            ""
+        }
+    }
+    pub fn take_notice(&mut self) -> String {
         let mut text = String::new();
-        if self.restored {
+        if std::mem::take(&mut self.restored) {
             text.push_str("\n\nRestored Janet definitions. Earlier result IDs, history and captured output are unavailable.");
         }
-        match self.phase {
-            Phase::Idle {
-                live_only: true, ..
-            } => {
-                text.push_str("\n\nWarning: this workspace is live only. Its latest state cannot survive worker exit.");
+        if matches!(self.phase, Phase::Lost) {
+            self.pending_notice = None;
+            text.push_str("\n\nWarning: ");
+            if let Some(reason) = &self.failure {
+                text.push_str(reason);
+                text.push_str(". ");
             }
-            Phase::Lost => {
-                text.push_str("\n\nWarning: ");
-                if let Some(reason) = &self.failure {
-                    text.push_str(reason);
-                    text.push_str(". ");
-                }
-                text.push_str(LOST);
+            text.push_str(LOST);
+            return text;
+        }
+        match self.pending_notice.take() {
+            Some(DurabilityNotice::EnteredLiveOnly(reason)) => {
+                text.push_str("\n\n");
+                text.push_str(&reason.format_warning());
             }
-            _ => {}
+            Some(DurabilityNotice::Restored) => {
+                text.push_str("\n\nWorkspace durability restored.");
+            }
+            None => {}
         }
         text
     }
@@ -185,6 +467,9 @@ impl Watch {
             version: ws.catalog.version(),
             restored: false,
             failure: None,
+            announced_live_only: None,
+            pending_notice: None,
+            approx_bytes: None,
         });
         let old = scope.clone();
         let weak = Arc::downgrade(slots);
@@ -219,18 +504,24 @@ impl ReplWorkspace {
     // a stale attachment. A retryable mismatch leaves even its history intact.
     fn rotate_dead(&mut self) {
         let d = self.durable.as_mut().unwrap();
+        if !matches!(d.phase, Phase::Idle { .. }) {
+            return;
+        }
         let Phase::Idle {
             frontier,
             mounts,
             live_only,
             ..
-        } = d.phase
+        } = std::mem::replace(&mut d.phase, Phase::Lost)
         else {
-            return;
+            unreachable!()
         };
         d.restored = false;
+        d.announced_live_only = None;
+        d.pending_notice = None;
+        d.approx_bytes = None;
         self.executor = None;
-        if live_only {
+        if live_only.is_some() {
             d.phase = Phase::Lost;
             self.sync_meta();
             return;
@@ -248,7 +539,7 @@ impl ReplWorkspace {
             )
         });
         self.outputs = Default::default();
-        self.pins = Default::default();
+        // Keep self.pins intact across worker exit/restart; explicit op="reset" clears them.
         self.file_coverage = Default::default();
         self.history.clear();
         self.retained_bytes = 0;
@@ -368,25 +659,68 @@ impl<T> Attempt<T> {
             };
             if let Some(report) = report {
                 let frontier = report.frontier;
-                let save = match report.image {
-                    Some(body) => Save::Image {
-                        offer: report.offer,
-                        frontier,
-                        meta: self.meta,
-                        body,
-                    },
-                    _ => Save::Unavailable,
+                d.approx_bytes = Some(report.approx_bytes);
+                let (save, report_issue) = match report.outcome {
+                    SnapshotOutcome::Image(body) => (
+                        Save::Image {
+                            offer: report.offer,
+                            frontier,
+                            meta: self.meta,
+                            body,
+                        },
+                        None,
+                    ),
+                    SnapshotOutcome::Unavailable(issue) => {
+                        (Save::Unavailable, Some(LiveOnlyReason::from(issue)))
+                    }
                 };
                 if let Ok(outcome) = ws.store.finish(&d.scope, self.flight, save).await {
-                    let live_only = matches!(outcome, Outcome::LiveOnly(_));
-                    let (Outcome::Clean(cursor) | Outcome::LiveOnly(cursor)) = outcome;
                     if !d.scope.is_revoked() {
-                        d.phase = Phase::Idle {
-                            cursor,
-                            frontier,
-                            mounts: self.mounts,
-                            live_only,
-                        };
+                        match outcome {
+                            Outcome::Clean(cursor) => {
+                                if d.announced_live_only.take().is_some() {
+                                    d.pending_notice = Some(DurabilityNotice::Restored);
+                                } else {
+                                    d.pending_notice = None;
+                                }
+                                d.phase = Phase::Idle {
+                                    cursor,
+                                    frontier,
+                                    mounts: self.mounts,
+                                    live_only: None,
+                                };
+                            }
+                            Outcome::LiveOnly { cursor, quota } => {
+                                let reason = report_issue.unwrap_or_else(|| {
+                                    if let Some((used_bytes, cap_bytes)) = quota {
+                                        LiveOnlyReason::GlobalQuota {
+                                            used_bytes,
+                                            cap_bytes,
+                                        }
+                                    } else {
+                                        LiveOnlyReason::Unsupported {
+                                            binding: None,
+                                            detail: "snapshot unavailable".into(),
+                                        }
+                                    }
+                                });
+                                if d.announced_live_only.as_ref().map(LiveOnlyReason::key)
+                                    != Some(reason.key())
+                                {
+                                    d.announced_live_only = Some(reason.clone());
+                                    d.pending_notice =
+                                        Some(DurabilityNotice::EnteredLiveOnly(reason.clone()));
+                                } else {
+                                    d.pending_notice = None;
+                                }
+                                d.phase = Phase::Idle {
+                                    cursor,
+                                    frontier,
+                                    mounts: self.mounts,
+                                    live_only: Some(reason),
+                                };
+                            }
+                        }
                     }
                 }
             }

@@ -275,7 +275,10 @@ impl Parent {
     }
 
     fn execute(&mut self, mut request: Value, effect: Option<&str>) -> Value {
-        self.image = None; // no fallback if this attempt fails
+        let is_eval = request["program"]["repl"]["op"] == "eval";
+        if is_eval {
+            self.image = None; // no fallback if this attempt fails
+        }
         self.run += 1;
         let run_id = format!("r{}", self.run);
         request["runId"] = run_id.clone().into();
@@ -295,6 +298,9 @@ impl Parent {
         let done = frame(&mut io);
         assert!(done["type"] == "complete" && done["runId"] == run_id && done["ok"].is_boolean());
         assert!(io.buffer().is_empty());
+        if !is_eval {
+            return done;
+        }
         let mut wire = Transfer::new(self.worker.side(), deadline);
         let report: Report = wire.receive().unwrap();
         let submission = request["program"]["repl"]["submissionId"]
@@ -321,8 +327,16 @@ impl Parent {
                     body,
                 });
             }
-            Outcome::Unavailable(Issue::Limit) => (),
-            Outcome::Unavailable(Issue::Unsupported) => panic!("unexpected unsupported state"),
+            Outcome::Unavailable(
+                Issue::LimitBytes { .. }
+                | Issue::LimitNodes { .. }
+                | Issue::LimitSlots { .. }
+                | Issue::LimitDepth { .. }
+                | Issue::LimitDefsOrEnvs { .. },
+            ) => (),
+            Outcome::Unavailable(Issue::Unsupported { binding, detail }) => {
+                panic!("unexpected unsupported state: binding={binding:?} detail={detail}")
+            }
         }
         done
     }
@@ -359,7 +373,7 @@ fn closures_and_retired_calls_across_three_workers() {
     empty["program"]["repl"] = json!({"op":"inspect"});
     assert_eq!(first.execute(empty.clone(), None)["ok"], true);
     let ceiling = first.frontier.serial;
-    assert!(ceiling > 0 && first.frontier.attempt == 3 && first.frontier.submission == 2);
+    assert!(ceiling > 0 && first.frontier.attempt == 2 && first.frontier.submission == 2);
     let sentinel = b"implicit-only-sentinel";
     assert!(!first
         .image
@@ -413,7 +427,7 @@ fn closures_and_retired_calls_across_three_workers() {
 fn refusal_keeps_the_completion_and_the_live_worker() {
     let mut parent = Parent::open(Boot::Fresh(vec![]));
     let large = numbered(
-        workflow(r#"(room/get "room/once") (var data (range 100000)) 7"#),
+        workflow(r#"(room/get "room/once") (var data (string/repeat "x" 68000000)) 7"#),
         1,
     );
     let done = parent.execute(large, Some("room/once"));
@@ -423,7 +437,7 @@ fn refusal_keeps_the_completion_and_the_live_worker() {
         execute("(def size (length data)) (set data nil) size", false),
         2,
     );
-    assert_eq!(parent.execute(next, None)["value"]["preview"], "100000");
+    assert_eq!(parent.execute(next, None)["value"]["preview"], "68000000");
     // With no new evaluations, a repeated saved ID must already be refused.
     parent.restart().rejected_call("r1", 2, &[]);
 }

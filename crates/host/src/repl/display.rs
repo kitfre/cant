@@ -337,8 +337,8 @@ read -r frame
     #[test]
     fn drop_on_any_clipping_or_redaction_even_outside_the_value() {
         let (manager, key) = manager();
-        let ws = ReplWorkspace::new(key, &manager);
-        let render = |mut raw: Value, console: String| {
+        let mut ws = ReplWorkspace::new(key, &manager);
+        let mut render = |mut raw: Value, console: String| {
             let display = take(TEST_MONTY, Some(1), &mut raw).unwrap();
             let mut reply = ws.format_ok_reply(
                 Some(1),

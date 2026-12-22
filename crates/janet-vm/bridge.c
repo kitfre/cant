@@ -2,6 +2,7 @@
  * No call into Rust, including while a fiber is suspended for a host call. */
 #include "janet.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #if JANET_VERSION_MAJOR != 1 || JANET_VERSION_MINOR != 43 || JANET_VERSION_PATCH != 1
@@ -13,7 +14,7 @@
 
 /* Keep these declarations in sync with src/lib.rs. */
 enum { CAP = 2097152, CONSOLE = 65536, DEPTH = 64, NODES = 65536, FORMS = 4096 };
-enum Op { RESTORE = -1, START, INSTALL, SCAN, EXACT, SNAPSHOT, MOUNTS, EVAL, RESUME, DENY, COMPUTE };
+enum Op { START, INSTALL, SCAN, EXACT, MOUNTS, EVAL, RESUME, DENY, COMPUTE };
 enum Event { FATAL = -1, OK, COMPLETE, CALL, FAILED, LIMIT, UNSUPPORTED };
 typedef struct { size_t len, printed, tape_len; uint32_t serial; } Report;
 
@@ -705,6 +706,7 @@ static void failure(Writer *w, Janet x) {
 }
 
 typedef struct { Janet doc, ref, macro, redef, value, serial; } Fields;
+static uint64_t estimate_entry_bytes(JanetTable *entry, const Fields *keys, size_t max_nodes);
 static void local_info(Writer *w, JanetTable *entry, const Fields *keys, int inputs, size_t cap) {
     Janet doc = janet_table_rawget(entry, keys->doc);
     if (janet_checktype(doc, JANET_NIL)) byte(w, 'n');
@@ -781,8 +783,8 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
             JanetTable *entry = janet_unwrap_table(v);
             JanetSymbol name = janet_unwrap_symbol(sym);
             size_t len = janet_string_length(name);
-            /* Reserve one worst-case row, including its tags and lengths. */
-            if (!rows || len > NAME_BYTES || CAP - w->len < len + DOC_BYTES + cap + 32) return LIMIT;
+            /* Reserve one worst-case row, including its tags, lengths and size estimate. */
+            if (!rows || len > NAME_BYTES || CAP - w->len < len + DOC_BYTES + cap + 48) return LIMIT;
             rows--;
             size_t cost = owners[i] == 'H' ? 1 : 5; /* maximum raw keyword lookups */
             if ((size_t)entry->capacity > probes / cost) return LIMIT;
@@ -795,6 +797,7 @@ static int discover(Bridge *b, Reader *r, Writer *w, int exact) {
             } else {
                 int inputs = i == 0 && name == janet_unwrap_symbol(b->inputs_key);
                 local_info(w, entry, &keys, inputs, cap);
+                if (owners[i] == 'U') number(w, estimate_entry_bytes(entry, &keys, 256), 8);
             }
         }
     }
@@ -919,18 +922,14 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
     if (b != current || n > CAP || cap != CAP + CONSOLE) return FATAL;
     if ((op == START) != !b->base || !!b->pending != (op == RESUME || op == DENY)) return FATAL;
     if (b->phase == BROKEN || (op == MOUNTS && b->phase != FRESH)) return FATAL;
-    if (op == RESTORE && b->phase == SEALED) return FATAL;
     if (op == COMPUTE && (!b->pure || b->phase != MOUNTED)) return FATAL;
-    if (b->pure && (op == RESTORE || op == SNAPSHOT || (op == INSTALL && n))) return FATAL;
+    if (b->pure && op == INSTALL && n) return FATAL;
     /* Fail closed even on a longjmp during setup. Only successful mount
      * installation leaves this VM eligible for a single trusted restore. */
     b->phase = op == START ? FRESH : op == MOUNTS ? BROKEN : SEALED;
     b->printed = 0;
     if (janet_try(&b->trap)) {
         janet_restore(&b->trap);
-        if (op == SNAPSHOT && janet_checktype(b->trap.payload, JANET_STRING) &&
-            !janet_cstrcmp(janet_unwrap_string(b->trap.payload), "buffer cannot reallocate pinned memory"))
-            return LIMIT;
         if (op >= EVAL) finish(b);
         if (op < EVAL || op == COMPUTE || !janet_checktype(b->trap.payload, JANET_STRING)) return FATAL;
         Writer error = {buf, 0, 0};
@@ -964,7 +963,6 @@ int cant_janet_step(Bridge *b, int op, const uint8_t *data, size_t n,
             event = discover(b, &r, &w, op == EXACT);
             if (event != OK) w.len = 0;
             break;
-        case SNAPSHOT: case RESTORE: event = transfer_image(b, op, &r, &w); break;
         case EVAL: case RESUME: case DENY: event = advance(b, op, &r, &w, out, lock); break;
         case COMPUTE: event = compute(b, &r, &w, lock); break;
         default: event = FATAL;

@@ -261,6 +261,14 @@ impl Inherited {
 }
 
 impl Channel {
+    pub fn note_readonly(&mut self, run_id: &str) -> io::Result<()> {
+        self.run = self.run.checked_add(1).ok_or_else(invalid)?;
+        if run_id != format!("r{}", self.run) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub fn begin(&mut self, run_id: &str) -> io::Result<()> {
         self.run = self.run.checked_add(1).ok_or_else(invalid)?;
         self.attempt = self.attempt.checked_add(1).ok_or_else(invalid)?;
@@ -271,21 +279,63 @@ impl Channel {
     }
 
     pub fn save(&self, vm: &mut Vm, serial: u32, submission: u64) -> io::Result<()> {
-        let mut wire = Transfer::new(&self.socket, Instant::now() + Duration::from_secs(5));
-        let (outcome, body) = match vm.snapshot().map_err(|_| invalid())? {
-            Snapshot::Saved(bytes) if (1..=MAX_BODY).contains(&bytes.len()) => (
+        let mut wire = Transfer::new(&self.socket, Instant::now() + Duration::from_secs(15));
+        let (outcome, body, approx_bytes) = match vm.snapshot().map_err(|_| invalid())? {
+            Snapshot::Saved {
+                bytes,
+                approx_bytes,
+            } if (1..=MAX_BODY).contains(&bytes.len()) => (
                 Outcome::Image {
                     length: bytes.len() as u32,
                 },
                 bytes,
+                approx_bytes,
             ),
-            Snapshot::Saved(_) => return Err(invalid()),
-            Snapshot::Unavailable(why) => (
-                Outcome::Unavailable(match why {
-                    SaveIssue::Unsupported => Issue::Unsupported,
-                    SaveIssue::Limit => Issue::Limit,
+            Snapshot::Saved { .. } => return Err(invalid()),
+            Snapshot::Unavailable {
+                issue,
+                approx_bytes,
+            } => (
+                Outcome::Unavailable(match issue {
+                    SaveIssue::LimitBytes {
+                        limit_bytes,
+                        approx_bytes,
+                        top_bindings,
+                    } => Issue::LimitBytes {
+                        limit_bytes,
+                        approx_bytes,
+                        top_bindings,
+                    },
+                    SaveIssue::LimitNodes {
+                        limit_nodes,
+                        top_bindings,
+                    } => Issue::LimitNodes {
+                        limit_nodes,
+                        top_bindings,
+                    },
+                    SaveIssue::LimitSlots {
+                        limit_slots,
+                        top_bindings,
+                    } => Issue::LimitSlots {
+                        limit_slots,
+                        top_bindings,
+                    },
+                    SaveIssue::LimitDepth {
+                        binding,
+                        limit_depth,
+                    } => Issue::LimitDepth {
+                        binding,
+                        limit_depth,
+                    },
+                    SaveIssue::LimitDefsOrEnvs { kind, limit } => {
+                        Issue::LimitDefsOrEnvs { kind, limit }
+                    }
+                    SaveIssue::Unsupported { binding, detail } => {
+                        Issue::Unsupported { binding, detail }
+                    }
                 }),
-                &[][..],
+                Vec::new(),
+                approx_bytes,
             ),
         };
         wire.send(&Report {
@@ -297,8 +347,9 @@ impl Channel {
                 serial,
             },
             outcome,
+            approx_bytes,
         })?;
-        wire.write_all(body)
+        wire.write_all(&body)
     }
 }
 

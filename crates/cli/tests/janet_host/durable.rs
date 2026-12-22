@@ -255,20 +255,18 @@ async fn restores_mutated_closure_not_history_or_authority() {
 async fn refusal_is_volatile_until_repaired_or_reset() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Disk::open(dir.path());
-    let large = "(var data (range 100000)) 7";
-    let refused = a.run(eval(large)).await;
+    let unserializable = r#"(var data (peg/compile '(* "a" "b"))) 7"#;
+    let refused = a.run(eval(unserializable)).await;
     assert_eq!(envelope(&refused)["preview"], "7");
     assert!(refused.text.contains("live only"));
-    let repair = a
-        .run(eval("(def size (length data)) (set data nil) size"))
-        .await;
+    let repair = a.run(eval("(def size 100000) (set data nil) size")).await;
     assert_eq!(envelope(&repair)["preview"], "100000");
     assert!(!repair.text.contains("Warning:"));
     a.close().await;
     let mut b = Disk::open(dir.path());
     assert_eq!(envelope(&b.run(eval("size")).await)["preview"], "100000");
     assert!(b
-        .run(eval("(set data (range 100000)) 8"))
+        .run(eval(r#"(set data (peg/compile '(* "a" "b"))) 8"#))
         .await
         .text
         .contains("live only"));
@@ -367,5 +365,213 @@ async fn queued_operations_cannot_follow_reset_into_the_new_epoch() {
     }
     assert!(d.mgr.list_workspaces().await.is_empty());
     assert_eq!(d.run(eval("1")).await.submission_id, Some(1));
+    d.close().await;
+}
+
+#[tokio::test]
+async fn multimegabyte_and_80k_node_workspace_survives_cold_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Disk::open(dir.path());
+    let seed = a
+        .run(eval(
+            r#"(def big_str (string/repeat "m" 2500000))
+               (def big_nested (map (fn [i] {:i i :pair [i (+ i 1)]}) (range 25000)))
+               [(length big_str) (length big_nested)]"#,
+        ))
+        .await;
+    assert_eq!(envelope(&seed)["preview"], "(2500000 25000)");
+    assert!(!seed.text.contains("Warning:"), "{}", seed.text);
+    assert!(!seed.text.contains("live-only"), "{}", seed.text);
+    a.close().await;
+
+    let mut b = Disk::open(dir.path());
+    let check = b
+        .run(eval(
+            "[(length big_str) (length big_nested) (get-in big_nested [24999 :pair])]",
+        ))
+        .await;
+    assert_eq!(envelope(&check)["preview"], "(2500000 25000 (24999 25000))");
+    assert!(!check.text.contains("Warning:"), "{}", check.text);
+    b.close().await;
+}
+
+#[tokio::test]
+async fn attributed_live_only_warnings_are_transition_only_and_report_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Disk::open(dir.path());
+
+    // Eval 1: durable -> live_only (unsupported value) emits ONE warning naming binding & detail.
+    let e1 = d
+        .run(eval(r#"(def my_peg (peg/compile '(* "a" "b"))) 1"#))
+        .await;
+    assert_eq!(envelope(&e1)["preview"], "1");
+    assert!(
+        e1.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        e1.text
+    );
+    assert!(
+        e1.text.contains("Warning: this workspace is live only"),
+        "{}",
+        e1.text
+    );
+    assert!(e1.text.contains("my_peg"), "{}", e1.text);
+    assert!(e1.text.contains("core/peg"), "{}", e1.text);
+    assert!(e1.text.contains("(def my_peg nil)"), "{}", e1.text);
+
+    // Eval 2 with the SAME reason omits the warning block completely and keeps the live-only pill.
+    let e2 = d.run(eval("(+ 1 2)")).await;
+    assert_eq!(envelope(&e2)["preview"], "3");
+    assert!(
+        e2.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        e2.text
+    );
+    assert!(!e2.text.contains("Warning:"), "{}", e2.text);
+    // WorkspaceSummary (backing workspace/stats) reflects live_only durability and approx_bytes.
+    let live_summary = d.mgr.list_workspaces().await;
+    assert_eq!(live_summary.len(), 1);
+    assert_eq!(live_summary[0].durability.as_deref(), Some("live_only"));
+    assert!(live_summary[0].approx_bytes.is_some());
+
+    // Eval 3: reason changes (different offending binding & detail) -> emits once for new reason.
+    let e3 = d
+        .run(eval("(def my_peg nil) (def my_nan (/ 0.0 0.0)) 3"))
+        .await;
+    assert!(
+        e3.text.contains("Warning: this workspace is live only"),
+        "{}",
+        e3.text
+    );
+    assert!(e3.text.contains("my_nan"), "{}", e3.text);
+    assert!(e3.text.contains("non-finite"), "{}", e3.text);
+
+    // Eval 4: clear offending binding -> live_only -> durable emits ONE recovery confirmation.
+    let e4 = d.run(eval("(def my_nan nil) 4")).await;
+    assert!(
+        !e4.text.lines().next().unwrap().contains("live-only"),
+        "{}",
+        e4.text
+    );
+    assert!(!e4.text.contains("Warning:"), "{}", e4.text);
+    assert!(
+        e4.text.contains("Workspace durability restored."),
+        "{}",
+        e4.text
+    );
+
+    // Eval 5: stays durable -> no warning, no recovery line, no live-only pill.
+    let e5 = d.run(eval("5")).await;
+    assert!(!e5.text.contains("live-only"), "{}", e5.text);
+    assert!(!e5.text.contains("Warning:"), "{}", e5.text);
+    assert!(
+        !e5.text.contains("Workspace durability restored."),
+        "{}",
+        e5.text
+    );
+    let durable_summary = d.mgr.list_workspaces().await;
+    assert_eq!(durable_summary[0].durability.as_deref(), Some("durable"));
+    assert!(durable_summary[0].approx_bytes.unwrap_or(0) > 0);
+
+    // Also verify LimitBytes attributes the largest offending binding.
+    let e6 = d
+        .run(eval(r#"(def huge_blob (string/repeat "x" 68000000)) 6"#))
+        .await;
+    assert!(
+        e6.text.contains("Warning: this workspace is live only"),
+        "{}",
+        e6.text
+    );
+    assert!(e6.text.contains("huge_blob"), "{}", e6.text);
+    let e7 = d.run(eval("(def huge_blob nil) 7")).await;
+    assert!(
+        e7.text.contains("Workspace durability restored."),
+        "{}",
+        e7.text
+    );
+    d.close().await;
+}
+
+#[tokio::test]
+async fn readonly_metadata_ops_skip_checkpoint_writes() {
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut d = Disk::open(&root);
+    let seed = d
+        .run(eval(
+            r#"(def payload (string/repeat "k" 4096)) (def answer 42) answer"#,
+        ))
+        .await;
+    assert_eq!(envelope(&seed)["preview"], "42");
+    d.mgr.store().flush();
+
+    let db_path = root.join("state/cant.db");
+    let db = cant_host::store::schema::open_in_memory().unwrap();
+    db.execute("ATTACH DATABASE ?1 AS fixture", [db_path.to_str().unwrap()])
+        .unwrap();
+    let counters = || -> (u64, u64) {
+        db.query_row(
+            "SELECT revision, attempt FROM fixture.janet_checkpoints",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = counters();
+    assert_eq!(before.1, 1);
+
+    let insp_all = d
+        .run(ReplRequest::Inspect {
+            name: None,
+            origin: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(!insp_all.is_error, "{}", insp_all.text);
+    let insp_one = d
+        .run(ReplRequest::Inspect {
+            name: Some("payload".into()),
+            origin: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(!insp_one.is_error, "{}", insp_one.text);
+    assert!(
+        insp_one.raw_value.as_ref().unwrap()["approxBytes"]
+            .as_u64()
+            .unwrap()
+            >= 4096
+    );
+    let srch = d
+        .run(ReplRequest::Search {
+            query: Some("answer".into()),
+            origin: None,
+            offset: None,
+            limit: None,
+        })
+        .await;
+    assert!(!srch.is_error, "{}", srch.text);
+    let desc = d
+        .run(ReplRequest::Describe {
+            name: "answer".into(),
+        })
+        .await;
+    assert!(!desc.is_error, "{}", desc.text);
+    d.mgr.store().flush();
+
+    // Zero begin()/finish() writes across inspect, search, and describe.
+    assert_eq!(counters(), before);
+
+    // Subsequent eval stays cleanly synchronized on the image socket and increments attempt by 1.
+    let next = d.run(eval("(+ answer 1)")).await;
+    assert_eq!(envelope(&next)["preview"], "43");
+    d.mgr.store().flush();
+    let after = counters();
+    assert_eq!(after.1, before.1 + 1);
     d.close().await;
 }

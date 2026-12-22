@@ -1712,6 +1712,12 @@ pub struct WorkspaceSummary {
     /// Runner lifetime usage in this generation; absent until a submission completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RunnerUsage>,
+    /// Checkpoint durability status (`"durable"`, `"live_only"`, or `"lost"`), when durable checkpoints are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<String>,
+    /// Approximate heap/snapshot size in bytes from the latest checkpoint pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approx_bytes: Option<u64>,
 }
 
 /// Why a persistent REPL workspace was discarded for a fresh generation.

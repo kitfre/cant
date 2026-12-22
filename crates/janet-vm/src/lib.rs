@@ -22,21 +22,107 @@ const CAP: usize = 2 * 1024 * 1024;
 const CONSOLE: usize = 64 * 1024;
 const DEPTH: usize = 64;
 const NODES: usize = 65536;
-pub const MAX_IMAGE_BYTES: usize = 1 << 20;
-
-/// Private transfer only. Do not format or expose image bytes to a guest.
-pub enum Snapshot<'a> {
-    Saved(&'a [u8]),
-    Unavailable(SaveIssue),
-}
+pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+pub const MAX_IMAGE_BYTES_HARD: usize = 256 << 20;
+pub const IMAGE_MAX_HEAP_BYTES: usize = 128 << 20;
+pub const IMAGE_MAX_NODES: usize = 2_000_000;
+pub const IMAGE_MAX_SLOTS: usize = 4_000_000;
+pub const IMAGE_MAX_DEPTH: usize = 128;
+pub const IMAGE_MAX_DEFS: usize = 4096;
+pub const IMAGE_MAX_ENVS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotLimits {
+    pub max_image_bytes: usize,
+    pub max_heap_bytes: usize,
+    pub max_nodes: usize,
+    pub max_slots: usize,
+    pub max_depth: usize,
+    pub max_defs: usize,
+    pub max_envs: usize,
+}
+
+impl Default for SnapshotLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: MAX_IMAGE_BYTES,
+            max_heap_bytes: IMAGE_MAX_HEAP_BYTES,
+            max_nodes: IMAGE_MAX_NODES,
+            max_slots: IMAGE_MAX_SLOTS,
+            max_depth: IMAGE_MAX_DEPTH,
+            max_defs: IMAGE_MAX_DEFS,
+            max_envs: IMAGE_MAX_ENVS,
+        }
+    }
+}
+
+impl SnapshotLimits {
+    fn to_ffi(self) -> Result<ImageLimitsFfi, Error> {
+        if self.max_image_bytes == 0
+            || self.max_image_bytes > MAX_IMAGE_BYTES_HARD
+            || self.max_heap_bytes < self.max_image_bytes
+            || self.max_heap_bytes > MAX_IMAGE_BYTES_HARD * 2
+            || self.max_nodes == 0
+            || self.max_nodes > IMAGE_MAX_NODES
+            || self.max_slots == 0
+            || self.max_slots > IMAGE_MAX_SLOTS
+            || self.max_depth == 0
+            || self.max_depth > IMAGE_MAX_DEPTH
+            || self.max_defs == 0
+            || self.max_defs > IMAGE_MAX_DEFS
+            || self.max_envs == 0
+            || self.max_envs > IMAGE_MAX_ENVS
+        {
+            return Err(Error("invalid Janet snapshot limits"));
+        }
+        Ok(ImageLimitsFfi {
+            max_image_bytes: self.max_image_bytes,
+            max_heap_bytes: self.max_heap_bytes,
+            max_nodes: self.max_nodes,
+            max_slots: self.max_slots,
+            max_depth: self.max_depth as i32,
+            max_defs: self.max_defs,
+            max_envs: self.max_envs,
+        })
+    }
+}
+
+/// Private transfer only. Do not format or expose image bytes to a guest.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Snapshot {
+    Saved { bytes: Vec<u8>, approx_bytes: u64 },
+    Unavailable { issue: SaveIssue, approx_bytes: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveIssue {
+    LimitBytes {
+        limit_bytes: u64,
+        approx_bytes: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitNodes {
+        limit_nodes: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitSlots {
+        limit_slots: u64,
+        top_bindings: Vec<(String, u64)>,
+    },
+    LimitDepth {
+        binding: Option<String>,
+        limit_depth: u64,
+    },
+    LimitDefsOrEnvs {
+        kind: String,
+        limit: u64,
+    },
     /// A value cannot be faithfully restored (e.g. negative zero, a live
     /// fiber, an inherited dictionary or an unregistered native function).
-    Unsupported,
-    /// The graph exceeds the traversal, storage or encoded byte budget.
-    Limit,
+    Unsupported {
+        binding: Option<String>,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -78,6 +164,7 @@ pub struct Visible {
     pub origin: Origin,
     pub doc: Option<Prefix>,
     pub sample: Sample,
+    pub approx_bytes: Option<u64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -169,15 +256,22 @@ enum Op {
     Install,
     Scan,
     Exact,
-    Snapshot,
     Mounts,
     Eval,
     Resume,
     Deny,
     Compute,
 }
-// Deliberately not an Op: no safe byte-oriented dispatch to the decoder.
-const RESTORE: i32 = -1;
+#[repr(C)]
+struct ImageLimitsFfi {
+    max_image_bytes: usize,
+    max_heap_bytes: usize,
+    max_nodes: usize,
+    max_slots: usize,
+    max_depth: i32,
+    max_defs: usize,
+    max_envs: usize,
+}
 #[repr(C)]
 #[derive(Default)]
 struct Report {
@@ -188,6 +282,7 @@ struct Report {
 }
 unsafe extern "C" {
     fn cant_janet_config_bits() -> u32;
+    fn cant_janet_free_bytes(ptr: *mut u8);
     fn cant_janet_new() -> *mut c_void;
     fn cant_janet_drop(vm: *mut c_void);
     fn cant_janet_step(
@@ -198,6 +293,22 @@ unsafe extern "C" {
         buf: *mut u8,
         cap: usize,
         report: *mut Report,
+    ) -> i32;
+    fn cant_janet_snapshot(
+        vm: *mut c_void,
+        limits: *const ImageLimitsFfi,
+        out_bytes: *mut *mut u8,
+        out_len: *mut usize,
+        diag_buf: *mut u8,
+        diag_cap: usize,
+        diag_len: *mut usize,
+        approx_out: *mut u64,
+    ) -> i32;
+    fn cant_janet_restore(
+        vm: *mut c_void,
+        limits: *const ImageLimitsFfi,
+        data: *const u8,
+        len: usize,
     ) -> i32;
 }
 
@@ -248,16 +359,64 @@ impl Vm {
         )
     }
 
+    /// Current persistent eval/discovery buffer capacity (stays compact even after large snapshots).
+    pub fn buffer_capacity(&self) -> usize {
+        self.buffer.capacity()
+    }
+
     /// Save the idle user graph, not the capability projection or result ledger.
     /// An unavailable image leaves the live VM usable. Native images preserve
     /// mutable aliases but not table iteration order, immutable allocation
     /// identity or syntax tuples' parser coordinates. No cross-build support.
-    pub fn snapshot(&mut self) -> Result<Snapshot<'_>, Error> {
-        let (tag, r) = self.run(Op::Snapshot, &[])?;
-        match (tag, r.len, r.printed) {
-            (0, 1..=MAX_IMAGE_BYTES, 0) => Ok(Snapshot::Saved(&self.buffer[..r.len])),
-            (4, 0, 0) => Ok(Snapshot::Unavailable(SaveIssue::Limit)),
-            (5, 0, 0) => Ok(Snapshot::Unavailable(SaveIssue::Unsupported)),
+    pub fn snapshot(&mut self) -> Result<Snapshot, Error> {
+        self.snapshot_with_limits(SnapshotLimits::default())
+    }
+
+    pub fn snapshot_with_limits(&mut self, limits: SnapshotLimits) -> Result<Snapshot, Error> {
+        let ffi_limits = limits.to_ffi()?;
+        struct OwnedCBytes(*mut u8);
+        impl Drop for OwnedCBytes {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: allocated with malloc in cant_janet_snapshot.
+                    unsafe { cant_janet_free_bytes(self.0) };
+                }
+            }
+        }
+        let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+        let mut raw_len: usize = 0;
+        let mut diag_len: usize = 0;
+        let mut approx_bytes: u64 = 0;
+        // SAFETY: exclusive live handle, valid pointers, C traps Janet signals.
+        let tag = unsafe {
+            cant_janet_snapshot(
+                self.handle.as_ptr(),
+                &ffi_limits,
+                &mut raw_ptr,
+                &mut raw_len,
+                self.buffer.as_mut_ptr(),
+                self.buffer.len(),
+                &mut diag_len,
+                &mut approx_bytes,
+            )
+        };
+        let _guard = OwnedCBytes(raw_ptr);
+        match tag {
+            0 if !raw_ptr.is_null() && (1..=limits.max_image_bytes).contains(&raw_len) => {
+                // SAFETY: C initialized exactly raw_len bytes at raw_ptr.
+                let bytes = unsafe { std::slice::from_raw_parts(raw_ptr, raw_len) }.to_vec();
+                Ok(Snapshot::Saved {
+                    bytes,
+                    approx_bytes,
+                })
+            }
+            4 | 5 if diag_len <= CAP => {
+                let (issue, diag_approx) = Reader::new(&self.buffer[..diag_len]).save_issue()?;
+                Ok(Snapshot::Unavailable {
+                    issue,
+                    approx_bytes: approx_bytes.max(diag_approx),
+                })
+            }
             _ => Err(Error("invalid Janet snapshot response")),
         }
     }
@@ -274,17 +433,34 @@ impl Vm {
     /// an explicit installation is equivalent to the empty Live set.
     /// A length check or digest supplied alongside arbitrary bytes is not proof.
     pub unsafe fn restore_verified(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        if !(1..=MAX_IMAGE_BYTES).contains(&bytes.len()) {
+        // SAFETY: caller guarantees exact native image provenance above.
+        unsafe { self.restore_verified_with_limits(bytes, SnapshotLimits::default()) }
+    }
+
+    /// Restore using explicit validator limits.
+    ///
+    /// # Safety
+    /// Same provenance guarantees as `restore_verified`.
+    pub unsafe fn restore_verified_with_limits(
+        &mut self,
+        bytes: &[u8],
+        limits: SnapshotLimits,
+    ) -> Result<(), Error> {
+        let ffi_limits = limits.to_ffi()?;
+        if !(1..=limits.max_image_bytes).contains(&bytes.len()) {
             return Err(Error("invalid Janet image length"));
         }
         // SAFETY: caller guarantees exact native image provenance above.
-        match unsafe { self.invoke(RESTORE, bytes) }? {
-            (
-                0,
-                Report {
-                    len: 0, printed: 0, ..
-                },
-            ) => Ok(()),
+        let tag = unsafe {
+            cant_janet_restore(
+                self.handle.as_ptr(),
+                &ffi_limits,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        };
+        match tag {
+            0 => Ok(()),
             _ => Err(Error("invalid Janet restore response")),
         }
     }
