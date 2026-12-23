@@ -12,6 +12,164 @@ use std::sync::Arc;
 const MAX_CHANGELOG_LEN: usize = 128;
 const MAX_KEY_SEGMENT_LEN: usize = 64;
 const MAX_DELTA_LINES: usize = 12;
+pub(crate) const MAX_ROOM_DIGEST_SNAPSHOT_BYTES: usize = 600;
+
+fn sanitize_digest_fragment(raw: &str) -> String {
+    let redacted = crate::pool::runtime::redact(raw.to_owned());
+    let mut out = String::with_capacity(redacted.len());
+    let mut prev_ws = false;
+    for ch in redacted.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ELLIPSIS}", text[..end].trim_end())
+}
+
+fn digest_value_items(value: &Value, max_items: usize) -> Vec<String> {
+    match value {
+        Value::String(s) => {
+            let cleaned = sanitize_digest_fragment(s);
+            if cleaned.is_empty() {
+                Vec::new()
+            } else {
+                vec![cleaned]
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(sanitize_digest_fragment(s)),
+                Value::Null => None,
+                other => Some(sanitize_digest_fragment(&other.to_string())),
+            })
+            .filter(|s| !s.is_empty())
+            .take(max_items)
+            .collect(),
+        Value::Null => Vec::new(),
+        other => {
+            let cleaned = sanitize_digest_fragment(&other.to_string());
+            if cleaned.is_empty() {
+                Vec::new()
+            } else {
+                vec![cleaned]
+            }
+        }
+    }
+}
+
+/// Format a generic `room/digest` value into a compact, redacted, single-line summary
+/// bounded to at most `max_bytes` UTF-8 bytes.
+pub(crate) fn format_room_digest_snapshot(value: &Value, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let raw = match value {
+        Value::Object(map) => {
+            let mut segments: Vec<String> = Vec::new();
+            let mut matched_known = false;
+            if let Some(dir) = map.get("direction") {
+                let items = digest_value_items(dir, 1);
+                if let Some(first) = items.first() {
+                    matched_known = true;
+                    segments.push(format!("direction: {}", truncate_utf8_bytes(first, 240)));
+                }
+            }
+            if let Some(decisions) = map.get("decisions") {
+                let items = digest_value_items(decisions, 3);
+                if !items.is_empty() {
+                    matched_known = true;
+                    let joined = items
+                        .iter()
+                        .map(|s| truncate_utf8_bytes(s, 140))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    segments.push(format!("decisions: {joined}"));
+                }
+            }
+            let open_q = map
+                .get("openQuestions")
+                .or_else(|| map.get("open_questions"));
+            if let Some(oq) = open_q {
+                let items = digest_value_items(oq, 3);
+                if !items.is_empty() {
+                    matched_known = true;
+                    let joined = items
+                        .iter()
+                        .map(|s| truncate_utf8_bytes(s, 120))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    segments.push(format!("openQuestions: {joined}"));
+                }
+            }
+            if let Some(verify) = map.get("verify") {
+                let items = digest_value_items(verify, 1);
+                if let Some(first) = items.first() {
+                    matched_known = true;
+                    segments.push(format!("verify: {}", truncate_utf8_bytes(first, 140)));
+                }
+            }
+            if !matched_known {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for k in keys.into_iter().take(4) {
+                    if let Some(v) = map.get(k) {
+                        let items = digest_value_items(v, 2);
+                        if !items.is_empty() {
+                            let joined = items
+                                .iter()
+                                .map(|s| truncate_utf8_bytes(s, 120))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            segments.push(format!("{}: {joined}", sanitize_digest_fragment(k)));
+                        }
+                    }
+                }
+            }
+            segments.join(" | ")
+        }
+        Value::String(s) => sanitize_digest_fragment(s),
+        Value::Null => String::new(),
+        other => sanitize_digest_fragment(&other.to_string()),
+    };
+    let sanitized = sanitize_digest_fragment(&raw);
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(&sanitized, max_bytes))
+    }
+}
 
 /// Outcome of reading a valid room binding key, separating absent keys from
 /// invalid keys or channel/authorization errors.
@@ -379,17 +537,30 @@ impl super::CommsHub {
         Some(self.inner.lock().unwrap().channels.get(room)?.env.rev())
     }
 
+    #[cfg(test)]
     pub(crate) fn room_digest_rev(&self, room: &str) -> Option<u64> {
+        self.room_digest_info(room).0
+    }
+
+    /// Snapshot both the room's digest revision and an optional compact, redacted,
+    /// <= 600-byte summary of the `room/digest` binding (if present) under one lock.
+    pub(crate) fn room_digest_info(&self, room: &str) -> (Option<u64>, Option<String>) {
         let inner = self.inner.lock().unwrap();
-        let ch = inner.channels.get(room)?;
-        ch.env
-            .bindings
-            .get("room/digest")
-            .map(|b| b.rev)
-            .or_else(|| {
-                let rev = ch.env.rev();
-                (rev > 0).then_some(rev)
-            })
+        let Some(ch) = inner.channels.get(room) else {
+            return (None, None);
+        };
+        if let Some(binding) = ch.env.bindings.get("room/digest") {
+            let snapshot = match &binding.kind {
+                RoomBindingKind::Value { value } => {
+                    format_room_digest_snapshot(value, MAX_ROOM_DIGEST_SNAPSHOT_BYTES)
+                }
+                RoomBindingKind::Fn { .. } => None,
+            };
+            (Some(binding.rev), snapshot)
+        } else {
+            let rev = ch.env.rev();
+            ((rev > 0).then_some(rev), None)
+        }
     }
 
     /// One snapshot under the room access lock. No aliases, namespace fallback,
@@ -1846,5 +2017,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(env.evaluate_watches(&c4, Some(&b4), |_| true).len(), 1);
+    }
+
+    #[test]
+    fn format_room_digest_snapshot_caps_redacts_and_handles_generic_objects() {
+        let structured = json!({
+            "direction": "Track 1 checkpoints\nwith newline",
+            "decisions": ["Keep client-agnostic", "Fold bursts >= 3", "Never fold errors", "Fourth trimmed"],
+            "openQuestions": ["Any edge case?"],
+            "verify": "just ci"
+        });
+        let snap = format_room_digest_snapshot(&structured, MAX_ROOM_DIGEST_SNAPSHOT_BYTES)
+            .expect("structured digest");
+        assert!(snap.len() <= MAX_ROOM_DIGEST_SNAPSHOT_BYTES);
+        assert!(!snap.contains('\n'));
+        assert!(snap.contains("direction: Track 1 checkpoints with newline"));
+        assert!(
+            snap.contains("decisions: Keep client-agnostic; Fold bursts >= 3; Never fold errors")
+        );
+        assert!(!snap.contains("Fourth trimmed"));
+        assert!(snap.contains("openQuestions: Any edge case?"));
+
+        let oversized = json!({
+            "direction": "word ".repeat(300)
+        });
+        let capped = format_room_digest_snapshot(&oversized, MAX_ROOM_DIGEST_SNAPSHOT_BYTES)
+            .expect("capped digest");
+        assert!(capped.len() <= MAX_ROOM_DIGEST_SNAPSHOT_BYTES);
+
+        let generic = json!({
+            "status": "green",
+            "owner": "peer-a"
+        });
+        let generic_snap = format_room_digest_snapshot(&generic, MAX_ROOM_DIGEST_SNAPSHOT_BYTES)
+            .expect("generic digest");
+        assert!(generic_snap.contains("owner: peer-a"));
+        assert!(generic_snap.contains("status: green"));
     }
 }

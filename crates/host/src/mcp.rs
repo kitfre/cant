@@ -572,11 +572,21 @@ async fn handle_mcp_request_with_cancel(
                             true,
                         ));
                     }
+                    let tool_summary = take_string_field(&mut args, "toolSummary");
                     strip_host_ui_fields(&mut args);
 
                     match serde_json::from_value::<ReplRequest>(args) {
                         Err(e) => mcp_tool_result(id, format!("Invalid repl arguments: {e}"), true),
-                        Ok(request) => {
+                        Ok(mut request) => {
+                            if let ReplRequest::Eval {
+                                tool_summary: ref mut ts,
+                                ..
+                            } = request
+                            {
+                                if ts.is_none() {
+                                    *ts = tool_summary;
+                                }
+                            }
                             let req = DaemonRequest::Repl {
                                 key: WorkspaceKey {
                                     session_id,
@@ -2528,5 +2538,53 @@ mod tests {
 
         let _ = send_daemon_request(&sock, &DaemonRequest::Shutdown).await;
         let _ = daemon_handle.await;
+    }
+
+    #[test]
+    fn repl_request_threads_tool_summary_only_on_eval_and_remains_backwards_compatible() {
+        let mut eval_args = json!({
+            "op": "eval",
+            "code": "(+ 1 2)",
+            "toolSummary": "Add two numbers",
+            "toolAction": "ignored-ui-field"
+        });
+        let tool_summary = take_string_field(&mut eval_args, "toolSummary");
+        strip_host_ui_fields(&mut eval_args);
+        let mut req = serde_json::from_value::<ReplRequest>(eval_args).unwrap();
+        if let ReplRequest::Eval {
+            tool_summary: ref mut ts,
+            ..
+        } = req
+        {
+            if ts.is_none() {
+                *ts = tool_summary;
+            }
+        }
+        match req {
+            ReplRequest::Eval {
+                code, tool_summary, ..
+            } => {
+                assert_eq!(code, "(+ 1 2)");
+                assert_eq!(tool_summary.as_deref(), Some("Add two numbers"));
+            }
+            other => panic!("expected Eval, got {other:?}"),
+        }
+
+        // Legacy clients omitting toolSummary deserialize cleanly with None.
+        let legacy: ReplRequest =
+            serde_json::from_value(json!({"op": "eval", "code": "42"})).unwrap();
+        match legacy {
+            ReplRequest::Eval { tool_summary, .. } => assert_eq!(tool_summary, None),
+            other => panic!("expected Eval, got {other:?}"),
+        }
+
+        // Non-Eval ops still strip toolSummary cleanly.
+        let mut hist_args = json!({"op": "history", "toolSummary": "Inspect history"});
+        let _ = take_string_field(&mut hist_args, "toolSummary");
+        strip_host_ui_fields(&mut hist_args);
+        assert!(matches!(
+            serde_json::from_value::<ReplRequest>(hist_args).unwrap(),
+            ReplRequest::History { .. }
+        ));
     }
 }

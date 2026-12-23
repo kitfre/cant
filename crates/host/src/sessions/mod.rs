@@ -434,7 +434,7 @@ impl SessionEntry {
     fn persist(&self, store: Option<&StateStore>) {
         if let Some(store) = store {
             let epoch = Some(store.daemon_epoch_id().to_owned());
-            store.send(StoreOp::UpsertSession(self.to_store_row(epoch)));
+            store.send(StoreOp::UpsertSession(Box::new(self.to_store_row(epoch))));
         }
     }
 
@@ -726,10 +726,22 @@ pub struct SessionManager {
     config_path_override: std::sync::RwLock<Option<PathBuf>>,
     #[cfg(test)]
     context_config_override: std::sync::RwLock<Option<crate::config::ContextConfig>>,
+    #[cfg(test)]
+    auto_brief_hook: std::sync::RwLock<Option<AutoBriefHook>>,
     session_pins: Mutex<HashMap<String, PinRegistration>>,
     strict_imports: Mutex<HashSet<String>>,
     inner: Mutex<SessionsInner>,
 }
+
+#[cfg(test)]
+pub(crate) type AutoBriefHook = Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 /// Borrowed only while publishing (admission gate → sessions → comms). The
 /// recipient cannot detach or become terminal between inspection and commit.
@@ -1004,6 +1016,8 @@ impl SessionManager {
             config_path_override: std::sync::RwLock::new(None),
             #[cfg(test)]
             context_config_override: std::sync::RwLock::new(None),
+            #[cfg(test)]
+            auto_brief_hook: std::sync::RwLock::new(None),
             session_pins: Mutex::new(HashMap::new()),
             strict_imports: Mutex::new(strict_imports),
             inner: Mutex::new(sessions_inner),
@@ -1013,6 +1027,11 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn set_config_path_override(&self, path: Option<PathBuf>) {
         *self.config_path_override.write().unwrap() = path;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_auto_brief_hook(&self, hook: Option<AutoBriefHook>) {
+        *self.auto_brief_hook.write().unwrap() = hook;
     }
 
     #[cfg(test)]
@@ -1168,7 +1187,7 @@ impl SessionManager {
         let commit = |notice: Option<StoreOp>| {
             if let Some(store) = &self.store {
                 let mut ops = vec![
-                    StoreOp::UpsertSession(row.clone().unwrap()),
+                    StoreOp::UpsertSession(Box::new(row.clone().unwrap())),
                     StoreOp::SetPendingRotation {
                         session_id: session_id.into(),
                         checkpoint_id: None,
@@ -1352,7 +1371,7 @@ impl SessionManager {
                     let commit = |notice: Option<StoreOp>| {
                         if let Some(store) = &mgr.store {
                             let mut ops = vec![
-                                StoreOp::UpsertSession(row.clone().unwrap()),
+                                StoreOp::UpsertSession(Box::new(row.clone().unwrap())),
                                 StoreOp::SetPendingRotation {
                                     session_id: session_id.into(),
                                     checkpoint_id: None,
@@ -1519,6 +1538,7 @@ impl SessionManager {
             .and_then(|e| e.pending_rotation.take())
     }
 
+    #[cfg(test)]
     fn materialize_auto_checkpoint(
         &self,
         session_id: &str,
@@ -1530,7 +1550,9 @@ impl SessionManager {
         let cfg = self.context_config_policy();
         let parent_cp_id = self.active_checkpoint_for_session(session_id);
         let pins = self.snapshot_pins(session_id);
-        let digest_rev = channel_id.and_then(|ch| self.comms.room_digest_rev(ch));
+        let (digest_rev, digest_snapshot) = channel_id
+            .map(|ch| self.comms.room_digest_info(ch))
+            .unwrap_or((None, None));
         store.create_context_checkpoint(crate::store::context::CreateCheckpointRequest {
             session_id: session_id.to_owned(),
             channel_id: channel_id.map(ToOwned::to_owned),
@@ -1539,11 +1561,308 @@ impl SessionManager {
             brief: String::new(),
             pins,
             digest_rev,
+            digest_snapshot,
+            brief_source: None,
             recent_full_frames: cfg.context.recent_full_frames,
             max_seed_tokens: cfg.context.max_seed_tokens,
             trigger: crate::store::context::CheckpointTrigger::AutoThreshold,
             created_at_ms: now_ms(),
         })
+    }
+
+    fn auto_brief_eligible(&self, cfg: &crate::config::CantConfig) -> bool {
+        #[cfg(test)]
+        {
+            if self.auto_brief_hook.read().unwrap().is_some() {
+                return true;
+            }
+            if self.config_path_override.read().unwrap().is_none() {
+                return false;
+            }
+        }
+        !cfg.llm.is_empty() && cfg.validated_llm().is_ok()
+    }
+
+    async fn generate_auto_brief_text(
+        &self,
+        cfg: &crate::config::CantConfig,
+        input: &str,
+    ) -> Option<String> {
+        #[cfg(test)]
+        {
+            let hook = self.auto_brief_hook.read().unwrap().clone();
+            if let Some(hook) = hook {
+                return match hook(input.to_owned()).await {
+                    Ok(Some(text)) => crate::capabilities::llm::sanitize_auto_brief_text(&text),
+                    Ok(None) | Err(_) => None,
+                };
+            }
+            if self.config_path_override.read().unwrap().is_none() {
+                return None;
+            }
+        }
+        if cfg.llm.is_empty() {
+            return None;
+        }
+        let Ok(llm_cfg) = cfg.validated_llm() else {
+            return None;
+        };
+        const AUTO_BRIEF_PROMPT: &str = "Write a tight 3-5 line plain-text handoff brief (<= 550 chars, no markdown heading) for resuming this session after an automatic context checkpoint. Cover: (1) current goal/task, (2) key progress, decisions, and unresolved errors, (3) immediate next step. Preserve concrete file paths, IDs, and error details; omit filler.";
+        match crate::capabilities::llm::generate_auto_brief(llm_cfg, AUTO_BRIEF_PROMPT, input).await
+        {
+            Ok(Some(brief)) => Some(brief),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn build_auto_brief_input(
+        store: &StateStore,
+        session_id: &str,
+        parent_cp_id: Option<&str>,
+        digest_snapshot: Option<&str>,
+    ) -> Option<String> {
+        const MAX_INPUT_BYTES: usize = 6_000;
+        let frames = store
+            .list_context_frames(
+                session_id,
+                parent_cp_id.map(ToOwned::to_owned),
+                None,
+                None,
+                40,
+            )
+            .ok()?;
+        if frames.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(pid) = parent_cp_id {
+            if let Ok(Some(cp)) = store.get_context_checkpoint(pid) {
+                let b = crate::pool::runtime::redact(cp.brief.trim().to_owned());
+                if !b.is_empty() {
+                    lines.push(format!("Prior brief ({pid}): {b}"));
+                }
+            }
+        }
+        if let Some(snap) = digest_snapshot.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!(
+                "Room digest: {}",
+                crate::pool::runtime::redact(snap.to_owned())
+            ));
+        }
+
+        // Hydrate up to 3 most-recent User/Assistant/pinned frames for richer excerpts.
+        let mut hydrate_indices: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| {
+                m.pinned
+                    || matches!(
+                        m.kind,
+                        crate::store::context::FrameKind::User
+                            | crate::store::context::FrameKind::Assistant
+                    )
+            })
+            .take(3)
+            .map(|(i, _)| i)
+            .collect();
+        hydrate_indices.sort_unstable();
+        let hydrate_set: HashSet<usize> = hydrate_indices.into_iter().collect();
+
+        lines.push("Recent context frames:".into());
+        for (idx, m) in frames.iter().enumerate() {
+            let mut tags: Vec<&str> = Vec::new();
+            if m.pinned {
+                tags.push("pinned");
+            }
+            if m.refs
+                .as_ref()
+                .and_then(|r| r.get("isError"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                tags.push("error");
+            } else if let Some(status) = m
+                .refs
+                .as_ref()
+                .and_then(|r| r.get("status"))
+                .and_then(serde_json::Value::as_str)
+            {
+                if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("lost") {
+                    tags.push(status);
+                }
+            }
+            let tag_str = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(","))
+            };
+            let detail = if hydrate_set.contains(&idx) {
+                store
+                    .get_context_frame(&m.id)
+                    .ok()
+                    .flatten()
+                    .map(|f| {
+                        let clean = crate::pool::runtime::redact(f.body);
+                        let compact: String =
+                            clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if compact.chars().count() > 300 {
+                            let mut s: String = compact.chars().take(299).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            compact
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| crate::pool::runtime::redact(m.summary.clone()))
+            } else {
+                crate::pool::runtime::redact(m.summary.clone())
+            };
+            lines.push(format!(
+                "- {} #{}{tag_str}: {detail}",
+                m.kind.as_str(),
+                m.seq
+            ));
+        }
+
+        let mut out = lines.join("\n");
+        if out.len() > MAX_INPUT_BYTES {
+            let mut end = MAX_INPUT_BYTES;
+            while end > 0 && !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+        }
+        Some(out)
+    }
+
+    fn auto_checkpoint_live_parent(
+        &self,
+        session_id: &str,
+        runtime_gen: u64,
+        stop: &CancellationToken,
+    ) -> Option<Option<String>> {
+        if stop.is_cancelled() {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap();
+        let entry = inner.sessions.get(session_id)?;
+        if entry.runtime.generation != runtime_gen
+            || entry.summary.status == SessionStatus::Stopped
+            || entry.runtime.live.is_none()
+            || entry.runtime.auto_paused
+            || entry.pending_rotation.is_some()
+        {
+            return None;
+        }
+        Some(entry.summary.active_checkpoint_id.clone())
+    }
+
+    /// Asynchronously materialize an `auto_threshold` checkpoint without holding any session or
+    /// store locks across the optional small-agent auto-brief call. Rechecks cancellation and
+    /// session liveness before committing so stopped/reset sessions are never rotated.
+    async fn materialize_auto_checkpoint_async(
+        &self,
+        session_id: &str,
+        channel_id: Option<&str>,
+        runtime_gen: u64,
+        stop: &CancellationToken,
+    ) -> Result<Option<crate::store::context::ContextCheckpoint>, String> {
+        let Some(ref store) = self.store else {
+            return Err("No state store configured for auto-checkpoint".into());
+        };
+        let Some(parent_cp_id) = self.auto_checkpoint_live_parent(session_id, runtime_gen, stop)
+        else {
+            return Ok(None);
+        };
+        let cfg = self.context_config_policy();
+        let (_, initial_digest_snapshot) = channel_id
+            .map(|ch| self.comms.room_digest_info(ch))
+            .unwrap_or((None, None));
+
+        let auto_brief = if self.auto_brief_eligible(&cfg) {
+            let store_clone = Arc::clone(store);
+            let sid_owned = session_id.to_owned();
+            let parent_owned = parent_cp_id.clone();
+            let snap_owned = initial_digest_snapshot.clone();
+            let brief_input = tokio::task::spawn_blocking(move || {
+                Self::build_auto_brief_input(
+                    &store_clone,
+                    &sid_owned,
+                    parent_owned.as_deref(),
+                    snap_owned.as_deref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(input) = brief_input {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(None),
+                    res = self.generate_auto_brief_text(&cfg, &input) => res,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Recheck cancellation and liveness after awaiting small-agent brief so a stopped,
+        // deleted, reset, or manually rotated session is never checkpointed or resurrected.
+        let Some(parent_cp_id) = self.auto_checkpoint_live_parent(session_id, runtime_gen, stop)
+        else {
+            return Ok(None);
+        };
+        let pins = self.snapshot_pins(session_id);
+        let (digest_rev, digest_snapshot) = channel_id
+            .map(|ch| self.comms.room_digest_info(ch))
+            .unwrap_or((None, None));
+        let brief_source = auto_brief
+            .as_ref()
+            .map(|_| cant_protocol::daemon::CheckpointBriefSource::AutoBrief);
+        let req = crate::store::context::CreateCheckpointRequest {
+            session_id: session_id.to_owned(),
+            channel_id: channel_id.map(ToOwned::to_owned),
+            parent_cp_id: parent_cp_id.clone(),
+            since_cp_id: parent_cp_id,
+            brief: auto_brief.unwrap_or_default(),
+            pins,
+            digest_rev,
+            digest_snapshot,
+            brief_source,
+            recent_full_frames: cfg.context.recent_full_frames,
+            max_seed_tokens: cfg.context.max_seed_tokens,
+            trigger: crate::store::context::CheckpointTrigger::AutoThreshold,
+            created_at_ms: now_ms(),
+        };
+        let store_clone = Arc::clone(store);
+        let cp = tokio::task::spawn_blocking(move || store_clone.create_context_checkpoint(req))
+            .await
+            .map_err(|e| format!("auto-checkpoint worker join error: {e}"))??;
+        Ok(Some(cp))
+    }
+
+    pub(crate) fn record_checkpoint_telemetry(
+        &self,
+        session_id: &str,
+        telemetry: cant_protocol::daemon::CheckpointTelemetry,
+        emit_update: bool,
+    ) {
+        let updated = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            entry.summary.last_checkpoint_stats = Some(telemetry);
+            emit_update.then(|| entry.summary.clone())
+        };
+        if let Some(summary) = updated {
+            self.emit(session_id, DaemonEvent::SessionUpdated { session: summary });
+        }
     }
 
     /// Schedule a clean deferred idle-boundary rotation to `checkpoint_id`.
@@ -1626,7 +1945,14 @@ impl SessionManager {
         entry.summary.context_usage = None;
         entry.summary.resume_mode = None;
         entry.resume_mode = None;
-        entry.summary.active_checkpoint_id = Some(checkpoint_id);
+        entry.summary.active_checkpoint_id = Some(checkpoint_id.clone());
+        if let Some(ref store) = self.store {
+            if let Ok(Some(cp)) = store.get_context_checkpoint(&checkpoint_id) {
+                if cp.session_id == session_id {
+                    entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                }
+            }
+        }
         entry.checkpoint_seed_pending = true;
         entry.pending_rotation = None;
         let summary = entry.summary.clone();
@@ -1722,7 +2048,14 @@ impl SessionManager {
             entry.summary.resume_mode = None;
             entry.resume_mode = None;
             entry.sample_origin = None;
-            entry.summary.active_checkpoint_id = Some(target_cp_id);
+            entry.summary.active_checkpoint_id = Some(target_cp_id.clone());
+            if let Some(ref store) = mgr.store {
+                if let Ok(Some(cp)) = store.get_context_checkpoint(&target_cp_id) {
+                    if cp.session_id == session_id {
+                        entry.summary.last_checkpoint_stats = Some(cp.telemetry());
+                    }
+                }
+            }
             entry.checkpoint_seed_pending = true;
             entry.pending_rotation = None;
             let mut saved = Reservations::new();
@@ -2823,7 +3156,7 @@ impl SessionManager {
             }
         }
 
-        let active_checkpoint_id = if let Some((src_cp_id, src_sid)) = branch_source {
+        let cloned_checkpoint = if let Some((src_cp_id, src_sid)) = branch_source {
             let store = self
                 .store
                 .as_ref()
@@ -2835,7 +3168,7 @@ impl SessionManager {
                 channel_id.clone(),
                 now_ms(),
             ) {
-                Ok(cloned) => Some(cloned.id),
+                Ok(cloned) => Some(cloned),
                 Err(e) => {
                     drop(push_guard);
                     if channel_id.is_some() {
@@ -2847,6 +3180,8 @@ impl SessionManager {
         } else {
             None
         };
+        let active_checkpoint_id = cloned_checkpoint.as_ref().map(|c| c.id.clone());
+        let last_checkpoint_stats = cloned_checkpoint.as_ref().map(|c| c.telemetry());
 
         let ctx_cfg = self.context_config_policy();
         let mut summary = SessionSummary {
@@ -2867,6 +3202,7 @@ impl SessionManager {
             context_usage: None,
             active_checkpoint_id: active_checkpoint_id.clone(),
             auto_rotate_percent: None,
+            last_checkpoint_stats,
         };
         Self::enrich_summary_with(&ctx_cfg, &mut summary, false);
 
@@ -3422,6 +3758,10 @@ impl SessionManager {
                     None
                 }
             });
+            let (digest_rev, digest_snapshot) = self
+                .room_channel_for_session(session_id)
+                .map(|ch| self.comms.room_digest_info(&ch))
+                .unwrap_or((None, None));
             let opts = crate::store::context::SliceOptions {
                 recent_full_frames: cfg.context.recent_full_frames,
                 max_seed_tokens: cfg.context.max_seed_tokens,
@@ -3429,9 +3769,8 @@ impl SessionManager {
                 brief: None,
                 prior_brief,
                 pins: Some(self.snapshot_pins(session_id)),
-                digest_rev: self
-                    .room_channel_for_session(session_id)
-                    .and_then(|ch| self.comms.room_digest_rev(&ch)),
+                digest_rev,
+                digest_snapshot,
                 carry_pinned: true,
                 exclude_turn_seq: Some(exclude_turn_seq),
             };
@@ -4514,11 +4853,17 @@ impl SessionManager {
                                                     .await;
                                                 }
                                             }
-                                            match mgr.materialize_auto_checkpoint(
-                                                &session_id,
-                                                channel_id.as_deref(),
-                                            ) {
-                                                Ok(cp) => Some(cp.id),
+                                            match mgr
+                                                .materialize_auto_checkpoint_async(
+                                                    &session_id,
+                                                    channel_id.as_deref(),
+                                                    runtime_gen,
+                                                    &stop,
+                                                )
+                                                .await
+                                            {
+                                                Ok(Some(cp)) => Some(cp.id),
+                                                Ok(None) => None,
                                                 Err(e) => {
                                                     eprintln!(
                                                         "cant auto-checkpoint error for {session_id}: {e}"
@@ -5503,6 +5848,7 @@ impl SessionManager {
         entry.summary.last_turn_metrics = None;
         entry.summary.context_usage = None;
         entry.summary.active_checkpoint_id = None;
+        entry.summary.last_checkpoint_stats = None;
         entry.checkpoint_seed_pending = false;
         entry.pending_rotation = None;
         let ctx_cfg = self.context_config_policy();

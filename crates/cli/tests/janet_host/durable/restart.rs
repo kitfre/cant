@@ -303,6 +303,7 @@ async fn seed(d: &mut Disk, case: Case) {
         [(bump) (current) (length (workspace/pins))]"#
                 .into(),
             inputs: [("key".into(), "value".into())].into(),
+            tool_summary: None,
         })
         .await;
     assert_eq!(envelope(&setup)["preview"], r#"(1 "value" 1)"#);

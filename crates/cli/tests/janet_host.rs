@@ -231,6 +231,7 @@ done
         self.run(ReplRequest::Eval {
             code: code.into(),
             inputs: Default::default(),
+            tool_summary: None,
         })
         .await
     }
@@ -701,6 +702,7 @@ async fn multi_form_files_and_literal_inputs() {
                 ("雪\0".into(), "".into()),
             ]
             .into(),
+            tool_summary: None,
         })
         .await;
     assert_eq!(envelope(&reply)["type"], "struct");
@@ -710,6 +712,7 @@ async fn multi_form_files_and_literal_inputs() {
         .run(ReplRequest::Eval {
             code: r#"(def prior (body)) (error "stop") (files/read "index.txt")"#.into(),
             inputs: [("body".into(), "saved".into())].into(),
+            tool_summary: None,
         })
         .await;
     assert!(
@@ -804,6 +807,7 @@ async fn host_bounds_preview_and_error_text() {
     let source = |code: &str, text: String| ReplRequest::Eval {
         code: code.into(),
         inputs: [("x".into(), text)].into(),
+        tool_summary: None,
     };
     let hostile = "demo\n\r\x1b[2J\u{202e}\0";
     let r = g.run(source(r#"(get inputs "x")"#, hostile.into())).await;

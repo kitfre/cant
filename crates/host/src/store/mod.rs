@@ -234,7 +234,7 @@ pub enum StoreOp {
         channel_id: String,
         watch_id: String,
     },
-    UpsertSession(SessionRow),
+    UpsertSession(Box<SessionRow>),
     StopSession(String),
     DeleteSession(String),
     InsertTurn {
@@ -2641,6 +2641,7 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
                         context_usage,
                         active_checkpoint_id,
                         auto_rotate_percent: None,
+                        last_checkpoint_stats: None,
                     },
                     daemon_epoch_id: r.get(10)?,
                     driver_handle_json: r.get(11)?,
@@ -2671,8 +2672,15 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         .collect::<Result<HashMap<_, _>, _>>()
         .map_err(|e| format!("read imported sessions: {e}"))?;
     let mut sessions = Vec::with_capacity(rows.len());
-    for (left_room, recovery_attempted_seq, row) in rows {
+    for (left_room, recovery_attempted_seq, mut row) in rows {
         let sid = row.summary.id.clone();
+        if let Some(cp_id) = row.summary.active_checkpoint_id.as_deref() {
+            if let Ok(Some(cp)) = context::get_checkpoint(conn, cp_id) {
+                if cp.session_id == sid {
+                    row.summary.last_checkpoint_stats = Some(cp.telemetry());
+                }
+            }
+        }
         let mut interrupted_audience = TurnAudience::Coordination;
         let turns = {
             let mut tstmt = conn
@@ -3227,7 +3235,7 @@ mod tests {
                     timestamp_ms: old_ts,
                 },
             });
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: "sess_abc".into(),
                     channel_id: Some("ch-3".into()),
@@ -3246,6 +3254,7 @@ mod tests {
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: Some("{\"piSessionFile\":\"/tmp/a.jsonl\"}".into()),
@@ -3257,7 +3266,7 @@ mod tests {
                 created_at: old_ts,
                 updated_at: old_ts,
                 checkpoint_seed_pending: false,
-            }));
+            })));
             store.send(StoreOp::InsertActivity {
                 session_id: "sess_abc".into(),
                 turn_seq: 1,
@@ -3329,7 +3338,7 @@ mod tests {
                 ("sess_busy", SessionStatus::Running, Some(7)),
                 ("sess_stop", SessionStatus::Stopped, None),
             ] {
-                store.send(StoreOp::UpsertSession(SessionRow {
+                store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                     summary: SessionSummary {
                         id: sid.into(),
                         channel_id: Some("ch-1".into()),
@@ -3348,6 +3357,7 @@ mod tests {
                         context_usage: None,
                         active_checkpoint_id: None,
                         auto_rotate_percent: None,
+                        last_checkpoint_stats: None,
                     },
                     daemon_epoch_id: Some(ep.clone()),
                     driver_handle_json: None,
@@ -3359,7 +3369,7 @@ mod tests {
                     created_at: ts,
                     updated_at: ts,
                     checkpoint_seed_pending: false,
-                }));
+                })));
             }
             store.flush();
             store.shutdown();
@@ -4036,6 +4046,7 @@ mod tests {
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: None,
                 driver_handle_json: None,
@@ -4100,12 +4111,12 @@ mod tests {
                 timestamp_ms: old_ts,
             },
         });
-        store.send(StoreOp::UpsertSession(make_session(
+        store.send(StoreOp::UpsertSession(Box::new(make_session(
             "sess_idle_eph",
             "ch-expired",
             SessionStatus::Idle,
             None,
-        )));
+        ))));
         let pi_file = store.pi_session_path("sess_idle_eph").unwrap();
         std::fs::write(&pi_file, "session-log").unwrap();
 
@@ -4134,12 +4145,12 @@ mod tests {
             false,
             old_ts,
         )));
-        store.send(StoreOp::UpsertSession(make_session(
+        store.send(StoreOp::UpsertSession(Box::new(make_session(
             "sess_running",
             "ch-running",
             SessionStatus::Running,
             None,
-        )));
+        ))));
         // 6. Old ephemeral room with interrupted turn (MUST NOT expire).
         store.send(StoreOp::UpsertChannel(make_channel(
             "ch-interrupted",
@@ -4147,22 +4158,22 @@ mod tests {
             false,
             old_ts,
         )));
-        store.send(StoreOp::UpsertSession(make_session(
+        store.send(StoreOp::UpsertSession(Box::new(make_session(
             "sess_interrupted",
             "ch-interrupted",
             SessionStatus::Hibernated,
             Some(1),
-        )));
+        ))));
         // 7. Old ephemeral room with waiting_permission session (MUST NOT expire).
         store.send(StoreOp::UpsertChannel(make_channel(
             "ch-perm", true, false, old_ts,
         )));
-        store.send(StoreOp::UpsertSession(make_session(
+        store.send(StoreOp::UpsertSession(Box::new(make_session(
             "sess_perm",
             "ch-perm",
             SessionStatus::WaitingPermission,
             None,
-        )));
+        ))));
         store.flush();
 
         // Dry run counts only ch-expired without deleting.
@@ -4642,7 +4653,7 @@ mod tests {
             let (store, notice) = StateStore::open(&cfg).expect("open store");
             assert!(notice.is_none());
             store
-                .commit(StoreOp::UpsertSession(SessionRow {
+                .commit(StoreOp::UpsertSession(Box::new(SessionRow {
                     summary: SessionSummary {
                         id: "sess-metrics".into(),
                         channel_id: None,
@@ -4661,6 +4672,7 @@ mod tests {
                         context_usage: None,
                         active_checkpoint_id: None,
                         auto_rotate_percent: None,
+                        last_checkpoint_stats: None,
                     },
                     daemon_epoch_id: None,
                     driver_handle_json: None,
@@ -4672,7 +4684,7 @@ mod tests {
                     created_at: 100,
                     updated_at: 100,
                     checkpoint_seed_pending: false,
-                }))
+                })))
                 .unwrap();
             for (seq, role, text, metrics) in [
                 (1, "user", "prompt 1", None),

@@ -159,6 +159,7 @@ read -r frame
         let eval = || ReplRequest::Eval {
             code: "example()".into(),
             inputs: Default::default(),
+            tool_summary: None,
         };
         let reply = manager.run(key.clone(), eval()).await.unwrap();
         assert!(!reply.is_error, "{}", reply.text);
@@ -225,6 +226,7 @@ read -r frame
                 ReplRequest::Eval {
                     code: "example()".into(),
                     inputs: Default::default(),
+                    tool_summary: None,
                 },
             )
             .await

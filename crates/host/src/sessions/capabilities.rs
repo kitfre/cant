@@ -406,6 +406,36 @@ fn session_summary_schema() -> Value {
             },
             "activeCheckpointId": { "type": "string" },
             "autoRotatePercent": { "type": "integer", "minimum": 1, "maximum": 99 },
+            "lastCheckpointStats": {
+                "type": "object",
+                "required": [
+                    "checkpointId",
+                    "trigger",
+                    "seedTokens",
+                    "fullCount",
+                    "stubCount",
+                    "foldedCount",
+                    "burstFoldedCount",
+                    "pinsCount",
+                    "briefSource",
+                    "digestInlined"
+                ],
+                "properties": {
+                    "checkpointId": { "type": "string" },
+                    "trigger": { "type": "string" },
+                    "seedTokens": { "type": "integer" },
+                    "fullCount": { "type": "integer" },
+                    "stubCount": { "type": "integer" },
+                    "foldedCount": { "type": "integer" },
+                    "burstFoldedCount": { "type": "integer" },
+                    "pinsCount": { "type": "integer" },
+                    "briefSource": {
+                        "type": "string",
+                        "enum": ["manual", "auto_brief", "carried", "empty"]
+                    },
+                    "digestInlined": { "type": "boolean" }
+                }
+            },
             "contextUsage": {
                 "type": "object",
                 "required": ["usedTokens", "contextWindow", "source", "updatedAtMs"],
@@ -776,17 +806,36 @@ fn session_summary_schema_tracks_serialized_fields() {
     summary.context_usage = Some(usage.with_compaction_ceiling(90.try_into().unwrap(), Observed));
     summary.active_checkpoint_id = Some("checkpoint-demo".into());
     summary.auto_rotate_percent = Some(80);
+    summary.last_checkpoint_stats = Some(cant_protocol::daemon::CheckpointTelemetry {
+        checkpoint_id: "checkpoint-demo".into(),
+        trigger: "auto_threshold".into(),
+        seed_tokens: 420,
+        full_count: 3,
+        stub_count: 7,
+        folded_count: 1,
+        burst_folded_count: 5,
+        pins_count: 2,
+        brief_source: cant_protocol::daemon::CheckpointBriefSource::AutoBrief,
+        digest_inlined: true,
+    });
     let full = json!(summary);
     let schema = session_summary_schema();
     let context = &schema["properties"]["contextUsage"];
+    let stats = &schema["properties"]["lastCheckpointStats"];
     for (meta, sparse, populated) in [
         (&schema, sparse_summary, &full),
         (context, sparse_usage, &full["contextUsage"]),
+        (
+            stats,
+            json!(summary.last_checkpoint_stats.as_ref().unwrap()),
+            &full["lastCheckpointStats"],
+        ),
     ] {
         for (key, value) in populated.as_object().unwrap() {
             let ty = match value {
                 Value::String(_) => "string",
                 Value::Number(n) if n.is_u64() => "integer",
+                Value::Bool(_) => "boolean",
                 Value::Array(_) => "array",
                 Value::Object(_) => "object",
                 _ => panic!("unexpected session field {key}: {value}"),

@@ -3,6 +3,7 @@
 use super::blobs::{middle_truncate_utf8, BlobStore};
 use super::record_blob_meta;
 use crate::pool::runtime::redact;
+use cant_protocol::daemon::{CheckpointBriefSource, CheckpointTelemetry};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -20,6 +21,10 @@ pub const MAX_CHECKPOINT_LIST_BRIEF_BYTES: usize = 256;
 const MAX_SUMMARY_CHARS: usize = 160;
 /// Maximum checkpoints retained per session (active & pending rotation targets are always kept).
 const MAX_CHECKPOINTS_PER_SESSION: usize = 100;
+/// Minimum contiguous run of unpinned non-error `ReplEval` stubs required to fold into one burst line.
+const REPL_BURST_MIN_LEN: usize = 3;
+/// Maximum byte length of an inlined `room/digest` snapshot line in checkpoint headers.
+const MAX_INLINE_DIGEST_BYTES: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -161,7 +166,13 @@ pub struct ContextCheckpointMeta {
     pub full_count: usize,
     pub stub_count: usize,
     pub folded_count: usize,
+    #[serde(default)]
+    pub burst_folded_count: usize,
     pub pins_count: usize,
+    #[serde(default)]
+    pub brief_source: CheckpointBriefSource,
+    #[serde(default)]
+    pub digest_inlined: bool,
     pub trigger: CheckpointTrigger,
     pub created_at_ms: u64,
 }
@@ -182,6 +193,12 @@ pub struct ContextCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_rev: Option<u64>,
     pub total_approx_tokens: usize,
+    #[serde(default)]
+    pub burst_folded_count: usize,
+    #[serde(default)]
+    pub brief_source: CheckpointBriefSource,
+    #[serde(default)]
+    pub digest_inlined: bool,
     pub trigger: CheckpointTrigger,
     pub created_at_ms: u64,
 }
@@ -204,6 +221,59 @@ impl ContextCheckpoint {
     pub fn pins_count(&self) -> usize {
         self.pins.as_object().map_or(0, Map::len)
     }
+
+    pub fn telemetry(&self) -> CheckpointTelemetry {
+        let (full_count, stub_count, folded_count) = self.counts();
+        CheckpointTelemetry {
+            checkpoint_id: self.id.clone(),
+            trigger: self.trigger.as_str().to_owned(),
+            seed_tokens: self.total_approx_tokens as u64,
+            full_count: full_count.min(u32::MAX as usize) as u32,
+            stub_count: stub_count.min(u32::MAX as usize) as u32,
+            folded_count: folded_count.min(u32::MAX as usize) as u32,
+            burst_folded_count: self.burst_folded_count.min(u32::MAX as usize) as u32,
+            pins_count: self.pins_count().min(u32::MAX as usize) as u32,
+            brief_source: self.brief_source,
+            digest_inlined: self.digest_inlined,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedCheckpointTelemetry {
+    #[serde(default)]
+    brief_source: CheckpointBriefSource,
+    #[serde(default)]
+    burst_folded_count: usize,
+    #[serde(default)]
+    digest_inlined: bool,
+}
+
+fn parse_persisted_telemetry(
+    raw: Option<&str>,
+    brief: &str,
+    trigger: CheckpointTrigger,
+    projected_seed: Option<&str>,
+) -> PersistedCheckpointTelemetry {
+    if let Some(json_str) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = serde_json::from_str::<PersistedCheckpointTelemetry>(json_str) {
+            return parsed;
+        }
+    }
+    let brief_source = if brief.trim().is_empty() {
+        CheckpointBriefSource::Empty
+    } else if trigger == CheckpointTrigger::Manual {
+        CheckpointBriefSource::Manual
+    } else {
+        CheckpointBriefSource::Carried
+    };
+    let digest_inlined = projected_seed.is_some_and(|s| s.contains("\nRoom digest: "));
+    PersistedCheckpointTelemetry {
+        brief_source,
+        burst_folded_count: 0,
+        digest_inlined,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +286,8 @@ pub struct SliceOptions {
     pub prior_brief: Option<(String, String)>,
     pub pins: Option<Map<String, Value>>,
     pub digest_rev: Option<u64>,
+    /// Optional compact, redacted `room/digest` snapshot to inline in the header when budget permits.
+    pub digest_snapshot: Option<String>,
     /// When `since_cp_id` is set, carry forward earlier `pinned = 1` frames as well.
     pub carry_pinned: bool,
     /// Optional turn sequence to exclude (used by non-native ContextReplay to omit the live claimed turn).
@@ -232,6 +304,7 @@ impl Default for SliceOptions {
             prior_brief: None,
             pins: None,
             digest_rev: None,
+            digest_snapshot: None,
             carry_pinned: false,
             exclude_turn_seq: None,
         }
@@ -247,6 +320,10 @@ pub struct SliceProjection {
     pub full_count: usize,
     pub stub_count: usize,
     pub folded_count: usize,
+    #[serde(default)]
+    pub burst_folded_count: usize,
+    #[serde(default)]
+    pub digest_inlined: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +335,8 @@ pub struct CreateCheckpointRequest {
     pub brief: String,
     pub pins: Map<String, Value>,
     pub digest_rev: Option<u64>,
+    pub digest_snapshot: Option<String>,
+    pub brief_source: Option<CheckpointBriefSource>,
     pub recent_full_frames: usize,
     pub max_seed_tokens: usize,
     pub trigger: CheckpointTrigger,
@@ -847,23 +926,99 @@ fn hydrate_selected_bodies(
     Ok(out)
 }
 
+fn repl_submission_or_seq(meta: &ContextFrameMeta) -> u64 {
+    meta.refs
+        .as_ref()
+        .and_then(|v| v.get("submissionId"))
+        .and_then(Value::as_u64)
+        .unwrap_or(meta.seq)
+}
+
+fn repl_status_tag(meta: &ContextFrameMeta) -> Option<&'static str> {
+    let refs = meta.refs.as_ref()?;
+    if refs.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Some("err");
+    }
+    match refs
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("error") => Some("err"),
+        Some("lost") => Some("lost"),
+        _ => None,
+    }
+}
+
+fn is_burst_foldable_repl(meta: &ContextFrameMeta) -> bool {
+    meta.kind == FrameKind::ReplEval && !meta.pinned && repl_status_tag(meta).is_none()
+}
+
+/// Strip legacy `[#46 ok] ` / `[#46 error] ` / `[#46 lost] ` / `[ok] ` prefixes from stored
+/// `ReplEval` summaries so `render_stub_line` never duplicates the submission/status tag.
+fn clean_repl_summary(summary: &str) -> &str {
+    let trimmed = summary.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            let tag = rest[..close].trim();
+            let looks_like_legacy_tag = tag
+                .split_whitespace()
+                .last()
+                .is_some_and(|w| matches!(w, "ok" | "error" | "lost"))
+                && tag
+                    .split_whitespace()
+                    .all(|w| matches!(w, "ok" | "error" | "lost") || w.starts_with('#'));
+            if looks_like_legacy_tag {
+                let after = rest[close + 1..].trim_start();
+                if !after.is_empty() {
+                    return after;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
 fn render_stub_line(meta: &ContextFrameMeta) -> String {
     let tok = format_tokens_short(meta.approx_tokens);
-    let label = match meta.kind {
+    let (label, summary) = match meta.kind {
         FrameKind::ReplEval => {
-            let sub = meta
-                .refs
-                .as_ref()
-                .and_then(|v| v.get("submissionId"))
-                .and_then(Value::as_u64)
-                .unwrap_or(meta.seq);
-            format!("repl #{sub}")
+            let sub = repl_submission_or_seq(meta);
+            let label = match repl_status_tag(meta) {
+                Some(tag) => format!("repl #{sub} {tag}"),
+                None => format!("repl #{sub}"),
+            };
+            (label, clean_repl_summary(&meta.summary))
         }
-        other => format!("{} #{}", other.as_str(), meta.seq),
+        other => (
+            format!("{} #{}", other.as_str(), meta.seq),
+            meta.summary.as_str(),
+        ),
     };
+    format!("[{label} · {tok} · {summary} -> read frame {}]", meta.id)
+}
+
+fn render_repl_burst_line(run: &[ContextFrameMeta]) -> String {
+    debug_assert!(!run.is_empty());
+    let first = &run[0];
+    let last = &run[run.len() - 1];
+    let first_sub = repl_submission_or_seq(first);
+    let last_sub = repl_submission_or_seq(last);
+    let sub_range = if first_sub == last_sub {
+        format!("#{first_sub}")
+    } else {
+        format!("#{first_sub}..#{last_sub}")
+    };
+    let total_tok: usize = run.iter().map(|m| m.approx_tokens).sum();
+    let tok = format_tokens_short(total_tok);
+    let last_summary = clean_repl_summary(&last.summary);
     format!(
-        "[{label} · {tok} · {} -> read frame {}]",
-        meta.summary, meta.id
+        "[repl {sub_range} ({} ok · {tok}) · last: {last_summary} -> frames {}..{}]",
+        run.len(),
+        first.id,
+        last.id
     )
 }
 
@@ -916,9 +1071,52 @@ fn render_full_block(meta: &ContextFrameMeta, body: &str, max_body_bytes: Option
     format!("{header}\n{rendered_body}")
 }
 
-fn build_header_text(opts: &SliceOptions, effective_max_bytes: usize) -> Result<String, String> {
+fn sanitize_inline_digest(raw: &str) -> Option<String> {
+    let redacted = redact(raw.trim().to_owned());
+    let mut out = String::with_capacity(redacted.len().min(MAX_INLINE_DIGEST_BYTES));
+    let mut prev_ws = false;
+    for ch in redacted.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.len() > MAX_INLINE_DIGEST_BYTES {
+        let mut end = MAX_INLINE_DIGEST_BYTES.saturating_sub('…'.len_utf8());
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    Some(out)
+}
+
+fn build_header_text(
+    opts: &SliceOptions,
+    effective_max_bytes: usize,
+    allow_digest_inline: bool,
+) -> Result<(String, bool), String> {
     let redacted_pins = opts.pins.as_ref().map(redact_pins);
-    let build = |include_pins_json: bool| -> String {
+    let sanitized_digest = allow_digest_inline
+        .then_some(opts.digest_snapshot.as_deref())
+        .flatten()
+        .and_then(sanitize_inline_digest);
+    let build = |include_pins_json: bool, include_digest_snapshot: bool| -> String {
         let mut lines = vec![format!("[context-checkpoint {}]", opts.header_label)];
         if let Some(ref brief) = opts.brief {
             let trimmed = redact(brief.trim().to_owned());
@@ -934,6 +1132,11 @@ fn build_header_text(opts: &SliceOptions, effective_max_bytes: usize) -> Result<
         }
         if let Some(rev) = opts.digest_rev {
             lines.push(format!("Room digest rev: r{rev}"));
+        }
+        if include_digest_snapshot {
+            if let Some(ref digest_line) = sanitized_digest {
+                lines.push(format!("Room digest: {digest_line}"));
+            }
         }
         if let Some(ref pins) = redacted_pins {
             if !pins.is_empty() {
@@ -959,13 +1162,19 @@ fn build_header_text(opts: &SliceOptions, effective_max_bytes: usize) -> Result<
         lines.join("\n")
     };
 
-    let full_header = build(true);
-    if full_header.len() <= effective_max_bytes {
-        return Ok(full_header);
+    if sanitized_digest.is_some() {
+        let with_digest = build(true, true);
+        if with_digest.len() <= effective_max_bytes {
+            return Ok((with_digest, true));
+        }
     }
-    let compact_header = build(false);
+    let full_header = build(true, false);
+    if full_header.len() <= effective_max_bytes {
+        return Ok((full_header, false));
+    }
+    let compact_header = build(false, false);
     if compact_header.len() <= effective_max_bytes {
-        return Ok(compact_header);
+        return Ok((compact_header, false));
     }
     Err(format!(
         "Context budget too small: maxTokens={} ({effective_max_bytes} bytes) cannot fit checkpoint header ({} bytes); increase maxTokens or shorten brief/pins.",
@@ -978,7 +1187,7 @@ fn omission_banner(omitted_count: usize) -> String {
     format!("[... {omitted_count} earlier frames omitted for token budget; browse the context log]")
 }
 
-/// Exact byte length of the rendered seed given per-frame part byte lengths.
+/// Exact byte length of the rendered seed given per-frame part byte lengths (without burst collapsing).
 fn total_seed_bytes(header_len: usize, omitted_count: usize, part_lens: &[Option<usize>]) -> usize {
     let mut count = 0usize;
     let mut sum = 0usize;
@@ -994,6 +1203,58 @@ fn total_seed_bytes(header_len: usize, omitted_count: usize, part_lens: &[Option
         header_len
     } else {
         // header + "\n\n[frames]\n" (11 bytes) + parts + "\n\n" * (count - 1)
+        header_len + 11 + sum + (count - 1) * 2
+    }
+}
+
+/// Exact byte length of the rendered seed accounting for contiguous unpinned ok `ReplEval` bursts.
+fn total_seed_bytes_with_bursts(
+    header_len: usize,
+    metas: &[ContextFrameMeta],
+    modes: &[FrameMode],
+    omitted: &HashSet<usize>,
+    stub_texts: &[String],
+    part_lens: &[Option<usize>],
+) -> usize {
+    let mut count = 0usize;
+    let mut sum = 0usize;
+    if !omitted.is_empty() {
+        count += 1;
+        sum += omission_banner(omitted.len()).len();
+    }
+    let mut i = 0usize;
+    while i < metas.len() {
+        if modes[i] == FrameMode::Stub && !omitted.contains(&i) && is_burst_foldable_repl(&metas[i])
+        {
+            let mut j = i + 1;
+            while j < metas.len()
+                && modes[j] == FrameMode::Stub
+                && !omitted.contains(&j)
+                && is_burst_foldable_repl(&metas[j])
+            {
+                j += 1;
+            }
+            if j - i >= REPL_BURST_MIN_LEN {
+                count += 1;
+                sum += render_repl_burst_line(&metas[i..j]).len();
+            } else {
+                for stub in &stub_texts[i..j] {
+                    count += 1;
+                    sum += stub.len();
+                }
+            }
+            i = j;
+        } else {
+            if let Some(len) = part_lens[i] {
+                count += 1;
+                sum += len;
+            }
+            i += 1;
+        }
+    }
+    if count == 0 {
+        header_len
+    } else {
         header_len + 11 + sum + (count - 1) * 2
     }
 }
@@ -1038,8 +1299,8 @@ fn project_with_loader(
     }
     // Since approx_tokens(b) = (b + 3) / 4, b <= max_seed_tokens * 4 guarantees approx_tokens(b) <= max_seed_tokens.
     let effective_max_bytes = opts.max_seed_tokens.saturating_mul(4).min(MAX_SEED_BYTES);
-    let header_text = build_header_text(opts, effective_max_bytes)?;
-    let header_len = header_text.len();
+    let (mut header_text, mut digest_inlined) = build_header_text(opts, effective_max_bytes, true)?;
+    let mut header_len = header_text.len();
 
     let mut folded_sources: HashSet<String> = HashSet::new();
     for m in metas {
@@ -1122,19 +1383,13 @@ fn project_with_loader(
 
     // Pre-hydration mandatory lower-bound check: reject impossible pinned or mandatory budgets
     // using metadata alone BEFORE calling `load_bodies` (zero wasted SQLite/blob hydrations!).
+    // If the inlined `room/digest` snapshot pushes pinned/mandatory frames over budget, drop the
+    // inlined digest text cleanly before failing so tight budgets never regress.
     let pinned_min_lens: Vec<Option<usize>> = metas
         .iter()
         .enumerate()
         .map(|(i, m)| m.pinned.then_some(full_header_lens[i] + m.byte_len))
         .collect();
-    let pinned_min_bytes = total_seed_bytes(header_len, 0, &pinned_min_lens);
-    if pinned_min_bytes > effective_max_bytes {
-        return Err(format!(
-            "Context budget exceeded: pinned frames and mandatory header require ~{} tokens ({pinned_min_bytes} bytes), exceeding hard limit of {} tokens ({effective_max_bytes} bytes); unpin frames or increase maxTokens.",
-            approx_tokens(pinned_min_bytes),
-            approx_tokens(effective_max_bytes),
-        ));
-    }
     let mandatory_min_lens: Vec<Option<usize>> = metas
         .iter()
         .enumerate()
@@ -1150,7 +1405,28 @@ fn project_with_loader(
             }
         })
         .collect();
-    let mandatory_min_bytes = total_seed_bytes(header_len, 0, &mandatory_min_lens);
+
+    let mut pinned_min_bytes = total_seed_bytes(header_len, 0, &pinned_min_lens);
+    let mut mandatory_min_bytes = total_seed_bytes(header_len, 0, &mandatory_min_lens);
+    if digest_inlined
+        && (pinned_min_bytes > effective_max_bytes || mandatory_min_bytes > effective_max_bytes)
+    {
+        if let Ok((fallback_header, _)) = build_header_text(opts, effective_max_bytes, false) {
+            header_text = fallback_header;
+            header_len = header_text.len();
+            digest_inlined = false;
+            pinned_min_bytes = total_seed_bytes(header_len, 0, &pinned_min_lens);
+            mandatory_min_bytes = total_seed_bytes(header_len, 0, &mandatory_min_lens);
+        }
+    }
+
+    if pinned_min_bytes > effective_max_bytes {
+        return Err(format!(
+            "Context budget exceeded: pinned frames and mandatory header require ~{} tokens ({pinned_min_bytes} bytes), exceeding hard limit of {} tokens ({effective_max_bytes} bytes); unpin frames or increase maxTokens.",
+            approx_tokens(pinned_min_bytes),
+            approx_tokens(effective_max_bytes),
+        ));
+    }
     if mandatory_min_bytes > effective_max_bytes {
         return Err(format!(
             "Context budget exceeded: mandatory header and protected frames require at least ~{} tokens ({mandatory_min_bytes} bytes), exceeding hard limit of {} tokens ({effective_max_bytes} bytes); fold/unpin frames or increase maxTokens.",
@@ -1171,10 +1447,11 @@ fn project_with_loader(
         })
         .collect();
 
-    let mut total_bytes = total_seed_bytes(header_len, 0, &part_lens);
+    let mut total_bytes =
+        total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &stub_texts, &part_lens);
 
     // Pass 1 (metadata-only): Demote oldest non-pinned Full ReplEval / Assistant frames to Stub
-    // (skipping demotions that would grow the rendered frame).
+    // (skipping demotions that would grow the rendered seed).
     if total_bytes > effective_max_bytes {
         for i in 0..metas.len() {
             if total_bytes <= effective_max_bytes {
@@ -1183,11 +1460,24 @@ fn project_with_loader(
             if modes[i] == FrameMode::Full
                 && !metas[i].pinned
                 && matches!(metas[i].kind, FrameKind::ReplEval | FrameKind::Assistant)
-                && stub_texts[i].len() < part_lens[i].unwrap_or(usize::MAX)
             {
+                let prev_len = part_lens[i];
                 modes[i] = FrameMode::Stub;
                 part_lens[i] = Some(stub_texts[i].len());
-                total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
+                let candidate = total_seed_bytes_with_bursts(
+                    header_len,
+                    metas,
+                    &modes,
+                    &omitted,
+                    &stub_texts,
+                    &part_lens,
+                );
+                if candidate < total_bytes {
+                    total_bytes = candidate;
+                } else {
+                    modes[i] = FrameMode::Full;
+                    part_lens[i] = prev_len;
+                }
             }
         }
     }
@@ -1206,7 +1496,14 @@ fn project_with_loader(
             {
                 modes[i] = FrameMode::Stub;
                 part_lens[i] = Some(stub_texts[i].len());
-                total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
+                total_bytes = total_seed_bytes_with_bursts(
+                    header_len,
+                    metas,
+                    &modes,
+                    &omitted,
+                    &stub_texts,
+                    &part_lens,
+                );
             }
         }
     }
@@ -1221,7 +1518,14 @@ fn project_with_loader(
             if modes[i] == FrameMode::Stub && !mandatory_protected[i] && !omitted.contains(&i) {
                 omitted.insert(i);
                 part_lens[i] = None;
-                total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
+                total_bytes = total_seed_bytes_with_bursts(
+                    header_len,
+                    metas,
+                    &modes,
+                    &omitted,
+                    &stub_texts,
+                    &part_lens,
+                );
             }
         }
     }
@@ -1247,7 +1551,8 @@ fn project_with_loader(
             rendered_full.insert(i, block);
         }
     }
-    total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
+    total_bytes =
+        total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &stub_texts, &part_lens);
 
     // Pass 4 (exact bytes): If non-pinned Full frames (e.g. large protected user turns) still push over
     // budget, shrink to bounded retrievable excerpts or demote to retrievable Stubs with a frame ID.
@@ -1263,10 +1568,23 @@ fn project_with_loader(
                 let stub_len = stub_texts[i].len();
                 let target_block_len = cur_len.saturating_sub(excess);
                 if target_block_len <= stub_len || target_block_len <= header_overhead + 64 {
-                    if stub_len < cur_len {
-                        modes[i] = FrameMode::Stub;
+                    let prev_len = part_lens[i];
+                    modes[i] = FrameMode::Stub;
+                    part_lens[i] = Some(stub_len);
+                    let candidate = total_seed_bytes_with_bursts(
+                        header_len,
+                        metas,
+                        &modes,
+                        &omitted,
+                        &stub_texts,
+                        &part_lens,
+                    );
+                    if candidate < total_bytes {
                         rendered_full.remove(&i);
-                        part_lens[i] = Some(stub_len);
+                        total_bytes = candidate;
+                    } else {
+                        modes[i] = FrameMode::Full;
+                        part_lens[i] = prev_len;
                     }
                 } else {
                     let target_body_cap = target_block_len - header_overhead;
@@ -1278,9 +1596,16 @@ fn project_with_loader(
                     if shortened.len() < cur_len {
                         part_lens[i] = Some(shortened.len());
                         rendered_full.insert(i, shortened);
+                        total_bytes = total_seed_bytes_with_bursts(
+                            header_len,
+                            metas,
+                            &modes,
+                            &omitted,
+                            &stub_texts,
+                            &part_lens,
+                        );
                     }
                 }
-                total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
             }
         }
     }
@@ -1295,8 +1620,33 @@ fn project_with_loader(
             if modes[i] == FrameMode::Stub && !mandatory_protected[i] && !omitted.contains(&i) {
                 omitted.insert(i);
                 part_lens[i] = None;
-                total_bytes = total_seed_bytes(header_len, omitted.len(), &part_lens);
+                total_bytes = total_seed_bytes_with_bursts(
+                    header_len,
+                    metas,
+                    &modes,
+                    &omitted,
+                    &stub_texts,
+                    &part_lens,
+                );
             }
+        }
+    }
+
+    // Final safety valve: if an inlined `room/digest` snapshot still leaves mandatory frames over
+    // budget after exact body hydration, drop the inlined digest text cleanly before failing.
+    if total_bytes > effective_max_bytes && digest_inlined {
+        if let Ok((fallback_header, _)) = build_header_text(opts, effective_max_bytes, false) {
+            header_text = fallback_header;
+            header_len = header_text.len();
+            digest_inlined = false;
+            total_bytes = total_seed_bytes_with_bursts(
+                header_len,
+                metas,
+                &modes,
+                &omitted,
+                &stub_texts,
+                &part_lens,
+            );
         }
     }
 
@@ -1317,8 +1667,57 @@ fn project_with_loader(
     let mut full_count = 0usize;
     let mut stub_count = 0usize;
     let mut folded_count = 0usize;
+    let mut burst_folded_count = 0usize;
 
-    for (i, m) in metas.iter().enumerate() {
+    let mut i = 0usize;
+    while i < metas.len() {
+        if modes[i] == FrameMode::Stub && !omitted.contains(&i) && is_burst_foldable_repl(&metas[i])
+        {
+            let mut j = i + 1;
+            while j < metas.len()
+                && modes[j] == FrameMode::Stub
+                && !omitted.contains(&j)
+                && is_burst_foldable_repl(&metas[j])
+            {
+                j += 1;
+            }
+            if j - i >= REPL_BURST_MIN_LEN {
+                let burst_line = render_repl_burst_line(&metas[i..j]);
+                let burst_tok = approx_tokens(burst_line.len());
+                body_parts.push(burst_line);
+                burst_folded_count += j - i;
+                for (offset, m) in metas[i..j].iter().enumerate() {
+                    stub_count += 1;
+                    frame_refs.push(CheckpointFrameRef {
+                        id: m.id.clone(),
+                        mode: FrameMode::Stub,
+                        approx_tokens: if offset == 0 { burst_tok } else { 0 },
+                        kind: m.kind,
+                        summary: m.summary.clone(),
+                        pinned: m.pinned,
+                    });
+                }
+            } else {
+                for idx in i..j {
+                    let m = &metas[idx];
+                    stub_count += 1;
+                    let tok = approx_tokens(stub_texts[idx].len());
+                    body_parts.push(stub_texts[idx].clone());
+                    frame_refs.push(CheckpointFrameRef {
+                        id: m.id.clone(),
+                        mode: FrameMode::Stub,
+                        approx_tokens: tok,
+                        kind: m.kind,
+                        summary: m.summary.clone(),
+                        pinned: m.pinned,
+                    });
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        let m = &metas[i];
         let mode = modes[i];
         let ref_tokens = match mode {
             FrameMode::Full => {
@@ -1351,6 +1750,7 @@ fn project_with_loader(
             summary: m.summary.clone(),
             pinned: m.pinned,
         });
+        i += 1;
     }
 
     let seed_text = if body_parts.is_empty() {
@@ -1367,6 +1767,7 @@ fn project_with_loader(
         ));
     }
     let total_approx_tokens = approx_tokens(seed_text.len());
+    debug_assert_eq!(seed_text.len(), total_bytes);
     debug_assert!(seed_text.len() <= effective_max_bytes);
     debug_assert!(total_approx_tokens <= opts.max_seed_tokens);
 
@@ -1377,6 +1778,8 @@ fn project_with_loader(
         full_count,
         stub_count,
         folded_count,
+        burst_folded_count,
+        digest_inlined,
     })
 }
 
@@ -1448,18 +1851,29 @@ pub(super) fn create_checkpoint(
         found
     };
 
-    // For auto-threshold checkpoints without an explicit brief, carry forward the last meaningful
-    // brief directly (trigger metadata remains `auto_threshold` so continuity survives >100 rotations).
-    let (stored_brief, prior_brief) =
-        if req.trigger == CheckpointTrigger::AutoThreshold && redacted_brief.is_empty() {
-            let carried = prior_meaningful_brief
-                .as_ref()
-                .map(|(_, b)| b.clone())
-                .unwrap_or_default();
-            (carried, None)
-        } else {
+    // Determine effective brief, carried prior brief, and accurate `brief_source`.
+    let (stored_brief, prior_brief, brief_source) =
+        if req.brief_source == Some(CheckpointBriefSource::AutoBrief) && !redacted_brief.is_empty()
+        {
+            (redacted_brief, None, CheckpointBriefSource::AutoBrief)
+        } else if req.trigger == CheckpointTrigger::AutoThreshold && redacted_brief.is_empty() {
+            if let Some((_, carried)) = prior_meaningful_brief {
+                (carried, None, CheckpointBriefSource::Carried)
+            } else {
+                (String::new(), None, CheckpointBriefSource::Empty)
+            }
+        } else if !redacted_brief.is_empty() {
             let pb = prior_meaningful_brief.filter(|(_, b)| b != &redacted_brief);
-            (redacted_brief, pb)
+            let source = req.brief_source.unwrap_or(CheckpointBriefSource::Manual);
+            (redacted_brief, pb, source)
+        } else if prior_meaningful_brief.is_some() {
+            (
+                String::new(),
+                prior_meaningful_brief,
+                CheckpointBriefSource::Carried,
+            )
+        } else {
+            (String::new(), None, CheckpointBriefSource::Empty)
         };
 
     let projection = slice_frames_lazy(
@@ -1477,6 +1891,7 @@ pub(super) fn create_checkpoint(
             prior_brief,
             pins: Some(redacted_pins.clone()),
             digest_rev: req.digest_rev,
+            digest_snapshot: req.digest_snapshot.clone(),
             carry_pinned: true,
             exclude_turn_seq: None,
         },
@@ -1487,12 +1902,19 @@ pub(super) fn create_checkpoint(
     let pins_value = Value::Object(redacted_pins);
     let pins_json = serde_json::to_string(&pins_value)
         .map_err(|e| format!("serialize checkpoint pins: {e}"))?;
+    let telemetry_json = serde_json::to_string(&PersistedCheckpointTelemetry {
+        brief_source,
+        burst_folded_count: projection.burst_folded_count,
+        digest_inlined: projection.digest_inlined,
+    })
+    .map_err(|e| format!("serialize checkpoint telemetry: {e}"))?;
 
     conn.execute(
         "INSERT INTO context_checkpoints (
             id, session_id, channel_id, parent_cp_id, brief, projected_seed,
-            frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms,
+            telemetry_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             id,
             req.session_id,
@@ -1506,6 +1928,7 @@ pub(super) fn create_checkpoint(
             projection.total_approx_tokens as i64,
             req.trigger.as_str(),
             req.created_at_ms as i64,
+            telemetry_json,
         ],
     )
     .map_err(|e| format!("insert context checkpoint: {e}"))?;
@@ -1542,6 +1965,9 @@ pub(super) fn create_checkpoint(
         pins: pins_value,
         digest_rev: req.digest_rev,
         total_approx_tokens: projection.total_approx_tokens,
+        burst_folded_count: projection.burst_folded_count,
+        brief_source,
+        digest_inlined: projection.digest_inlined,
         trigger: req.trigger,
         created_at_ms: req.created_at_ms,
     })
@@ -1781,12 +2207,19 @@ pub(super) fn clone_checkpoint_for_branch(
     let pins_json =
         serde_json::to_string(&redacted_pins).map_err(|e| format!("serialize branch pins: {e}"))?;
     let total_approx_tokens = approx_tokens(remapped_seed.len());
+    let telemetry_json = serde_json::to_string(&PersistedCheckpointTelemetry {
+        brief_source: src_cp.brief_source,
+        burst_folded_count: src_cp.burst_folded_count,
+        digest_inlined: src_cp.digest_inlined,
+    })
+    .map_err(|e| format!("serialize branch telemetry: {e}"))?;
 
     tx.execute(
         "INSERT INTO context_checkpoints (
             id, session_id, channel_id, parent_cp_id, brief, projected_seed,
-            frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms
-         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms,
+            telemetry_json
+         ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             new_cp_id,
             dst_session_id,
@@ -1799,6 +2232,7 @@ pub(super) fn clone_checkpoint_for_branch(
             total_approx_tokens as i64,
             CheckpointTrigger::Manual.as_str(),
             created_at_ms as i64,
+            telemetry_json,
         ],
     )
     .map_err(|e| format!("insert branch checkpoint: {e}"))?;
@@ -1817,6 +2251,9 @@ pub(super) fn clone_checkpoint_for_branch(
         pins: redacted_pins,
         digest_rev: src_cp.digest_rev,
         total_approx_tokens,
+        burst_folded_count: src_cp.burst_folded_count,
+        brief_source: src_cp.brief_source,
+        digest_inlined: src_cp.digest_inlined,
         trigger: CheckpointTrigger::Manual,
         created_at_ms,
     })
@@ -1831,7 +2268,7 @@ pub(super) fn list_checkpoints(
     let mut stmt = conn
         .prepare(
             "SELECT id, session_id, channel_id, parent_cp_id, brief, frame_refs_json, pins_json,
-                    digest_rev, total_approx_tokens, trigger, created_at_ms
+                    digest_rev, total_approx_tokens, trigger, created_at_ms, telemetry_json
              FROM context_checkpoints
              WHERE session_id = ?1
              ORDER BY created_at_ms DESC, rowid DESC
@@ -1844,6 +2281,8 @@ pub(super) fn list_checkpoints(
             let refs_raw: String = r.get(5)?;
             let pins_raw: String = r.get(6)?;
             let trigger_raw: String = r.get(9)?;
+            let trigger =
+                CheckpointTrigger::parse(&trigger_raw).unwrap_or(CheckpointTrigger::Manual);
             let frame_refs: Vec<CheckpointFrameRef> =
                 serde_json::from_str(&refs_raw).unwrap_or_default();
             let mut full_count = 0;
@@ -1861,6 +2300,9 @@ pub(super) fn list_checkpoints(
                 .and_then(|v| v.as_object().map(Map::len))
                 .unwrap_or(0);
             let raw_brief: String = r.get(4)?;
+            let telemetry_raw: Option<String> = r.get(11)?;
+            let telemetry =
+                parse_persisted_telemetry(telemetry_raw.as_deref(), &raw_brief, trigger, None);
             let brief = if raw_brief.len() > MAX_CHECKPOINT_LIST_BRIEF_BYTES {
                 let mut end = MAX_CHECKPOINT_LIST_BRIEF_BYTES.saturating_sub(3);
                 while end > 0 && !raw_brief.is_char_boundary(end) {
@@ -1881,9 +2323,11 @@ pub(super) fn list_checkpoints(
                 full_count,
                 stub_count,
                 folded_count,
+                burst_folded_count: telemetry.burst_folded_count,
                 pins_count,
-                trigger: CheckpointTrigger::parse(&trigger_raw)
-                    .unwrap_or(CheckpointTrigger::Manual),
+                brief_source: telemetry.brief_source,
+                digest_inlined: telemetry.digest_inlined,
+                trigger,
                 created_at_ms: r.get::<_, i64>(10)?.max(0) as u64,
             })
         })
@@ -1903,7 +2347,8 @@ pub(super) fn get_checkpoint(
     let row = conn
         .query_row(
             "SELECT id, session_id, channel_id, parent_cp_id, brief, projected_seed,
-                    frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms
+                    frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger,
+                    created_at_ms, telemetry_json
              FROM context_checkpoints
              WHERE id = ?1",
             params![id],
@@ -1911,19 +2356,32 @@ pub(super) fn get_checkpoint(
                 let refs_raw: String = r.get(6)?;
                 let pins_raw: String = r.get(7)?;
                 let trigger_raw: String = r.get(10)?;
+                let trigger =
+                    CheckpointTrigger::parse(&trigger_raw).unwrap_or(CheckpointTrigger::Manual);
+                let brief: String = r.get(4)?;
+                let projected_seed: String = r.get(5)?;
+                let telemetry_raw: Option<String> = r.get(12)?;
+                let telemetry = parse_persisted_telemetry(
+                    telemetry_raw.as_deref(),
+                    &brief,
+                    trigger,
+                    Some(&projected_seed),
+                );
                 Ok(ContextCheckpoint {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
                     channel_id: r.get(2)?,
                     parent_cp_id: r.get(3)?,
-                    brief: r.get(4)?,
-                    projected_seed: r.get(5)?,
+                    brief,
+                    projected_seed,
                     frame_refs: serde_json::from_str(&refs_raw).unwrap_or_default(),
                     pins: serde_json::from_str(&pins_raw).unwrap_or(Value::Object(Map::new())),
                     digest_rev: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
                     total_approx_tokens: r.get::<_, i64>(9)?.max(0) as usize,
-                    trigger: CheckpointTrigger::parse(&trigger_raw)
-                        .unwrap_or(CheckpointTrigger::Manual),
+                    burst_folded_count: telemetry.burst_folded_count,
+                    brief_source: telemetry.brief_source,
+                    digest_inlined: telemetry.digest_inlined,
+                    trigger,
                     created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
                 })
             },
@@ -2243,6 +2701,8 @@ mod tests {
                 brief: "Midpoint checkpoint".into(),
                 pins,
                 digest_rev: Some(42),
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 2,
                 max_seed_tokens: 12_000,
                 trigger: CheckpointTrigger::Manual,
@@ -2381,7 +2841,8 @@ mod tests {
         assert_eq!(proj.frames[0].id, pinned_id);
         assert_eq!(proj.frames[0].mode, FrameMode::Full);
         assert!(proj.stub_count >= 5);
-        assert!(proj.seed_text.contains("-> read frame f-"));
+        assert!(proj.burst_folded_count >= 5);
+        assert!(proj.seed_text.contains("-> frames f-"));
         assert!(!proj.seed_text.contains("(ctx/"));
         let tight = slice_frames_lazy(
             &conn,
@@ -2391,14 +2852,14 @@ mod tests {
             None,
             None,
             &SliceOptions {
-                max_seed_tokens: 350,
+                max_seed_tokens: 320,
                 ..Default::default()
             },
         )
         .unwrap();
         assert!(tight.seed_text.contains("omitted for token budget"));
         assert!(!tight.seed_text.contains("(ctx/"));
-        assert!(tight.total_approx_tokens <= 350);
+        assert!(tight.total_approx_tokens <= 320);
         assert!(
             proj.total_approx_tokens <= 1_200,
             "hard max_tokens violated: {}",
@@ -2462,6 +2923,8 @@ mod tests {
                 brief: "Pin redaction test".into(),
                 pins,
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::Manual,
@@ -2552,6 +3015,8 @@ mod tests {
                 brief: "Deferred target".into(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::Manual,
@@ -2577,6 +3042,8 @@ mod tests {
                     brief: format!("Non-rotating #{i}"),
                     pins: Map::new(),
                     digest_rev: None,
+                    digest_snapshot: None,
+                    brief_source: None,
                     recent_full_frames: 4,
                     max_seed_tokens: 4_000,
                     trigger: CheckpointTrigger::Manual,
@@ -2639,6 +3106,8 @@ mod tests {
                 brief: "Parent handoff".into(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::Manual,
@@ -2771,8 +3240,10 @@ mod tests {
                 ..Default::default()
             },
             10_000,
+            true,
         )
         .unwrap()
+        .0
         .len();
         let exact_stub_tokens = approx_tokens(hdr_len + 11 + stub_line.len());
         let stub_proj = slice_frames_lazy(
@@ -2893,6 +3364,8 @@ mod tests {
                 brief: "Ship parser v2 without breaking wire compat".into(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::Manual,
@@ -2928,6 +3401,8 @@ mod tests {
                 brief: String::new(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::AutoThreshold,
@@ -2968,6 +3443,8 @@ mod tests {
                 brief: String::new(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::AutoThreshold,
@@ -3003,6 +3480,8 @@ mod tests {
                 brief: "Atomic seed brief".into(),
                 pins: Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 4,
                 max_seed_tokens: 4_000,
                 trigger: CheckpointTrigger::Manual,
@@ -3085,5 +3564,286 @@ mod tests {
         assert!(proj.seed_text.contains(&tiny.id));
         assert!(proj.seed_text.contains("\nhi"));
         assert!(proj.total_approx_tokens <= 42);
+    }
+
+    #[test]
+    fn burst_folding_collapses_ok_repl_runs_and_preserves_errors_pins_and_short_runs() {
+        let conn = test_conn();
+        let blobs = mem_blobs();
+        let mut ids = Vec::new();
+        // Sequence:
+        // 1..=2: ok ReplEval (short run of 2 -> NOT folded)
+        // 3: error ReplEval (isError: true -> NEVER folded, rendered with `err`)
+        // 4..=6: ok ReplEval (run of 3 -> folded into 1 burst)
+        // 7: pinned ok ReplEval (NEVER folded, stays Full)
+        // 8..=10: ok ReplEval (run of 3 -> folded into 1 burst)
+        // 11: lost ReplEval (status: "lost" -> NEVER folded, rendered with `lost`)
+        // 12: recent Assistant (Full)
+        let specs: Vec<(FrameKind, bool, &str, Option<Value>)> = vec![
+            (
+                FrameKind::ReplEval,
+                false,
+                "[#1 ok] legacy prefix stripped",
+                Some(json!({"submissionId": 1, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "second short ok",
+                Some(json!({"submissionId": 2, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "failing eval must stay visible",
+                Some(json!({"submissionId": 3, "status": "error", "isError": true})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst A step 1",
+                Some(json!({"submissionId": 4, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst A step 2",
+                Some(json!({"submissionId": 5, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst A final step",
+                Some(json!({"submissionId": 6, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                true,
+                "pinned mid-burst",
+                Some(json!({"submissionId": 7, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst B step 1",
+                Some(json!({"submissionId": 8, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst B step 2",
+                Some(json!({"submissionId": 9, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "burst B final step",
+                Some(json!({"submissionId": 10, "status": "ok", "isError": false})),
+            ),
+            (
+                FrameKind::ReplEval,
+                false,
+                "lost runner frame",
+                Some(json!({"submissionId": 11, "status": "lost", "isError": false})),
+            ),
+            (FrameKind::Assistant, false, "recent summary", None),
+        ];
+        for (idx, (kind, pinned, summary, refs)) in specs.into_iter().enumerate() {
+            let m = append_frame(
+                &conn,
+                &blobs,
+                &NewContextFrame {
+                    session_id: "sess_burst".into(),
+                    channel_id: None,
+                    kind,
+                    summary: Some(summary.into()),
+                    body: format!("Body for step {}", idx + 1),
+                    pinned,
+                    refs,
+                    created_at_ms: 100 + idx as u64,
+                },
+                50,
+            )
+            .unwrap();
+            ids.push(m.id);
+        }
+
+        let proj = slice_frames_lazy(
+            &conn,
+            &blobs,
+            "sess_burst",
+            None,
+            None,
+            None,
+            &SliceOptions {
+                recent_full_frames: 1,
+                max_seed_tokens: 4_000,
+                header_label: "burst".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // All 12 frames remain lossless in frame_refs and retrievable via get_frame.
+        assert_eq!(proj.frames.len(), 12);
+        assert_eq!(proj.full_count, 2); // pinned #7 + recent assistant #12
+        assert_eq!(proj.stub_count, 10);
+        assert_eq!(proj.burst_folded_count, 6); // runs #4..#6 (3) + #8..#10 (3)
+        for id in &ids {
+            assert!(get_frame(&conn, &blobs, id).unwrap().is_some());
+        }
+
+        // Short run #1..#2 stays unfolded; legacy `[#1 ok] ` prefix is not duplicated.
+        assert!(
+            proj.seed_text.contains(&format!(
+                "[repl #1 · 4 tok · legacy prefix stripped -> read frame {}]",
+                ids[0]
+            )),
+            "seed:\n{}",
+            proj.seed_text
+        );
+        assert!(!proj.seed_text.contains("[#1 ok]"));
+        assert!(proj.seed_text.contains(&format!(
+            "[repl #2 · 4 tok · second short ok -> read frame {}]",
+            ids[1]
+        )));
+
+        // Error frame #3 and lost frame #11 NEVER fold and keep visible tags.
+        assert!(proj.seed_text.contains(&format!(
+            "[repl #3 err · 4 tok · failing eval must stay visible -> read frame {}]",
+            ids[2]
+        )));
+        assert!(proj.seed_text.contains(&format!(
+            "[repl #11 lost · 4 tok · lost runner frame -> read frame {}]",
+            ids[10]
+        )));
+
+        // Pinned frame #7 breaks the burst and stays Full.
+        assert!(proj.seed_text.contains("Body for step 7"));
+
+        // Contiguous ok runs #4..#6 and #8..#10 fold into compact burst lines.
+        assert!(
+            proj.seed_text.contains(&format!(
+                "[repl #4..#6 (3 ok · 12 tok) · last: burst A final step -> frames {}..{}]",
+                ids[3], ids[5]
+            )),
+            "seed:\n{}",
+            proj.seed_text
+        );
+        assert!(
+            proj.seed_text.contains(&format!(
+                "[repl #8..#10 (3 ok · 12 tok) · last: burst B final step -> frames {}..{}]",
+                ids[7], ids[9]
+            )),
+            "seed:\n{}",
+            proj.seed_text
+        );
+    }
+
+    #[test]
+    fn inline_room_digest_drops_gracefully_under_tight_max_tokens_before_pins_or_error() {
+        let conn = test_conn();
+        let blobs = mem_blobs();
+        let user = append_frame(
+            &conn,
+            &blobs,
+            &NewContextFrame {
+                session_id: "sess_digest_tight".into(),
+                channel_id: Some("ch-1".into()),
+                kind: FrameKind::User,
+                summary: Some("Keep it tight".into()),
+                body: "ok".into(),
+                pinned: true,
+                refs: None,
+                created_at_ms: 100,
+            },
+            50,
+        )
+        .unwrap();
+
+        let mut pins = Map::new();
+        pins.insert("goal".into(), json!("ship-n36"));
+        let long_digest = format!(
+            "direction: {} | decisions: keep client agnostic",
+            "context ".repeat(50)
+        );
+
+        // Generous budget inlines room/digest and persists digest_inlined = true.
+        let roomy = create_checkpoint(
+            &conn,
+            &blobs,
+            &CreateCheckpointRequest {
+                session_id: "sess_digest_tight".into(),
+                channel_id: Some("ch-1".into()),
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "Manual brief".into(),
+                pins: pins.clone(),
+                digest_rev: Some(42),
+                digest_snapshot: Some(long_digest.clone()),
+                brief_source: None,
+                recent_full_frames: 4,
+                max_seed_tokens: 4_000,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: 200,
+            },
+        )
+        .unwrap();
+        assert!(roomy.digest_inlined);
+        assert_eq!(roomy.brief_source, CheckpointBriefSource::Manual);
+        assert!(roomy.projected_seed.contains("Room digest rev: r42"));
+        assert!(roomy.projected_seed.contains("Room digest: direction:"));
+        let reloaded = get_checkpoint(&conn, &roomy.id).unwrap().unwrap();
+        assert!(reloaded.digest_inlined);
+        assert_eq!(reloaded.brief_source, CheckpointBriefSource::Manual);
+        let listed = list_checkpoints(&conn, "sess_digest_tight", 10).unwrap();
+        assert!(listed[0].digest_inlined);
+        assert_eq!(listed[0].brief_source, CheckpointBriefSource::Manual);
+
+        // Tight budget that fits header + pins + pinned user frame WITHOUT the ~430-byte digest
+        // MUST drop the inlined digest text cleanly rather than dropping pins or failing!
+        let base_hdr = build_header_text(
+            &SliceOptions {
+                header_label: "cp-123456789012".into(),
+                brief: Some("Manual brief".into()),
+                pins: Some(pins.clone()),
+                digest_rev: Some(42),
+                digest_snapshot: Some(long_digest.clone()),
+                ..Default::default()
+            },
+            10_000,
+            false,
+        )
+        .unwrap()
+        .0;
+        let pinned_block = render_full_block(&user, "ok", None);
+        let tight_tokens = approx_tokens(base_hdr.len() + 11 + pinned_block.len() + 16);
+
+        let tight = create_checkpoint(
+            &conn,
+            &blobs,
+            &CreateCheckpointRequest {
+                session_id: "sess_digest_tight".into(),
+                channel_id: Some("ch-1".into()),
+                parent_cp_id: None,
+                since_cp_id: None,
+                brief: "Manual brief".into(),
+                pins,
+                digest_rev: Some(42),
+                digest_snapshot: Some(long_digest),
+                brief_source: None,
+                recent_full_frames: 4,
+                max_seed_tokens: tight_tokens,
+                trigger: CheckpointTrigger::Manual,
+                created_at_ms: 201,
+            },
+        )
+        .expect("tight budget must gracefully drop inline digest before failing");
+        assert!(!tight.digest_inlined);
+        assert!(tight.projected_seed.contains("Room digest rev: r42"));
+        assert!(!tight.projected_seed.contains("Room digest: direction:"));
+        assert!(tight.projected_seed.contains("Workspace pins data:"));
+        assert!(tight.projected_seed.contains(&user.id));
+        assert!(tight.total_approx_tokens <= tight_tokens);
     }
 }

@@ -134,6 +134,7 @@ fn eval(attached: Option<String>) -> DaemonRequest {
     let request = ReplRequest::Eval {
         code: "answer".into(),
         inputs: Default::default(),
+        tool_summary: None,
     };
     match attached {
         Some(workspace_id) => DaemonRequest::ReplAttached {

@@ -4916,7 +4916,7 @@ pub(crate) mod tests {
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: "sess_dead".into(),
                     channel_id: None,
@@ -4935,6 +4935,7 @@ pub(crate) mod tests {
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: None,
@@ -4946,7 +4947,7 @@ pub(crate) mod tests {
                 next_turn_seq: 0,
                 created_at: 100,
                 updated_at: 100,
-            }));
+            })));
             store.flush();
             store.shutdown();
         }
@@ -4976,6 +4977,7 @@ pub(crate) mod tests {
         let request = cant_protocol::daemon::ReplRequest::Eval {
             code: "answer = 42".into(),
             inputs: Default::default(),
+            tool_summary: None,
         };
         for call in [
             DaemonRequest::Repl {

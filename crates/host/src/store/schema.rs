@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 26;
+pub const CURRENT_SCHEMA_VERSION: u32 = 27;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -933,6 +933,9 @@ fn run_migrations_with_dir(
     if version < 26 {
         migrate_v26_turn_metrics(conn)?;
     }
+    if version < 27 {
+        migrate_v27_checkpoint_telemetry(conn)?;
+    }
     // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
 }
@@ -1101,6 +1104,35 @@ fn migrate_v26_turn_metrics(conn: &mut Connection) -> Result<(), DbOpenError> {
         }
     }
     tx.pragma_update(None, "user_version", 26u32)
+        .map_err(migration)?;
+    tx.commit().map_err(migration)
+}
+
+fn migrate_v27_checkpoint_telemetry(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("v27 checkpoint_telemetry", e);
+    let tx = conn.transaction().map_err(migration)?;
+    let compatible = tx
+        .query_row(
+            "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
+             FROM pragma_table_info('context_checkpoints') WHERE name = 'telemetry_json' COLLATE NOCASE",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(migration)?;
+    match compatible {
+        None => tx
+            .execute_batch("ALTER TABLE context_checkpoints ADD COLUMN telemetry_json TEXT;")
+            .map_err(migration)?,
+        Some(true) => (),
+        Some(false) => {
+            return Err(DbOpenError::Migration {
+                context: "v27 checkpoint_telemetry",
+                detail: "expected nullable telemetry_json TEXT without a default".into(),
+            })
+        }
+    }
+    tx.pragma_update(None, "user_version", 27u32)
         .map_err(migration)?;
     tx.commit().map_err(migration)
 }
@@ -1778,7 +1810,7 @@ mod tests {
         .unwrap();
         hydrated.row.summary.context_usage = Some(usage.clone());
         store
-            .commit(StoreOp::UpsertSession(hydrated.row.clone()))
+            .commit(StoreOp::UpsertSession(Box::new(hydrated.row.clone())))
             .unwrap();
         store.shutdown();
 
@@ -2346,6 +2378,89 @@ mod tests {
         assert_eq!(turns[1].metrics, None);
         assert_eq!(turns[2].metrics, None);
         assert_eq!(turns[3].metrics, Some(expected_metrics));
+        store.shutdown();
+    }
+
+    #[test]
+    fn v26_to_v27_checkpoint_telemetry_migration_is_idempotent_and_hydrates_legacy_rows() {
+        use crate::config::PersistenceConfig;
+        use crate::store::StateStore;
+        use cant_protocol::daemon::CheckpointBriefSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+
+        // Seed a v26 database without `telemetry_json` on `context_checkpoints`.
+        {
+            let mut db = Connection::open(&path).unwrap();
+            run_migrations(&mut db, 0).unwrap();
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS delete_session_context;
+                CREATE TABLE context_checkpoints_v26 (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    channel_id TEXT,
+                    parent_cp_id TEXT,
+                    brief TEXT NOT NULL,
+                    projected_seed TEXT NOT NULL,
+                    frame_refs_json TEXT NOT NULL,
+                    pins_json TEXT NOT NULL,
+                    digest_rev INTEGER,
+                    total_approx_tokens INTEGER NOT NULL,
+                    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'auto_threshold', 'repl_recycle')),
+                    created_at_ms INTEGER NOT NULL
+                );
+                DROP TABLE context_checkpoints;
+                ALTER TABLE context_checkpoints_v26 RENAME TO context_checkpoints;
+                CREATE TRIGGER delete_session_context AFTER DELETE ON sessions BEGIN
+                    DELETE FROM context_frames WHERE session_id = old.id;
+                    DELETE FROM context_checkpoints WHERE session_id = old.id;
+                END;
+                INSERT INTO context_checkpoints (
+                    id, session_id, channel_id, parent_cp_id, brief, projected_seed,
+                    frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms
+                ) VALUES (
+                    'cp-legacy', 'sess-v26', NULL, NULL, 'Legacy manual brief',
+                    '[context-checkpoint cp-legacy]\nBrief: Legacy manual brief',
+                    '[]', '{}', NULL, 42, 'manual', 100
+                );
+                PRAGMA user_version = 26;",
+            )
+            .unwrap();
+        }
+
+        // Opening upgrades v26 -> v27 and reads legacy NULL telemetry_json gracefully.
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("v26 -> v27 migration");
+            assert!(notice.is_none(), "unexpected notice: {notice:?}");
+            let cp = store
+                .get_context_checkpoint("cp-legacy")
+                .unwrap()
+                .expect("legacy checkpoint preserved");
+            assert_eq!(cp.brief_source, CheckpointBriefSource::Manual);
+            assert_eq!(cp.burst_folded_count, 0);
+            assert!(!cp.digest_inlined);
+            store.shutdown();
+        }
+
+        // Rewind user_version to 26 while telemetry_json already exists -> idempotent reopen.
+        {
+            let db = Connection::open(&path).unwrap();
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                CURRENT_SCHEMA_VERSION
+            );
+            db.pragma_update(None, "user_version", 26u32).unwrap();
+        }
+        let (store, notice) = StateStore::open(&cfg).expect("idempotent v26 -> v27 reopen");
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        assert!(store.get_context_checkpoint("cp-legacy").unwrap().is_some());
         store.shutdown();
     }
 }

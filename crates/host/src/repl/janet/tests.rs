@@ -37,6 +37,7 @@ fn eval() -> ReplRequest {
     ReplRequest::Eval {
         code: "42".into(),
         inputs: Default::default(),
+        tool_summary: None,
     }
 }
 
@@ -852,6 +853,7 @@ async fn empty_recovery_requires_the_exact_never_begun_frontier() {
     let oversized = ReplRequest::Eval {
         code: "x".repeat(MAX_SOURCE_BYTES + 1),
         inputs: Default::default(),
+        tool_summary: None,
     };
     let reply = ws
         .run_inner(oversized, Turn::Janet(first), Default::default())

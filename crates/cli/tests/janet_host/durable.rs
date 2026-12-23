@@ -27,6 +27,7 @@ fn eval(code: &str) -> ReplRequest {
     ReplRequest::Eval {
         code: code.into(),
         inputs: Default::default(),
+        tool_summary: None,
     }
 }
 

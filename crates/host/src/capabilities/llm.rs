@@ -1360,6 +1360,87 @@ async fn map(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
     Ok(reply)
 }
 
+const MAX_AUTO_BRIEF_CHARS: usize = 600;
+const MAX_AUTO_BRIEF_LINES: usize = 5;
+
+/// Sanitize a small-agent generated handoff brief: redact secrets, drop control chars
+/// (preserving newlines), keep up to 5 non-empty lines, and cap at <= 600 chars.
+pub(crate) fn sanitize_auto_brief_text(raw: &str) -> Option<String> {
+    let redacted = crate::pool::runtime::redact(raw.to_owned());
+    let mut lines: Vec<String> = Vec::new();
+    for line in redacted.lines() {
+        let mut cleaned = String::new();
+        let mut prev_ws = false;
+        for ch in line.chars() {
+            if ch.is_control() || ch.is_whitespace() {
+                if !prev_ws && !cleaned.is_empty() {
+                    cleaned.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                cleaned.push(ch);
+                prev_ws = false;
+            }
+        }
+        while cleaned.ends_with(' ') {
+            cleaned.pop();
+        }
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+            if lines.len() >= MAX_AUTO_BRIEF_LINES {
+                break;
+            }
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() <= MAX_AUTO_BRIEF_CHARS {
+        return Some(joined);
+    }
+    let mut out = String::new();
+    for ch in joined.chars().take(MAX_AUTO_BRIEF_CHARS - 1) {
+        out.push(ch);
+    }
+    while out.ends_with(' ') || out.ends_with('\n') {
+        out.pop();
+    }
+    out.push('…');
+    Some(out)
+}
+
+/// Generate a concise handoff brief using the configured small-agent backend (with N32
+/// quota failover and the normal configured timeout). Never nests when `CANT_SUB_LLM` is set.
+pub(crate) async fn generate_auto_brief(
+    llm_cfg: &LlmConfig,
+    prompt: &str,
+    input: &str,
+) -> Result<Option<String>, String> {
+    if std::env::var_os(SUB_LLM_ENV).is_some() {
+        return Ok(None);
+    }
+    let backend = Backend::from_config(llm_cfg);
+    if backend.default_driver == LlmDriver::Pi && !pi::valid_model(&backend.default_model) {
+        return Err("invalid pi default model for auto-brief".into());
+    }
+    let turn = Turn {
+        driver: backend.default_driver,
+        model: backend.default_model.clone(),
+        schema: None,
+        schema_value: None,
+        timeout_secs: backend.default_timeout_secs,
+    };
+    let content = compose(prompt, Some(input));
+    let executed = run_turn_with_failover(&backend, &turn, &content).await;
+    match executed.outcome.reply {
+        Ok(Reply::Text(text)) | Ok(Reply::Structured { text, .. }) => {
+            Ok(sanitize_auto_brief_text(&text))
+        }
+        Err(err) => Err(format!("auto-brief {} error", err.kind())),
+    }
+}
+
 fn load_backend() -> Result<Backend, CapabilityError> {
     let cfg = CantConfig::load();
     let llm_cfg = cfg

@@ -427,10 +427,11 @@ async fn handle_slice(ctx: &CallContext, args: Value) -> Result<Value, Capabilit
     let limit = opt_usize(&args, "limit", "ctx/slice")?
         .unwrap_or(200)
         .clamp(1, 500);
-    let digest_rev = ctx
+    let (digest_rev, digest_snapshot) = ctx
         .sessions
         .room_channel_for_session(&caller_sid)
-        .and_then(|ch| ctx.comms.room_digest_rev(&ch));
+        .map(|ch| ctx.comms.room_digest_info(&ch))
+        .unwrap_or((None, None));
 
     let opts = SliceOptions {
         recent_full_frames,
@@ -440,6 +441,7 @@ async fn handle_slice(ctx: &CallContext, args: Value) -> Result<Value, Capabilit
         prior_brief: None,
         pins: Some(ctx.pins.snapshot()),
         digest_rev,
+        digest_snapshot,
         carry_pinned: since.is_none(),
         exclude_turn_seq: None,
     };
@@ -459,6 +461,8 @@ async fn handle_slice(ctx: &CallContext, args: Value) -> Result<Value, Capabilit
         "fullCount": proj.full_count,
         "stubCount": proj.stub_count,
         "foldedCount": proj.folded_count,
+        "burstFoldedCount": proj.burst_folded_count,
+        "digestInlined": proj.digest_inlined,
         "totalFrames": total_frames,
         "offset": start,
         "truncated": end < total_frames,
@@ -495,9 +499,10 @@ async fn handle_checkpoint(ctx: &CallContext, args: Value) -> Result<Value, Capa
     let channel_id = ctx.sessions.room_channel_for_session(&caller_sid);
     let parent_cp_id = ctx.sessions.active_checkpoint_for_session(&caller_sid);
     let pins = ctx.pins.snapshot();
-    let digest_rev = channel_id
+    let (digest_rev, digest_snapshot) = channel_id
         .as_deref()
-        .and_then(|ch| ctx.comms.room_digest_rev(ch));
+        .map(|ch| ctx.comms.room_digest_info(ch))
+        .unwrap_or((None, None));
 
     let req = CreateCheckpointRequest {
         session_id: caller_sid.clone(),
@@ -507,12 +512,15 @@ async fn handle_checkpoint(ctx: &CallContext, args: Value) -> Result<Value, Capa
         brief,
         pins,
         digest_rev,
+        digest_snapshot,
+        brief_source: None,
         recent_full_frames,
         max_seed_tokens,
         trigger: CheckpointTrigger::Manual,
         created_at_ms: crate::now_ms(),
     };
     let cp = run_store(store, move |st| st.create_context_checkpoint(req)).await?;
+    let telemetry = cp.telemetry();
 
     let rotation_scheduled = if rotate {
         ctx.sessions
@@ -521,6 +529,8 @@ async fn handle_checkpoint(ctx: &CallContext, args: Value) -> Result<Value, Capa
     } else {
         false
     };
+    ctx.sessions
+        .record_checkpoint_telemetry(&caller_sid, telemetry, !rotation_scheduled);
 
     let (full_count, stub_count, folded_count) = cp.counts();
     Ok(json!({
@@ -530,8 +540,11 @@ async fn handle_checkpoint(ctx: &CallContext, args: Value) -> Result<Value, Capa
         "fullCount": full_count,
         "stubCount": stub_count,
         "foldedCount": folded_count,
+        "burstFoldedCount": cp.burst_folded_count,
         "pinsCount": cp.pins_count(),
         "digestRev": cp.digest_rev,
+        "digestInlined": cp.digest_inlined,
+        "briefSource": cp.brief_source,
         "rotationScheduled": rotation_scheduled,
         "trigger": cp.trigger,
     }))
@@ -652,6 +665,9 @@ async fn handle_inspect(ctx: &CallContext, args: Value) -> Result<Value, Capabil
         "fullCount": full_count,
         "stubCount": stub_count,
         "foldedCount": folded_count,
+        "burstFoldedCount": cp.burst_folded_count,
+        "briefSource": cp.brief_source,
+        "digestInlined": cp.digest_inlined,
         "totalFrames": total_frames,
         "order": order.as_str(),
         "offset": start,
@@ -984,6 +1000,8 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "fullCount": { "type": "integer" },
                         "stubCount": { "type": "integer" },
                         "foldedCount": { "type": "integer" },
+                        "burstFoldedCount": { "type": "integer" },
+                        "digestInlined": { "type": "boolean" },
                         "totalFrames": { "type": "integer" },
                         "offset": { "type": "integer" },
                         "truncated": { "type": "boolean" }
@@ -1019,8 +1037,11 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "fullCount": { "type": "integer" },
                         "stubCount": { "type": "integer" },
                         "foldedCount": { "type": "integer" },
+                        "burstFoldedCount": { "type": "integer" },
                         "pinsCount": { "type": "integer" },
                         "digestRev": { "type": ["integer", "null"] },
+                        "digestInlined": { "type": "boolean" },
+                        "briefSource": { "type": "string", "enum": ["manual", "auto_brief", "carried", "empty"] },
                         "rotationScheduled": { "type": "boolean" },
                         "trigger": { "type": "string" }
                     }
@@ -1057,7 +1078,10 @@ pub fn register(catalog: &CapabilityCatalog) {
                             "fullCount": { "type": "integer" },
                             "stubCount": { "type": "integer" },
                             "foldedCount": { "type": "integer" },
+                            "burstFoldedCount": { "type": "integer" },
                             "pinsCount": { "type": "integer" },
+                            "briefSource": { "type": "string", "enum": ["manual", "auto_brief", "carried", "empty"] },
+                            "digestInlined": { "type": "boolean" },
                             "trigger": { "type": "string" },
                             "createdAtMs": { "type": "integer" }
                         }
@@ -1104,6 +1128,9 @@ pub fn register(catalog: &CapabilityCatalog) {
                         "fullCount": { "type": "integer" },
                         "stubCount": { "type": "integer" },
                         "foldedCount": { "type": "integer" },
+                        "burstFoldedCount": { "type": "integer" },
+                        "briefSource": { "type": "string", "enum": ["manual", "auto_brief", "carried", "empty"] },
+                        "digestInlined": { "type": "boolean" },
                         "totalFrames": { "type": "integer" },
                         "order": { "type": "string", "enum": ["pinned_first", "recent", "chronological"] },
                         "offset": { "type": "integer" },

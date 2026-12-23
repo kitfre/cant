@@ -3707,7 +3707,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                 None,
             ),
         ] {
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: sid.into(),
                     channel_id: Some(ch_id.clone()),
@@ -3726,6 +3726,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: Some(store.daemon_epoch_id().to_string()),
                 driver_handle_json: handle_json,
@@ -3737,7 +3738,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                 next_turn_seq: 1,
                 created_at: 100,
                 updated_at: 100,
-            }));
+            })));
             store.send(StoreOp::InsertTurn {
                 audience: TurnAudience::Coordination,
                 session_id: sid.into(),
@@ -4213,7 +4214,7 @@ exec sleep 30
             ("sess_hib", SessionStatus::Hibernated, None),
             ("sess_err", SessionStatus::Error, Some("fatal 429".into())),
         ] {
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -4243,6 +4244,7 @@ exec sleep 30
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: Some("old-epoch".into()),
                 driver_handle_json: Some(handle_json.clone()),
@@ -4254,7 +4256,7 @@ exec sleep 30
                 next_turn_seq: 1,
                 created_at: 1000,
                 updated_at: 1000,
-            }));
+            })));
         }
         store.flush();
         store.shutdown();
@@ -4688,7 +4690,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
                 },
             )
             .unwrap();
-        store.send(StoreOp::UpsertSession(SessionRow {
+        store.send(StoreOp::UpsertSession(Box::new(SessionRow {
             summary: SessionSummary {
                 id: "sess_moved".into(),
                 driver: "agy".into(),
@@ -4707,6 +4709,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
                 context_usage: None,
                 active_checkpoint_id: None,
                 auto_rotate_percent: None,
+                last_checkpoint_stats: None,
             },
             daemon_epoch_id: Some("old-epoch".into()),
             driver_handle_json: None,
@@ -4718,7 +4721,7 @@ async fn wake_session_rejects_missing_cwd_even_with_a_valid_mount() {
             next_turn_seq: 1,
             created_at: 1000,
             updated_at: 1000,
-        }));
+        })));
         store.flush();
         store.shutdown();
         opened.channel.id
@@ -5804,7 +5807,7 @@ async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
         entry.next_turn_seq = 2;
         entry.driver_handle_json = Some("{\"kind\":\"agy\",\"session_id\":\"old\"}".into());
         let row = entry.to_store_row(Some(store.daemon_epoch_id().into()));
-        store.send(StoreOp::UpsertSession(row));
+        store.send(StoreOp::UpsertSession(Box::new(row)));
         store.send(StoreOp::InsertTurn {
             session_id: agent.id.clone(),
             next_turn_seq: 2,
@@ -7580,6 +7583,7 @@ done
                 ReplRequest::Eval {
                     code: "42".into(),
                     inputs: Default::default(),
+                    tool_summary: None,
                 },
                 history(),
                 ReplRequest::Reset,
@@ -7844,6 +7848,7 @@ cat >/dev/null"#;
             let request = ReplRequest::Eval {
                 code: "42".into(),
                 inputs: Default::default(),
+                tool_summary: None,
             };
             // Run reset after the last workspace check, before the daemon takes
             // a receipt. The retained SID alone now identifies a new generation.
@@ -7963,7 +7968,7 @@ cat >/dev/null"#;
         mgr.store
             .as_ref()
             .unwrap()
-            .commit(StoreOp::UpsertSession(row))
+            .commit(StoreOp::UpsertSession(Box::new(row)))
             .unwrap();
         w.close(mgr);
 
@@ -14057,6 +14062,8 @@ done
                 brief: "Paused waiting for worker/status".into(),
                 pins: serde_json::Map::new(),
                 digest_rev: comms.room_digest_rev(&room.id),
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 8,
                 max_seed_tokens: 12_000,
                 trigger: CheckpointTrigger::Manual,
@@ -14194,7 +14201,7 @@ done
                 .unwrap()
                 .channel
                 .id;
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -14213,6 +14220,7 @@ done
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: None,
                 driver_handle_json: Some(handle_json),
@@ -14224,7 +14232,7 @@ done
                 next_turn_seq: 0,
                 created_at: 100,
                 updated_at: 100,
-            }));
+            })));
             store.flush();
             store.shutdown();
             let conn = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
@@ -14297,6 +14305,8 @@ done
                     brief: "snapshot".into(),
                     pins: serde_json::Map::new(),
                     digest_rev: None,
+                    digest_snapshot: None,
+                    brief_source: None,
                     recent_full_frames: 8,
                     max_seed_tokens: 12_000,
                     trigger: CheckpointTrigger::Manual,
@@ -14416,6 +14426,8 @@ done
                     brief: "Branch mission seed".into(),
                     pins: serde_json::Map::new(),
                     digest_rev: None,
+                    digest_snapshot: None,
+                    brief_source: None,
                     recent_full_frames: 8,
                     max_seed_tokens: 12_000,
                     trigger: CheckpointTrigger::Manual,
@@ -14595,6 +14607,8 @@ done
                 brief: "Parent mission: parser cleanup".into(),
                 pins: serde_json::Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 recent_full_frames: 8,
                 max_seed_tokens: 12_000,
                 trigger: CheckpointTrigger::Manual,
@@ -14845,7 +14859,7 @@ done
         let sid = "sess_legacy_v19";
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -14864,6 +14878,7 @@ done
                     context_usage: None,
                     active_checkpoint_id: None,
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: None,
                 driver_handle_json: None,
@@ -14875,7 +14890,7 @@ done
                 next_turn_seq: 2,
                 created_at: 100,
                 updated_at: 100,
-            }));
+            })));
             store.send(StoreOp::InsertTurn {
                 session_id: sid.into(),
                 next_turn_seq: 1,
@@ -14962,7 +14977,7 @@ done
         let sid = "sess_missing_seed";
         {
             let (store, _) = StateStore::open(&cfg).unwrap();
-            store.send(StoreOp::UpsertSession(SessionRow {
+            store.send(StoreOp::UpsertSession(Box::new(SessionRow {
                 summary: SessionSummary {
                     id: sid.into(),
                     driver: "agy".into(),
@@ -14981,6 +14996,7 @@ done
                     context_usage: None,
                     active_checkpoint_id: Some("cp-does-not-exist".into()),
                     auto_rotate_percent: None,
+                    last_checkpoint_stats: None,
                 },
                 daemon_epoch_id: None,
                 driver_handle_json: None,
@@ -14992,7 +15008,7 @@ done
                 next_turn_seq: 0,
                 created_at: 100,
                 updated_at: 100,
-            }));
+            })));
             store.flush();
             store.shutdown();
         }
@@ -15098,6 +15114,8 @@ done
                     brief: "Reserved target".into(),
                     pins: serde_json::Map::new(),
                     digest_rev: None,
+                    digest_snapshot: None,
+                    brief_source: None,
                     recent_full_frames: 4,
                     max_seed_tokens: 4_000,
                     trigger: CheckpointTrigger::Manual,
@@ -15296,6 +15314,8 @@ done
                     brief: "Branch with pinned turn 3".into(),
                     pins: serde_json::Map::new(),
                     digest_rev: None,
+                    digest_snapshot: None,
+                    brief_source: None,
                     recent_full_frames: 8,
                     max_seed_tokens: 12_000,
                     trigger: CheckpointTrigger::Manual,
@@ -17450,6 +17470,8 @@ done
                 max_seed_tokens: 4000,
                 pins: serde_json::Map::new(),
                 digest_rev: None,
+                digest_snapshot: None,
+                brief_source: None,
                 trigger: CheckpointTrigger::Manual,
                 created_at_ms: 1_000,
             })
@@ -19329,5 +19351,333 @@ done
         assert_eq!(hydrated_turns[3].metrics.as_ref(), Some(&emitted_turn2));
         assert_eq!(hydrated_summary.last_turn_metrics, Some(emitted_turn2));
         store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn auto_threshold_small_agent_brief_fallback_digest_inline_and_boot_hydration() {
+        use crate::config::{ContextConfig, PersistenceConfig};
+        use crate::store::StateStore;
+        use cant_protocol::daemon::{CheckpointBriefSource, RoomBindingKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let persistence_cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":86000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"auto-rotate reply"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#
+        ));
+        let launch_cfg = InteractiveLaunchConfig {
+            agy: agy_fixture.launch_config(),
+            ..Default::default()
+        };
+
+        let (sid, expected_stats_after_boot) = {
+            let (store, notice) = StateStore::open(&persistence_cfg).unwrap();
+            assert!(notice.is_none());
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let opened = comms
+                .open_channel(
+                    "host",
+                    dir.path(),
+                    crate::comms::OpenChannelOpts {
+                        name: Some("n36-room".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let room_id = opened.channel.id.clone();
+            // Publish generic `room/digest` binding into Room Env.
+            comms
+                .room_env_set(
+                    "host",
+                    Some(&room_id),
+                    crate::comms::env::RoomSetOpts {
+                        name: "room/digest".into(),
+                        kind: RoomBindingKind::Value {
+                            value: serde_json::json!({
+                                "direction": "Verify N36 checkpoints and telemetry",
+                                "decisions": ["Keep Cant client-agnostic", "Fold REPL bursts >= 3"],
+                                "openQuestions": []
+                            }),
+                        },
+                        doc: None,
+                        shared: true,
+                        expectation: crate::comms::env::CasExpectation::Any,
+                    },
+                )
+                .unwrap();
+
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::clone(&comms),
+                launch_cfg.clone(),
+                Arc::clone(&store),
+            ));
+            mgr.set_context_config_override(Some(ContextConfig {
+                auto_rotate_percent: Some(80),
+                ..Default::default()
+            }));
+
+            // Phase 1: Small-agent auto-brief hook SUCCEEDS -> brief_source == AutoBrief + digest_inlined == true.
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&hook_calls);
+            mgr.set_auto_brief_hook(Some(Arc::new(move |input: String| {
+                let calls = Arc::clone(&calls_clone);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        input.contains("Verify N36 checkpoints"),
+                        "brief input should include room/digest snapshot: {input}"
+                    );
+                    Ok(Some(
+                        "Goal: finish N36 Track 1\nProgress: burst folding + digest inline wired\nNext: run full CI".into(),
+                    ))
+                })
+            })));
+
+            let mut events = mgr.subscribe_events();
+            let sess = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    channel: Some(room_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+            // Append 4 ok REPL frames (to produce a burst) + 1 error REPL frame before triggering rotation.
+            for i in 1..=5u64 {
+                store
+                    .append_context_frame(crate::store::context::NewContextFrame {
+                        session_id: sess.id.clone(),
+                        channel_id: Some(room_id.clone()),
+                        kind: crate::store::context::FrameKind::ReplEval,
+                        summary: Some(format!("step-{i}")),
+                        body: format!("repl body {i}"),
+                        pinned: false,
+                        refs: Some(serde_json::json!({
+                            "submissionId": i,
+                            "status": if i == 5 { "error" } else { "ok" },
+                            "isError": i == 5,
+                        })),
+                        created_at_ms: 10 + i,
+                    })
+                    .unwrap();
+            }
+
+            mgr.prompt(&sess.id, "trigger phase 1 auto-brief".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+            let rot1 = wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+            assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+            let cp1_id = rot1.active_checkpoint_id.clone().expect("cp1");
+            let stats1 = rot1
+                .last_checkpoint_stats
+                .clone()
+                .expect("rot1 must hydrate last_checkpoint_stats");
+            assert_eq!(stats1.checkpoint_id, cp1_id);
+            assert_eq!(stats1.trigger, "auto_threshold");
+            assert_eq!(stats1.brief_source, CheckpointBriefSource::AutoBrief);
+            assert!(stats1.digest_inlined, "room/digest should be inlined");
+            assert!(stats1.seed_tokens > 0);
+            let cp1 = store.get_context_checkpoint(&cp1_id).unwrap().unwrap();
+            assert!(cp1.brief.contains("Goal: finish N36 Track 1"));
+            assert!(cp1
+                .projected_seed
+                .contains("Room digest: direction: Verify N36"));
+
+            // Phase 2: Small-agent auto-brief hook ERRORS -> rotation MUST NOT fail; carries prior brief!
+            mgr.set_auto_brief_hook(Some(Arc::new(|_input: String| {
+                Box::pin(async { Err("small-agent offline".into()) })
+            })));
+            // Turn 0 after rotation (anti-loop guard -> stays Idle)
+            mgr.prompt(&sess.id, "turn 0 after cp1".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+            wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+            // Turn 1 after rotation -> triggers auto_threshold with failing small-agent hook!
+            mgr.prompt(&sess.id, "turn 1 triggers fallback carry".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+            let rot2 = wait_for_status(&mut events, &sess.id, SessionStatus::Hibernated).await;
+            let cp2_id = rot2.active_checkpoint_id.clone().expect("cp2");
+            assert_ne!(cp2_id, cp1_id);
+            let stats2 = rot2
+                .last_checkpoint_stats
+                .clone()
+                .expect("rot2 must hydrate last_checkpoint_stats");
+            assert_eq!(stats2.checkpoint_id, cp2_id);
+            assert_eq!(stats2.brief_source, CheckpointBriefSource::Carried);
+            assert!(stats2.digest_inlined);
+            let cp2 = store.get_context_checkpoint(&cp2_id).unwrap().unwrap();
+            assert!(
+                cp2.brief.contains("Goal: finish N36 Track 1"),
+                "failed auto-brief must carry forward prior brief: {}",
+                cp2.brief
+            );
+
+            // Phase 3: Unconfigured small-agent (no hook, no config_path_override) on fresh session -> Empty brief, zero CLI spawns!
+            mgr.set_auto_brief_hook(None);
+            let sess_empty = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess_empty.id, SessionStatus::Idle).await;
+            mgr.prompt(&sess_empty.id, "unconfigured llm turn".into())
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &sess_empty.id, SessionStatus::Running).await;
+            let rot_empty =
+                wait_for_status(&mut events, &sess_empty.id, SessionStatus::Hibernated).await;
+            let empty_stats = rot_empty
+                .last_checkpoint_stats
+                .expect("unconfigured auto-rotate telemetry");
+            assert_eq!(empty_stats.brief_source, CheckpointBriefSource::Empty);
+            assert!(!empty_stats.digest_inlined);
+
+            mgr.shutdown_all();
+            store.flush();
+            store.shutdown();
+            (sess.id, stats2)
+        };
+
+        // Simulated daemon restart: last_checkpoint_stats MUST hydrate from active_checkpoint_id!
+        let (store2, notice2) = StateStore::open(&persistence_cfg).unwrap();
+        assert!(notice2.is_none());
+        let store2 = Arc::new(store2);
+        let comms2 = Arc::new(CommsHub::with_store(Arc::clone(&store2)));
+        let mgr2 = SessionManager::with_store(comms2, launch_cfg, Arc::clone(&store2));
+        let hydrated = mgr2
+            .list_sessions()
+            .0
+            .into_iter()
+            .find(|s| s.id == sid)
+            .expect("hydrated session");
+        assert_eq!(
+            hydrated.last_checkpoint_stats,
+            Some(expected_stats_after_boot)
+        );
+        store2.shutdown();
+    }
+
+    #[tokio::test]
+    async fn auto_threshold_stop_during_async_auto_brief_never_holds_lock_or_resurrects() {
+        use crate::config::ContextConfig;
+        use tokio::sync::Notify;
+
+        let agy_fixture = MockAcpFixture::new(&format!(
+            r#"{HANDSHAKE}
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":[ ]*\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"usage_update","used":90000,"size":100000}}}}}}'
+    echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"slow-brief reply"}}}}}}}}'
+    echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  fi
+done
+"#
+        ));
+        let store = Arc::new(crate::store::StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            comms,
+            InteractiveLaunchConfig {
+                agy: agy_fixture.launch_config(),
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_context_config_override(Some(ContextConfig {
+            auto_rotate_percent: Some(80),
+            ..Default::default()
+        }));
+
+        let hook_started = Arc::new(Notify::new());
+        let never_done = Arc::new(Notify::new());
+        let started_clone = Arc::clone(&hook_started);
+        let never_clone = Arc::clone(&never_done);
+        mgr.set_auto_brief_hook(Some(Arc::new(move |_input: String| {
+            let started = Arc::clone(&started_clone);
+            let never = Arc::clone(&never_clone);
+            Box::pin(async move {
+                started.notify_one();
+                never.notified().await;
+                Ok(Some("should never commit after stop".into()))
+            })
+        })));
+
+        let mut events = mgr.subscribe_events();
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: agy_fixture.dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        mgr.prompt(&sess.id, "start turn that triggers slow auto-brief".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+
+        // Wait until the async small-agent brief hook is actively awaiting.
+        tokio::time::timeout(std::time::Duration::from_secs(5), hook_started.notified())
+            .await
+            .expect("auto-brief hook must be invoked");
+
+        // Prove `sessions.inner` lock is NOT held while awaiting small-agent brief!
+        let (sessions, _) = mgr.list_sessions();
+        assert!(sessions.iter().any(|s| s.id == sess.id));
+
+        // Stop the session while auto-brief is in flight -> MUST complete promptly, cancel
+        // auto-brief, leave status Stopped, and NEVER create/rotate a checkpoint afterwards!
+        mgr.stop_session(&sess.id)
+            .expect("stop_session must succeed while auto-brief is awaited");
+        let stopped = wait_for_status(&mut events, &sess.id, SessionStatus::Stopped).await;
+        assert_eq!(stopped.status, SessionStatus::Stopped);
+
+        // Even if the slow future were released, the cancelled task must never resurrect or checkpoint.
+        never_done.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let after = mgr
+            .list_sessions()
+            .0
+            .into_iter()
+            .find(|s| s.id == sess.id)
+            .expect("stopped session entry");
+        assert_eq!(after.status, SessionStatus::Stopped);
+        assert_eq!(after.active_checkpoint_id, None);
+        assert_eq!(after.last_checkpoint_stats, None);
+        assert!(
+            store
+                .list_context_checkpoints(&sess.id, 10)
+                .unwrap()
+                .is_empty(),
+            "stopped session must not create a post-stop auto checkpoint"
+        );
     }
 }

@@ -20,6 +20,12 @@ pub enum ReplRequest {
         code: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         inputs: BTreeMap<String, String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "toolSummary"
+        )]
+        tool_summary: Option<String>,
     },
     Inspect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -782,6 +788,55 @@ pub struct SessionSummary {
     /// Effective auto-rotation threshold percent for this session's driver (`None` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_rotate_percent: Option<u8>,
+    /// Telemetry summary for the session's active (or most recently created) durable checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_stats: Option<CheckpointTelemetry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointBriefSource {
+    Manual,
+    AutoBrief,
+    Carried,
+    #[default]
+    Empty,
+}
+
+impl CheckpointBriefSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoBrief => "auto_brief",
+            Self::Carried => "carried",
+            Self::Empty => "empty",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "manual" => Some(Self::Manual),
+            "auto_brief" => Some(Self::AutoBrief),
+            "carried" => Some(Self::Carried),
+            "empty" => Some(Self::Empty),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointTelemetry {
+    pub checkpoint_id: String,
+    pub trigger: String,
+    pub seed_tokens: u64,
+    pub full_count: u32,
+    pub stub_count: u32,
+    pub folded_count: u32,
+    pub burst_folded_count: u32,
+    pub pins_count: u32,
+    pub brief_source: CheckpointBriefSource,
+    pub digest_inlined: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

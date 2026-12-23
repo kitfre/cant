@@ -702,6 +702,7 @@ impl ReplWorkspace {
             ReplRequest::Eval {
                 code,
                 inputs: values,
+                ..
             } => {
                 inputs = values;
                 if code.len() > MAX_SOURCE_BYTES {
@@ -1574,8 +1575,10 @@ impl ReplManager {
             }
         }
         let is_close = matches!(request, ReplRequest::Close);
-        let eval_code = match &request {
-            ReplRequest::Eval { code, .. } => Some(code.clone()),
+        let eval_meta = match &request {
+            ReplRequest::Eval {
+                code, tool_summary, ..
+            } => Some((code.clone(), tool_summary.clone())),
             _ => None,
         };
         let admitted = if let Some(owner) = scope {
@@ -1642,17 +1645,8 @@ impl ReplManager {
             if !self.sessions.has_session(&sid) {
                 self.comms.close_transient_peer(&sid);
             }
-        } else if let Some(code) = eval_code {
-            let first_line = code
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim();
-            let sub_label = resp
-                .submission_id
-                .map(|n| format!("#{n} "))
-                .unwrap_or_default();
-            let summary = format!("[{sub_label}{}] {first_line}", resp.status);
+        } else if let Some((code, tool_summary)) = eval_meta {
+            let summary = derive_repl_frame_summary(&code, tool_summary.as_deref());
             let body = format!(
                 "```{}\n{}\n```\n\n{}",
                 self.language.identity().program_format,
@@ -1904,6 +1898,319 @@ impl ReplManager {
     }
 }
 
+const MAX_REPL_FRAME_SUMMARY_CHARS: usize = 120;
+
+/// Sanitize and cap a one-line REPL frame summary (secret-redacted, control chars stripped).
+fn sanitize_repl_summary(raw: &str, max_chars: usize) -> String {
+    let redacted = crate::pool::runtime::redact(raw.to_owned());
+    let mut out = String::new();
+    let mut prev_ws = false;
+    let mut count = 0usize;
+    let cap = max_chars.max(1);
+    for ch in redacted.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                if count >= cap {
+                    out.pop();
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                count += 1;
+                prev_ws = true;
+            }
+        } else {
+            if count >= cap {
+                out.pop();
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+            prev_ws = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Extract top-level balanced S-expression forms from `code`, skipping blank space and `#` comments.
+fn extract_sexp_forms(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut forms = Vec::new();
+    while i < len {
+        // Skip whitespace and `#` line comments.
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+            } else if b == b'#' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut backtick_ticks = 0usize;
+        let mut escaped = false;
+        while i < len {
+            let b = bytes[i];
+            if backtick_ticks > 0 {
+                if b == b'`' {
+                    let mut run = 0usize;
+                    while i + run < len && bytes[i + run] == b'`' {
+                        run += 1;
+                    }
+                    i += run;
+                    if run == backtick_ticks {
+                        backtick_ticks = 0;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'#' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if depth == 0 {
+                    break;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                let mut run = 0usize;
+                while i + run < len && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                backtick_ticks = run;
+                i += run;
+                continue;
+            }
+            match b {
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ if depth == 0 && b.is_ascii_whitespace() => {
+                    break;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let form = code[start..i].trim();
+        if !form.is_empty() {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+/// Returns true if `s` contains an unquoted `(` (outside `"..."`, `` `...` ``, `'...'`, or `#` comments).
+fn contains_unquoted_open_paren(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut backtick_ticks = 0usize;
+    let mut escaped = false;
+    while i < len {
+        let b = bytes[i];
+        if backtick_ticks > 0 {
+            if b == b'`' {
+                let mut run = 0usize;
+                while i + run < len && bytes[i + run] == b'`' {
+                    run += 1;
+                }
+                i += run;
+                if run == backtick_ticks {
+                    backtick_ticks = 0;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'`' {
+            let mut run = 0usize;
+            while i + run < len && bytes[i + run] == b'`' {
+                run += 1;
+            }
+            backtick_ticks = run;
+            i += run;
+            continue;
+        }
+        if b == b'(' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True for simple leading S-expression bindings like `(def repo "/workspace/demo")`
+/// or `(var x 42)` whose RHS contains no nested call expression.
+fn is_trivial_sexp_binding(form: &str) -> bool {
+    let trimmed = form.trim();
+    let Some(inner) = trimmed.strip_prefix('(') else {
+        return false;
+    };
+    let inner = inner.strip_suffix(')').unwrap_or(inner).trim_start();
+    let mut parts = inner.splitn(2, char::is_whitespace);
+    let Some(head) = parts.next() else {
+        return false;
+    };
+    if !matches!(head, "def" | "def-" | "var" | "var-" | "define") {
+        return false;
+    }
+    let Some(rest) = parts.next().map(str::trim_start) else {
+        return false;
+    };
+    // Binding name followed by value expression.
+    let mut name_and_val = rest.splitn(2, char::is_whitespace);
+    let Some(name) = name_and_val.next() else {
+        return false;
+    };
+    if name.is_empty() || name.starts_with('(') {
+        return false;
+    }
+    let Some(val) = name_and_val.next().map(str::trim) else {
+        return false;
+    };
+    !val.is_empty() && !contains_unquoted_open_paren(val)
+}
+
+/// True for simple leading line assignments like `x = "..."` or `path = '/workspace/demo'`.
+fn is_trivial_line_binding(line: &str) -> bool {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    let Some(eq_idx) = bytes.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    if eq_idx == 0 {
+        return false;
+    }
+    if matches!(bytes[eq_idx - 1], b'!' | b'<' | b'>' | b'=') {
+        return false;
+    }
+    if bytes.get(eq_idx + 1) == Some(&b'=') {
+        return false;
+    }
+    let lhs = trimmed[..eq_idx].trim();
+    if lhs.is_empty()
+        || !lhs
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| (b.is_ascii_alphabetic() || b == b'_') || (i > 0 && b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let rhs = trimmed[eq_idx + 1..].trim();
+    !rhs.is_empty() && !contains_unquoted_open_paren(rhs)
+}
+
+/// Derive a clean, secret-redacted one-line summary for a `ReplEval` context frame.
+/// Prefers `tool_summary` when non-empty; otherwise skips blank lines, `#` comments,
+/// and trivial leading variable bindings to highlight the first meaningful expression.
+pub(crate) fn derive_repl_frame_summary(code: &str, tool_summary: Option<&str>) -> String {
+    if let Some(ts) = tool_summary {
+        let cleaned = sanitize_repl_summary(ts, MAX_REPL_FRAME_SUMMARY_CHARS);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+
+    let first_non_comment_char = code
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .and_then(|l| l.chars().next());
+
+    let candidate: Option<&str> = if first_non_comment_char == Some('(') {
+        let forms = extract_sexp_forms(code);
+        forms
+            .iter()
+            .copied()
+            .find(|f| !is_trivial_sexp_binding(f))
+            .or_else(|| forms.last().copied())
+    } else {
+        let lines: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        lines
+            .iter()
+            .copied()
+            .find(|l| !is_trivial_line_binding(l))
+            .or_else(|| lines.last().copied())
+    };
+
+    let chosen = candidate
+        .or_else(|| code.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or("");
+    sanitize_repl_summary(chosen, MAX_REPL_FRAME_SUMMARY_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1939,6 +2246,7 @@ mod tests {
         ReplRequest::Eval {
             code: code.into(),
             inputs: BTreeMap::from([("text".into(), "orchid".into())]),
+            tool_summary: None,
         }
     }
 
@@ -2712,6 +3020,7 @@ mod tests {
                     code: r#"(define token "cant_lease_replsecret12345678901234") (+ 20 22)"#
                         .into(),
                     inputs: BTreeMap::new(),
+                    tool_summary: None,
                 },
             )
             .await
@@ -2734,5 +3043,103 @@ mod tests {
         assert!(!full.body.contains("cant_lease_replsecret12345678901234"));
         assert!(full.body.contains("[redacted]"));
         assert!(full.body.contains("(+ 20 22)"));
+    }
+
+    #[test]
+    fn derive_repl_frame_summary_uses_tool_summary_and_skips_trivial_defs() {
+        // Explicit toolSummary wins, strips control chars, and caps at <= 120 chars.
+        let s = derive_repl_frame_summary(
+            "(def repo \"/workspace/demo\")\n(files/read \"a.rs\")",
+            Some("  Inspect\ncheckpoint\tcode\x07  "),
+        );
+        assert_eq!(s, "Inspect checkpoint code");
+
+        let long_ts = "a".repeat(200);
+        let capped = derive_repl_frame_summary("(+ 1 2)", Some(&long_ts));
+        assert!(capped.chars().count() <= MAX_REPL_FRAME_SUMMARY_CHARS);
+        assert!(capped.ends_with('…'));
+
+        // Empty/whitespace toolSummary falls back to code analysis:
+        // skip comments + trivial leading `(def ...)` bindings and pick first meaningful expr.
+        let derived = derive_repl_frame_summary(
+            "# leading comment\n\n(def repo \"/workspace/demo\")\n(var count 3)\n(files/grep \"burst\" :path repo)\n",
+            Some("   "),
+        );
+        assert_eq!(derived, "(files/grep \"burst\" :path repo)");
+
+        // Non-trivial def (RHS contains a call) is kept as the first meaningful expression.
+        let def_call = derive_repl_frame_summary(
+            "(def root \"/workspace/demo\")\n(def hits (files/grep \"todo\" :path root))\n(length hits)",
+            None,
+        );
+        assert_eq!(def_call, "(def hits (files/grep \"todo\" :path root))");
+
+        // All-trivial defs pick the last top-level form; single def falls back to that def.
+        let all_defs =
+            derive_repl_frame_summary("(def a \"/workspace/a\")\n(def b \"/workspace/b\")", None);
+        assert_eq!(all_defs, "(def b \"/workspace/b\")");
+        assert_eq!(
+            derive_repl_frame_summary("(def only \"/workspace/only\")", None),
+            "(def only \"/workspace/only\")"
+        );
+
+        // Non-S-exp (line-based) leading simple assignments are also skipped.
+        let py_style = derive_repl_frame_summary(
+            "# setup\nrepo = \"/workspace/demo\"\ncount = 4\nmatches = grep(\"foo\", repo)\n",
+            None,
+        );
+        assert_eq!(py_style, "matches = grep(\"foo\", repo)");
+    }
+
+    #[tokio::test]
+    async fn passive_repl_frame_uses_tool_summary_without_status_duplication() {
+        let mgr = ReplManager::for_test();
+        let key = WorkspaceKey {
+            session_id: "sess_repl_summary".into(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            language: "janet".into(),
+            disabled_namespaces: vec![],
+            worker_driver: "agy".into(),
+            env: BTreeMap::new(),
+        };
+        let _ = mgr
+            .run(
+                key.clone(),
+                ReplRequest::History {
+                    id: None,
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let ws_mutex = mgr.workspace_mutex_for_test(&key).await.unwrap();
+            let mut ws = ws_mutex.lock().await;
+            ws.executor = Some(runner(
+                r#"echo '{"type":"complete","runId":"r1","ok":true,"value":{"kind":"janet","preview":"1","type":"number","truncated":false},"console":[]}'
+                   read -r _next"#,
+            ));
+        }
+        let resp = mgr
+            .run(
+                key.clone(),
+                ReplRequest::Eval {
+                    code: "(def repo \"/workspace/demo\")\n(+ 1 2)".into(),
+                    inputs: BTreeMap::new(),
+                    tool_summary: Some("Check demo math".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "ok");
+        mgr.store().flush();
+        let frames = mgr
+            .store()
+            .list_context_frames("sess_repl_summary", None, None, None, 10)
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].summary, "Check demo math");
+        assert!(!frames[0].summary.contains("[#"));
     }
 }

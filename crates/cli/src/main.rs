@@ -1037,6 +1037,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     ReplOp::Eval => ReplRequest::Eval {
                         code: code.unwrap_or_default(),
                         inputs: BTreeMap::new(),
+                        tool_summary: None,
                     },
                     ReplOp::Inspect => ReplRequest::Inspect {
                         name,
@@ -1256,6 +1257,7 @@ fn interactive_request(line: &str) -> Result<ReplRequest, &'static str> {
         _ => ReplRequest::Eval {
             code: line.into(),
             inputs: BTreeMap::new(),
+            tool_summary: None,
         },
     })
 }
