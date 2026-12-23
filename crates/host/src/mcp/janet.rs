@@ -70,19 +70,21 @@ enum Binding {
 
 #[derive(Debug, Clone)]
 pub(super) struct Client {
+    guest: GuestId,
     binding: Binding,
     discovery: OnceCell<Result<Value, String>>,
 }
 
 impl Client {
-    pub(super) fn new(direct: Direct) -> Result<Self, String> {
+    pub(super) fn new(guest: GuestId, direct: Direct) -> Result<Self, String> {
         let cwd = std::env::current_dir()
             .ok()
             .filter(|p| p.is_absolute())
             .and_then(|p| p.into_os_string().into_string().ok())
             .filter(|s| s.len() <= 4096)
-            .ok_or("Janet MCP requires an absolute UTF-8 working directory.")?;
+            .ok_or("Direct MCP requires an absolute UTF-8 working directory.")?;
         Ok(Self {
+            guest,
             binding: Binding::Direct {
                 session_id: direct.into_session_id(),
                 cwd,
@@ -91,8 +93,9 @@ impl Client {
         })
     }
 
-    pub(super) fn agy() -> Result<Self, String> {
+    pub(super) fn agy(guest: GuestId) -> Result<Self, String> {
         Ok(Self {
+            guest,
             binding: Binding::Agy(agy::Target::from_env()?),
             discovery: OnceCell::new(),
         })
@@ -101,6 +104,7 @@ impl Client {
     #[cfg(test)]
     pub(super) fn agy_for_test(target: agy::Target) -> Self {
         Self {
+            guest: GuestId::Janet,
             binding: Binding::Agy(target),
             discovery: OnceCell::new(),
         }
@@ -121,9 +125,10 @@ impl Client {
 
     async fn discover(&self, socket: &Path, disabled: &[String]) -> Result<Value, String> {
         let mut stream = connect(socket).await?;
-        check_guest(&mut stream).await?;
+        check_guest(&mut stream, self.guest).await?;
+        let lang = self.guest.as_str();
         let info = DaemonRequest::ToolInfo {
-            language: GuestId::Janet.as_str().into(),
+            language: lang.into(),
             disabled_namespaces: disabled.to_vec(),
             session_id: None,
         };
@@ -133,7 +138,7 @@ impl Client {
             mut input_schema,
         } = exchange(&mut stream, &info).await?
         else {
-            return Err("Expected Janet REPL tool information.".into());
+            return Err(format!("Expected {lang} REPL tool information."));
         };
         let props = &input_schema["properties"];
         if name != "repl"
@@ -142,7 +147,7 @@ impl Client {
             || input_schema["additionalProperties"] != false
             || input_schema["required"] != json!(["op"])
             || props["language"]["type"] != "string"
-            || props["language"]["enum"] != json!(["janet"])
+            || props["language"]["enum"] != json!([lang])
             || props["op"]["type"] != "string"
             || props["op"]["enum"]
                 != json!(["eval", "inspect", "search", "describe", "history", "reset", "close"])
@@ -201,19 +206,20 @@ impl Client {
                     Binding::Direct { session_id, cwd } => {
                         if name != "repl"
                             || args.as_object_mut().and_then(|o| o.remove("language"))
-                                != Some(json!("janet"))
+                                != Some(json!(self.guest.as_str()))
                         {
                             return invalid();
                         }
                         (session_id.clone(), cwd.clone())
                     }
                     Binding::Agy(target) => {
-                        let Some(scope) = target.scope(&mut args) else {
+                        let Some(scope) = target.scope(self.guest, &mut args) else {
                             return invalid();
                         };
                         let endpoint = Endpoint::Agy {
                             path: socket,
                             target,
+                            guest: self.guest,
                         };
                         match name {
                             "jobs" if args["allSessions"] != true => {
@@ -236,7 +242,7 @@ impl Client {
                 let key = WorkspaceKey {
                     session_id,
                     cwd,
-                    language: GuestId::Janet.as_str().into(),
+                    language: self.guest.as_str().into(),
                     disabled_namespaces: disabled.clone(),
                     worker_driver: "agy".into(),
                     env: Default::default(),
@@ -282,7 +288,7 @@ impl Client {
             reply = async {
                 let mut stream = connect(socket).await?;
                 if self.is_agy() {
-                    tokio::time::timeout(DISCOVERY_TIMEOUT, check_guest(&mut stream)).await.map_err(|_| "Timed out verifying Janet daemon.")??;
+                    tokio::time::timeout(DISCOVERY_TIMEOUT, check_guest(&mut stream, self.guest)).await.map_err(|_| "Timed out verifying Cant daemon.")??;
                 }
                 exchange(&mut stream, &req).await
             } => repl_result(id, reply),
@@ -290,9 +296,13 @@ impl Client {
     }
 }
 
-async fn check_guest(stream: &mut UnixStream) -> Result<(), String> {
-    if pong_guest(exchange(stream, &DaemonRequest::Ping).await?)? != GuestId::Janet {
-        return Err("Janet MCP requires a running Janet daemon.".into());
+async fn check_guest(stream: &mut UnixStream, expected: GuestId) -> Result<(), String> {
+    if pong_guest(exchange(stream, &DaemonRequest::Ping).await?)? != expected {
+        let name = match expected {
+            GuestId::Janet => "Janet",
+            GuestId::Monty => "Monty",
+        };
+        return Err(format!("{name} MCP requires a running {name} daemon."));
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Private, one-shot checkpoint admission and save channel from the trusted
 //! direct launcher only. Never exposed to guest Python code or JSONL stdio.
 use crate::{bindings::Registry, mounts::MountedRoleMeta, size, vm::Vm};
-use cant_host::sessions::encode_mounts;
+use cant_host::sessions::{encode_mounts, validate_mounts};
 use cant_protocol::runner::{
     checkpoint::{
         Accepted, Admission, Frontier, Issue, Offer, Outcome, Report, Start, Transfer, FD_ARG,
@@ -224,9 +224,7 @@ fn receive_start(
         return Err(invalid());
     }
     let records: Vec<MountedPrelude> = serde_json::from_slice(&preamble).map_err(|_| invalid())?;
-    if records.iter().any(|r| r.language != "monty") {
-        return Err(invalid());
-    }
+    validate_mounts(cant_lang_monty::MONTY, &records).map_err(|_| invalid())?;
     let (mounts, canonical) = encode_mounts(&records).map_err(|_| invalid())?;
     if canonical != preamble || mounts != admission.mounts {
         return Err(invalid());
@@ -290,6 +288,9 @@ impl Inherited {
         submission: &mut u64,
         memory_bytes: usize,
     ) -> io::Result<Channel> {
+        // Arm headroom BEFORE receive_start() so allocating up to MAX_BODY_HARD
+        // never OOM-kills a restore when live_memory_mb < checkpoint body size.
+        let _guard = HardLimitGuard::enter(memory_bytes, MAX_BODY_HARD.saturating_add(16 << 20));
         let mut wire = Transfer::new(&self.0, Instant::now() + Duration::from_secs(30));
         let identity = offer()?;
         wire.send(&identity)?;
@@ -298,18 +299,22 @@ impl Inherited {
             launch, frontier, ..
         } = accepted;
         if body.is_empty() {
+            drop(body);
             registry.init_fresh(vm, records)?;
             *submission = 0;
         } else {
             let (meta, dump_bytes) = decode_body(&body)?;
             let restored_usage = meta.usage;
-            let _guard = HardLimitGuard::enter(memory_bytes, body.len().saturating_add(16 << 20));
             *vm = Vm::restore_state(dump_bytes, memory_bytes)?;
+            // Free the raw restore buffer strictly before reconstructing registry,
+            // sending Accepted, and dropping HardLimitGuard.
+            drop(body);
             registry.restore_from_checkpoint(vm, records, meta, frontier.serial)?;
             *usage = restored_usage;
             *submission = frontier.submission;
         }
         wire.send(&accepted)?;
+        drop(_guard);
         Ok(Channel {
             socket: self.0,
             launch,
@@ -364,74 +369,89 @@ impl Channel {
         usage: RunnerUsage,
         submission: u64,
     ) -> io::Result<()> {
+        // Arm headroom for the entire save (probe + dump_state + framing) so dumping
+        // up to the live memory budget never OOM-kills a live workspace even if
+        // custom objects exceed the heuristic size estimate.
+        let extra = self
+            .memory_bytes
+            .max(self.max_body.saturating_mul(2))
+            .saturating_add(32 << 20);
+        let _guard = HardLimitGuard::enter(self.memory_bytes, extra);
         let mut wire = Transfer::new(&self.socket, Instant::now() + Duration::from_secs(15));
-        let user_names = registry.user_global_names(vm)?;
-        let sizes = size::estimate_user_globals(vm, &user_names)?;
-        let top = size::top_bindings(&sizes.per_binding, 3);
         let meta = registry.checkpoint_meta(usage);
         let meta_bytes = serde_json::to_vec(&meta).map_err(|_| invalid())?;
 
-        // Declare guard before body so body is freed before restoring the hard limit.
-        let _guard = HardLimitGuard::enter(
-            self.memory_bytes,
-            self.max_body.saturating_mul(2).saturating_add(16 << 20),
-        );
-
-        let (outcome, body, approx_bytes) =
-            if sizes.approx_bytes > (self.max_body as u64).saturating_mul(2) {
-                (
-                    Outcome::Unavailable(Issue::LimitBytes {
-                        limit_bytes: self.max_body as u64,
-                        approx_bytes: sizes.approx_bytes,
-                        top_bindings: top,
-                    }),
-                    Vec::new(),
-                    sizes.approx_bytes,
-                )
-            } else {
-                match vm.dump_state() {
-                    Ok(dump_bytes) => {
-                        let total = 12usize
-                            .saturating_add(meta_bytes.len())
-                            .saturating_add(dump_bytes.len());
-                        if total > self.max_body {
-                            drop(dump_bytes);
-                            let approx = sizes.approx_bytes.max(total as u64);
-                            (
-                                Outcome::Unavailable(Issue::LimitBytes {
-                                    limit_bytes: self.max_body as u64,
-                                    approx_bytes: approx,
-                                    top_bindings: top,
-                                }),
-                                Vec::new(),
-                                approx,
-                            )
-                        } else {
-                            let mut framed = Vec::with_capacity(total);
-                            framed.extend_from_slice(BODY_MAGIC);
-                            framed.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
-                            framed.extend_from_slice(&meta_bytes);
-                            framed.extend_from_slice(&dump_bytes);
-                            let approx = sizes.approx_bytes.max(framed.len() as u64);
-                            (
-                                Outcome::Image {
-                                    length: framed.len() as u32,
-                                },
-                                framed,
-                                approx,
-                            )
-                        }
-                    }
-                    Err(detail) => (
-                        Outcome::Unavailable(Issue::Unsupported {
-                            binding: None,
-                            detail,
+        let probe = registry
+            .user_global_names(vm)
+            .and_then(|names| size::estimate_user_globals(vm, &names));
+        let (outcome, body, approx_bytes) = match probe {
+            Err(err) => (
+                Outcome::Unavailable(Issue::Unsupported {
+                    binding: None,
+                    detail: format!("Monty size probe unavailable: {err}"),
+                }),
+                Vec::new(),
+                0,
+            ),
+            Ok(sizes) => {
+                let top = size::top_bindings(&sizes.per_binding, 3);
+                if sizes.approx_bytes > (self.max_body as u64).saturating_mul(2) {
+                    (
+                        Outcome::Unavailable(Issue::LimitBytes {
+                            limit_bytes: self.max_body as u64,
+                            approx_bytes: sizes.approx_bytes,
+                            top_bindings: top,
                         }),
                         Vec::new(),
                         sizes.approx_bytes,
-                    ),
+                    )
+                } else {
+                    match vm.dump_state() {
+                        Ok(dump_bytes) => {
+                            let total = 12usize
+                                .saturating_add(meta_bytes.len())
+                                .saturating_add(dump_bytes.len());
+                            if total > self.max_body {
+                                drop(dump_bytes);
+                                let approx = sizes.approx_bytes.max(total as u64);
+                                (
+                                    Outcome::Unavailable(Issue::LimitBytes {
+                                        limit_bytes: self.max_body as u64,
+                                        approx_bytes: approx,
+                                        top_bindings: top,
+                                    }),
+                                    Vec::new(),
+                                    approx,
+                                )
+                            } else {
+                                let mut framed = Vec::with_capacity(total);
+                                framed.extend_from_slice(BODY_MAGIC);
+                                framed.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+                                framed.extend_from_slice(&meta_bytes);
+                                framed.extend_from_slice(&dump_bytes);
+                                drop(dump_bytes);
+                                let approx = sizes.approx_bytes.max(framed.len() as u64);
+                                (
+                                    Outcome::Image {
+                                        length: framed.len() as u32,
+                                    },
+                                    framed,
+                                    approx,
+                                )
+                            }
+                        }
+                        Err(detail) => (
+                            Outcome::Unavailable(Issue::Unsupported {
+                                binding: None,
+                                detail,
+                            }),
+                            Vec::new(),
+                            sizes.approx_bytes,
+                        ),
+                    }
                 }
-            };
+            }
+        };
 
         let serial = registry.high_water()?;
         self.deferred = false;
@@ -449,6 +469,8 @@ impl Channel {
         if !body.is_empty() {
             wire.write_all(&body)?;
         }
+        drop(body);
+        drop(_guard);
         Ok(())
     }
 }

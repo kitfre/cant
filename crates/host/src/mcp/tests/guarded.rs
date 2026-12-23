@@ -278,7 +278,7 @@ mod direct {
 
     fn options() -> McpOptions {
         McpOptions {
-            target: McpTarget::select(GuestId::Monty, None, Some("demo".into())).unwrap(),
+            target: McpTarget::select(GuestId::Janet, None, Some("demo".into())).unwrap(),
             disabled_namespaces: vec!["files.write".into()],
             ..Default::default()
         }

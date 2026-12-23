@@ -2294,3 +2294,187 @@ fn ephemeral_channel_create_promote_discard_over_live_daemon_socket() {
 
     let _ = request(&socket, "shutdown");
 }
+
+#[test]
+fn durable_monty_daemon_without_env_override_supports_cli_attach_and_mcp_routes() {
+    use std::process::Stdio;
+
+    let dir = TestDir::new("durable-monty-e2e");
+    let socket = dir.0.join("cant.sock");
+    let work = dir.0.join("work");
+    let sub = work.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        dir.0.join("config.toml"),
+        json!({"language": "monty"}).to_string(),
+    )
+    .unwrap();
+
+    // Deliberately do NOT set CANT_MONTY_RUNNER so cant pins sibling cant-monty-runner
+    // and activates durable checkpoints (`with_durable_checkpoints()`).
+    let run_cli = |cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = cli_command(&socket);
+        cmd.env_remove("CANT_MONTY_RUNNER")
+            .env_remove("CANT_ROOM_CHANNEL")
+            .env_remove("CANT_REPL_LAUNCH")
+            .current_dir(cwd)
+            .args(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Standalone CLI eval -> durable checkpoint survives daemon restart.
+    let eval1 = run_cli(
+        &work,
+        &["repl", "--session", "cli-demo", "x = 41\nx + 1"],
+        &[],
+    );
+    assert!(
+        eval1.status.success(),
+        "durable monty eval1 failed: {}",
+        String::from_utf8_lossy(&eval1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&eval1.stdout).contains("⇒ 42"));
+
+    // 2. Relative --cwd resolves cleanly to an absolute path.
+    let rel = run_cli(
+        &work,
+        &["repl", "--session", "cli-demo", "--cwd", ".", "x"],
+        &[],
+    );
+    assert!(
+        rel.status.success(),
+        "relative cwd failed: {}",
+        String::from_utf8_lossy(&rel.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rel.stdout).contains("⇒ 41"));
+
+    // 3. Implicit subdirectory --attach without --workspace-id still works!
+    let attach = run_cli(&sub, &["repl", "--attach", "--op", "inspect"], &[]);
+    assert!(
+        attach.status.success(),
+        "durable monty --attach failed: {}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    assert!(String::from_utf8_lossy(&attach.stdout).contains("x"));
+
+    // 4. Reserved session IDs and inherited room routing are rejected upfront.
+    let bad_sid = run_cli(&work, &["repl", "--session", "codex-demo", "1"], &[]);
+    assert!(!bad_sid.status.success());
+    let bad_env = run_cli(
+        &work,
+        &["repl", "--session", "cli-demo", "1"],
+        &[("CANT_ROOM_CHANNEL", "ch-1")],
+    );
+    assert!(!bad_env.status.success());
+
+    // 5. Daemon restart cold-restores durable Monty state!
+    cli(&socket, "restart");
+    let after_restart = run_cli(&work, &["repl", "--session", "cli-demo", "x"], &[]);
+    assert!(
+        after_restart.status.success(),
+        "after restart failed: {}",
+        String::from_utf8_lossy(&after_restart.stderr)
+    );
+    let out_str = String::from_utf8_lossy(&after_restart.stdout);
+    assert!(out_str.contains("⇒ 41"), "{out_str}");
+
+    // 6. Direct Monty MCP (`cant mcp --session mcp-demo`) discovers and executes Monty.
+    let mcp_call = |args: &[&str], env: &[(&str, &str)], reqs: &[Value]| -> Vec<Value> {
+        let mut cmd = cli_command(&socket);
+        cmd.env_remove("CANT_MONTY_RUNNER")
+            .env_remove("CANT_ROOM_CHANNEL")
+            .env_remove("CANT_REPL_LAUNCH")
+            .current_dir(&work)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            for req in reqs {
+                writeln!(stdin, "{req}").unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "mcp {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let direct_replies = mcp_call(
+        &["mcp", "--session", "mcp-demo"],
+        &[],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repl","arguments":{"language":"monty","op":"eval","code":"m = 7\nm * 6"}}}),
+        ],
+    );
+    assert_eq!(direct_replies.len(), 2, "{direct_replies:?}");
+    assert_eq!(
+        direct_replies[0]["result"]["tools"][0]["inputSchema"]["properties"]["language"]["enum"],
+        json!(["monty"])
+    );
+    assert!(
+        direct_replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("⇒ 42"),
+        "{:?}",
+        direct_replies[1]
+    );
+
+    // 7. Standalone hooked Antigravity Monty MCP (`cant mcp --driver agy`) routes cleanly.
+    let agy_hook_replies = mcp_call(
+        &["mcp", "--driver", "agy"],
+        &[],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repl","arguments":{"language":"monty","sessionId":"agy-demo","cwd":work.to_str().unwrap(),"op":"eval","code":"a = 10\na + 5"}}}),
+        ],
+    );
+    assert_eq!(agy_hook_replies.len(), 2, "{agy_hook_replies:?}");
+    assert!(
+        agy_hook_replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("⇒ 15"),
+        "{:?}",
+        agy_hook_replies[1]
+    );
+
+    // 8. Managed Antigravity Monty MCP (`CANT_REPL_LAUNCH` set) routes through McpTarget::agy_for(Monty)
+    //    instead of failing upfront with "A managed launch cannot be used for standalone MCP".
+    let managed_replies = mcp_call(
+        &["mcp", "--driver", "agy"],
+        &[
+            ("CANT_WORKER", "1"),
+            ("CANT_WORKER_SESSION_ID", "sess_demo"),
+            ("CANT_AGY_CWD", work.to_str().unwrap()),
+            ("CANT_REPL_LAUNCH", "12345678-90ab-4cde-8123-456789abcdef"),
+            ("CANT_SOCKET", socket.to_str().unwrap()),
+        ],
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})],
+    );
+    assert_eq!(managed_replies.len(), 1, "{managed_replies:?}");
+    assert_eq!(
+        managed_replies[0]["result"]["tools"][0]["name"],
+        json!("repl")
+    );
+
+    let _ = request(&socket, "shutdown");
+}

@@ -187,11 +187,17 @@ impl Registry {
     }
 
     pub fn checkpoint_meta(&self, usage: RunnerUsage) -> CheckpointMeta {
+        let active_roots: BTreeSet<String> = self
+            .active_bytes
+            .keys()
+            .chain(self.dirty.iter())
+            .cloned()
+            .collect();
         CheckpointMeta {
             pin: self.sdk.pin.clone(),
             baseline: self.baseline.clone(),
             mounted_roles: self.mounted_roles.clone(),
-            active_roots: self.active_bytes.keys().cloned().collect(),
+            active_roots: active_roots.into_iter().collect(),
             usage,
         }
     }

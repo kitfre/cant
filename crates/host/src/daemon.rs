@@ -2802,21 +2802,24 @@ fn check_language_override(
 
 fn preflight_monty_runner(
     exe: &Path,
+    monty_pin: Option<&str>,
     monty_runner_env: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
-    let runner = match monty_runner_env.filter(|s| !s.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => exe.with_file_name(format!("cant-monty-runner{}", std::env::consts::EXE_SUFFIX)),
-    };
-    if !runner.is_file() || rustix::fs::access(&runner, rustix::fs::Access::EXEC_OK).is_err() {
-        return Err(format!(
-            "Monty runner not found or not executable at {}. Reinstall Cant or set CANT_MONTY_RUNNER.",
-            runner.display()
-        ));
+    if let Some(path) = monty_runner_env.filter(|s| !s.is_empty()) {
+        let runner = PathBuf::from(path);
+        if !runner.is_file() || rustix::fs::access(&runner, rustix::fs::Access::EXEC_OK).is_err() {
+            return Err(format!(
+                "Monty runner not found or not executable at {}. Reinstall Cant or set CANT_MONTY_RUNNER.",
+                runner.display()
+            ));
+        }
+        return Ok(());
     }
+    crate::runner_process::RunnerExecutable::pin_sibling_monty(exe, monty_pin)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preflight_guest_switch(
     target: GuestId,
     cfg: &CantConfig,
@@ -2824,6 +2827,7 @@ fn preflight_guest_switch(
     active_dir: Option<&Path>,
     exe: &Path,
     janet_pin: Option<&str>,
+    monty_pin: Option<&str>,
     monty_runner_env: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
     match target {
@@ -2834,7 +2838,7 @@ fn preflight_guest_switch(
             crate::runner_process::RunnerExecutable::pin_sibling_janet(exe, janet_pin)?;
             Ok(())
         }
-        GuestId::Monty => preflight_monty_runner(exe, monty_runner_env),
+        GuestId::Monty => preflight_monty_runner(exe, monty_pin, monty_runner_env),
     }
 }
 
@@ -2904,6 +2908,7 @@ async fn set_guest_language_with(
     let active_dir = manager.store().data_dir().map(Path::to_owned);
     let cfg_for_preflight = update.config.clone();
     let janet_pin = manager.janet_runner_pin();
+    let monty_pin = manager.monty_runner_pin();
     tokio::task::spawn_blocking(move || {
         preflight_guest_switch(
             target,
@@ -2912,6 +2917,7 @@ async fn set_guest_language_with(
             active_dir.as_deref(),
             &exe,
             janet_pin,
+            monty_pin,
             monty_runner_env.as_deref(),
         )
     })

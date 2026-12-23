@@ -119,7 +119,7 @@ async fn conflicting_janet_exports_latch_failure_and_prevent_writes() {
 }
 
 #[test]
-fn malformed_json_rejects_janet_but_other_guests_keep_good_neighbors() {
+fn malformed_json_rejects_durable_guests_janet_and_monty() {
     let dir = tempfile::tempdir().unwrap();
     let open = || {
         let cfg = PersistenceConfig {
@@ -149,10 +149,9 @@ fn malformed_json_rejects_janet_but_other_guests_keep_good_neighbors() {
         drop(conn);
         let store = open();
         assert!(store.load_preludes(JANET.id).is_err());
+        assert!(store.load_preludes(TEST_MONTY.id).is_err());
         unavailable(&Registry::new(Some(&store), JANET));
-        let registry = Registry::new(Some(&store), TEST_MONTY);
-        registry.ready().unwrap();
-        assert_eq!(registry.snapshot().unwrap(), [module(TEST_MONTY, "alpha")]);
+        unavailable(&Registry::new(Some(&store), TEST_MONTY));
         for language in [JANET, TEST_MONTY] {
             store
                 .commit(StoreOp::MountPrelude(module(language, "beta")))

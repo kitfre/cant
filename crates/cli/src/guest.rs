@@ -105,6 +105,7 @@ pub(super) enum Destination {
 impl Destination {
     pub(super) fn new(
         selected: GuestId,
+        durable: bool,
         session: Option<String>,
         cwd: Option<PathBuf>,
         attach: bool,
@@ -117,9 +118,9 @@ impl Destination {
             if id.as_ref().is_some_and(|id| id.trim().is_empty()) {
                 return Err("Expected a nonblank --workspace-id".into());
             }
-            if selected == GuestId::Janet {
+            if selected == GuestId::Janet || durable {
                 cant_host::mcp::Direct::check_environment()?;
-                if id.is_none() {
+                if selected == GuestId::Janet && id.is_none() {
                     return Err(
                         "Janet --attach requires --workspace-id from `cant workspaces`".into(),
                     );
@@ -139,6 +140,21 @@ impl Destination {
                 .and_then(|dir| dir.into_os_string().into_string().ok())
                 .filter(|s| s.len() <= 4096)
                 .ok_or("Janet requires an existing absolute UTF-8 directory (max 4096 bytes)")?;
+            return Ok(Self::Direct { session, cwd });
+        }
+        if durable {
+            let session = cant_host::mcp::Direct::new(session)?.into_session_id();
+            let resolved = match cwd {
+                Some(dir) if dir.is_absolute() => Some(dir),
+                Some(rel) => std::env::current_dir().ok().map(|base| base.join(rel)),
+                None => None,
+            };
+            let cwd = resolved
+                .and_then(|dir| dir.canonicalize().ok())
+                .filter(|dir| dir.is_absolute() && dir.is_dir())
+                .and_then(|dir| dir.into_os_string().into_string().ok())
+                .filter(|s| s.len() <= 4096)
+                .ok_or("Monty requires an existing absolute UTF-8 directory (max 4096 bytes)")?;
             return Ok(Self::Direct { session, cwd });
         }
         Ok(Self::Direct {
@@ -199,6 +215,7 @@ mod tests {
         let direct = |sid: Option<&str>, path: &Path| {
             Destination::new(
                 GuestId::Janet,
+                true,
                 sid.map(str::to_owned),
                 Some(path.into()),
                 false,
@@ -213,8 +230,16 @@ mod tests {
         assert!(direct(None, Path::new(".")).is_err());
         assert!(direct(None, &root.path().join("absent")).is_err());
         assert!(direct(Some("codex-managed"), root.path()).is_err());
-        let attach =
-            |id| Destination::new(GuestId::Janet, Some("codex-managed".into()), None, true, id);
+        let attach = |id| {
+            Destination::new(
+                GuestId::Janet,
+                true,
+                Some("codex-managed".into()),
+                None,
+                true,
+                id,
+            )
+        };
         assert!(attach(None).is_err());
         assert!(attach(Some(" ".into())).is_err());
         assert!(matches!(

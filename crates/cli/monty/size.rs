@@ -2,6 +2,9 @@
 //!
 //! Uses only injected built-in functions and exact type objects — never
 //! shadowable globals or user-defined `__len__`/`__repr__`/`__getattr__` hooks.
+//! Total enqueued nodes across all bindings are strictly bounded by `O(max_total)`
+//! (no quadratic stack growth) with a per-key root reservation so later bindings
+//! are never starved to `0` bytes.
 use crate::vm::Vm;
 use monty_types::{BuiltinsFunctions, MontyObject, MontyType, NamedValues};
 use std::{collections::BTreeMap, io};
@@ -18,21 +21,34 @@ def _cant_check(d, keys, gid, gtype, glen, tstr, tbytes, tlist, ttuple, tdict, t
     global_seen = tset()
     total = 0
     per_key = []
-    total_nodes = 0
+    num_keys = glen(keys)
     max_total = 65536
-    max_per = 16384
+    if num_keys > max_total:
+        max_total = num_keys
+    if num_keys > 0:
+        fair_per = max_total // num_keys
+        if fair_per < 64:
+            fair_per = 64
+        if fair_per > 16384:
+            fair_per = 16384
+    else:
+        fair_per = 16384
+    enqueued_total = 0
+    idx = 0
     for k in keys:
+        remaining_keys = num_keys - idx - 1
+        idx += 1
         if k not in d:
             per_key.append(0)
             continue
         seen = tset()
         stack = [(d[k], True)]
+        enqueued_per = 1
+        enqueued_total += 1
         size = 0
-        nodes = 0
-        while stack and nodes < max_per and total_nodes < max_total:
+        key_total_cap = max_total - remaining_keys
+        while stack:
             v, count_global = stack.pop()
-            nodes += 1
-            total_nodes += 1
             if v is None:
                 size += 8
                 if count_global:
@@ -62,48 +78,53 @@ def _cant_check(d, keys, gid, gtype, glen, tstr, tbytes, tlist, ttuple, tdict, t
             is_new_global = count_global and (oid not in global_seen)
             if is_new_global:
                 global_seen.add(oid)
+            rem_per = fair_per - enqueued_per
+            rem_total = key_total_cap - enqueued_total
+            budget = rem_per if rem_per < rem_total else rem_total
+            if budget < 0:
+                budget = 0
             if t is tstr or t is tbytes:
                 n = 24 + glen(v)
             elif t is tlist or t is ttuple:
                 length = glen(v)
                 n = 40 + 8 * length
-                budget = max_per - nodes
-                if max_total - total_nodes < budget:
-                    budget = max_total - total_nodes
-                pushed = 0
-                for item in v:
-                    if pushed >= budget:
-                        break
-                    stack.append((item, is_new_global))
-                    pushed += 1
+                if budget > 0:
+                    pushed = 0
+                    for item in v:
+                        if pushed >= budget:
+                            break
+                        stack.append((item, is_new_global))
+                        pushed += 1
+                    enqueued_per += pushed
+                    enqueued_total += pushed
             elif t is tdict:
                 length = glen(v)
                 n = 64 + 16 * length
-                budget = max_per - nodes
-                if max_total - total_nodes < budget:
-                    budget = max_total - total_nodes
-                pushed = 0
-                for dk, dv in v.items():
-                    if pushed >= budget:
-                        break
-                    stack.append((dk, is_new_global))
-                    pushed += 1
-                    if pushed >= budget:
-                        break
-                    stack.append((dv, is_new_global))
-                    pushed += 1
+                if budget > 0:
+                    pushed = 0
+                    for dk, dv in v.items():
+                        if pushed >= budget:
+                            break
+                        stack.append((dk, is_new_global))
+                        pushed += 1
+                        if pushed >= budget:
+                            break
+                        stack.append((dv, is_new_global))
+                        pushed += 1
+                    enqueued_per += pushed
+                    enqueued_total += pushed
             elif t is tset or t is tfset:
                 length = glen(v)
                 n = 64 + 16 * length
-                budget = max_per - nodes
-                if max_total - total_nodes < budget:
-                    budget = max_total - total_nodes
-                pushed = 0
-                for item in v:
-                    if pushed >= budget:
-                        break
-                    stack.append((item, is_new_global))
-                    pushed += 1
+                if budget > 0:
+                    pushed = 0
+                    for item in v:
+                        if pushed >= budget:
+                            break
+                        stack.append((item, is_new_global))
+                        pushed += 1
+                    enqueued_per += pushed
+                    enqueued_total += pushed
             else:
                 n = 128
             size += n
@@ -239,5 +260,59 @@ set = len = type = id = 0
         assert_eq!(top[0].0, "huge_list");
         assert_eq!(top[1].0, "alias");
         assert_eq!(top[2].0, "big");
+    }
+
+    #[test]
+    fn tail_linked_list_chain_is_strictly_linear_and_fast() {
+        let mut vm = Vm::new();
+        // Construct a chain of 120 distinct 500-element lists where the next link
+        // sits at the tail (worst case for DFS stack growth if stack length is unchecked).
+        vm.isolated(
+            r#"
+node = [0] * 500
+for _ in range(120):
+    parent = [0] * 500
+    parent.append(node)
+    node = parent
+"#,
+            NamedValues::new(),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let sizes = estimate_user_globals(&mut vm, &["node".into()]).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "size probe took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(sizes.per_binding["node"] >= 4000);
+    }
+
+    #[test]
+    fn many_large_bindings_never_starve_later_keys() {
+        let mut vm = Vm::new();
+        vm.isolated(
+            r#"
+a1 = [i for i in range(20000)]
+a2 = [i for i in range(20000)]
+a3 = [i for i in range(20000)]
+a4 = [i for i in range(20000)]
+a5 = [i for i in range(20000)]
+z_last = 'q' * 50000
+"#,
+            NamedValues::new(),
+        )
+        .unwrap();
+        let names: Vec<String> = ["a1", "a2", "a3", "a4", "a5", "z_last"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let sizes = estimate_user_globals(&mut vm, &names).unwrap();
+        assert!(
+            sizes.per_binding["z_last"] >= 50_000,
+            "later binding z_last must not be starved: {:?}",
+            sizes.per_binding
+        );
+        assert!(sizes.approx_bytes >= 50_000);
     }
 }

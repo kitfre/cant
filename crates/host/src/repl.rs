@@ -1240,6 +1240,7 @@ pub struct ReplManager {
     checkpoints: bool,
     budgets: crate::config::ReplBudgets,
     janet_runner_pin: Option<&'static str>,
+    monty_runner_pin: Option<&'static str>,
     language_switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -1317,6 +1318,7 @@ impl ReplManager {
             checkpoints: false,
             budgets,
             janet_runner_pin: None,
+            monty_runner_pin: None,
             language_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -1342,7 +1344,8 @@ impl ReplManager {
         )
         .with_pool_config(self.pool_config.clone())
         .with_repl_budgets(self.budgets)
-        .with_janet_runner_pin(self.janet_runner_pin);
+        .with_janet_runner_pin(self.janet_runner_pin)
+        .with_monty_runner_pin(self.monty_runner_pin);
         let manager = if self.checkpoints {
             manager.with_durable_checkpoints()?
         } else {
@@ -1364,6 +1367,15 @@ impl ReplManager {
 
     pub(crate) fn janet_runner_pin(&self) -> Option<&'static str> {
         self.janet_runner_pin
+    }
+
+    pub fn with_monty_runner_pin(mut self, pin: Option<&'static str>) -> Self {
+        self.monty_runner_pin = pin;
+        self
+    }
+
+    pub(crate) fn monty_runner_pin(&self) -> Option<&'static str> {
+        self.monty_runner_pin
     }
 
     pub(crate) fn language_switch_lock(&self) -> &Arc<tokio::sync::Mutex<()>> {

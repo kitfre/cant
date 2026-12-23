@@ -926,3 +926,130 @@ async fn idle_reap_attached_restore_live_only_protection_and_janet_monty_isolati
     assert_eq!(after_gc.repl_checkpoints.standalone_count, 0);
     iso_store_gc.shutdown();
 }
+
+/// Regression test for HardLimitGuard OOM safety under tight live_memory_mb (64 MiB)
+/// and worker-side `validate_mounts` rejection on tampered/invalid admission mounts.
+#[tokio::test]
+async fn tight_memory_checkpoint_roundtrip_and_tampered_mount_rejection() {
+    use cant_protocol::runner::checkpoint::{
+        Admission, Frontier, MountId, Offer, Start, Transfer, FD_ARG,
+    };
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    // Part A: Tight 64 MiB live_memory_mb with >16 MiB live string + custom class instances
+    // must save AND cold-restore cleanly via HardLimitGuard without OOM-killing the worker.
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let tight_cfg = ReplBudgets {
+        max_snapshot_bytes: 64 * 1024 * 1024,
+        inline_checkpoint_max_bytes: 64 * 1024 * 1024,
+        idle_checkpoint_delay: Duration::from_millis(1500),
+        idle_reap_after: None,
+        live_memory_mb: 64,
+    };
+    let key = monty_key(dir.path(), "monty-tight-64m");
+    {
+        let store = private_store(dir.path());
+        let mgr = monty_manager(Arc::clone(&store), tight_cfg);
+        let r1 = mgr
+            .run(
+                key.clone(),
+                eval(
+                    r#"
+class Blob:
+    def __init__(self, data):
+        self.data = data
+blob = Blob('z' * (16 * 1024 * 1024))
+len(blob.data)
+"#,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!r1.is_error, "{}", r1.text);
+        assert_eq!(envelope(&r1)["preview"], "16777216");
+        assert!(
+            !r1.text.contains("live-only"),
+            "16 MiB checkpoint under 64 MiB live_memory_mb must save cleanly: {}",
+            r1.text
+        );
+        mgr.shutdown().await;
+        drop(mgr);
+        store.shutdown();
+    }
+    {
+        let store2 = private_store(dir.path());
+        let mgr2 = monty_manager(Arc::clone(&store2), tight_cfg);
+        let r2 = mgr2.run(key.clone(), eval("len(blob.data)")).await.unwrap();
+        assert!(!r2.is_error, "{}", r2.text);
+        assert_eq!(envelope(&r2)["preview"], "16777216");
+        mgr2.shutdown().await;
+        drop(mgr2);
+        store2.shutdown();
+    }
+
+    // Part B: Tampered mounted prelude (bad sha256) sent over --checkpoint-fd= MUST be rejected
+    // by `validate_mounts` inside `cant-monty-runner` before returning Accepted.
+    let (parent_sock, child_sock) = UnixStream::pair().unwrap();
+    let child_fd = child_sock.as_raw_fd();
+    let mut cmd = Command::new(MONTY_WORKER);
+    cmd.arg(format!("{FD_ARG}{child_fd}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: clears CLOEXEC only on child_fd in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(child_fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(child_sock);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut wire = Transfer::new(&parent_sock, deadline);
+    let offer: Offer = wire.receive().unwrap();
+
+    let tampered = vec![MountedPrelude {
+        name: "demo.main".into(),
+        language: "monty".into(),
+        sha256: "0".repeat(64),
+        source: "def _demo__ok(): return 1".into(),
+        exports: vec![PreludeExport {
+            name: "demo.ok".into(),
+            signature: "demo.ok()".into(),
+            doc: None,
+        }],
+        preview_kinds: vec![],
+    }];
+    let (mounts_id, preamble) = cant_host::sessions::encode_mounts(&tampered).unwrap();
+    wire.send(&Admission {
+        launch: 1,
+        offer,
+        mounts_len: preamble.len() as u32,
+        mounts: mounts_id,
+        start: Start::Fresh,
+        max_body: None,
+    })
+    .unwrap();
+    wire.write_all(&preamble).unwrap();
+    parent_sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+    // Worker must reject the tampered prelude and close the socket without sending Accepted.
+    let ack: Result<cant_protocol::runner::checkpoint::Accepted, _> = wire.receive();
+    assert!(
+        ack.is_err(),
+        "cant-monty-runner must reject tampered prelude sha256 via validate_mounts"
+    );
+    let _ = child.wait();
+    let _ = (Frontier::default(), MountId([0; 32]));
+}

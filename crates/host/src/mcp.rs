@@ -155,7 +155,11 @@ fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
 
 impl McpTarget {
     pub fn agy() -> Result<Self, String> {
-        Ok(Self(Route::Janet(janet::Client::agy()?)))
+        Self::agy_for(GuestId::Janet)
+    }
+
+    pub fn agy_for(guest: GuestId) -> Result<Self, String> {
+        Ok(Self(Route::Janet(janet::Client::agy(guest)?)))
     }
 
     pub fn select(
@@ -164,15 +168,22 @@ impl McpTarget {
         session: Option<String>,
     ) -> Result<Self, String> {
         check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
-        match (language, session) {
-            (None | Some(GuestId::Janet), Some(sid)) => {
-                Ok(Self(Route::Janet(janet::Client::new(Direct::new(sid)?)?)))
+        match (configured, language, session) {
+            (GuestId::Janet, Some(GuestId::Monty), Some(_)) => {
+                Err("MCP --language monty conflicts with configured Janet.".into())
             }
-            (Some(GuestId::Janet), None) => Err("Janet MCP requires an explicit --session.".into()),
-            (Some(GuestId::Monty), Some(_)) => {
-                Err("MCP --session requires Janet and conflicts with Monty.".into())
+            (_, Some(guest), Some(sid)) => Ok(Self(Route::Janet(janet::Client::new(
+                guest,
+                Direct::new(sid)?,
+            )?))),
+            (guest, None, Some(sid)) => Ok(Self(Route::Janet(janet::Client::new(
+                guest,
+                Direct::new(sid)?,
+            )?))),
+            (_, Some(GuestId::Janet), None) => {
+                Err("Janet MCP requires an explicit --session.".into())
             }
-            (expected, None) => Ok(Self(Route::Legacy {
+            (_, expected, None) => Ok(Self(Route::Legacy {
                 pin: GuestPin::new(expected),
                 autostart: configured == GuestId::Monty,
             })),

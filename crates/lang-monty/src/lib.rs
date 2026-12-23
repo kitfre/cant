@@ -20,6 +20,12 @@ use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
+pub const MONTY: Language = Language {
+    id: "monty",
+    name: "Monty",
+    program_format: "python",
+};
+
 #[derive(Debug, Default)]
 pub struct MontyLanguage {
     executable: Option<RunnerExecutable>,
@@ -39,11 +45,7 @@ impl MontyLanguage {
 
 impl GuestLanguage for MontyLanguage {
     fn identity(&self) -> Language {
-        Language {
-            id: "monty",
-            name: "Monty",
-            program_format: "python",
-        }
+        MONTY
     }
 
     fn runner_command(&self) -> Result<RunnerCommand, String> {

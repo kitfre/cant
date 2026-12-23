@@ -23,8 +23,8 @@ use cant_protocol::runner::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
-pub(super) const STALE: &str = "Janet workspace expired; check the current attachment.";
-const LOST: &str = "Janet workspace unavailable. External effects may remain. Nothing was replayed. Reset explicitly before continuing.";
+pub(super) const STALE: &str = "REPL workspace expired; check the current attachment.";
+const LOST: &str = "REPL workspace unavailable. External effects may remain. Nothing was replayed. Reset explicitly before continuing.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LiveOnlyReason {

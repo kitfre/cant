@@ -16,6 +16,7 @@ pub(super) enum Endpoint<'a> {
     Agy {
         path: &'a Path,
         target: &'a agy::Target,
+        guest: GuestId,
     },
 }
 
@@ -68,7 +69,11 @@ impl Endpoint<'_> {
             let guest = pong_guest(exchange(&mut stream, &DaemonRequest::Ping).await?)?;
             match self {
                 Self::Legacy { path, pin, .. } => Self::check(path, pin, guest),
-                Self::Agy { target, .. } => target.check_aux(&mut stream, guest).await,
+                Self::Agy {
+                    target,
+                    guest: expected,
+                    ..
+                } => target.check_aux(&mut stream, expected, guest).await,
             }
         })
         .await

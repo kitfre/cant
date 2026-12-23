@@ -2297,7 +2297,7 @@ fn load_preludes(conn: &Connection, language: &str) -> Result<Vec<MountedPrelude
         .query_map([language], |row| {
             Ok((
                 row.get(0)?,
-                row.get(1)?,
+                row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get(3)?,
                 row.get::<_, String>(4)?,
@@ -2311,8 +2311,8 @@ fn load_preludes(conn: &Connection, language: &str) -> Result<Vec<MountedPrelude
         let (Ok(preview_kinds), Ok(exports)) =
             (serde_json::from_str(&kinds), serde_json::from_str(&exports))
         else {
-            if language == "janet" {
-                return Err("Malformed stored Janet prelude JSON.".into());
+            if matches!(language.as_str(), "janet" | "monty") {
+                return Err(format!("Malformed stored {language} prelude JSON."));
             }
             eprintln!("cant: ignoring prelude with malformed stored JSON");
             continue;

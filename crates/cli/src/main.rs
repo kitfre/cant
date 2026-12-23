@@ -318,12 +318,19 @@ fn render_skill(language: &str) -> Result<(), String> {
 
 fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, String> {
     let (id, language) = guest::prepare(cfg, socket)?;
+    let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let durable = id == GuestId::Janet
+        || (id == GuestId::Monty
+            && !monty_override
+            && StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_ok());
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
     // Interactive Pi sessions still use the adapter hub, not this one-shot driver.
-    if id.as_str() != "janet" {
+    if !durable {
         drivers.register(Arc::new(AdapterWorkerDriver::new(
             "pi",
             Arc::clone(&adapters),
@@ -342,21 +349,12 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     let store = Arc::new(st);
     let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
         .with_pool_config(cfg.clone())
-        .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"));
-    let manager = match id {
-        GuestId::Janet => manager.with_durable_checkpoints()?,
-        GuestId::Monty => {
-            let override_set = std::env::var_os("CANT_MONTY_RUNNER")
-                .filter(|s| !s.is_empty())
-                .is_some();
-            if !override_set
-                && StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_ok()
-            {
-                manager.with_durable_checkpoints()?
-            } else {
-                manager
-            }
-        }
+        .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"))
+        .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"));
+    let manager = if durable {
+        manager.with_durable_checkpoints()?
+    } else {
+        manager
     };
     Ok(Arc::new(manager))
 }
@@ -418,12 +416,24 @@ async fn run(cli: Cli) -> Result<(), String> {
                 guest::check_janet(&cfg)?;
             }
             // Match the plugin's explicit flag, not the default worker driver.
-            // Generic Janet MCP still requires --session.
+            // Generic Janet MCP still requires --session; managed or durable Monty agy
+            // routes through the same authenticated agy client.
+            let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
+                .filter(|s| !s.is_empty())
+                .is_some();
+            let use_agy = configured == GuestId::Janet
+                || std::env::var_os("CANT_REPL_LAUNCH").is_some()
+                || !monty_override;
             let target = match (configured, driver.as_deref(), session) {
-                (GuestId::Janet, Some("agy"), None) => {
-                    guest::check_janet(&cfg)?;
-                    if language.is_some_and(|id| id != configured) {
-                        return Err("Antigravity MCP language differs from configured Janet".into());
+                (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
+                    if guest == GuestId::Janet {
+                        guest::check_janet(&cfg)?;
+                    }
+                    if language.is_some_and(|id| id != guest) {
+                        return Err(format!(
+                            "Antigravity MCP language differs from configured {}",
+                            guest.as_str()
+                        ));
                     }
                     if std::env::var_os("CANT_REPL_LAUNCH").is_some()
                         && (!socket.is_absolute()
@@ -432,7 +442,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     {
                         return Err("Managed Antigravity requires its launch socket".into());
                     }
-                    McpTarget::agy()?
+                    McpTarget::agy_for(guest)?
                 }
                 (_, _, session) => McpTarget::select(configured, language, session)?,
             };
@@ -932,13 +942,28 @@ async fn run(cli: Cli) -> Result<(), String> {
             let worker_driver = driver
                 .or_else(|| cfg.worker_driver.clone())
                 .unwrap_or_else(|| "agy".into());
-            if selected.as_str() == "janet" {
+            let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
+                .filter(|s| !s.is_empty())
+                .is_some();
+            let durable_cli = selected == GuestId::Janet
+                || (selected == GuestId::Monty
+                    && !monty_override
+                    && StateStore::preflight_checkpoints(&cfg.persistence, &socket, None).is_ok());
+            if selected == GuestId::Janet {
                 guest::check_janet(&cfg)?;
-                if !attach && worker_driver.trim().eq_ignore_ascii_case("pi") {
-                    return Err("Pi workers are unavailable under Janet".into());
-                }
             }
-            let destination = Destination::new(selected, session, cwd, attach, workspace_id)?;
+            if durable_cli && !attach && worker_driver.trim().eq_ignore_ascii_case("pi") {
+                return Err(format!(
+                    "Pi workers are unavailable under {}",
+                    if selected == GuestId::Janet {
+                        "Janet"
+                    } else {
+                        "durable Monty"
+                    }
+                ));
+            }
+            let destination =
+                Destination::new(selected, durable_cli, session, cwd, attach, workspace_id)?;
             let connection = Connection::for_guests(&socket, configured, selected);
             let active =
                 guest::active(selected, connection.resolve(GuestPin::new(language)).await?)?;

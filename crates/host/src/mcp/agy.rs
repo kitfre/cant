@@ -61,12 +61,12 @@ impl Target {
         })
     }
 
-    pub(super) fn scope(&self, args: &mut Value) -> Option<(String, String)> {
+    pub(super) fn scope(&self, expected: GuestId, args: &mut Value) -> Option<(String, String)> {
         strip_host_ui_fields(args);
         let fields = args.as_object_mut()?;
         if fields
             .remove("language")
-            .is_some_and(|value| value != "janet")
+            .is_some_and(|value| value != expected.as_str())
         {
             return None;
         }
@@ -97,10 +97,15 @@ impl Target {
     pub(super) async fn check_aux(
         &self,
         stream: &mut UnixStream,
+        expected: GuestId,
         guest: GuestId,
     ) -> Result<(), String> {
-        if guest != GuestId::Janet {
-            return Err("Antigravity MCP requires a running Janet daemon.".into());
+        if guest != expected {
+            let name = match expected {
+                GuestId::Janet => "Janet",
+                GuestId::Monty => "Monty",
+            };
+            return Err(format!("Antigravity MCP requires a running {name} daemon."));
         }
         if let Self::Managed {
             session_id,
@@ -167,8 +172,8 @@ mod tests {
         let target = Target::select(managed).unwrap();
         let mut args = json!({"op":"history", "sessionId":"sess_demo", "cwd":"/workspace/demo", "toolSummary":"Read history"});
         let expected = Some(("sess_demo".into(), "/workspace/demo".into()));
-        assert_eq!(target.scope(&mut args), expected);
-        assert_eq!(target.scope(&mut json!({})), expected);
+        assert_eq!(target.scope(GuestId::Janet, &mut args), expected);
+        assert_eq!(target.scope(GuestId::Janet, &mut json!({})), expected);
         assert_eq!(args, json!({"op":"history"}));
         for mut bad in [
             json!({"cwd":"/workspace/other"}),
@@ -176,8 +181,14 @@ mod tests {
             json!({"sessionId":"other"}),
             json!({"language":"monty"}),
         ] {
-            assert!(target.scope(&mut bad).is_none());
+            assert!(target.scope(GuestId::Janet, &mut bad).is_none());
         }
+        // Monty managed agy accepts monty (or omitted) and rejects janet.
+        let mut monty_args = json!({"language":"monty", "op":"history"});
+        assert_eq!(target.scope(GuestId::Monty, &mut monty_args), expected);
+        assert!(target
+            .scope(GuestId::Monty, &mut json!({"language":"janet"}))
+            .is_none());
     }
 
     #[tokio::test]
@@ -189,6 +200,7 @@ mod tests {
         let endpoint = Endpoint::Agy {
             path: &path,
             target: &target,
+            guest: GuestId::Janet,
         };
         for accepted in [true, false] {
             let server = async {
@@ -259,11 +271,16 @@ mod tests {
             json!({"sessionId":"demo","cwd":"."}),
             json!({"sessionId":"sess_demo", "cwd":"/workspace/demo"}),
         ] {
-            assert!(target.scope(&mut bad).is_none());
+            assert!(target.scope(GuestId::Janet, &mut bad).is_none());
         }
         let mut args = json!({"language":"janet", "sessionId":"demo", "cwd":"/workspace/demo"});
         assert_eq!(
-            target.scope(&mut args),
+            target.scope(GuestId::Janet, &mut args),
+            Some(("demo".into(), "/workspace/demo".into()))
+        );
+        let mut m_args = json!({"language":"monty", "sessionId":"demo", "cwd":"/workspace/demo"});
+        assert_eq!(
+            target.scope(GuestId::Monty, &mut m_args),
             Some(("demo".into(), "/workspace/demo".into()))
         );
         assert_eq!(args, json!({}));

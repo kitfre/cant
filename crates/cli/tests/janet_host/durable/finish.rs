@@ -66,7 +66,7 @@ async fn failed_save(completion: Completion) {
     let (_, after_header) = reply.text.split_once("\n\n").unwrap();
     let (warning, body) = after_header.split_once("\n\n").unwrap();
     assert!(
-        warning.starts_with("Warning: Janet workspace unavailable."),
+        warning.starts_with("Warning: REPL workspace unavailable."),
         "{}",
         reply.text
     );

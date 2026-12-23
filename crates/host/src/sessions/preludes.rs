@@ -15,6 +15,7 @@ use std::{
 use tokio::{sync::Mutex, time::timeout};
 
 pub(crate) struct Registry {
+    language_name: &'static str,
     // None is latched for the lifetime of the registry, not a valid empty set.
     active: Option<RwLock<Vec<MountedPrelude>>>,
     writer: Mutex<()>,
@@ -23,13 +24,20 @@ pub(crate) struct Registry {
 impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
         let rows = store.map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
-        let active = if language.id == "janet" {
-            // A checkpoint may depend on any row, including a private helper.
+        let active = if matches!(language.id, "janet" | "monty") {
+            // A durable checkpoint may depend on any row, including a private helper.
             // Never publish a subset or let a failed load match an empty image.
-            match rows.and_then(|rows| validate_mounts(language, &rows).map(|()| rows)) {
+            // Valid-hash pre-upgrade flat Monty rows stay inert until republished.
+            let checked = rows.and_then(|mut rows| {
+                if language.mount_names() == MountNames::Qualified {
+                    rows.retain(|row| !is_historical_flat_monty_row(row, language));
+                }
+                validate_mounts(language, &rows).map(|()| rows)
+            });
+            match checked {
                 Ok(rows) => Some(rows),
                 Err(e) => {
-                    eprintln!("cant: Janet preludes unavailable: {e}");
+                    eprintln!("cant: {} preludes unavailable: {e}", language.name);
                     None
                 }
             }
@@ -37,6 +45,7 @@ impl Registry {
             Some(load_neighbors(rows, language))
         };
         Self {
+            language_name: language.name,
             active: active.map(RwLock::new),
             writer: Mutex::default(),
         }
@@ -44,7 +53,10 @@ impl Registry {
 
     fn active(&self) -> Result<&RwLock<Vec<MountedPrelude>>, String> {
         self.active.as_ref().ok_or_else(|| {
-            "Stored Janet preludes are unavailable. Repair the stored set and restart Cant.".into()
+            format!(
+                "Stored {} preludes are unavailable. Repair the stored set and restart Cant.",
+                self.language_name
+            )
         })
     }
 
@@ -196,6 +208,48 @@ fn validate(p: &MountedPrelude, language: Language) -> Result<String, String> {
         }
     }
     content_hash(p)
+}
+
+fn is_historical_flat_monty_row(p: &MountedPrelude, language: Language) -> bool {
+    if language.mount_names() != MountNames::Qualified {
+        return false;
+    }
+    if !slug(&p.name, 64, false)
+        || p.language != language.id
+        || p.source.len() > MAX_PRELUDE_SOURCE_BYTES
+        || p.source.trim().is_empty()
+        || p.preview_kinds.len() > 8
+        || p.preview_kinds.iter().any(|k| !slug(k, 128, true))
+    {
+        return false;
+    }
+    let mut names = HashSet::new();
+    if p.exports.len() > 128
+        || p.exports.iter().any(|e| {
+            e.name.is_empty()
+                || e.name.len() > 128
+                || !names.insert(&e.name)
+                || !e
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!$%&*+-./:<=>?@^_~".contains(&b))
+                || e.signature.trim().is_empty()
+                || e.signature.len() > 512
+                || e.doc.as_ref().is_some_and(|d| d.len() > 4096)
+        })
+    {
+        return false;
+    }
+    let policy = MountNames::Qualified;
+    let root = p
+        .exports
+        .first()
+        .and_then(|e| policy.globals(&e.name).next());
+    let flat = root.is_none()
+        || p.exports
+            .iter()
+            .any(|e| !policy.valid_export(&e.name) || policy.globals(&e.name).next() != root);
+    flat && content_hash(p).is_ok_and(|h| h == p.sha256)
 }
 
 /// Validate a complete, ordered runner snapshot, including its content hashes.
@@ -707,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn hydration_skips_malformed_rows_and_export_conflicts_without_losing_neighbors() {
+    fn hydration_fails_closed_for_monty_and_skips_bad_rows_for_ephemeral_guests() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = PersistenceConfig {
             enabled: true,
@@ -716,26 +770,33 @@ mod tests {
         };
         assert_eq!(cfg.resolved_data_dir(), cfg.data_dir);
         let store = StateStore::open(&cfg).unwrap().0;
-        for (name, binding) in [
-            ("a", "demo.a"),
-            ("b", "demo.b"),
-            ("c", "demo.a"),
-            ("d", "demo.d"),
-        ] {
-            let mut p = MountedPrelude {
-                name: name.into(),
-                language: "monty".into(),
-                preview_kinds: vec![],
-                source: format!("def _{name}(): return 1"),
-                exports: vec![PreludeExport {
-                    name: binding.into(),
-                    signature: binding.into(),
-                    doc: None,
-                }],
-                sha256: String::new(),
-            };
-            p.sha256 = validate(&p, crate::language::TEST_MONTY).unwrap();
-            store.commit(StoreOp::MountPrelude(p)).unwrap();
+        let other = Language {
+            id: "other",
+            name: "Other",
+            program_format: "other",
+        };
+        for lang in [crate::language::TEST_MONTY, other] {
+            for (name, binding) in [
+                ("a", "demo.a"),
+                ("b", "demo.b"),
+                ("c", "demo.a"),
+                ("d", "demo.d"),
+            ] {
+                let mut p = MountedPrelude {
+                    name: name.into(),
+                    language: lang.id.into(),
+                    preview_kinds: vec![],
+                    source: format!("def _{name}(): return 1"),
+                    exports: vec![PreludeExport {
+                        name: binding.into(),
+                        signature: binding.into(),
+                        doc: None,
+                    }],
+                    sha256: String::new(),
+                };
+                p.sha256 = validate(&p, lang).unwrap();
+                store.commit(StoreOp::MountPrelude(p)).unwrap();
+            }
         }
         store.shutdown();
         rusqlite::Connection::open(dir.path().join("cant.db"))
@@ -746,17 +807,12 @@ mod tests {
             )
             .unwrap();
         let store = StateStore::open(&cfg).unwrap().0;
-        let other = Language {
-            id: "other",
-            ..crate::language::TEST_MONTY
-        };
-        assert!(Registry::new(Some(&store), other)
+        // Durable Monty fails closed on malformed JSON and export conflicts.
+        assert!(Registry::new(Some(&store), crate::language::TEST_MONTY)
             .snapshot()
-            .unwrap()
-            .is_empty());
-        let loaded = Registry::new(Some(&store), crate::language::TEST_MONTY)
-            .snapshot()
-            .unwrap();
+            .is_err());
+        // Ephemeral non-durable guests retain valid neighbors.
+        let loaded = Registry::new(Some(&store), other).snapshot().unwrap();
         assert_eq!(
             loaded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             ["a", "d"]

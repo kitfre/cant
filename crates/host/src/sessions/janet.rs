@@ -144,7 +144,7 @@ impl SessionManager {
         if self.janet_launches_enabled()
             && (summary.id.is_empty() || summary.id.trim() != summary.id || summary.id.len() > 512)
         {
-            return Err("Invalid managed Janet session ID".into());
+            return Err(format!("Invalid managed {} session ID", self.language.name));
         }
         self.check_janet_launch(
             requested
@@ -166,11 +166,16 @@ impl SessionManager {
         if !self.janet_launches_enabled() {
             return Ok(());
         }
+        let lang = self.language.name;
         if !matches!(driver, "pi" | "agy") {
-            return Err("Managed Janet sessions require the Pi or agy driver".into());
+            return Err(format!(
+                "Managed {lang} sessions require the Pi or agy driver"
+            ));
         }
         if parent.is_some() && channel.is_none_or(|id| id.trim().is_empty()) {
-            return Err("Managed Janet child sessions require an explicit room".into());
+            return Err(format!(
+                "Managed {lang} child sessions require an explicit room"
+            ));
         }
         if !Path::new(cwd).is_absolute()
             || cwd.len() > 4096
@@ -179,7 +184,9 @@ impl SessionManager {
                 .get()
                 .is_some_and(|p| p.is_absolute() && p.to_str().is_some())
         {
-            return Err("Managed Janet sessions require an absolute cwd and daemon socket".into());
+            return Err(format!(
+                "Managed {lang} sessions require an absolute cwd and daemon socket"
+            ));
         }
         Ok(())
     }

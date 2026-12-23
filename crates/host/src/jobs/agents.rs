@@ -208,7 +208,7 @@ impl Worker {
         if driver.trim() == "pi" && ctx.sessions.janet_launches_enabled() {
             return Err(CapabilityError::exec(
                 "WorkerUnavailable",
-                "Pi workers are unavailable with Janet checkpoints.",
+                "Pi workers are unavailable with durable REPL checkpoints.",
             ));
         }
         let timeout = args.get("timeoutSec").and_then(Value::as_u64);
