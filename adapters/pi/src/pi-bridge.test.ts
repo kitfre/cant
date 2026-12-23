@@ -255,3 +255,19 @@ for (const language of ["monty", "janet"] as const) {
 		assert.deepEqual(disabled.session.getActiveToolNames(), []);
 	});
 }
+
+test("PiBridge.attach omits legacy workerDriver='pi' on Janet daemons and keeps it for Monty", async () => {
+	const seen: Array<string | undefined> = [];
+	const fakeClient = {
+		attachAdapter: async (handlers: AdapterHandlers) => {
+			seen.push(handlers.workerDriver);
+			return { adapterId: "a1", updateCapabilities() {}, close() {} };
+		},
+	} as unknown as CantClient;
+	const bridge = new PiBridge(fakeClient, "standalone-pi");
+	await bridge.attach("janet");
+	await bridge.attach("monty");
+	await bridge.attach();
+	bridge.dispose();
+	assert.deepEqual(seen, [undefined, "pi", "pi"]);
+});

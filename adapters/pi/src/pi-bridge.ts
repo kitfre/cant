@@ -12,7 +12,7 @@ import {
 	type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import { CantClient, type AdapterHandle, type ExternalCapabilitySpec, type ExternalWorkerSpec, type ReplRequest, type WorkspaceKey } from "./client.ts";
-import { GUESTS, workerParameters } from "./guest.ts";
+import { GUESTS, workerParameters, type GuestId } from "./guest.ts";
 
 import type { ReplCapability } from "./repl-providers.ts";
 
@@ -208,12 +208,12 @@ export class PiBridge {
 		}
 	}
 
-	async attach(): Promise<void> {
+	async attach(language?: GuestId): Promise<void> {
 		this.handle?.close();
 		const initialCapabilities = this.capabilities();
 		this.handle = await this.client.attachAdapter({
 			sessionId: this.sessionId,
-			workerDriver: "pi",
+			...(language === "janet" ? {} : { workerDriver: "pi" }),
 			initialCapabilities,
 			onInvokeCapability: async (toolName, args) => {
 				const provider = this.providers.get(toolName);

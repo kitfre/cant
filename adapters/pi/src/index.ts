@@ -318,7 +318,7 @@ export function createCantPiExtension(options: CantPiOptions = {}) {
 		const connectDaemon = async (ctx: ExtensionContext) => {
 			language = await client.language();
 			if (disposed) return;
-			await bridge.attach();
+			await bridge.attach(language);
 			if (disposed) {
 				bridge.dispose();
 				return;
