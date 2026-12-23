@@ -423,3 +423,184 @@ async fn clean_idle_worker_is_reaped_and_restored_while_live_only_is_protected()
     drop(reaper);
     mgr.shutdown().await;
 }
+
+#[tokio::test]
+async fn deferred_flush_entering_live_only_emits_warning_on_next_inline_eval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = budgets(1024, 150, None);
+    let mut disk = open_with_budgets(dir.path(), "deferred-live-only", cfg);
+
+    // Seed >4 KiB clean checkpoint (inline save #1).
+    let seed = disk
+        .run(eval(r#"(def big (string/repeat "w" 8192)) (length big)"#))
+        .await;
+    assert_eq!(envelope(&seed)["preview"], "8192");
+    assert!(!seed.text.contains("Warning:"), "{}", seed.text);
+
+    // Deferred eval introduces an unsupported PEG binding; returns immediately before flush.
+    let e2 = disk
+        .run(eval(r#"(def my_peg (peg/compile '(* "a" "b"))) 2"#))
+        .await;
+    assert_eq!(envelope(&e2)["preview"], "2");
+    assert!(
+        disk.mgr
+            .workspace_checkpoint_stats(&disk.key)
+            .await
+            .unwrap()
+            .deferred
+    );
+
+    // Wait for background idle flush to run and transition to live_only.
+    let became_live_only = wait_for(Duration::from_secs(3), async || {
+        disk.mgr
+            .workspace_checkpoint_stats(&disk.key)
+            .await
+            .is_some_and(|s| !s.deferred && s.live_only && s.checkpoint_saves == 2)
+    })
+    .await;
+    assert!(
+        became_live_only,
+        "background deferred flush should transition workspace to live_only"
+    );
+
+    // Next user eval runs inline (same unsupported reason) and MUST deliver the warning.
+    let e3 = disk.run(eval("(+ 1 2)")).await;
+    assert_eq!(envelope(&e3)["preview"], "3");
+    assert!(
+        e3.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        e3.text
+    );
+    assert!(
+        e3.text.contains("Warning: this workspace is live only"),
+        "background deferred live_only warning must not be swallowed: {}",
+        e3.text
+    );
+    assert!(
+        e3.text.contains("my_peg") && e3.text.contains("core/peg"),
+        "{}",
+        e3.text
+    );
+
+    // Following eval with the SAME reason suppresses duplicate warning while keeping pill.
+    let e4 = disk.run(eval("(+ 2 3)")).await;
+    assert_eq!(envelope(&e4)["preview"], "5");
+    assert!(
+        e4.text.lines().next().unwrap().contains(" · live-only"),
+        "{}",
+        e4.text
+    );
+    assert!(!e4.text.contains("Warning:"), "{}", e4.text);
+
+    // Clearing the unsupported binding restores durability and emits the recovery notice.
+    let e5 = disk.run(eval("(def my_peg nil) 5")).await;
+    assert_eq!(envelope(&e5)["preview"], "5");
+    assert!(
+        e5.text.contains("Workspace durability restored."),
+        "{}",
+        e5.text
+    );
+    assert!(
+        !e5.text.lines().next().unwrap().contains("live-only"),
+        "{}",
+        e5.text
+    );
+
+    disk.close().await;
+}
+
+#[tokio::test]
+async fn attached_workspace_transparently_cold_restores_after_clean_idle_reap() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state_dir = state_dir.canonicalize().unwrap();
+    let cfg = PersistenceConfig {
+        enabled: true,
+        data_dir: Some(state_dir),
+        ..Default::default()
+    };
+    let (store, notice) = StateStore::open(&cfg).unwrap();
+    assert!(notice.is_none());
+
+    let mgr = Arc::new(
+        ReplManager::with_store(
+            Arc::new(JanetLanguage::new(WORKER.into())),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+            Arc::new(store),
+        )
+        .with_repl_budgets(budgets(8 * 1024 * 1024, 1500, Some(100)))
+        .with_durable_checkpoints()
+        .unwrap(),
+    );
+    capabilities::register_builtin_capabilities(mgr.catalog());
+
+    let key = WorkspaceKey {
+        session_id: "reap-attached".into(),
+        cwd: dir.path().to_str().unwrap().into(),
+        language: "janet".into(),
+        disabled_namespaces: vec![],
+        worker_driver: "demo".into(),
+        env: Default::default(),
+    };
+
+    let first = mgr
+        .run(
+            key.clone(),
+            eval(r#"(def attached_val 123) (workspace/pin "ak" "av") attached_val"#),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_error, "{}", first.text);
+    let ws_id = first.workspace_id.clone();
+
+    let reaper = mgr.start_idle_reaper_for_test().unwrap();
+    let reaped = wait_for(Duration::from_secs(3), async || {
+        mgr.workspace_checkpoint_stats(&key)
+            .await
+            .is_some_and(|s| !s.alive && s.cold && !s.lost)
+    })
+    .await;
+    assert!(reaped, "Clean workspace should be reaped to Cold");
+    drop(reaper);
+
+    // An attached request using the original workspace_id must cold-restore transparently (not STALE).
+    let attached = mgr
+        .run_attached(
+            key.clone(),
+            &ws_id,
+            eval(r#"[attached_val (get (workspace/pins) "ak")]"#),
+        )
+        .await
+        .expect("Attached request on cleanly reaped workspace must cold-restore");
+    assert!(!attached.is_error, "{}", attached.text);
+    assert_eq!(attached.workspace_id, ws_id);
+    assert_eq!(envelope(&attached)["preview"], r#"(123 "av")"#);
+    let stats = mgr.workspace_checkpoint_stats(&key).await.unwrap();
+    assert!(stats.alive && !stats.cold && !stats.lost);
+
+    // By contrast, killing a live_only worker (NOT cleanly reaped) still rejects Attached as STALE.
+    let live_key = WorkspaceKey {
+        session_id: "dead-live-only-attached".into(),
+        ..key.clone()
+    };
+    let lo = mgr
+        .run(
+            live_key.clone(),
+            eval(r#"(def p (peg/compile '(* "a" "b"))) 1"#),
+        )
+        .await
+        .unwrap();
+    assert!(!lo.is_error, "{}", lo.text);
+    assert!(mgr.kill_workspace_runner_for_test(&live_key).await);
+    let err = mgr
+        .run_attached(live_key.clone(), &lo.workspace_id, eval("1"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("expired"), "expected STALE error, got: {err}");
+
+    mgr.shutdown().await;
+}

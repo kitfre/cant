@@ -1432,6 +1432,18 @@ impl ReplManager {
             .map(|(reply, ())| reply)
     }
 
+    #[doc(hidden)]
+    pub async fn run_attached(
+        &self,
+        key: WorkspaceKey,
+        workspace_id: &str,
+        request: ReplRequest,
+    ) -> Result<ReplToolResponse, String> {
+        self.run_target(key, request, ReplTarget::Attached(workspace_id), |_, _| ())
+            .await
+            .map(|(reply, ())| reply)
+    }
+
     /// Rejections return before `on_admitted`. Once admitted under the workspace
     /// lock, even a guest error returns a reply paired with the caller's receipt.
     pub(crate) async fn run_target<T>(

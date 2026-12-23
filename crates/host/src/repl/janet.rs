@@ -319,6 +319,12 @@ pub(super) struct Durable {
 
 enum Phase {
     Cold(Option<(Frontier, MountId)>),
+    /// Intentionally reaped clean idle worker; keeps `workspace_id` and transparently
+    /// cold-restores on the next op (including `ReplTarget::Attached`).
+    Reaped {
+        frontier: Frontier,
+        mounts: MountId,
+    },
     Idle {
         cursor: Cursor,
         frontier: Frontier,
@@ -339,13 +345,13 @@ impl Durable {
         matches!(self.phase, Phase::Deferred(_))
     }
     pub fn is_cold(&self) -> bool {
-        matches!(self.phase, Phase::Cold(_))
+        matches!(self.phase, Phase::Cold(_) | Phase::Reaped { .. })
     }
     pub fn is_live_only(&self) -> bool {
         match &self.phase {
             Phase::Idle { live_only, .. } => live_only.is_some(),
             Phase::Deferred(state) => state.live_only.is_some(),
-            Phase::Cold(_) | Phase::Lost => false,
+            Phase::Cold(_) | Phase::Reaped { .. } | Phase::Lost => false,
         }
     }
     pub fn durability_label(&self) -> &'static str {
@@ -359,7 +365,8 @@ impl Durable {
                 live_only: None, ..
             }
             | Phase::Deferred(_)
-            | Phase::Cold(_) => "durable",
+            | Phase::Cold(_)
+            | Phase::Reaped { .. } => "durable",
         }
     }
     pub fn approx_bytes(&self) -> Option<u64> {
@@ -393,8 +400,10 @@ impl Durable {
             Some(DurabilityNotice::EnteredLiveOnly(reason)) => {
                 text.push_str("\n\n");
                 text.push_str(&reason.format_warning(spec));
+                self.announced_live_only = Some(reason);
             }
             Some(DurabilityNotice::Restored) => {
+                self.announced_live_only = None;
                 text.push_str("\n\nWorkspace durability restored.");
             }
             Some(DurabilityNotice::Evicted(reason)) => {
@@ -586,6 +595,7 @@ impl ReplManager {
             tick.tick().await; // consume immediate 0s tick
             loop {
                 tokio::select! {
+                    biased;
                     _ = stop.cancelled() => break,
                     _ = tick.tick() => {
                         let _ = mgr.reap_idle_workers().await;
@@ -874,7 +884,7 @@ impl ReplWorkspace {
                 }
                 (flight, frontier, mounts, live_only)
             }
-            Phase::Cold(_) | Phase::Lost => return None,
+            Phase::Cold(_) | Phase::Reaped { .. } | Phase::Lost => return None,
         };
         if d.scope.is_revoked() || self.catalog.version() != d.version {
             return None;
@@ -980,7 +990,9 @@ impl ReplWorkspace {
             Outcome::Clean(cursor) => {
                 if d.announced_live_only.take().is_some() {
                     d.pending_notice = Some(DurabilityNotice::Restored);
-                } else {
+                } else if matches!(d.pending_notice, Some(DurabilityNotice::EnteredLiveOnly(_))) {
+                    // Background live-only warning never shown before recovery; clear stale warning.
+                    // Preserve any undelivered `Restored` or `Evicted` notice until `take_notice()`.
                     d.pending_notice = None;
                 }
                 d.phase = Phase::Idle {
@@ -1005,9 +1017,11 @@ impl ReplWorkspace {
                     }
                 });
                 if d.announced_live_only.as_ref().map(LiveOnlyReason::key) != Some(reason.key()) {
-                    d.announced_live_only = Some(reason.clone());
+                    // Only mark `announced_live_only` once `take_notice()` actually emits the
+                    // warning, so a background deferred flush cannot suppress delivery on the
+                    // next inline eval.
                     d.pending_notice = Some(DurabilityNotice::EnteredLiveOnly(reason.clone()));
-                } else {
+                } else if !matches!(d.pending_notice, Some(DurabilityNotice::EnteredLiveOnly(_))) {
                     d.pending_notice = None;
                 }
                 d.phase = Phase::Idle {
@@ -1128,8 +1142,14 @@ impl ReplWorkspace {
         else {
             unreachable!()
         };
-        d.phase = Phase::Cold(Some((frontier, mounts)));
+        d.phase = Phase::Reaped { frontier, mounts };
         self.installed_catalog = None;
+        // Clear ephemeral in-memory history/outputs to free memory and match the
+        // cold-restore notice, while preserving `pins`, `workspace_id`, and `meta`.
+        self.outputs = Default::default();
+        self.file_coverage = Default::default();
+        self.history.clear();
+        self.retained_bytes = 0;
         self.sync_meta();
         executor.dispose().await;
         true

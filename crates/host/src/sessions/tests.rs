@@ -188,7 +188,7 @@ async fn restart_can_be_cancelled_during_the_response_barrier_but_not_after_comm
         panic!("acknowledged operator shutdown must not relaunch")
     }));
     timeout(Duration::from_secs(1), async {
-        while !matches!(*mgr.gate(), Phase::Stopping { restart: true }) {
+        while !matches!(*mgr.gate(), Phase::Stopping { restart: true, .. }) {
             tokio::task::yield_now().await;
         }
     })

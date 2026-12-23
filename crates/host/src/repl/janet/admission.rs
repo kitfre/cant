@@ -60,8 +60,10 @@ impl<'w> Pending<'_, 'w> {
             return Err(STALE.into());
         }
         // UUID equality alone is insufficient: a LiveOnly loss retains its UUID.
-        // Probe again after the final wait for the slot map.
-        if self.attached.is_some() && !ws.live_janet() {
+        // Probe again after the final wait for the slot map. Cleanly reaped
+        // workspaces (`Phase::Reaped`) keep their UUID and cold-restore
+        // transparently on the next op (including `Attached`).
+        if self.attached.is_some() && !ws.live_janet() && !ws.reaped_cold() {
             ws.rotate_dead();
             slot.meta = ws.meta.clone();
             return Err(STALE.into());
@@ -91,7 +93,7 @@ impl<'w> Pending<'_, 'w> {
             };
             intent
         };
-        let live = self.attached.is_some() || ws.live_janet();
+        let live = ws.live_janet();
         let disabled = if self.attached.is_some() {
             &ws.disabled_namespaces
         } else {
@@ -129,6 +131,12 @@ impl ReplWorkspace {
             .is_some_and(RunnerExecutor::checkpoint_idle)
     }
 
+    fn reaped_cold(&self) -> bool {
+        self.durable
+            .as_ref()
+            .is_some_and(|d| matches!(d.phase, Phase::Reaped { .. }))
+    }
+
     pub(super) async fn stage(
         &self,
         intent: Intent,
@@ -145,7 +153,9 @@ impl ReplWorkspace {
             } if !live => return Ok(Stage::Lost(None)),
             Phase::Deferred(_) if !live => return Ok(Stage::Lost(None)),
             Phase::Lost => return Ok(Stage::Lost(None)),
-            Phase::Idle { mounts, .. } | Phase::Cold(Some((_, mounts))) => Some(*mounts),
+            Phase::Idle { mounts, .. }
+            | Phase::Cold(Some((_, mounts)))
+            | Phase::Reaped { mounts, .. } => Some(*mounts),
             Phase::Deferred(state) => Some(state.mounts),
             Phase::Cold(None) => None,
         };
@@ -209,9 +219,12 @@ impl ReplWorkspace {
         let mut contracts = match (&self.durable.as_ref().unwrap().phase, &opened) {
             // Before the first Begin, an idle child can die with no image. Only
             // Empty has the default frontier; verified images have attempt > 0.
-            (Phase::Idle { frontier, .. } | Phase::Cold(Some((frontier, _))), Some(candidate))
-                if *frontier != candidate.frontier =>
-            {
+            (
+                Phase::Idle { frontier, .. }
+                | Phase::Cold(Some((frontier, _)))
+                | Phase::Reaped { frontier, .. },
+                Some(candidate),
+            ) if *frontier != candidate.frontier => {
                 return Ok(Stage::Lost(None));
             }
             (_, Some(candidate)) => candidate

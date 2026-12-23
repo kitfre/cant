@@ -539,6 +539,8 @@ fn default_repl_inline_checkpoint_max_mb() -> u64 {
     8
 }
 
+pub const MAX_REPL_IDLE_CHECKPOINT_DELAY_MS: u64 = 60_000;
+
 fn default_repl_idle_checkpoint_delay_ms() -> u64 {
     1500
 }
@@ -725,6 +727,12 @@ impl PersistenceConfig {
                 self.repl_max_snapshot_mb
             ));
         }
+        if self.repl_idle_checkpoint_delay_ms > MAX_REPL_IDLE_CHECKPOINT_DELAY_MS {
+            return Err(format!(
+                "persistence.replIdleCheckpointDelayMs must be in 0..={MAX_REPL_IDLE_CHECKPOINT_DELAY_MS} (got {})",
+                self.repl_idle_checkpoint_delay_ms
+            ));
+        }
         if !(64..=1024).contains(&self.repl_live_memory_mb) {
             return Err(format!(
                 "persistence.replLiveMemoryMb must be in 64..=1024 (got {})",
@@ -744,7 +752,10 @@ impl PersistenceConfig {
     }
 
     pub fn repl_idle_checkpoint_delay(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.repl_idle_checkpoint_delay_ms)
+        std::time::Duration::from_millis(
+            self.repl_idle_checkpoint_delay_ms
+                .min(MAX_REPL_IDLE_CHECKPOINT_DELAY_MS),
+        )
     }
 
     pub fn repl_idle_reap_after(&self) -> Option<std::time::Duration> {
@@ -1748,10 +1759,30 @@ mod tests {
         assert_eq!(cb.idle_reap_after, None);
         assert_eq!(cb.live_memory_mb, 1024);
 
-        // Out-of-range snapshot or live memory values flag persistence_parse_error.
+        // Max allowed idle checkpoint delay (60_000 ms) is accepted.
+        let max_delay =
+            CantConfig::from_json_str(r#"{"persistence":{"replIdleCheckpointDelayMs":60000}}"#);
+        assert!(!max_delay.has_parse_errors());
+        assert_eq!(
+            max_delay.persistence.repl_idle_checkpoint_delay(),
+            std::time::Duration::from_millis(60_000)
+        );
+        // Programmatic out-of-range delay clamps defensively.
+        let clamped = PersistenceConfig {
+            repl_idle_checkpoint_delay_ms: 999_999,
+            ..Default::default()
+        };
+        assert!(clamped.validate().is_err());
+        assert_eq!(
+            clamped.repl_idle_checkpoint_delay(),
+            std::time::Duration::from_millis(MAX_REPL_IDLE_CHECKPOINT_DELAY_MS)
+        );
+
+        // Out-of-range snapshot, idle delay, or live memory values flag persistence_parse_error.
         for bad in [
             r#"{"persistence":{"replMaxSnapshotMb":0}}"#,
             r#"{"persistence":{"replMaxSnapshotMb":257}}"#,
+            r#"{"persistence":{"replIdleCheckpointDelayMs":60001}}"#,
             r#"{"persistence":{"replLiveMemoryMb":63}}"#,
             r#"{"persistence":{"replLiveMemoryMb":1025}}"#,
         ] {

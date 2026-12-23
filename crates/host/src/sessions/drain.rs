@@ -25,8 +25,11 @@ pub(crate) enum Phase {
     },
     Stopping {
         restart: bool,
+        flush_deadline: Option<Instant>,
     },
-    Committed,
+    Committed {
+        flush_deadline: Option<Instant>,
+    },
 }
 
 impl Phase {
@@ -34,7 +37,7 @@ impl Phase {
     fn cancel_restart(&mut self) {
         match self {
             Self::AfterTurn { .. } => *self = Self::Running,
-            Self::Draining { restart, .. } | Self::Stopping { restart } => *restart = false,
+            Self::Draining { restart, .. } | Self::Stopping { restart, .. } => *restart = false,
             _ => (),
         }
     }
@@ -46,7 +49,7 @@ impl Phase {
         match self {
             Self::Running | Self::AfterTurn { .. } => true,
             Self::Draining { deadline, .. } => Instant::now() < *deadline,
-            Self::Stopping { .. } | Self::Committed => false,
+            Self::Stopping { .. } | Self::Committed { .. } => false,
         }
     }
 }
@@ -237,11 +240,16 @@ impl SessionManager {
     }
 
     fn stop_locked(&self, phase: &mut Phase) {
-        if matches!(phase, Phase::Stopping { .. } | Phase::Committed) {
+        if matches!(phase, Phase::Stopping { .. } | Phase::Committed { .. }) {
             return;
         }
+        let (restart, flush_deadline) = match *phase {
+            Phase::Draining { deadline, restart } => (restart, Some(deadline)),
+            _ => (false, None),
+        };
         *phase = Phase::Stopping {
-            restart: matches!(phase, Phase::Draining { restart: true, .. }),
+            restart,
+            flush_deadline,
         };
         self.shutting_down.store(true, Ordering::SeqCst);
         if let DaemonResponse::Draining {
@@ -368,7 +376,7 @@ impl SessionManager {
         drain_ms: Option<u64>,
     ) -> Result<(DaemonResponse, TaskTrackerToken), String> {
         let mut phase = self.gate();
-        if matches!(*phase, Phase::Committed) {
+        if matches!(*phase, Phase::Committed { .. }) {
             return Err("Shutdown decision already committed".into());
         }
         if drain_ms.is_some_and(|ms| !(1..=3_600_000).contains(&ms)) {
@@ -417,7 +425,7 @@ impl SessionManager {
                 let mut phase = self.gate();
                 match *phase {
                     Phase::Running => None,
-                    Phase::Stopping { .. } | Phase::Committed => break,
+                    Phase::Stopping { .. } | Phase::Committed { .. } => break,
                     Phase::AfterTurn { ticket, timeout } => {
                         if !self.drain.work.lock().unwrap().contains_key(&ticket) {
                             *phase = Phase::Draining {
@@ -451,20 +459,33 @@ impl SessionManager {
         // A shutdown accepted during the response barrier still wins. Once
         // committed, late RPCs must not acknowledge a cancellation.
         let mut phase = self.gate();
-        matches!(
-            std::mem::replace(&mut *phase, Phase::Committed),
-            Phase::Stopping { restart: true }
-        )
+        let (restart, flush_deadline) = match *phase {
+            Phase::Stopping {
+                restart,
+                flush_deadline,
+            } => (restart, flush_deadline),
+            Phase::Committed { flush_deadline } => (false, flush_deadline),
+            _ => (false, None),
+        };
+        *phase = Phase::Committed { flush_deadline };
+        restart
     }
 
     /// Bounded time budget available for flushing deferred REPL checkpoints during drain/shutdown.
     pub(crate) fn drain_flush_budget(&self) -> Duration {
         let phase = self.gate();
-        match *phase {
-            Phase::Draining { deadline, .. } => deadline
+        let deadline = match *phase {
+            Phase::Draining { deadline, .. } => Some(deadline),
+            Phase::Stopping { flush_deadline, .. } | Phase::Committed { flush_deadline } => {
+                flush_deadline
+            }
+            Phase::Running | Phase::AfterTurn { .. } => None,
+        };
+        match deadline {
+            Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .clamp(Duration::from_millis(500), Duration::from_secs(15)),
-            _ => Duration::from_secs(5),
+            None => Duration::from_secs(5),
         }
     }
 
@@ -500,5 +521,52 @@ impl SessionManager {
             }
         }
         self.pool.revoke_active();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_flush_budget_honors_custom_drain_timeout_after_wait_stopping_commits() {
+        let make = || SessionManager::new(Arc::new(crate::comms::CommsHub::new()));
+
+        // 10s drain -> after wait_stopping() commits, budget stays near 10s (not 5s fallback).
+        let mgr_long = make();
+        let (_, ack) = mgr_long.request_shutdown(Some(10_000)).unwrap();
+        drop(ack);
+        assert!(!mgr_long.wait_stopping().await);
+        let budget_long = mgr_long.drain_flush_budget();
+        assert!(
+            budget_long > Duration::from_secs(8) && budget_long <= Duration::from_secs(10),
+            "expected ~10s flush budget after commit, got {budget_long:?}"
+        );
+
+        // 2s drain -> after wait_stopping() commits, budget stays <= 2s (not 5s fallback).
+        let mgr_short = make();
+        let (_, ack) = mgr_short.request_shutdown(Some(2_000)).unwrap();
+        drop(ack);
+        assert!(!mgr_short.wait_stopping().await);
+        let budget_short = mgr_short.drain_flush_budget();
+        assert!(
+            budget_short >= Duration::from_millis(500) && budget_short <= Duration::from_secs(2),
+            "expected <=2s flush budget after commit, got {budget_short:?}"
+        );
+
+        // 60s drain -> clamped to 15s upper bound.
+        let mgr_cap = make();
+        let (_, ack) = mgr_cap.request_shutdown(Some(60_000)).unwrap();
+        drop(ack);
+        assert!(!mgr_cap.wait_stopping().await);
+        assert_eq!(mgr_cap.drain_flush_budget(), Duration::from_secs(15));
+
+        // Expired 1ms drain -> clamped to 500ms floor.
+        let mgr_floor = make();
+        let (_, ack) = mgr_floor.request_shutdown(Some(1)).unwrap();
+        drop(ack);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(!mgr_floor.wait_stopping().await);
+        assert_eq!(mgr_floor.drain_flush_budget(), Duration::from_millis(500));
     }
 }
