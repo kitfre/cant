@@ -1077,8 +1077,20 @@ pub(crate) async fn handle_client(
                 session_id,
                 request,
             } => match manager.sessions().manage_skills(&session_id, request) {
-                Ok(Some(entries)) => DaemonResponse::SkillCatalog { entries },
-                Ok(None) => DaemonResponse::Ok,
+                Ok(crate::sessions::skills::SkillManageReply::Ok) => DaemonResponse::Ok,
+                Ok(crate::sessions::skills::SkillManageReply::Catalog(entries)) => {
+                    DaemonResponse::SkillCatalog { entries }
+                }
+                Ok(crate::sessions::skills::SkillManageReply::Document(doc)) => {
+                    DaemonResponse::SkillDocument {
+                        name: doc.name,
+                        origin: doc.origin,
+                        digest: doc.digest,
+                        path: doc.path,
+                        markdown: doc.markdown,
+                        editable: doc.editable,
+                    }
+                }
                 Err(message) => DaemonResponse::Error { message },
             },
             DaemonRequest::SessionStart {
@@ -6391,5 +6403,412 @@ pub(crate) mod tests {
         assert!(after_clear_reload.iter().any(|e| e.name == "room-custom"));
         assert!(after_clear_reload.iter().any(|e| e.name == "ws-custom"));
         manager3.store().shutdown();
+    }
+
+    #[tokio::test]
+    async fn skills_read_rpc_resolves_scoped_db_workbench_disk_conflicts_and_bounds() {
+        use cant_protocol::daemon::{SkillOrigin, SkillRequest, SkillScope, MAX_SKILL_BYTES};
+
+        const ROOM_DOC: &str =
+            "---\nname: room-guide\ndescription: Room guidance.\n---\nRoom secret body.\n";
+        const WS_DOC: &str =
+            "---\nname: ws-guide\ndescription: Workspace guidance.\n---\nWorkspace secret body.\n";
+        const BUILTIN_DOC: &str =
+            "---\nname: builtin-guide\ndescription: Embedded guide.\n---\nEmbedded read-only body.\n";
+        const CLASH_ROOM: &str =
+            "---\nname: clash-guide\ndescription: Room variant.\n---\nRoom clash body.\n";
+        const CLASH_DISK: &str =
+            "---\nname: clash-guide\ndescription: Disk variant.\n---\nDisk clash body.\n";
+        const DISK_DOC: &str =
+            "---\nname: disk-guide\ndescription: Repo disk guide.\n---\nLocal disk body.\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("demo-ws");
+        let other_ws_dir = dir.path().join("other-ws");
+        std::fs::create_dir_all(ws_dir.join(".agents/skills/disk-guide")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".agents/skills/clash-guide")).unwrap();
+        std::fs::create_dir_all(ws_dir.join(".agents/skills/oversized-guide")).unwrap();
+        std::fs::create_dir_all(other_ws_dir.join(".agents/skills/other-disk")).unwrap();
+        std::fs::write(ws_dir.join(".agents/skills/disk-guide/SKILL.md"), DISK_DOC).unwrap();
+        std::fs::write(
+            ws_dir.join(".agents/skills/clash-guide/SKILL.md"),
+            CLASH_DISK,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join(".agents/skills/oversized-guide/SKILL.md"),
+            format!(
+                "---\nname: oversized-guide\ndescription: Too large.\n---\n{}\n",
+                "x".repeat(MAX_SKILL_BYTES + 64)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            other_ws_dir.join(".agents/skills/other-disk/SKILL.md"),
+            "---\nname: other-disk\ndescription: Other repo.\n---\nOther repo body.\n",
+        )
+        .unwrap();
+
+        let ws_canon = ws_dir.canonicalize().unwrap();
+        let ws_path = ws_canon.display().to_string();
+        let other_ws_path = other_ws_dir.canonicalize().unwrap().display().to_string();
+
+        let store = Arc::new(crate::store::StateStore::in_memory());
+        let manager = Arc::new(ReplManager::with_store(
+            Arc::new(StubLang),
+            Arc::new(CapabilityCatalog::new()),
+            Arc::new(AdapterHub::new()),
+            Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+            store,
+        ));
+        let owner = "owner-1".to_owned();
+        let outsider = "outsider-1".to_owned();
+        manager
+            .comms()
+            .announce(&owner, &ws_canon, Some("owner"), None, None)
+            .unwrap();
+        manager
+            .comms()
+            .announce(&outsider, &ws_canon, Some("outsider"), None, None)
+            .unwrap();
+
+        let DaemonResponse::ChannelOpened { channel: room, .. } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpenPrivate {
+                group: None,
+                name: Some("private-demo".into()),
+                workspaces: Some(vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: ws_path.clone(),
+                    label: None,
+                    added_by: None,
+                }]),
+                prompts: Default::default(),
+                session_id: owner.clone(),
+                handle: "owner".into(),
+                cwd: ws_path.clone(),
+                ephemeral: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected private ChannelOpened");
+        };
+
+        for req in [
+            SkillRequest::Add {
+                scope: SkillScope::Room(room.id.clone()),
+                markdown: ROOM_DOC.into(),
+            },
+            SkillRequest::Add {
+                scope: SkillScope::Room(room.id.clone()),
+                markdown: CLASH_ROOM.into(),
+            },
+            SkillRequest::Add {
+                scope: SkillScope::Workspace(ws_path.clone()),
+                markdown: WS_DOC.into(),
+            },
+        ] {
+            assert!(matches!(
+                rpc(
+                    &manager,
+                    &DaemonRequest::Skills {
+                        session_id: owner.clone(),
+                        request: req,
+                    },
+                )
+                .await,
+                DaemonResponse::Ok
+            ));
+        }
+
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: room.id.clone(),
+                    documents: vec![BUILTIN_DOC.into()],
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+
+        // 1. Direct Room DB read (`cwd: None`): editable=true, exact markdown & digest, path=None.
+        let DaemonResponse::SkillDocument {
+            name,
+            origin,
+            digest,
+            path,
+            markdown,
+            editable,
+        } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "room-guide".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected SkillDocument for room-guide");
+        };
+        assert_eq!(name, "room-guide");
+        assert_eq!(origin, SkillOrigin::Room);
+        assert_eq!(
+            digest,
+            blake3::hash(ROOM_DOC.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(path, None);
+        assert_eq!(markdown, ROOM_DOC);
+        assert!(editable);
+
+        // 2. Direct Workspace DB read (`cwd: None`): editable=true, exact markdown & digest.
+        let DaemonResponse::SkillDocument {
+            name,
+            origin,
+            digest,
+            path,
+            markdown,
+            editable,
+        } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::Read {
+                    scope: SkillScope::Workspace(ws_path.clone()),
+                    name: "ws-guide".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected SkillDocument for ws-guide");
+        };
+        assert_eq!(name, "ws-guide");
+        assert_eq!(origin, SkillOrigin::Workspace);
+        assert_eq!(digest, blake3::hash(WS_DOC.as_bytes()).to_hex().to_string());
+        assert_eq!(path, None);
+        assert_eq!(markdown, WS_DOC);
+        assert!(editable);
+
+        // 3. Embedded workbench built-in (`cwd: Some(ws)`): editable=false, path=None.
+        let DaemonResponse::SkillDocument {
+            origin,
+            path,
+            markdown,
+            editable,
+            ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "builtin-guide".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected SkillDocument for builtin-guide");
+        };
+        assert_eq!(origin, SkillOrigin::Workbench);
+        assert_eq!(path, None);
+        assert_eq!(markdown, BUILTIN_DOC);
+        assert!(!editable);
+
+        // 4. Writable local disk skill (`cwd: Some(ws)`): editable=true, path=Some(...).
+        let DaemonResponse::SkillDocument {
+            origin,
+            path,
+            markdown,
+            editable,
+            ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "disk-guide".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected SkillDocument for disk-guide");
+        };
+        assert_eq!(origin, SkillOrigin::SharedRepo);
+        assert!(path.as_deref().unwrap().ends_with("disk-guide/SKILL.md"));
+        assert_eq!(markdown, DISK_DOC);
+        assert!(editable);
+
+        // 5. SkillCatalog stays strictly body-free, and conflicts disambiguate via digest.
+        let DaemonResponse::SkillCatalog { entries } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::List {
+                    scope: SkillScope::Room(room.id.clone()),
+                    cwd: ws_path.clone(),
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected SkillCatalog");
+        };
+        let catalog_json = serde_json::to_string(&entries).unwrap();
+        for secret in [
+            "Room secret body.",
+            "Workspace secret body.",
+            "Embedded read-only body.",
+            "Room clash body.",
+            "Disk clash body.",
+            "Local disk body.",
+        ] {
+            assert!(
+                !catalog_json.contains(secret),
+                "SkillCatalog leaked body fragment: {secret}"
+            );
+        }
+        let clash_rows: Vec<_> = entries.iter().filter(|e| e.name == "clash-guide").collect();
+        assert_eq!(clash_rows.len(), 2);
+        assert!(clash_rows.iter().all(|e| e.conflict));
+
+        // Ambiguous read without digest is rejected cleanly.
+        let DaemonResponse::Error { message } = rpc(
+            &manager,
+            &DaemonRequest::Skills {
+                session_id: owner.clone(),
+                request: SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "clash-guide".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("expected error for ambiguous conflicted read");
+        };
+        assert!(message.contains("digest"), "unexpected error: {message}");
+
+        // Disambiguating by digest returns each variant cleanly with editable=false (conflicted).
+        for (expected_origin, expected_body) in [
+            (SkillOrigin::Room, CLASH_ROOM),
+            (SkillOrigin::SharedRepo, CLASH_DISK),
+        ] {
+            let wanted = blake3::hash(expected_body.as_bytes()).to_hex().to_string();
+            let DaemonResponse::SkillDocument {
+                origin,
+                digest,
+                markdown,
+                editable,
+                ..
+            } = rpc(
+                &manager,
+                &DaemonRequest::Skills {
+                    session_id: owner.clone(),
+                    request: SkillRequest::Read {
+                        scope: SkillScope::Room(room.id.clone()),
+                        name: "clash-guide".into(),
+                        cwd: Some(ws_path.clone()),
+                        digest: Some(wanted.clone()),
+                    },
+                },
+            )
+            .await
+            else {
+                panic!("expected SkillDocument for disambiguated clash-guide");
+            };
+            assert_eq!(origin, expected_origin);
+            assert_eq!(digest, wanted);
+            assert_eq!(markdown, expected_body);
+            assert!(!editable);
+        }
+
+        // 6. Security & error paths: missing skill, invalid/traversal name, unauthorized room,
+        //    unmounted workspace, and > 256 KiB oversized file.
+        for (caller, req, expected_substr) in [
+            (
+                owner.clone(),
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "no-such-skill".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+                "not found",
+            ),
+            (
+                owner.clone(),
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "../etc/passwd".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+                "Invalid skill name",
+            ),
+            (
+                outsider.clone(),
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "room-guide".into(),
+                    cwd: None,
+                    digest: None,
+                },
+                "membership",
+            ),
+            (
+                owner.clone(),
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "other-disk".into(),
+                    cwd: Some(other_ws_path.clone()),
+                    digest: None,
+                },
+                "not found",
+            ),
+            (
+                owner.clone(),
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "oversized-guide".into(),
+                    cwd: Some(ws_path.clone()),
+                    digest: None,
+                },
+                "exceeds maximum size",
+            ),
+        ] {
+            let DaemonResponse::Error { message } = rpc(
+                &manager,
+                &DaemonRequest::Skills {
+                    session_id: caller,
+                    request: req,
+                },
+            )
+            .await
+            else {
+                panic!("expected DaemonResponse::Error containing '{expected_substr}'");
+            };
+            assert!(
+                message.contains(expected_substr),
+                "expected '{expected_substr}' in '{message}'"
+            );
+        }
     }
 }

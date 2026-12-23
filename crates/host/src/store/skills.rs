@@ -4,7 +4,7 @@
 use super::{mpsc, Connection, Sender, StateStore, StoreCmd};
 use crate::sessions::skills::{MAX_BYTES, MAX_SKILLS};
 use cant_protocol::daemon::SkillScope;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,7 @@ type Reply<T> = Sender<Result<T, String>>;
 pub(super) enum Command {
     Add(SkillScope, String, String, Reply<()>),
     Remove(SkillScope, String, Reply<()>),
+    Read(SkillScope, String, Reply<Option<String>>),
     #[cfg(test)]
     Load(Option<String>, Option<String>, Reply<Documents>),
     SetEnabled(SkillScope, String, Option<bool>, Reply<()>),
@@ -55,6 +56,14 @@ impl StateStore {
 
     pub(crate) fn remove_skill(&self, scope: SkillScope, name: String) -> Result<(), String> {
         self.skill_command(|reply| Command::Remove(scope, name, reply))
+    }
+
+    pub(crate) fn read_skill(
+        &self,
+        scope: SkillScope,
+        name: String,
+    ) -> Result<Option<String>, String> {
+        self.skill_command(|reply| Command::Read(scope, name, reply))
     }
 
     #[cfg(test)]
@@ -117,6 +126,9 @@ impl Command {
             }
             Self::Remove(scope, name, reply) => {
                 let _ = reply.send(remove(conn, scope, &name));
+            }
+            Self::Read(scope, name, reply) => {
+                let _ = reply.send(read(conn, scope, &name));
             }
             #[cfg(test)]
             Self::Load(room, workspace, reply) => {
@@ -193,6 +205,27 @@ fn remove(conn: &Connection, scope: SkillScope, name: &str) -> Result<(), String
         return Err(format!("Skill '{name}' not found in this scope"));
     }
     Ok(())
+}
+
+fn read(conn: &Connection, scope: SkillScope, name: &str) -> Result<Option<String>, String> {
+    let (room, workspace) = keys(scope);
+    let markdown: Option<String> = conn
+        .query_row(
+            "SELECT markdown FROM scoped_skills
+             WHERE (channel_id = ?1 OR workspace = ?2) AND name = ?3",
+            params![room, workspace, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("read skill: {e}"))?;
+    if let Some(ref text) = markdown {
+        if text.len() > MAX_BYTES {
+            return Err(format!(
+                "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(markdown)
 }
 
 fn load(
@@ -481,5 +514,102 @@ mod tests {
         assert!(store
             .set_skill_enabled(SkillScope::Room(id), "demo-guide".into(), Some(true))
             .is_err());
+    }
+
+    #[test]
+    fn read_skill_isolates_scopes_and_rejects_oversized_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let hub = CommsHub::with_store(store.clone());
+        let room_a = hub
+            .open_channel(
+                "human",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("room-a".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let room_b = hub
+            .open_channel(
+                "human",
+                dir.path(),
+                OpenChannelOpts {
+                    name: Some("room-b".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let ws_a = SkillScope::Workspace(PATH.into());
+        let ws_b = SkillScope::Workspace("/workspace/other".into());
+
+        store
+            .add_skill(
+                SkillScope::Room(room_a.clone()),
+                "shared-name".into(),
+                "room-a body".into(),
+            )
+            .unwrap();
+        store
+            .add_skill(ws_a.clone(), "shared-name".into(), "ws-a body".into())
+            .unwrap();
+
+        assert_eq!(
+            store
+                .read_skill(SkillScope::Room(room_a.clone()), "shared-name".into())
+                .unwrap()
+                .as_deref(),
+            Some("room-a body")
+        );
+        assert_eq!(
+            store
+                .read_skill(SkillScope::Room(room_b), "shared-name".into())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .read_skill(ws_a.clone(), "shared-name".into())
+                .unwrap()
+                .as_deref(),
+            Some("ws-a body")
+        );
+        assert_eq!(store.read_skill(ws_b, "shared-name".into()).unwrap(), None);
+        assert_eq!(
+            store
+                .read_skill(SkillScope::Room(room_a), "missing".into())
+                .unwrap(),
+            None
+        );
+
+        // Even if an oversized row exists directly in SQLite, read_skill enforces MAX_BYTES.
+        store.shutdown();
+        let conn = Connection::open(dir.path().join("cant.db")).unwrap();
+        let huge = "x".repeat(MAX_BYTES + 1);
+        conn.execute(
+            "INSERT INTO scoped_skills(channel_id, workspace, name, markdown) VALUES (NULL, ?1, 'huge-db', ?2)",
+            params![PATH, huge],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (reopened, _) = StateStore::open(&cfg).unwrap();
+        let err = reopened.read_skill(ws_a, "huge-db".into()).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "unexpected err: {err}"
+        );
+        reopened.shutdown();
     }
 }

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const MAX_SKILLS: usize = 32;
-pub const MAX_BYTES: usize = 256 * 1024;
+pub const MAX_BYTES: usize = cant_protocol::daemon::MAX_SKILL_BYTES;
 const MAX_SCANNED_ENTRIES: usize = 512;
 const MAX_DISCOVERED_SKILLS: usize = 128;
 const MAX_DISCOVERED_BYTES: usize = 2 * 1024 * 1024;
@@ -369,6 +369,49 @@ pub(crate) struct EnabledSkillRecord {
     pub markdown: String,
 }
 
+/// Full skill document returned on demand by `SkillRequest::Read`.
+///
+/// `editable` semantics:
+/// - `true` for non-conflicted scoped DB skills (`Room`/`Workspace`), including direct store
+///   reads without `cwd`.
+/// - `true` for non-conflicted local disk skills (`SharedRepo`/`SharedGlobal`/`HarnessLocal`)
+///   whose canonical backing file is a writable regular file.
+/// - `false` for embedded/client-supplied `Workbench` built-ins, read-only local files, and
+///   conflicted catalog entries (multiple distinct documents share the same name in scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SkillDocumentRecord {
+    pub name: String,
+    pub origin: SkillOrigin,
+    pub digest: String,
+    pub path: Option<String>,
+    pub markdown: String,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SkillManageReply {
+    Ok,
+    Catalog(Vec<SkillCatalogEntry>),
+    Document(SkillDocumentRecord),
+}
+
+#[cfg(test)]
+impl SkillManageReply {
+    fn into_catalog(self) -> Vec<SkillCatalogEntry> {
+        match self {
+            Self::Catalog(entries) => entries,
+            other => panic!("expected SkillManageReply::Catalog, got {other:?}"),
+        }
+    }
+
+    fn into_document(self) -> SkillDocumentRecord {
+        match self {
+            Self::Document(doc) => doc,
+            other => panic!("expected SkillManageReply::Document, got {other:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSkill {
     name: String,
@@ -655,15 +698,115 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn read_bounded_file(file: File, max_bytes: usize) -> Option<String> {
+enum BoundedRead {
+    Ok(String),
+    TooLarge(Vec<u8>),
+    Invalid,
+}
+
+fn read_bounded_file_checked(file: File, max_bytes: usize) -> BoundedRead {
     let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
+    if file
+        .take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes || buf.contains(&0) {
+        .is_err()
+    {
+        return BoundedRead::Invalid;
+    }
+    if buf.len() > max_bytes {
+        buf.truncate(4096);
+        return BoundedRead::TooLarge(buf);
+    }
+    if buf.contains(&0) {
+        return BoundedRead::Invalid;
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => BoundedRead::Ok(text),
+        Err(_) => BoundedRead::Invalid,
+    }
+}
+
+fn read_bounded_file(file: File, max_bytes: usize) -> Option<String> {
+    match read_bounded_file_checked(file, max_bytes) {
+        BoundedRead::Ok(text) => Some(text),
+        BoundedRead::TooLarge(_) | BoundedRead::Invalid => None,
+    }
+}
+
+fn extract_frontmatter_name(prefix: &[u8]) -> Option<String> {
+    if prefix.contains(&0) {
         return None;
     }
-    String::from_utf8(buf).ok()
+    let text = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?,
+    };
+    let mut lines = text.lines();
+    if lines.next()? != "---" {
+        return None;
+    }
+    for line in lines {
+        if line == "---" {
+            break;
+        }
+        if line.trim().is_empty()
+            || line.trim_start().starts_with('#')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            continue;
+        }
+        let Some((raw_key, raw_rest)) = line.split_once(':') else {
+            continue;
+        };
+        if raw_key.trim() == "name" {
+            let candidate = unquote_yaml_scalar(raw_rest.trim_start())?;
+            let clean = candidate.trim();
+            if is_valid_skill_name(clean) {
+                return Some(clean.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn record_oversized_skill(oversized: &mut BTreeSet<String>, dir_name: &str, prefix: &[u8]) {
+    if let Some(fm_name) = extract_frontmatter_name(prefix) {
+        oversized.insert(fm_name);
+    } else if is_valid_skill_name(dir_name) {
+        oversized.insert(dir_name.to_owned());
+    }
+}
+
+fn is_writable_local_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        rustix::fs::access(path, rustix::fs::Access::WRITE_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn entry_editable(entry: &ResolvedEntry) -> bool {
+    if entry.catalog_entry.conflict {
+        return false;
+    }
+    match entry.catalog_entry.origin {
+        SkillOrigin::Room | SkillOrigin::Workspace => true,
+        SkillOrigin::Workbench => false,
+        SkillOrigin::SharedRepo | SkillOrigin::SharedGlobal | SkillOrigin::HarnessLocal { .. } => {
+            entry.fs_path.as_deref().is_some_and(is_writable_local_file)
+        }
+    }
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
@@ -797,6 +940,7 @@ struct DiscoveredSkill {
     origin: SkillOrigin,
     source: String,
     display_path: Option<String>,
+    fs_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -838,6 +982,7 @@ struct VariantAccumulator {
     sources: Vec<String>,
     best_fs_rank: Option<u8>,
     display_path: Option<String>,
+    fs_path: Option<PathBuf>,
 }
 
 impl VariantAccumulator {
@@ -857,6 +1002,7 @@ impl VariantAccumulator {
             if self.best_fs_rank.is_none_or(|best| rank < best) {
                 self.best_fs_rank = Some(rank);
                 self.display_path = Some(display_path);
+                self.fs_path = item.fs_path;
             }
         }
     }
@@ -872,11 +1018,14 @@ impl VariantAccumulator {
 
 struct ResolvedEntry {
     catalog_entry: SkillCatalogEntry,
+    raw_markdown: String,
     markdown: Option<String>,
+    fs_path: Option<PathBuf>,
 }
 
 struct ResolvedCatalog {
     entries: Vec<ResolvedEntry>,
+    oversized: BTreeSet<String>,
     pi_launch: SessionSkillLaunch,
     agy_launch: SessionSkillLaunch,
     codex_launch: SessionSkillLaunch,
@@ -918,6 +1067,7 @@ impl ResolvedCatalog {
 #[derive(Default)]
 struct CatalogBuilder {
     skills: BTreeMap<String, BTreeMap<String, VariantAccumulator>>,
+    oversized: BTreeSet<String>,
     budget: DiscoveryBudget,
 }
 
@@ -944,6 +1094,7 @@ impl CatalogBuilder {
                 origin: SkillOrigin::Workbench,
                 source: "workbench".into(),
                 display_path: None,
+                fs_path: None,
             });
         }
     }
@@ -955,6 +1106,11 @@ impl CatalogBuilder {
         docs: Vec<String>,
     ) -> Result<(), String> {
         for text in docs {
+            if text.len() > MAX_BYTES {
+                return Err(format!(
+                    "Stored skill in {source} exceeds maximum size of {MAX_BYTES} bytes"
+                ));
+            }
             let parsed = parse_skill_document(&text)
                 .ok_or_else(|| format!("Invalid stored SKILL.md in {source}"))?;
             self.include_item(DiscoveredSkill {
@@ -965,6 +1121,7 @@ impl CatalogBuilder {
                 origin: origin.clone(),
                 source: source.clone(),
                 display_path: None,
+                fs_path: None,
             });
         }
         Ok(())
@@ -1038,13 +1195,28 @@ impl CatalogBuilder {
                 return;
             }
             let file_len = skill_file.metadata().ok().map(|m| m.len() as usize);
-            let max_read = MAX_BYTES.min(self.budget.remaining_bytes());
-            let Some(markdown) = read_bounded_file(skill_file, max_read) else {
-                if file_len.is_some_and(|len| len > max_read && len <= MAX_BYTES) {
-                    self.budget.truncated = true;
-                    return;
-                }
+            if file_len.is_some_and(|len| len > MAX_BYTES) {
+                let mut prefix = Vec::new();
+                let _ = skill_file.take(4096).read_to_end(&mut prefix);
+                record_oversized_skill(&mut self.oversized, &name, &prefix);
                 continue;
+            }
+            let max_read = MAX_BYTES.min(self.budget.remaining_bytes());
+            let markdown = match read_bounded_file_checked(skill_file, max_read) {
+                BoundedRead::Ok(text) => text,
+                BoundedRead::TooLarge(prefix) => {
+                    if max_read < MAX_BYTES
+                        && file_len.is_some_and(|len| len > max_read && len <= MAX_BYTES)
+                    {
+                        self.budget.truncated = true;
+                        return;
+                    }
+                    if max_read == MAX_BYTES {
+                        record_oversized_skill(&mut self.oversized, &name, &prefix);
+                    }
+                    continue;
+                }
+                BoundedRead::Invalid => continue,
             };
             let Some(parsed) = parse_skill_document(&markdown) else {
                 continue;
@@ -1061,6 +1233,7 @@ impl CatalogBuilder {
                 origin: origin.clone(),
                 source: display_path.clone(),
                 display_path: Some(display_path),
+                fs_path: Some(file_path),
             });
         }
     }
@@ -1114,6 +1287,7 @@ impl CatalogBuilder {
                         },
                         source: pkg.display_path.clone(),
                         display_path: Some(pkg.display_path.clone()),
+                        fs_path: None,
                     });
                 }
             }
@@ -1162,12 +1336,14 @@ impl CatalogBuilder {
             all_origins: Vec<SkillOrigin>,
             sources: Vec<String>,
             path: Option<String>,
+            fs_path: Option<PathBuf>,
             conflict: bool,
             default_enabled: bool,
             room_override: Option<bool>,
             workspace_override: Option<bool>,
             explicit_override: Option<bool>,
             effective_enabled: bool,
+            raw_markdown: String,
             markdown: Option<String>,
         }
 
@@ -1181,18 +1357,18 @@ impl CatalogBuilder {
             let room_override = room_overrides.get(&name).copied();
             let workspace_override = workspace_overrides.get(&name).copied();
             let explicit_override = room_override.or(workspace_override);
-            for (markdown, acc) in variants {
+            for (raw_markdown, acc) in variants {
                 let origin = acc.primary_origin();
                 let default_enabled = origin.default_enabled();
                 // Identity, deduplication and conflicts depend on the original
                 // bytes, including alternatives for other guest languages.
-                let digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
-                let markdown = if !render::is_template(&markdown) {
-                    Some(markdown)
+                let digest = blake3::hash(raw_markdown.as_bytes()).to_hex().to_string();
+                let markdown = if !render::is_template(&raw_markdown) {
+                    Some(raw_markdown.clone())
                 } else if acc.display_path.is_some() || pkg_by_name.contains_key(&name) {
                     None // templates belong outside native discovery
                 } else {
-                    render(&markdown, language.id).ok()
+                    render(&raw_markdown, language.id).ok()
                 };
                 if markdown.is_none() {
                     unavailable.insert(name.clone());
@@ -1212,12 +1388,14 @@ impl CatalogBuilder {
                     all_origins: acc.origins,
                     sources: acc.sources,
                     path: acc.display_path,
+                    fs_path: acc.fs_path,
                     conflict,
                     default_enabled,
                     room_override,
                     workspace_override,
                     explicit_override,
                     effective_enabled,
+                    raw_markdown,
                     markdown,
                 });
             }
@@ -1456,13 +1634,16 @@ impl CatalogBuilder {
                         effective_enabled: row.effective_enabled,
                         delivery,
                     },
+                    raw_markdown: row.raw_markdown,
                     markdown: row.markdown,
+                    fs_path: row.fs_path,
                 }
             })
             .collect();
 
         ResolvedCatalog {
             entries,
+            oversized: self.oversized,
             pi_launch,
             agy_launch,
             codex_launch,
@@ -2233,7 +2414,7 @@ impl SessionManager {
         &self,
         session: &str,
         request: SkillRequest,
-    ) -> Result<Option<Vec<SkillCatalogEntry>>, String> {
+    ) -> Result<SkillManageReply, String> {
         let store = self.store.as_ref().ok_or("Skill store unavailable")?;
         let check_scope = |scope| match scope {
             SkillScope::Room(id) => {
@@ -2253,9 +2434,11 @@ impl SessionManager {
                     "Invalid SKILL.md: expected valid YAML frontmatter name and nonempty body",
                 )?;
                 store.add_skill(scope, parsed.name, markdown)?;
+                Ok(SkillManageReply::Ok)
             }
             SkillRequest::Remove { scope, name } => {
-                store.remove_skill(check_scope(scope)?, name)?
+                store.remove_skill(check_scope(scope)?, name)?;
+                Ok(SkillManageReply::Ok)
             }
             SkillRequest::SetEnabled {
                 scope,
@@ -2267,6 +2450,7 @@ impl SessionManager {
                 }
                 let scope = check_scope(scope)?;
                 store.set_skill_enabled(scope, name, enabled)?;
+                Ok(SkillManageReply::Ok)
             }
             SkillRequest::List { scope, cwd } => {
                 let catalog = match scope {
@@ -2285,10 +2469,216 @@ impl SessionManager {
                         )?
                     }
                 };
-                return Ok(Some(catalog.catalog_entries()));
+                Ok(SkillManageReply::Catalog(catalog.catalog_entries()))
+            }
+            SkillRequest::Read {
+                scope,
+                name,
+                cwd,
+                digest,
+            } => self
+                .read_managed_skill(session, store, scope, name, cwd, digest)
+                .map(SkillManageReply::Document),
+        }
+    }
+
+    fn read_managed_skill(
+        &self,
+        session: &str,
+        store: &crate::store::StateStore,
+        scope: SkillScope,
+        name: String,
+        cwd: Option<String>,
+        digest: Option<String>,
+    ) -> Result<SkillDocumentRecord, String> {
+        if !is_valid_skill_name(&name) {
+            return Err(format!("Invalid skill name '{name}'"));
+        }
+        if let Some(ref wanted) = digest {
+            if wanted.is_empty() || wanted.contains(char::is_control) {
+                return Err("Invalid skill digest".into());
             }
         }
-        Ok(None)
+
+        // Direct scope read without `cwd`: read scoped DB skill directly from the store
+        // (and, for rooms, fall back to registered workbench built-ins if not matched in DB).
+        // Never scans disk or global directories when `cwd` is absent.
+        if cwd.is_none() {
+            return match scope {
+                SkillScope::Room(id) => {
+                    let (builtins, _mounts) = self
+                        .comms
+                        .skill_context(session, &id)
+                        .ok_or("Expected an open room ID with explicit membership")?;
+                    if let Some(markdown) = store.read_skill(SkillScope::Room(id), name.clone())? {
+                        let actual_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
+                        if digest.as_deref().is_none_or(|d| d == actual_digest) {
+                            return Ok(SkillDocumentRecord {
+                                name,
+                                origin: SkillOrigin::Room,
+                                digest: actual_digest,
+                                path: None,
+                                markdown,
+                                editable: true,
+                            });
+                        }
+                    }
+                    if let Some((_, raw)) = builtins.iter().find(|(n, _)| *n == name) {
+                        if raw.len() > MAX_BYTES {
+                            return Err(format!(
+                                "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+                            ));
+                        }
+                        let actual_digest = blake3::hash(raw.as_bytes()).to_hex().to_string();
+                        if digest.as_deref().is_none_or(|d| d == actual_digest) {
+                            let markdown = if render::is_template(raw) {
+                                render(raw, self.language.id).unwrap_or_else(|_| raw.to_owned())
+                            } else {
+                                raw.to_owned()
+                            };
+                            if markdown.len() > MAX_BYTES {
+                                return Err(format!(
+                                    "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+                                ));
+                            }
+                            return Ok(SkillDocumentRecord {
+                                name,
+                                origin: SkillOrigin::Workbench,
+                                digest: actual_digest,
+                                path: None,
+                                markdown,
+                                editable: false,
+                            });
+                        }
+                    }
+                    if digest.is_some() {
+                        Err(format!(
+                            "Skill '{name}' matching requested digest not found in this scope"
+                        ))
+                    } else {
+                        Err(format!("Skill '{name}' not found in this scope"))
+                    }
+                }
+                SkillScope::Workspace(path) => {
+                    let root = workspace_root(Path::new(&path))
+                        .ok_or("Expected an absolute workspace directory")?;
+                    let Some(markdown) =
+                        store.read_skill(SkillScope::Workspace(root), name.clone())?
+                    else {
+                        return Err(format!("Skill '{name}' not found in this scope"));
+                    };
+                    let actual_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
+                    if digest.as_deref().is_some_and(|d| d != actual_digest) {
+                        return Err(format!(
+                            "Skill '{name}' matching requested digest not found in this scope"
+                        ));
+                    }
+                    Ok(SkillDocumentRecord {
+                        name,
+                        origin: SkillOrigin::Workspace,
+                        digest: actual_digest,
+                        path: None,
+                        markdown,
+                        editable: true,
+                    })
+                }
+            };
+        }
+
+        // Catalog-backed read with `cwd`: resolve workbench, scoped DB, and local disk skills
+        // visible strictly within the authorized scope.
+        let canon_cwd = workspace_root(Path::new(cwd.as_deref().unwrap_or_default()))
+            .ok_or("Expected an absolute cwd directory")?;
+        let cwd_path = Path::new(&canon_cwd);
+        let catalog = match scope {
+            SkillScope::Room(id) => {
+                let (builtins, mounts) = self
+                    .comms
+                    .skill_context(session, &id)
+                    .ok_or("Expected an open room ID with explicit membership")?;
+                let root = self.authorized_room_workspace(session, cwd_path, None, &mounts);
+                // If the room has explicit workspace mounts and `cwd` is outside all of them,
+                // never scan that unmounted workspace's repository directories.
+                let scan_cwd = if !mounts.is_empty() && root.is_none() {
+                    None
+                } else {
+                    Some(cwd_path)
+                };
+                self.resolve_catalog(
+                    Some(&id),
+                    root.as_deref(),
+                    root.as_deref(),
+                    scan_cwd,
+                    &builtins,
+                )?
+            }
+            SkillScope::Workspace(path) => {
+                let root = workspace_root(Path::new(&path))
+                    .ok_or("Expected an absolute workspace directory")?;
+                if !cwd_path.starts_with(Path::new(&root)) {
+                    return Err("Requested cwd is outside the workspace scope".into());
+                }
+                self.resolve_catalog(
+                    None,
+                    Some(&root),
+                    Some(&root),
+                    Some(cwd_path),
+                    &WorkbenchSkills::default(),
+                )?
+            }
+        };
+
+        let oversized_hit = catalog.oversized.contains(&name);
+        let name_matches: Vec<ResolvedEntry> = catalog
+            .entries
+            .into_iter()
+            .filter(|e| e.catalog_entry.name == name)
+            .collect();
+        if name_matches.is_empty() {
+            if oversized_hit {
+                return Err(format!(
+                    "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+                ));
+            }
+            return Err(format!("Skill '{name}' not found in this scope"));
+        }
+
+        let mut matches: Vec<ResolvedEntry> = match digest.as_deref() {
+            Some(wanted) => name_matches
+                .into_iter()
+                .filter(|e| e.catalog_entry.digest == wanted)
+                .collect(),
+            None => name_matches,
+        };
+        if matches.is_empty() {
+            return Err(format!(
+                "Skill '{name}' matching requested digest not found in this scope"
+            ));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "Skill '{name}' has multiple conflicting variants in this scope; specify digest to disambiguate"
+            ));
+        }
+        let entry = matches.pop().unwrap();
+        let editable = entry_editable(&entry);
+        let markdown = match entry.catalog_entry.origin {
+            SkillOrigin::Room | SkillOrigin::Workspace => entry.raw_markdown,
+            _ => entry.markdown.unwrap_or(entry.raw_markdown),
+        };
+        if markdown.len() > MAX_BYTES {
+            return Err(format!(
+                "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+            ));
+        }
+        Ok(SkillDocumentRecord {
+            name: entry.catalog_entry.name,
+            origin: entry.catalog_entry.origin,
+            digest: entry.catalog_entry.digest,
+            path: entry.catalog_entry.path,
+            markdown,
+            editable,
+        })
     }
 }
 
@@ -2533,7 +2923,7 @@ mod tests {
         comms.register_workbench_skills("owner", &id, builtin.clone());
         mgr.manage_skills("owner", add(workspace.clone(), DOC.into()))
             .unwrap();
-        let entries = || mgr.manage_skills("owner", list()).unwrap().unwrap();
+        let entries = || mgr.manage_skills("owner", list()).unwrap().into_catalog();
         let launch = || mgr.launch_skills("owner", InteractiveDriver::Pi, Some(&id), &cwd, None);
         let rows = entries();
         assert_eq!(rows.len(), 1);
@@ -2999,7 +3389,7 @@ exec sleep 30
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["safe-skill"]);
 
@@ -3013,7 +3403,7 @@ exec sleep 30
                     },
                 )
                 .unwrap()
-                .unwrap();
+                .into_catalog();
             assert!(
                 rows.is_empty(),
                 "outward symlink under {} should yield 0 skills, got {rows:?}",
@@ -3062,7 +3452,7 @@ exec sleep 30
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         assert_eq!(
             rows.iter()
                 .filter(|r| r.name == "skill-000" && r.conflict)
@@ -3192,7 +3582,7 @@ exec sleep 30
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         let cap_pi = cap_mgr.launch_skills(
             "owner",
             InteractiveDriver::Pi,
@@ -3269,7 +3659,7 @@ exec sleep 30
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         let agy_prompt = sup_mgr
             .launch_skills(
                 "owner",
@@ -3386,7 +3776,7 @@ exec sleep 30
                 },
             )
             .unwrap()
-            .unwrap()
+            .into_catalog()
         };
         let find = |rows: &[SkillCatalogEntry], name: &str| {
             rows.iter()
@@ -4340,7 +4730,7 @@ done
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         assert_eq!(
             rows.iter()
                 .filter(|r| r.name == "pkg-clash" && r.conflict)
@@ -4666,7 +5056,7 @@ done
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         assert!(sym_rows.is_empty());
         let sym_pi = sym_mgr.launch_skills(
             "owner",
@@ -4998,7 +5388,7 @@ done
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         let coal_pi = coal_mgr.launch_skills(
             "owner",
             InteractiveDriver::Pi,
@@ -5103,7 +5493,7 @@ done
                 },
             )
             .unwrap()
-            .unwrap();
+            .into_catalog();
         let note = rows.iter().find(|r| r.name == "room-note").unwrap();
         assert_eq!(note.room_override, Some(false));
         assert!(!note.effective_enabled);
@@ -5132,5 +5522,432 @@ done
         assert_eq!(reloaded.pi_skills[0].name, "kea-apps");
         assert!(reloaded.pi_skills[0].markdown.contains("(mount-janet)"));
         store2.shutdown();
+    }
+
+    #[test]
+    fn skill_request_read_enforces_scope_editable_semantics_digest_and_size_bounds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ROOM_DOC: &str =
+            "---\nname: room-only\ndescription: Room skill.\n---\nRoom DB body.\n";
+        const WS_DOC: &str =
+            "---\nname: ws-only\ndescription: Workspace skill.\n---\nWorkspace DB body.\n";
+        const OTHER_ROOM_DOC: &str =
+            "---\nname: secret-other\ndescription: Other room.\n---\nOther room secret.\n";
+        const WRITABLE_DISK: &str =
+            "---\nname: disk-rw\ndescription: Writable disk skill.\n---\nWritable disk body.\n";
+        const READONLY_DISK: &str =
+            "---\nname: disk-ro\ndescription: Readonly disk skill.\n---\nReadonly disk body.\n";
+        const BUILTIN_TEMPLATE: &str = "---\nname: tmpl-builtin\ndescription: Template built-in.\n---\n<!--cant:skill-v1-->\nUse <!--cant:slot call janet-->(ok)<!--cant:or mock-->ok()<!--cant:end-->.\n";
+        const CLASH_ROOM: &str =
+            "---\nname: dual-skill\ndescription: Room copy.\n---\nRoom copy body.\n";
+        const CLASH_WS: &str =
+            "---\nname: dual-skill\ndescription: Workspace copy.\n---\nWorkspace copy body.\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("ws-a");
+        let ws_b = tmp.path().join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let ws_a = ws_a.canonicalize().unwrap();
+        let ws_b = ws_b.canonicalize().unwrap();
+
+        write_skill(&ws_a.join(".agents/skills"), "disk-rw", WRITABLE_DISK);
+        write_skill(&ws_a.join(".agents/skills"), "disk-ro", READONLY_DISK);
+        let ro_file = ws_a.join(".agents/skills/disk-ro/SKILL.md");
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Oversized disk skill (> MAX_BYTES = 256 KiB).
+        let huge_doc = format!(
+            "---\nname: huge-disk\ndescription: Oversized skill.\n---\n{}\n",
+            "a".repeat(MAX_BYTES + 128)
+        );
+        write_skill(&ws_a.join(".agents/skills"), "huge-disk", &huge_doc);
+
+        // Disk skill in unmounted ws_b that must never leak into room_a or ws_a.
+        write_skill(
+            &ws_b.join(".agents/skills"),
+            "ws-b-disk",
+            "---\nname: ws-b-disk\ndescription: Other workspace.\n---\nSecret B.\n",
+        );
+
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(store.clone()));
+        let room_a = comms
+            .open_private_room("owner", "owner", &ws_a, None, Default::default())
+            .unwrap()
+            .id;
+        let room_b = comms
+            .open_private_room("other", "other", &ws_b, None, Default::default())
+            .unwrap()
+            .id;
+
+        let mgr = SessionManager::build(
+            comms.clone(),
+            InteractiveLaunchConfig::default(),
+            Some(store.clone()),
+            Arc::new(crate::jobs::JobManager::new(Default::default())),
+            crate::language::TEST_JANET,
+        );
+
+        let room_a_scope = SkillScope::Room(room_a.clone());
+        let room_b_scope = SkillScope::Room(room_b.clone());
+        let ws_a_scope = SkillScope::Workspace(ws_a.display().to_string());
+        let ws_b_scope = SkillScope::Workspace(ws_b.display().to_string());
+
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: room_a_scope.clone(),
+                markdown: ROOM_DOC.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: room_a_scope.clone(),
+                markdown: CLASH_ROOM.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: ws_a_scope.clone(),
+                markdown: WS_DOC.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: ws_a_scope.clone(),
+                markdown: CLASH_WS.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "other",
+            SkillRequest::Add {
+                scope: room_b_scope.clone(),
+                markdown: OTHER_ROOM_DOC.into(),
+            },
+        )
+        .unwrap();
+        comms.register_workbench_skills(
+            "owner",
+            &room_a,
+            WorkbenchSkills::try_from(vec![BUILTIN_TEMPLATE.into()]).unwrap(),
+        );
+
+        // 1. Direct Room & Workspace DB reads (`cwd: None`): editable=true, exact bytes & digest.
+        let room_doc = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "room-only".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(room_doc.origin, SkillOrigin::Room);
+        assert_eq!(room_doc.markdown, ROOM_DOC);
+        assert_eq!(
+            room_doc.digest,
+            blake3::hash(ROOM_DOC.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(room_doc.path, None);
+        assert!(room_doc.editable);
+
+        let ws_doc = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: ws_a_scope.clone(),
+                    name: "ws-only".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(ws_doc.origin, SkillOrigin::Workspace);
+        assert_eq!(ws_doc.markdown, WS_DOC);
+        assert_eq!(
+            ws_doc.digest,
+            blake3::hash(WS_DOC.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(ws_doc.path, None);
+        assert!(ws_doc.editable);
+
+        // Direct store read of a conflicted Room DB skill (`cwd: None`) still targets the room DB directly (`editable: true`).
+        let direct_room_clash = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "dual-skill".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(direct_room_clash.origin, SkillOrigin::Room);
+        assert_eq!(direct_room_clash.markdown, CLASH_ROOM);
+        assert!(direct_room_clash.editable);
+
+        // 2. Workbench template built-in: rendered for active guest language, editable=false.
+        let builtin = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "tmpl-builtin".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(builtin.origin, SkillOrigin::Workbench);
+        assert_eq!(
+            builtin.digest,
+            blake3::hash(BUILTIN_TEMPLATE.as_bytes())
+                .to_hex()
+                .to_string()
+        );
+        assert!(builtin.markdown.contains("Use (ok)."));
+        assert!(!builtin.markdown.contains("<!--cant:slot"));
+        assert_eq!(builtin.path, None);
+        assert!(!builtin.editable);
+
+        // 3. Writable vs read-only local disk skills (`cwd: Some(ws_a)`).
+        let rw_doc = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "disk-rw".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(rw_doc.origin, SkillOrigin::SharedRepo);
+        assert_eq!(rw_doc.markdown, WRITABLE_DISK);
+        assert!(rw_doc
+            .path
+            .as_deref()
+            .unwrap()
+            .ends_with("disk-rw/SKILL.md"));
+        assert!(rw_doc.editable);
+
+        let ro_doc = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "disk-ro".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(ro_doc.origin, SkillOrigin::SharedRepo);
+        assert_eq!(ro_doc.markdown, READONLY_DISK);
+        assert!(ro_doc
+            .path
+            .as_deref()
+            .unwrap()
+            .ends_with("disk-ro/SKILL.md"));
+        assert!(!ro_doc.editable);
+
+        // 4. Conflict disambiguation by digest in catalog read + body-free SkillCatalogEntry.
+        let catalog = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::List {
+                    scope: room_a_scope.clone(),
+                    cwd: ws_a.display().to_string(),
+                },
+            )
+            .unwrap()
+            .into_catalog();
+        let catalog_wire = serde_json::to_string(&catalog).unwrap();
+        assert!(!catalog_wire.contains("Room DB body."));
+        assert!(!catalog_wire.contains("Workspace DB body."));
+        assert!(!catalog_wire.contains("Writable disk body."));
+        assert!(!catalog_wire.contains("Room copy body."));
+        assert!(!catalog_wire.contains("Workspace copy body."));
+
+        let ambig_err = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "dual-skill".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap_err();
+        assert!(ambig_err.contains("digest"), "unexpected err: {ambig_err}");
+
+        let room_clash_digest = blake3::hash(CLASH_ROOM.as_bytes()).to_hex().to_string();
+        let ws_clash_digest = blake3::hash(CLASH_WS.as_bytes()).to_hex().to_string();
+        let disambig_room = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "dual-skill".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: Some(room_clash_digest.clone()),
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(disambig_room.origin, SkillOrigin::Room);
+        assert_eq!(disambig_room.digest, room_clash_digest);
+        assert_eq!(disambig_room.markdown, CLASH_ROOM);
+        assert!(!disambig_room.editable);
+
+        let disambig_ws = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "dual-skill".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: Some(ws_clash_digest.clone()),
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(disambig_ws.origin, SkillOrigin::Workspace);
+        assert_eq!(disambig_ws.digest, ws_clash_digest);
+        assert_eq!(disambig_ws.markdown, CLASH_WS);
+        assert!(!disambig_ws.editable);
+
+        // 5. Security & isolation checks: invalid names, unauthorized room, cross-room, cross-workspace.
+        for bad_name in ["", "../escape", "a/b", "UPPER", "true", "null", "bad..name"] {
+            let err = mgr
+                .manage_skills(
+                    "owner",
+                    SkillRequest::Read {
+                        scope: room_a_scope.clone(),
+                        name: bad_name.into(),
+                        cwd: None,
+                        digest: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("Invalid skill name"),
+                "expected invalid name for '{bad_name}', got '{err}'"
+            );
+        }
+        // Outsider cannot read room_a, and owner cannot read room_b.
+        assert!(mgr
+            .manage_skills(
+                "outsider",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "room-only".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .is_err());
+        assert!(mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_b_scope,
+                    name: "secret-other".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .is_err());
+        // Cross-room skill not visible in room_a.
+        assert!(mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "secret-other".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .is_err());
+        // Unmounted ws_b disk skill cannot be read through room_a even if cwd=ws_b.
+        assert!(mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope.clone(),
+                    name: "ws-b-disk".into(),
+                    cwd: Some(ws_b.display().to_string()),
+                    digest: None,
+                },
+            )
+            .is_err());
+        // Workspace scope rejects cwd outside that workspace.
+        let outside_err = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: ws_a_scope,
+                    name: "ws-b-disk".into(),
+                    cwd: Some(ws_b.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            outside_err.contains("outside the workspace scope"),
+            "unexpected err: {outside_err}"
+        );
+        // Workspace scope never exposes room-only skills.
+        assert!(mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: ws_b_scope,
+                    name: "room-only".into(),
+                    cwd: Some(ws_b.display().to_string()),
+                    digest: None,
+                },
+            )
+            .is_err());
+
+        // 6. Oversized disk file (> 256 KiB) returns crisp size-bound error.
+        let size_err = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_a_scope,
+                    name: "huge-disk".into(),
+                    cwd: Some(ws_a.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            size_err.contains("exceeds maximum size"),
+            "unexpected err: {size_err}"
+        );
+
+        // Restore permissions so tempdir cleanup always succeeds cleanly.
+        let _ = fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o644));
     }
 }

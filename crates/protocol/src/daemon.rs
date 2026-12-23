@@ -1229,6 +1229,9 @@ pub struct DriverSkillDelivery {
     pub mode: SkillDeliveryMode,
 }
 
+/// Maximum byte length of a single skill document (`SKILL.md`).
+pub const MAX_SKILL_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SkillRequest {
@@ -1243,6 +1246,15 @@ pub enum SkillRequest {
     List {
         scope: SkillScope,
         cwd: String,
+    },
+    /// Read a single skill document on demand without leaking bodies into `SkillCatalogEntry`.
+    Read {
+        scope: SkillScope,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
     },
     SetEnabled {
         scope: SkillScope,
@@ -2169,6 +2181,19 @@ pub enum DaemonResponse {
     SkillCatalog {
         entries: Vec<SkillCatalogEntry>,
     },
+    /// On-demand full skill document returned by `SkillRequest::Read`.
+    /// `editable` is `true` for non-conflicted scoped DB skills (`Room`/`Workspace`) and
+    /// non-conflicted writable local disk skills; `false` for embedded `Workbench` built-ins,
+    /// read-only disk files, or conflicted catalog entries.
+    SkillDocument {
+        name: String,
+        origin: SkillOrigin,
+        digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        markdown: String,
+        editable: bool,
+    },
     Pong {
         version: String,
         pid: u32,
@@ -2747,6 +2772,98 @@ mod tests {
             .unwrap()
             .get("requestedAtMs")
             .is_none());
+    }
+
+    #[test]
+    fn skill_read_and_document_wire_roundtrip_keeps_catalog_body_free() {
+        use super::{
+            DaemonRequest, DaemonResponse, SkillCatalogEntry, SkillOrigin, SkillRequest, SkillScope,
+        };
+        use serde_json::json;
+
+        let minimal_read = json!({
+            "type": "skills",
+            "session_id": "owner-1",
+            "request": {
+                "action": "read",
+                "scope": { "room": "ch-1" },
+                "name": "demo-skill"
+            }
+        });
+        let parsed_min: DaemonRequest = serde_json::from_value(minimal_read.clone()).unwrap();
+        assert!(matches!(
+            &parsed_min,
+            DaemonRequest::Skills {
+                request: SkillRequest::Read {
+                    scope: SkillScope::Room(id),
+                    name,
+                    cwd: None,
+                    digest: None,
+                },
+                ..
+            } if id == "ch-1" && name == "demo-skill"
+        ));
+        assert_eq!(serde_json::to_value(&parsed_min).unwrap(), minimal_read);
+
+        let full_read = json!({
+            "type": "skills",
+            "session_id": "owner-1",
+            "request": {
+                "action": "read",
+                "scope": { "workspace": "/workspace/demo" },
+                "name": "demo-skill",
+                "cwd": "/workspace/demo",
+                "digest": "abcd"
+            }
+        });
+        let parsed_full: DaemonRequest = serde_json::from_value(full_read.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed_full).unwrap(), full_read);
+
+        // Unknown fields on SkillRequest::Read are rejected (deny_unknown_fields).
+        let mut unknown = full_read.clone();
+        unknown["request"]["extra"] = json!(true);
+        assert!(serde_json::from_value::<DaemonRequest>(unknown).is_err());
+
+        let db_doc = json!({
+            "type": "skill_document",
+            "name": "demo-skill",
+            "origin": { "kind": "room" },
+            "digest": "0123",
+            "markdown": "---\nname: demo-skill\n---\nBody.\n",
+            "editable": true
+        });
+        let parsed_db: DaemonResponse = serde_json::from_value(db_doc.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed_db).unwrap(), db_doc);
+
+        let disk_doc = json!({
+            "type": "skill_document",
+            "name": "repo-skill",
+            "origin": { "kind": "shared_repo" },
+            "digest": "4567",
+            "path": "/workspace/demo/.agents/skills/repo-skill/SKILL.md",
+            "markdown": "---\nname: repo-skill\n---\nBody.\n",
+            "editable": false
+        });
+        let parsed_disk: DaemonResponse = serde_json::from_value(disk_doc.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed_disk).unwrap(), disk_doc);
+
+        // SkillCatalogEntry remains strictly body-free.
+        let entry = SkillCatalogEntry {
+            name: "demo-skill".into(),
+            description: Some("Demo".into()),
+            digest: "0123".into(),
+            origin: SkillOrigin::Room,
+            sources: vec!["room:ch-1".into()],
+            path: None,
+            conflict: false,
+            default_enabled: true,
+            room_override: None,
+            workspace_override: None,
+            effective_enabled: true,
+            delivery: Vec::new(),
+        };
+        let entry_json = serde_json::to_value(&entry).unwrap();
+        assert!(entry_json.get("markdown").is_none());
     }
 
     #[test]
