@@ -19680,4 +19680,88 @@ done
             "stopped session must not create a post-stop auto checkpoint"
         );
     }
+
+    #[test]
+    fn build_auto_brief_input_packs_newest_first_within_budget_and_keeps_chronological_order() {
+        let store = crate::store::StateStore::in_memory();
+        let sid = "sess_brief_pack";
+        // Append 38 verbose ReplEval frames (>6000B total) followed by 2 recent User/Assistant frames.
+        for i in 1..=38u64 {
+            let summary = format!("old-step-{i:02} {}", "detail ".repeat(24));
+            store
+                .append_context_frame(crate::store::context::NewContextFrame {
+                    session_id: sid.into(),
+                    channel_id: None,
+                    kind: crate::store::context::FrameKind::ReplEval,
+                    summary: Some(summary),
+                    body: format!("body {i}"),
+                    pinned: false,
+                    refs: Some(serde_json::json!({"submissionId": i, "status": "ok"})),
+                    created_at_ms: i,
+                })
+                .unwrap();
+        }
+        store
+            .append_context_frame(crate::store::context::NewContextFrame {
+                session_id: sid.into(),
+                channel_id: None,
+                kind: crate::store::context::FrameKind::User,
+                summary: Some("short user summary".into()),
+                body: "CRITICAL-NEWEST-USER-EXCERPT: preserve newest hydrated intent".into(),
+                pinned: false,
+                refs: None,
+                created_at_ms: 39,
+            })
+            .unwrap();
+        store
+            .append_context_frame(crate::store::context::NewContextFrame {
+                session_id: sid.into(),
+                channel_id: None,
+                kind: crate::store::context::FrameKind::Assistant,
+                summary: Some("short assistant summary".into()),
+                body: "CRITICAL-NEWEST-ASSISTANT-EXCERPT: latest conclusion and next step".into(),
+                pinned: false,
+                refs: None,
+                created_at_ms: 40,
+            })
+            .unwrap();
+
+        let input = SessionManager::build_auto_brief_input(
+            &store,
+            sid,
+            None,
+            Some("direction: keep newest frames in auto-brief"),
+        )
+        .expect("non-empty auto-brief input");
+
+        assert!(
+            input.len() <= 6_000,
+            "input must stay within 6000B budget (got {})",
+            input.len()
+        );
+        // Header preserved
+        assert!(input.contains("Room digest: direction: keep newest frames in auto-brief"));
+        assert!(input.contains("Recent context frames:"));
+        // Newest hydrated User & Assistant frames MUST survive!
+        let user_pos = input
+            .find("CRITICAL-NEWEST-USER-EXCERPT")
+            .expect("newest hydrated user excerpt must survive");
+        let asst_pos = input
+            .find("CRITICAL-NEWEST-ASSISTANT-EXCERPT")
+            .expect("newest hydrated assistant excerpt must survive");
+        // Kept lines remain in chronological order (older before newer).
+        assert!(
+            user_pos < asst_pos,
+            "kept frame lines must be in chronological order"
+        );
+        // Oldest frames dropped first when >6000B.
+        assert!(
+            !input.contains("old-step-01"),
+            "oldest frame should have been dropped to fit newest frames"
+        );
+        assert!(
+            input.contains("old-step-38"),
+            "recent pre-turn frame should be retained"
+        );
+    }
 }

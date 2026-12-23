@@ -2421,20 +2421,38 @@ mod tests {
                     DELETE FROM context_frames WHERE session_id = old.id;
                     DELETE FROM context_checkpoints WHERE session_id = old.id;
                 END;
+                INSERT INTO sessions (
+                    id, driver, cwd, role, status, next_turn_seq, created_at, updated_at,
+                    active_checkpoint_id, checkpoint_seed_pending
+                ) VALUES
+                    ('sess-v26-active', 'agy', '/workspace/demo', 'peer', 'hibernated', 2, 100, 100, 'cp-legacy', 0),
+                    ('sess-v26-snap', 'agy', '/workspace/demo', 'peer', 'idle', 2, 101, 101, NULL, 0);
                 INSERT INTO context_checkpoints (
                     id, session_id, channel_id, parent_cp_id, brief, projected_seed,
                     frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger, created_at_ms
-                ) VALUES (
-                    'cp-legacy', 'sess-v26', NULL, NULL, 'Legacy manual brief',
-                    '[context-checkpoint cp-legacy]\nBrief: Legacy manual brief',
-                    '[]', '{}', NULL, 42, 'manual', 100
-                );
+                ) VALUES
+                    (
+                        'cp-legacy', 'sess-v26-active', NULL, NULL, 'Legacy manual brief',
+                        '[context-checkpoint cp-legacy]\nBrief: Legacy manual brief',
+                        '[]', '{}', NULL, 42, 'manual', 100
+                    ),
+                    (
+                        'cp-snap-old', 'sess-v26-snap', NULL, NULL, 'Older snapshot',
+                        '[context-checkpoint cp-snap-old]\nBrief: Older snapshot',
+                        '[]', '{}', NULL, 10, 'manual', 110
+                    ),
+                    (
+                        'cp-snap-latest', 'sess-v26-snap', NULL, NULL, 'Latest rotate=false snapshot',
+                        '[context-checkpoint cp-snap-latest]\nBrief: Latest rotate=false snapshot',
+                        '[]', '{}', NULL, 77, 'manual', 120
+                    );
                 PRAGMA user_version = 26;",
             )
             .unwrap();
         }
 
-        // Opening upgrades v26 -> v27 and reads legacy NULL telemetry_json gracefully.
+        // Opening upgrades v26 -> v27, reads legacy NULL telemetry_json gracefully, and
+        // load_sessions_snapshot hydrates BOTH legacy active checkpoints AND rotate=false snapshots!
         {
             let (store, notice) = StateStore::open(&cfg).expect("v26 -> v27 migration");
             assert!(notice.is_none(), "unexpected notice: {notice:?}");
@@ -2445,6 +2463,36 @@ mod tests {
             assert_eq!(cp.brief_source, CheckpointBriefSource::Manual);
             assert_eq!(cp.burst_folded_count, 0);
             assert!(!cp.digest_inlined);
+
+            let snap = store.load_sessions_snapshot().unwrap();
+            let active_sess = snap
+                .sessions
+                .iter()
+                .find(|s| s.row.summary.id == "sess-v26-active")
+                .expect("legacy active session hydrated");
+            let active_stats = active_sess
+                .row
+                .summary
+                .last_checkpoint_stats
+                .as_ref()
+                .expect("legacy v26 active checkpoint stats hydrated");
+            assert_eq!(active_stats.checkpoint_id, "cp-legacy");
+            assert_eq!(active_stats.seed_tokens, 42);
+            assert_eq!(active_stats.brief_source, CheckpointBriefSource::Manual);
+
+            let snap_sess = snap
+                .sessions
+                .iter()
+                .find(|s| s.row.summary.id == "sess-v26-snap")
+                .expect("rotate=false snapshot session hydrated");
+            assert_eq!(snap_sess.row.summary.active_checkpoint_id, None);
+            let snap_stats =
+                snap_sess.row.summary.last_checkpoint_stats.as_ref().expect(
+                    "rotate=false snapshot-only session must hydrate latest checkpoint stats",
+                );
+            assert_eq!(snap_stats.checkpoint_id, "cp-snap-latest");
+            assert_eq!(snap_stats.seed_tokens, 77);
+            assert_eq!(snap_stats.brief_source, CheckpointBriefSource::Manual);
             store.shutdown();
         }
 

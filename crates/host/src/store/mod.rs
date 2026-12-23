@@ -2674,12 +2674,19 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
     let mut sessions = Vec::with_capacity(rows.len());
     for (left_room, recovery_attempted_seq, mut row) in rows {
         let sid = row.summary.id.clone();
-        if let Some(cp_id) = row.summary.active_checkpoint_id.as_deref() {
-            if let Ok(Some(cp)) = context::get_checkpoint(conn, cp_id) {
-                if cp.session_id == sid {
-                    row.summary.last_checkpoint_stats = Some(cp.telemetry());
-                }
-            }
+        let checkpoint = row
+            .summary
+            .active_checkpoint_id
+            .as_deref()
+            .and_then(|cp_id| {
+                context::get_checkpoint(conn, cp_id)
+                    .ok()
+                    .flatten()
+                    .filter(|cp| cp.session_id == sid)
+            })
+            .or_else(|| context::latest_checkpoint(conn, &sid).ok().flatten());
+        if let Some(cp) = checkpoint {
+            row.summary.last_checkpoint_stats = Some(cp.telemetry());
         }
         let mut interrupted_audience = TurnAudience::Coordination;
         let turns = {

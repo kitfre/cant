@@ -2340,6 +2340,39 @@ pub(super) fn list_checkpoints(
     Ok(out)
 }
 
+fn row_to_checkpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<ContextCheckpoint> {
+    let refs_raw: String = r.get(6)?;
+    let pins_raw: String = r.get(7)?;
+    let trigger_raw: String = r.get(10)?;
+    let trigger = CheckpointTrigger::parse(&trigger_raw).unwrap_or(CheckpointTrigger::Manual);
+    let brief: String = r.get(4)?;
+    let projected_seed: String = r.get(5)?;
+    let telemetry_raw: Option<String> = r.get(12)?;
+    let telemetry = parse_persisted_telemetry(
+        telemetry_raw.as_deref(),
+        &brief,
+        trigger,
+        Some(&projected_seed),
+    );
+    Ok(ContextCheckpoint {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        channel_id: r.get(2)?,
+        parent_cp_id: r.get(3)?,
+        brief,
+        projected_seed,
+        frame_refs: serde_json::from_str(&refs_raw).unwrap_or_default(),
+        pins: serde_json::from_str(&pins_raw).unwrap_or(Value::Object(Map::new())),
+        digest_rev: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        total_approx_tokens: r.get::<_, i64>(9)?.max(0) as usize,
+        burst_folded_count: telemetry.burst_folded_count,
+        brief_source: telemetry.brief_source,
+        digest_inlined: telemetry.digest_inlined,
+        trigger,
+        created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
+    })
+}
+
 pub(super) fn get_checkpoint(
     conn: &Connection,
     id: &str,
@@ -2352,42 +2385,31 @@ pub(super) fn get_checkpoint(
              FROM context_checkpoints
              WHERE id = ?1",
             params![id],
-            |r| {
-                let refs_raw: String = r.get(6)?;
-                let pins_raw: String = r.get(7)?;
-                let trigger_raw: String = r.get(10)?;
-                let trigger =
-                    CheckpointTrigger::parse(&trigger_raw).unwrap_or(CheckpointTrigger::Manual);
-                let brief: String = r.get(4)?;
-                let projected_seed: String = r.get(5)?;
-                let telemetry_raw: Option<String> = r.get(12)?;
-                let telemetry = parse_persisted_telemetry(
-                    telemetry_raw.as_deref(),
-                    &brief,
-                    trigger,
-                    Some(&projected_seed),
-                );
-                Ok(ContextCheckpoint {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    channel_id: r.get(2)?,
-                    parent_cp_id: r.get(3)?,
-                    brief,
-                    projected_seed,
-                    frame_refs: serde_json::from_str(&refs_raw).unwrap_or_default(),
-                    pins: serde_json::from_str(&pins_raw).unwrap_or(Value::Object(Map::new())),
-                    digest_rev: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                    total_approx_tokens: r.get::<_, i64>(9)?.max(0) as usize,
-                    burst_folded_count: telemetry.burst_folded_count,
-                    brief_source: telemetry.brief_source,
-                    digest_inlined: telemetry.digest_inlined,
-                    trigger,
-                    created_at_ms: r.get::<_, i64>(11)?.max(0) as u64,
-                })
-            },
+            row_to_checkpoint,
         )
         .optional()
         .map_err(|e| format!("get context checkpoint {id}: {e}"))?;
+    Ok(row)
+}
+
+pub(super) fn latest_checkpoint(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<ContextCheckpoint>, String> {
+    let row = conn
+        .query_row(
+            "SELECT id, session_id, channel_id, parent_cp_id, brief, projected_seed,
+                    frame_refs_json, pins_json, digest_rev, total_approx_tokens, trigger,
+                    created_at_ms, telemetry_json
+             FROM context_checkpoints
+             WHERE session_id = ?1
+             ORDER BY created_at_ms DESC, rowid DESC
+             LIMIT 1",
+            params![session_id],
+            row_to_checkpoint,
+        )
+        .optional()
+        .map_err(|e| format!("latest context checkpoint for {session_id}: {e}"))?;
     Ok(row)
 }
 

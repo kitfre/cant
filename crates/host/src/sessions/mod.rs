@@ -1622,6 +1622,29 @@ impl SessionManager {
         digest_snapshot: Option<&str>,
     ) -> Option<String> {
         const MAX_INPUT_BYTES: usize = 6_000;
+        const MAX_PRIOR_BRIEF_BYTES: usize = 1_200;
+        fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+            if s.len() <= max_bytes {
+                return s.to_owned();
+            }
+            if max_bytes == 0 {
+                return String::new();
+            }
+            const ELLIPSIS: &str = "…";
+            if max_bytes <= ELLIPSIS.len() {
+                let mut end = max_bytes;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return s[..end].to_owned();
+            }
+            let mut end = max_bytes - ELLIPSIS.len();
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{ELLIPSIS}", s[..end].trim_end())
+        }
+
         let frames = store
             .list_context_frames(
                 session_id,
@@ -1634,24 +1657,30 @@ impl SessionManager {
         if frames.is_empty() {
             return None;
         }
-        let mut lines: Vec<String> = Vec::new();
+        let mut header_lines: Vec<String> = Vec::new();
         if let Some(pid) = parent_cp_id {
             if let Ok(Some(cp)) = store.get_context_checkpoint(pid) {
                 let b = crate::pool::runtime::redact(cp.brief.trim().to_owned());
                 if !b.is_empty() {
-                    lines.push(format!("Prior brief ({pid}): {b}"));
+                    header_lines.push(format!(
+                        "Prior brief ({pid}): {}",
+                        truncate_utf8(&b, MAX_PRIOR_BRIEF_BYTES)
+                    ));
                 }
             }
         }
         if let Some(snap) = digest_snapshot.map(str::trim).filter(|s| !s.is_empty()) {
-            lines.push(format!(
+            header_lines.push(format!(
                 "Room digest: {}",
                 crate::pool::runtime::redact(snap.to_owned())
             ));
         }
+        header_lines.push("Recent context frames:".into());
+        let header = truncate_utf8(&header_lines.join("\n"), MAX_INPUT_BYTES);
+        let mut remaining = MAX_INPUT_BYTES.saturating_sub(header.len());
 
         // Hydrate up to 3 most-recent User/Assistant/pinned frames for richer excerpts.
-        let mut hydrate_indices: Vec<usize> = frames
+        let hydrate_set: HashSet<usize> = frames
             .iter()
             .enumerate()
             .rev()
@@ -1666,11 +1695,14 @@ impl SessionManager {
             .take(3)
             .map(|(i, _)| i)
             .collect();
-        hydrate_indices.sort_unstable();
-        let hydrate_set: HashSet<usize> = hydrate_indices.into_iter().collect();
 
-        lines.push("Recent context frames:".into());
-        for (idx, m) in frames.iter().enumerate() {
+        // Pack newest-to-oldest within `remaining` so oldest frames are dropped first,
+        // then reverse kept lines back into chronological order.
+        let mut kept_rev: Vec<String> = Vec::new();
+        for (idx, m) in frames.iter().enumerate().rev() {
+            if remaining <= 1 {
+                break;
+            }
             let mut tags: Vec<&str> = Vec::new();
             if m.pinned {
                 tags.push("pinned");
@@ -1719,21 +1751,26 @@ impl SessionManager {
             } else {
                 crate::pool::runtime::redact(m.summary.clone())
             };
-            lines.push(format!(
-                "- {} #{}{tag_str}: {detail}",
-                m.kind.as_str(),
-                m.seq
-            ));
-        }
-
-        let mut out = lines.join("\n");
-        if out.len() > MAX_INPUT_BYTES {
-            let mut end = MAX_INPUT_BYTES;
-            while end > 0 && !out.is_char_boundary(end) {
-                end -= 1;
+            let line = format!("- {} #{}{tag_str}: {detail}", m.kind.as_str(), m.seq);
+            let cost = 1 + line.len();
+            if cost <= remaining {
+                kept_rev.push(line);
+                remaining -= cost;
+            } else {
+                if kept_rev.is_empty() && remaining > 1 {
+                    kept_rev.push(truncate_utf8(&line, remaining - 1));
+                }
+                break;
             }
-            out.truncate(end);
         }
+        kept_rev.reverse();
+
+        let out = if kept_rev.is_empty() {
+            header
+        } else {
+            format!("{header}\n{}", kept_rev.join("\n"))
+        };
+        debug_assert!(out.len() <= MAX_INPUT_BYTES);
         Some(out)
     }
 
