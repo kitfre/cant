@@ -1298,3 +1298,45 @@ async fn unbounded_cap_with_multiple_malformed_rows_closes_budget_without_overfl
     ));
     store.shutdown();
 }
+
+#[tokio::test]
+async fn language_keyed_checkpoints_isolate_janet_and_monty_scopes_on_same_key() {
+    let disk = Disk::new();
+    let store = disk.open();
+    store.enable_checkpoints().unwrap();
+
+    let make_scope = || Scope {
+        sid: "shared-sid".into(),
+        cwd: "/workspace/demo".into(),
+        owner: None,
+        partition: Partition::Unbound,
+        lease: None,
+    };
+    let janet = store
+        .checkpoint_guard("janet", make_scope(), Default::default(), None)
+        .unwrap();
+    let monty = store
+        .checkpoint_guard("monty", make_scope(), Default::default(), None)
+        .unwrap();
+    assert!(!janet.same_epoch(&monty));
+
+    let jf = first(&store, &janet).await;
+    assert!(matches!(
+        store.finish(&janet, jf, image(1, 24)).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+    // Monty row on the same (sid, cwd, home) starts Empty and commits independently.
+    let mf = first(&store, &monty).await;
+    assert!(matches!(
+        store.finish(&monty, mf, image(1, 48)).await.unwrap(),
+        Outcome::Clean(_)
+    ));
+
+    // Forgetting Monty leaves Janet's authenticated checkpoint intact.
+    store.forget(&monty).await.unwrap();
+    assert!(matches!(
+        store.load(&janet, OFFER).await.unwrap(),
+        Load::Clean(_, _)
+    ));
+    store.shutdown();
+}

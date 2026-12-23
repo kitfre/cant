@@ -397,6 +397,7 @@ async fn serve_epoch(
         EPHEMERAL_GC_INTERVAL,
         shutdown.clone(),
     );
+    let _idle_reaper = manager.spawn_idle_reaper(shutdown.clone());
     // Background periodic GC + WAL checkpointing (delayed initial pass so startup stays instant).
     if manager.store().is_persistent() {
         let gc_store = Arc::clone(manager.store());

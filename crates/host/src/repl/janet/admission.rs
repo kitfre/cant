@@ -120,11 +120,13 @@ pub(super) enum Stage {
 
 impl ReplWorkspace {
     fn live_janet(&mut self) -> bool {
-        matches!(self.durable.as_ref().unwrap().phase, Phase::Idle { .. })
-            && self
-                .executor
-                .as_mut()
-                .is_some_and(RunnerExecutor::janet_idle)
+        matches!(
+            self.durable.as_ref().unwrap().phase,
+            Phase::Idle { .. } | Phase::Deferred(_)
+        ) && self
+            .executor
+            .as_mut()
+            .is_some_and(RunnerExecutor::checkpoint_idle)
     }
 
     pub(super) async fn stage(
@@ -141,8 +143,10 @@ impl ReplWorkspace {
             Phase::Idle {
                 live_only: Some(_), ..
             } if !live => return Ok(Stage::Lost(None)),
+            Phase::Deferred(_) if !live => return Ok(Stage::Lost(None)),
             Phase::Lost => return Ok(Stage::Lost(None)),
             Phase::Idle { mounts, .. } | Phase::Cold(Some((_, mounts))) => Some(*mounts),
+            Phase::Deferred(state) => Some(state.mounts),
             Phase::Cold(None) => None,
         };
         if expected.is_some_and(|mounts| mounts != id) || !self.sessions.preludes.matches(&rows) {
@@ -155,8 +159,14 @@ impl ReplWorkspace {
             let Ok(command) = self.language.runner_command() else {
                 return Ok(Stage::Lost(None));
             };
-            let open =
-                RunnerExecutor::open_janet(command, &self.store, &d.scope, encoded, |meta| {
+            let open = RunnerExecutor::open_checkpoint(
+                command,
+                self.language.identity(),
+                self.budgets,
+                &self.store,
+                &d.scope,
+                encoded,
+                |meta| {
                     if meta.generation == 0
                         || meta.generation == u64::MAX
                         || meta.usage.is_some()
@@ -172,7 +182,8 @@ impl ReplWorkspace {
                         &rows,
                     )?;
                     Ok((meta.generation, locks))
-                });
+                },
+            );
             let result = tokio::select! {
                 biased;
                 _ = d.scope.revoked() => return Err(STALE.into()),
@@ -264,8 +275,12 @@ impl Stage {
             } else if let Some(reason) = opened.evicted_reason {
                 d.pending_notice = Some(DurabilityNotice::Evicted(reason));
             }
+            if opened.raw_bytes.is_some() {
+                d.approx_bytes = opened.raw_bytes;
+            }
             ws.executor = Some(opened.executor);
             ws.next_submission = opened.frontier.submission;
+            ws.last_activity = Instant::now();
             d.phase = Phase::Idle {
                 cursor: opened.cursor,
                 frontier: opened.frontier,

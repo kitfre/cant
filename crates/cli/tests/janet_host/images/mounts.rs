@@ -114,6 +114,7 @@ fn reject_fresh(mounts: MountId, length: usize, payload: Option<&[u8]>) {
         start: Start::Fresh,
         mounts,
         mounts_len: length.try_into().unwrap(),
+        max_body: None,
     })
     .unwrap();
     // Header-only cases must fail without waiting for input or EOF.

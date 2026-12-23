@@ -8,8 +8,10 @@ mod tests;
 
 use super::{BlobStore, PersistenceConfig, StateStore, StoreCmd, StoreOp};
 use crate::now_ms;
+#[cfg(test)]
+use cant_protocol::runner::checkpoint::MAX_BODY;
 use cant_protocol::runner::{
-    janet::{Frontier, Offer, MAX_BODY},
+    checkpoint::{Frontier, Offer, MAX_BODY_HARD},
     RunnerUsage,
 };
 pub(in crate::store) use identity::Seal;
@@ -23,6 +25,7 @@ pub(crate) const MAX_RESERVATIONS: usize = 512 * 1024;
 const MAX_HEADER: usize = 512;
 const MAX_BLOB_ID: usize = 64;
 const MAX_EVICTED_REASON: usize = 512;
+#[cfg(test)]
 pub(super) const JANET_LANGUAGE: &str = "janet";
 /// Active grace window (5 min) protecting recently used unowned/standalone
 /// checkpoints from immediate commit-time LRU eviction.
@@ -130,8 +133,8 @@ fn effective_checkpoint_cap(cfg: &PersistenceConfig) -> u64 {
 // Validate both reads and CAS in the same transaction as the actual access.
 // typeof and octet_length on bare columns use SQLite record metadata, even for
 // TEXT containing embedded NULs. SQLite 3.43+ (workspace uses bundled SQLite).
-fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
-    let max_comp = sidecar::max_compressed_bytes(MAX_BODY) as i64;
+fn shape(tx: &Transaction<'_>, language: &str, s: &Scope) -> Result<Option<bool>> {
+    let max_comp = sidecar::max_compressed_bytes(MAX_BODY_HARD) as i64;
     Ok(tx
         .query_row(
             "SELECT CASE
@@ -155,13 +158,13 @@ fn shape(tx: &Transaction<'_>, s: &Scope) -> Result<Option<bool>> {
              FROM repl_checkpoints
              WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?9",
             params![
-                JANET_LANGUAGE,
+                language,
                 s.sid,
                 s.cwd,
                 MAX_HEADER,
                 MAX_RESERVATIONS,
                 MAX_BLOB_ID,
-                MAX_BODY as i64,
+                MAX_BODY_HARD as i64,
                 MAX_EVICTED_REASON,
                 s.partition.channel(),
                 max_comp
@@ -350,7 +353,7 @@ fn collect_evictable_candidates(
         if row.home_pinned != 0
             || row.sess_pinned != 0
             || row.active_lease != 0
-            || reg.has_live_scope(&row.sid, &row.cwd, row.home.as_deref())
+            || reg.has_live_scope_for(&row.language, &row.sid, &row.cwd, row.home.as_deref())
         {
             continue;
         }
@@ -417,7 +420,7 @@ impl Cursor {
     ) -> Result<[u8; 32]> {
         seal.authenticate(
             AuthV3Fields {
-                language: JANET_LANGUAGE,
+                language: self.guard.language(),
                 scope: self.guard.scope(),
                 offer: self.offer,
                 epoch: self.epoch,
@@ -450,6 +453,7 @@ impl Cursor {
         self.phase = phase;
         self.tag = self.auth_v3(seal, None, 0, 0, [&[]; 3], None)?;
         let s = self.guard.scope();
+        let lang = self.guard.language();
         let ts = now_ms() as i64;
         let old_blob: Option<String> = if revision == 0 {
             let count = tx.execute(
@@ -460,7 +464,7 @@ impl Cursor {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 'flight', ?9, x'', x'', ?10, NULL, 0, 0, ?11, ?11, NULL)
                 ON CONFLICT DO NOTHING",
                 params![
-                    JANET_LANGUAGE,
+                    lang,
                     s.sid,
                     s.cwd,
                     s.owner,
@@ -478,14 +482,14 @@ impl Cursor {
             }
             None
         } else {
-            if !matches!(shape(tx, s)?, Some(true)) {
+            if !matches!(shape(tx, lang, s)?, Some(true)) {
                 return Err(Fault::Stale);
             }
             let prev_blob: Option<String> = tx
                 .query_row(
                     "SELECT blob_id FROM repl_checkpoints
                      WHERE language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
-                    params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
+                    params![lang, s.sid, s.cwd, s.partition.channel()],
                     |r| r.get(0),
                 )
                 .optional()?
@@ -502,7 +506,7 @@ impl Cursor {
                     self.attempt,
                     self.tag,
                     ts,
-                    JANET_LANGUAGE,
+                    lang,
                     s.sid,
                     s.cwd,
                     self.epoch,
@@ -544,7 +548,8 @@ impl Cursor {
         self.phase = "clean";
         self.tag = new_tag;
         let s = self.guard.scope();
-        if !matches!(shape(tx, s)?, Some(true)) {
+        let lang = self.guard.language();
+        if !matches!(shape(tx, lang, s)?, Some(true)) {
             return Err(Fault::Stale);
         }
         let ts = now_ms() as i64;
@@ -564,7 +569,7 @@ impl Cursor {
                 raw_bytes as i64,
                 compressed_bytes as i64,
                 ts,
-                JANET_LANGUAGE,
+                lang,
                 s.sid,
                 s.cwd,
                 self.epoch,
@@ -630,6 +635,15 @@ impl StateStore {
         socket: &Path,
         active_dir: Option<&Path>,
     ) -> std::result::Result<(), String> {
+        Self::preflight_checkpoints(cfg, socket, active_dir)
+    }
+
+    /// Language-neutral metadata preflight for durable REPL checkpoints.
+    pub fn preflight_checkpoints(
+        cfg: &PersistenceConfig,
+        socket: &Path,
+        active_dir: Option<&Path>,
+    ) -> std::result::Result<(), String> {
         if !cfg.enabled {
             return Err("Janet requires persistent storage".into());
         }
@@ -664,7 +678,12 @@ impl StateStore {
     // Synchronous startup only. FULL applies to this opted-in connection, including
     // reset/delete transactions, and is preserved by the pool's durability wrapper.
     // Sidecar zstd compression, streaming MAC, and fsync run off the SQLite actor.
+    #[cfg(test)]
     pub(crate) fn enable_janet(&self) -> Result<()> {
+        self.enable_checkpoints()
+    }
+
+    pub(crate) fn enable_checkpoints(&self) -> Result<()> {
         let dir = self.data_dir.clone().ok_or(Fault::Private)?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.janet_command(move |db, reg, _, _| {
@@ -678,13 +697,24 @@ impl StateStore {
         rx.recv().map_err(|_| Fault::Store)?
     }
 
+    #[cfg(test)]
     pub(crate) fn janet_guard(
         &self,
         scope: Scope,
         revoked: tokio_util::sync::CancellationToken,
         alias: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ScopeGuard> {
-        self.janet.capture(scope, revoked, alias)
+        self.checkpoint_guard(JANET_LANGUAGE, scope, revoked, alias)
+    }
+
+    pub(crate) fn checkpoint_guard(
+        &self,
+        language: &str,
+        scope: Scope,
+        revoked: tokio_util::sync::CancellationToken,
+        alias: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<ScopeGuard> {
+        self.janet.capture(language, scope, revoked, alias)
     }
 
     async fn checkpoint<T: Send + 'static>(
@@ -720,7 +750,8 @@ impl StateStore {
                     tag: [0; 32],
                 };
                 let s = fresh_cursor.guard.scope();
-                match shape(tx, s)? {
+                let lang = fresh_cursor.guard.language();
+                match shape(tx, lang, s)? {
                     None => return Ok(LoadMeta::Ready(Load::Empty(fresh_cursor))),
                     Some(false) => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                     Some(true) => (),
@@ -739,7 +770,7 @@ impl StateStore {
                     s.partition.channel(),
                     s.slot(),
                     s.version(),
-                    JANET_LANGUAGE
+                    lang
                 ])?;
                 let row = rows.next()?.ok_or(Fault::Stale)?;
                 let scope_matches: bool = row.get(0)?;
@@ -789,7 +820,7 @@ impl StateStore {
                         if seal
                             .authenticate_evicted(
                                 EvictedAuthFields {
-                                    language: JANET_LANGUAGE,
+                                    language: lang,
                                     sid: &s.sid,
                                     cwd: &s.cwd,
                                     owner: s.owner.as_deref(),
@@ -872,10 +903,10 @@ impl StateStore {
                     .ok()
                     .and_then(|v| u64::try_from(v).ok())
                 {
-                    Some(n) if (1..=MAX_BODY as u64).contains(&n) => n,
+                    Some(n) if (1..=MAX_BODY_HARD as u64).contains(&n) => n,
                     _ => return Ok(LoadMeta::Ready(Load::Lost(Reason::Invalid))),
                 };
-                let max_comp = sidecar::max_compressed_bytes(MAX_BODY);
+                let max_comp = sidecar::max_compressed_bytes(MAX_BODY_HARD);
                 let compressed_bytes: u64 = match row
                     .get::<_, i64>(10)
                     .ok()
@@ -894,7 +925,7 @@ impl StateStore {
                      WHERE language=?2 AND sid=?3 AND cwd=?4 AND home IS ?5 AND phase='clean'",
                     params![
                         now_ms() as i64,
-                        JANET_LANGUAGE,
+                        cursor.guard.language(),
                         s.sid,
                         s.cwd,
                         s.partition.channel()
@@ -946,7 +977,7 @@ impl StateStore {
                 &blob_id,
                 raw_bytes,
                 expected_comp,
-                MAX_BODY,
+                MAX_BODY_HARD,
             ) else {
                 return Ok(Load::Lost(Reason::Invalid));
             };
@@ -1062,7 +1093,7 @@ impl StateStore {
         if offer != cursor.offer
             || !valid(frontier, cursor.attempt)
             || meta.generation == 0
-            || !(1..=MAX_BODY).contains(&body.len())
+            || !(1..=MAX_BODY_HARD).contains(&body.len())
         {
             return Err(Fault::Invalid);
         }
@@ -1118,7 +1149,7 @@ impl StateStore {
             let compressed = sidecar::write_sidecar(&dir_bg, &blob_id_bg, &body)?;
             let tag_res = seal.authenticate(
                 AuthV3Fields {
-                    language: JANET_LANGUAGE,
+                    language: cursor_bg.guard.language(),
                     scope: cursor_bg.guard.scope(),
                     offer: cursor_bg.offer,
                     epoch: cursor_bg.epoch,
@@ -1154,7 +1185,7 @@ impl StateStore {
         let commit_res = self
             .checkpoint(guard, move |tx, reg, seal, cfg| {
                 let cap = effective_checkpoint_cap(cfg);
-                let max_comp = sidecar::max_compressed_bytes(MAX_BODY) as i64;
+                let max_comp = sidecar::max_compressed_bytes(MAX_BODY_HARD) as i64;
                 // Any malformed row closes the budget immediately without casting `cap` to i64
                 // or risking SQLite integer sum overflow.
                 let has_malformed: bool = tx.query_row(
@@ -1165,7 +1196,7 @@ impl StateStore {
                             OR typeof(raw_bytes)!='integer' OR raw_bytes<0 OR raw_bytes>?3
                             OR (phase='clean' AND (typeof(blob_id)!='text' OR octet_length(blob_id)>?4))
                      )",
-                    params![MAX_RESERVATIONS, max_comp, MAX_BODY as i64, MAX_BLOB_ID],
+                    params![MAX_RESERVATIONS, max_comp, MAX_BODY_HARD as i64, MAX_BLOB_ID],
                     |r| r.get(0),
                 )?;
                 if has_malformed {
@@ -1296,7 +1327,7 @@ impl StateStore {
                 super::revoke_checkpoints(
                     tx,
                     "language=?1 AND sid=?2 AND cwd=?3 AND home IS ?4",
-                    params![JANET_LANGUAGE, s.sid, s.cwd, s.partition.channel()],
+                    params![guard.language(), s.sid, s.cwd, s.partition.channel()],
                 )
                 .map_err(|_| Fault::Store)
             });

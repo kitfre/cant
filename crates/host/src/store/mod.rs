@@ -376,6 +376,7 @@ pub struct StateStore {
     data_dir: Option<PathBuf>,
     persistent: bool,
     ephemeral_room_ttl_ms: u64,
+    persistence: PersistenceConfig,
     pub(crate) max_blob_bytes: usize,
 }
 
@@ -452,6 +453,7 @@ impl StateStore {
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let ephemeral_room_ttl_ms = cfg.ephemeral_room_ttl_ms();
+        let persistence = cfg.clone();
         let max_blob_bytes = blobs.max_blob_bytes();
         let (tx, rx) = mpsc::channel::<StoreCmd>();
         let registry = std::sync::Arc::new(janet::Registry::default());
@@ -471,12 +473,17 @@ impl StateStore {
             data_dir,
             persistent,
             ephemeral_room_ttl_ms,
+            persistence,
             max_blob_bytes,
         }
     }
 
     pub fn ephemeral_room_ttl_ms(&self) -> u64 {
         self.ephemeral_room_ttl_ms
+    }
+
+    pub(crate) fn persistence_config(&self) -> &PersistenceConfig {
+        &self.persistence
     }
 
     pub fn daemon_epoch_id(&self) -> &str {

@@ -238,6 +238,7 @@ impl Parent {
             start,
             mounts,
             mounts_len: bytes.len() as u32,
+            max_body: None,
         })
         .unwrap();
         wire.write_all(&bytes).unwrap();
@@ -514,6 +515,7 @@ fn admission_rejects_wrong_identity() {
                 start: Start::Fresh,
                 mounts: mount_id(b"[]"),
                 mounts_len: 2,
+                max_body: None,
             })
             .unwrap();
         // Invalid identity must fail on the header alone, before reading mounts.

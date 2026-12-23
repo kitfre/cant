@@ -12,9 +12,9 @@ use bindings::Registry;
 use cant_janet_vm::{Event, Presentation, Value, Vm};
 use cant_lang_janet::{validate_snapshot, CheckedBinding, JANET};
 use cant_protocol::runner::{
-    encode_frame, ChildMessage as Child, ConsoleLevel, MountedPrelude, ParentMessage as Parent,
-    RoomComputation, RunnerIdentity, RunnerReplOp, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
-    MAX_INPUTS_BYTES, MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
+    encode_frame, CheckpointMode, ChildMessage as Child, ConsoleLevel, MountedPrelude,
+    ParentMessage as Parent, RoomComputation, RunnerIdentity, RunnerReplOp, SerializedError,
+    DEFAULT_MAX_PROTOCOL_BYTES, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES, RUNNER_PROTOCOL_VERSION,
 };
 use mounts::Frozen;
 use serde_json::Value as Json;
@@ -214,18 +214,26 @@ impl Wire {
         };
         loop {
             let frame = self.read()?;
-            let Parent::Execute {
-                run_id,
-                program,
-                inputs,
-                bindings,
-                preludes,
-            } = frame
-            else {
-                if matches!(frame, Parent::Shutdown) {
-                    return Ok(());
+            let (run_id, program, inputs, bindings, preludes, checkpoint) = match frame {
+                Parent::Execute {
+                    run_id,
+                    program,
+                    inputs,
+                    bindings,
+                    preludes,
+                    checkpoint,
+                } => (run_id, program, inputs, bindings, preludes, checkpoint),
+                Parent::Checkpoint { run_id } => {
+                    let Some(port) = &mut images else {
+                        return Err(io::Error::other("Checkpoint requested without image port"));
+                    };
+                    port.begin_checkpoint(&run_id)?;
+                    port.save(&mut vm, registry.high_water(), last_submission)
+                        .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+                    continue;
                 }
-                return Err(io::Error::other("Expected Execute or Shutdown"));
+                Parent::Shutdown => return Ok(()),
+                _ => return Err(io::Error::other("Expected Execute, Checkpoint or Shutdown")),
             };
             if run_id.is_empty()
                 || program.format != JANET.program_format
@@ -288,9 +296,16 @@ impl Wire {
                 self.send(&message)?;
             }
             if is_eval {
-                if let Some(port) = &images {
-                    port.save(&mut vm, registry.high_water(), last_submission)
-                        .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+                if let Some(port) = &mut images {
+                    match checkpoint {
+                        CheckpointMode::Inline => {
+                            port.save(&mut vm, registry.high_water(), last_submission)
+                                .map_err(|_| io::Error::other("Janet image transfer failed"))?;
+                        }
+                        CheckpointMode::Deferred => {
+                            port.mark_deferred();
+                        }
+                    }
                 }
             }
         }

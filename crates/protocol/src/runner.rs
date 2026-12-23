@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod checkpoint;
 pub mod janet;
 
 pub const RUNNER_PROTOCOL_VERSION: u32 = 1;
@@ -196,6 +197,20 @@ pub enum HostCallRequest {
     Raw { name: String, args: Value },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMode {
+    #[default]
+    Inline,
+    Deferred,
+}
+
+impl CheckpointMode {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Inline)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParentMessage {
@@ -207,6 +222,13 @@ pub enum ParentMessage {
         bindings: Bindings,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preludes: Vec<MountedPrelude>,
+        #[serde(default, skip_serializing_if = "CheckpointMode::is_default")]
+        checkpoint: CheckpointMode,
+    },
+    /// Ask an idle durable runner to emit a deferred checkpoint over its private socket.
+    Checkpoint {
+        #[serde(rename = "runId")]
+        run_id: String,
     },
     ToolResult {
         #[serde(rename = "runId")]
@@ -347,6 +369,7 @@ mod tests {
             },
             inputs: BTreeMap::new(),
             preludes: vec![],
+            checkpoint: CheckpointMode::Inline,
             bindings: Bindings {
                 api_paths: vec![vec!["files".into(), "read".into()]],
                 spread_api_paths: vec![],
@@ -356,7 +379,45 @@ mod tests {
         let line = encode_frame(&exec, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
         assert!(line.contains(r#""submissionId":9"#));
         let parsed: ParentMessage = serde_json::from_str(line.trim_end()).unwrap();
-        assert!(matches!(parsed, ParentMessage::Execute { run_id, .. } if run_id == "run-1"));
+        assert!(
+            matches!(parsed, ParentMessage::Execute { run_id, checkpoint: CheckpointMode::Inline, .. } if run_id == "run-1")
+        );
+        assert!(!line.contains("\"checkpoint\""));
+
+        let deferred = ParentMessage::Execute {
+            run_id: "run-2".into(),
+            program: Program {
+                format: "janet".into(),
+                source: "(+ 1 2)".into(),
+                repl: Some(RunnerReplOp::Eval {
+                    submission_id: Some(10),
+                }),
+            },
+            inputs: BTreeMap::new(),
+            preludes: vec![],
+            checkpoint: CheckpointMode::Deferred,
+            bindings: Bindings {
+                api_paths: vec![],
+                spread_api_paths: vec![],
+                language_bindings: serde_json::json!([]),
+            },
+        };
+        let def_line = encode_frame(&deferred, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+        assert!(def_line.contains(r#""checkpoint":"deferred""#));
+        let def_parsed: ParentMessage = serde_json::from_str(def_line.trim_end()).unwrap();
+        assert!(
+            matches!(def_parsed, ParentMessage::Execute { run_id, checkpoint: CheckpointMode::Deferred, .. } if run_id == "run-2")
+        );
+
+        let ckpt = ParentMessage::Checkpoint {
+            run_id: "r3".into(),
+        };
+        let ckpt_line = encode_frame(&ckpt, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
+        assert!(
+            ckpt_line.contains(r#""type":"checkpoint""#) && ckpt_line.contains(r#""runId":"r3""#)
+        );
+        let ckpt_parsed: ParentMessage = serde_json::from_str(ckpt_line.trim_end()).unwrap();
+        assert!(matches!(ckpt_parsed, ParentMessage::Checkpoint { run_id } if run_id == "r3"));
 
         let legacy = serde_json::json!({"op":"eval"});
         let op: RunnerReplOp = serde_json::from_value(legacy.clone()).unwrap();

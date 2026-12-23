@@ -346,6 +346,7 @@ impl Scope {
 }
 
 struct Epoch {
+    language: String,
     scope: Scope,
     revoked: CancellationToken,
     alias: Option<CancellationToken>,
@@ -380,6 +381,9 @@ impl ScopeGuard {
         } else {
             self.0.revoked.cancelled().await
         }
+    }
+    pub(crate) fn language(&self) -> &str {
+        &self.0.language
     }
     pub(crate) fn sid(&self) -> &str {
         &self.0.scope.sid
@@ -441,20 +445,39 @@ impl Registry {
                 && entry.scope.partition.channel() == home
         })
     }
+    pub(in crate::store) fn has_live_scope_for(
+        &self,
+        language: &str,
+        sid: &str,
+        cwd: &str,
+        home: Option<&str>,
+    ) -> bool {
+        let entries = self.scopes.lock().unwrap();
+        entries.iter().filter_map(Weak::upgrade).any(|entry| {
+            !entry.expired()
+                && entry.language == language
+                && entry.scope.sid == sid
+                && entry.scope.cwd == cwd
+                && entry.scope.partition.channel() == home
+        })
+    }
     pub(crate) fn capture(
         &self,
+        language: &str,
         scope: Scope,
         revoked: CancellationToken,
         alias: Option<CancellationToken>,
     ) -> Result<ScopeGuard> {
-        if [
-            scope.owner.as_deref(),
-            scope.partition.channel(),
-            scope.slot(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|id| id.is_empty() || id.len() > 512)
+        if language.is_empty()
+            || language.len() > 64
+            || [
+                scope.owner.as_deref(),
+                scope.partition.channel(),
+                scope.slot(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| id.is_empty() || id.len() > 512)
         {
             return Err(Fault::Invalid);
         }
@@ -468,6 +491,7 @@ impl Registry {
         entries.retain(|w| w.strong_count() != 0);
         for old in entries.iter().filter_map(Weak::upgrade) {
             if !old.expired()
+                && old.language == language
                 && old.scope.sid == scope.sid
                 && old.scope.cwd == scope.cwd
                 && old.scope.partition == scope.partition
@@ -480,6 +504,7 @@ impl Registry {
             }
         }
         let epoch = Arc::new(Epoch {
+            language: language.to_owned(),
             scope,
             revoked,
             alias,

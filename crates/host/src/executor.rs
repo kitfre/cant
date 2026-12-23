@@ -3,8 +3,8 @@
 use crate::capability::{CallContext, CapabilityError};
 use crate::runner_process::{RunnerCommand, RunnerProcess};
 use cant_protocol::runner::{
-    BudgetExceeded, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage, RunnerExecution,
-    RunnerReplOp, RunnerUsage, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
+    BudgetExceeded, CheckpointMode, ChildMessage, ConsoleLevel, HostCallRequest, ParentMessage,
+    RunnerExecution, RunnerReplOp, RunnerUsage, SerializedError, DEFAULT_MAX_PROTOCOL_BYTES,
     RUNNER_PROTOCOL_VERSION,
 };
 use serde_json::Value;
@@ -92,6 +92,7 @@ pub(crate) fn encode_execution(
     run_id: &str,
     execution: RunnerExecution,
     preludes: Vec<cant_protocol::runner::MountedPrelude>,
+    checkpoint: CheckpointMode,
 ) -> Result<String, String> {
     cant_protocol::runner::encode_frame(
         &ParentMessage::Execute {
@@ -100,6 +101,7 @@ pub(crate) fn encode_execution(
             inputs: execution.inputs,
             bindings: execution.bindings,
             preludes,
+            checkpoint,
         },
         DEFAULT_MAX_PROTOCOL_BYTES,
     )
@@ -111,6 +113,7 @@ pub struct RunnerExecutor {
     next_run_id: u64,
     guest_timeout: Duration,
     wall_timeout: Duration,
+    live_memory_mb: Option<u64>,
 }
 
 impl RunnerExecutor {
@@ -121,7 +124,13 @@ impl RunnerExecutor {
             next_run_id: 0,
             guest_timeout: GUEST_TIMEOUT,
             wall_timeout: WALL_TIMEOUT,
+            live_memory_mb: None,
         }
+    }
+
+    pub(crate) fn with_live_memory_mb(mut self, mb: u64) -> Self {
+        self.live_memory_mb = Some(mb);
+        self
     }
 
     #[cfg(test)]
@@ -147,11 +156,14 @@ impl RunnerExecutor {
 
     async fn ensure_started(&mut self) -> Result<&mut RunningChild, ExecutorError> {
         if self.child.is_none() {
-            let process = self.command.spawn().map_err(|e| ExecutorError::Runtime {
-                name: "RunnerLaunchError".into(),
-                message: format!("Could not start runner {}: {e}", self.command.executable),
-                console: vec![],
-            })?;
+            let process = self
+                .command
+                .spawn_with_memory_mb(self.live_memory_mb)
+                .map_err(|e| ExecutorError::Runtime {
+                    name: "RunnerLaunchError".into(),
+                    message: format!("Could not start runner {}: {e}", self.command.executable),
+                    console: vec![],
+                })?;
 
             self.child = Some(Self::ready(process, false).await?);
         }
@@ -334,9 +346,20 @@ impl RunnerExecutor {
     /// preludes. Nothing has been submitted if this frame doesn't fit.
     pub(crate) async fn prepare(
         &mut self,
+        execution: RunnerExecution,
+        language: crate::language::Language,
+        preludes: Vec<cant_protocol::runner::MountedPrelude>,
+    ) -> Result<PreparedRun, PrepareError> {
+        self.prepare_with_checkpoint(execution, language, preludes, CheckpointMode::Inline)
+            .await
+    }
+
+    pub(crate) async fn prepare_with_checkpoint(
+        &mut self,
         mut execution: RunnerExecution,
         language: crate::language::Language,
         preludes: Vec<cant_protocol::runner::MountedPrelude>,
+        checkpoint: CheckpointMode,
     ) -> Result<PreparedRun, PrepareError> {
         let run_id = format!("r{}", self.next_run_id + 1);
         let child = self.ensure_started().await.map_err(PrepareError::Startup)?;
@@ -370,7 +393,8 @@ impl RunnerExecutor {
         }
         let monty_eval = language.id == "monty"
             && matches!(execution.program.repl, Some(RunnerReplOp::Eval { .. }));
-        let frame = encode_execution(&run_id, execution, preludes).map_err(PrepareError::Frame)?;
+        let frame = encode_execution(&run_id, execution, preludes, checkpoint)
+            .map_err(PrepareError::Frame)?;
         child.frozen_mounts = mounts;
         Ok(PreparedRun {
             run_id,

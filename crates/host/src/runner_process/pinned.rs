@@ -1,7 +1,8 @@
-//! Executable identity for Janet. On Linux the sibling binary is copied into a
-//! sealed memfd (zero TOCTOU between hash and exec). On macOS/other Unix it is
-//! validated in place (owner, mode, non-NOEXEC mount, executable access, and
-//! optional SHA-256 digest).
+//! Reusable executable identity pinning for native language runners (Janet,
+//! Monty, and future direct runners). On Linux the sibling binary is copied
+//! into a sealed memfd (zero TOCTOU between hash and exec). On macOS/other Unix
+//! it is validated in place (owner, mode, non-NOEXEC mount, executable access,
+//! and optional SHA-256 digest).
 use super::{Command, RunnerExecutable};
 use rustix::fs::{accessat, Access, AtFlags, CWD};
 use sha2::{Digest, Sha256};
@@ -29,11 +30,17 @@ const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
-pub struct PinnedJanet(Arc<File>);
+pub struct PinnedRunner {
+    file: Arc<File>,
+    label: Arc<str>,
+}
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone)]
-pub struct PinnedJanet(Arc<PathBuf>);
+pub struct PinnedRunner {
+    path: Arc<PathBuf>,
+    label: Arc<str>,
+}
 
 #[cfg(target_os = "linux")]
 pub(super) fn proc_fd(file: &File) -> String {
@@ -111,19 +118,24 @@ impl RunnerExecutable {
     /// at runtime (sealed into a Linux memfd before hashing so exec and hash
     /// share the exact same immutable descriptor).
     #[cfg(target_os = "linux")]
-    pub fn pin_janet(path: &Path, expected: Option<[u8; 32]>) -> io::Result<Self> {
+    pub fn pin(path: &Path, expected: Option<[u8; 32]>, label: &str) -> io::Result<Self> {
         let mut source = open_direct(path)?;
         let len = checked_len(&source)?;
 
+        let memfd_name = if label.is_empty() || label.contains('\0') {
+            "cant-runner"
+        } else {
+            label
+        };
         let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
         let mut seals = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
-        let fd = match memfd_create("cant-janet", flags | MemfdFlags::EXEC) {
+        let fd = match memfd_create(memfd_name, flags | MemfdFlags::EXEC) {
             Ok(fd) => {
                 seals |= SealFlags::EXEC;
                 fd
             }
             // Pre-6.3 kernels have neither MFD_EXEC nor F_SEAL_EXEC.
-            Err(rustix::io::Errno::INVAL) => memfd_create("cant-janet", flags)?,
+            Err(rustix::io::Errno::INVAL) => memfd_create(memfd_name, flags)?,
             Err(e) => return Err(e.into()),
         };
         let mut writer = File::from(fd);
@@ -148,17 +160,20 @@ impl RunnerExecutable {
             if digest != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Janet runner digest mismatch",
+                    format!("{memfd_name} runner digest mismatch"),
                 ));
             }
         }
-        Ok(Self::PinnedJanet(PinnedJanet(Arc::new(reader))))
+        Ok(Self::Pinned(PinnedRunner {
+            file: Arc::new(reader),
+            label: Arc::from(memfd_name),
+        }))
     }
 
     /// Synchronous startup only. Verifies the sibling runner in place and
     /// checks its SHA-256 digest when `expected` is `Some`.
     #[cfg(not(target_os = "linux"))]
-    pub fn pin_janet(path: &Path, expected: Option<[u8; 32]>) -> io::Result<Self> {
+    pub fn pin(path: &Path, expected: Option<[u8; 32]>, label: &str) -> io::Result<Self> {
         let mut source = open_direct(path)?;
         let len = checked_len(&source, path)?;
         let mut hash = Sha256::new();
@@ -168,21 +183,41 @@ impl RunnerExecutable {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let digest: [u8; 32] = hash.finalize().into();
+        let display_label = if label.is_empty() {
+            "cant-runner"
+        } else {
+            label
+        };
         if let Some(expected) = expected {
             if digest != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "Janet runner digest mismatch",
+                    format!("{display_label} runner digest mismatch"),
                 ));
             }
         }
-        Ok(Self::PinnedJanet(PinnedJanet(Arc::new(path.to_path_buf()))))
+        Ok(Self::Pinned(PinnedRunner {
+            path: Arc::new(path.to_path_buf()),
+            label: Arc::from(display_label),
+        }))
     }
 
-    /// Resolve and pin the sibling `cant-janet-runner` next to `exe`, enforcing
-    /// an optional lowercase hex SHA-256 `CANT_BUILD_JANET_SHA256` digest pin.
-    pub fn pin_sibling_janet(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
-        const INVALID: &str = "Invalid packaged Janet runner pin (CANT_BUILD_JANET_SHA256)";
+    /// Backwards-compatible helper for pinning `cant-janet-runner`.
+    pub fn pin_janet(path: &Path, expected: Option<[u8; 32]>) -> io::Result<Self> {
+        Self::pin(path, expected, "cant-janet")
+    }
+
+    /// Resolve and pin a sibling runner binary (e.g. `cant-janet-runner`,
+    /// `cant-monty-runner`) next to `exe`, enforcing an optional lowercase hex
+    /// SHA-256 digest pin.
+    pub fn pin_sibling(
+        exe: &Path,
+        binary_stem: &str,
+        label: &str,
+        pin: Option<&str>,
+        pin_env_name: &str,
+    ) -> Result<Self, String> {
+        let invalid = || format!("Invalid packaged runner pin ({pin_env_name})");
         let expected = match pin {
             Some(raw) => {
                 if raw.len() != 64
@@ -190,58 +225,86 @@ impl RunnerExecutable {
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    return Err(INVALID.into());
+                    return Err(invalid());
                 }
                 let mut digest = [0; 32];
                 for (i, byte) in digest.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(|_| INVALID)?;
+                    *byte =
+                        u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(|_| invalid())?;
                 }
                 Some(digest)
             }
             None => None,
         };
-        let runner =
-            exe.with_file_name(format!("cant-janet-runner{}", std::env::consts::EXE_SUFFIX));
-        Self::pin_janet(&runner, expected)
-            .map_err(|e| format!("Cannot pin Janet runner at {}: {e}", runner.display()))
+        let runner = exe.with_file_name(format!("{binary_stem}{}", std::env::consts::EXE_SUFFIX));
+        Self::pin(&runner, expected, label)
+            .map_err(|e| format!("Cannot pin {label} runner at {}: {e}", runner.display()))
+    }
+
+    /// Resolve and pin the sibling `cant-janet-runner` next to `exe`, enforcing
+    /// an optional lowercase hex SHA-256 `CANT_BUILD_JANET_SHA256` digest pin.
+    pub fn pin_sibling_janet(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
+        Self::pin_sibling(
+            exe,
+            "cant-janet-runner",
+            "cant-janet",
+            pin,
+            "CANT_BUILD_JANET_SHA256",
+        )
+    }
+
+    /// Resolve and pin the sibling `cant-monty-runner` next to `exe`, enforcing
+    /// an optional lowercase hex SHA-256 `CANT_BUILD_MONTY_SHA256` digest pin.
+    pub fn pin_sibling_monty(exe: &Path, pin: Option<&str>) -> Result<Self, String> {
+        Self::pin_sibling(
+            exe,
+            "cant-monty-runner",
+            "cant-monty",
+            pin,
+            "CANT_BUILD_MONTY_SHA256",
+        )
     }
 
     pub(crate) fn is_direct(&self) -> bool {
         match self {
             Self::Path(path) => path.is_absolute(),
-            Self::PinnedJanet(_) => true,
+            Self::Pinned(_) => true,
         }
     }
 
-    pub(super) fn janet_reader(&self) -> io::Result<File> {
+    pub(super) fn checkpoint_reader(&self) -> io::Result<File> {
         match self {
             Self::Path(path) => open_direct(path),
             #[cfg(target_os = "linux")]
             // dup/try_clone would share the digest reader's file offset.
-            Self::PinnedJanet(pin) => File::open(proc_fd(&pin.0)),
+            Self::Pinned(pin) => File::open(proc_fd(&pin.file)),
             #[cfg(not(target_os = "linux"))]
-            Self::PinnedJanet(pin) => open_direct(&pin.0),
+            Self::Pinned(pin) => open_direct(&pin.path),
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn janet_exec_path(&self) -> io::Result<PathBuf> {
+    pub(super) fn checkpoint_exec_path(&self) -> io::Result<PathBuf> {
         match self {
             Self::Path(path) => Ok(path.clone()),
-            Self::PinnedJanet(pin) => Ok(pin.0.as_ref().clone()),
+            Self::Pinned(pin) => Ok(pin.path.as_ref().clone()),
         }
     }
 }
 
-impl PinnedJanet {
+impl PinnedRunner {
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
+
     pub(super) fn command(&self) -> Command {
         #[cfg(target_os = "linux")]
         {
-            Command::new(proc_fd(&self.0))
+            Command::new(proc_fd(&self.file))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Command::new(self.0.as_ref())
+            Command::new(self.path.as_ref())
         }
     }
 }
@@ -249,7 +312,6 @@ impl PinnedJanet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
     use crate::runner_process::RunnerCommand;
     use std::{
         fs::{self, Permissions},
@@ -257,10 +319,14 @@ mod tests {
     };
 
     #[test]
-    fn owner_and_mount_policy() {
+    fn ownership_mode_and_mount_gate_is_explicit() {
         let uid = rustix::process::geteuid().as_raw();
         assert!(trusted_owner_and_mode(0, 0o755, false));
         assert!(trusted_owner_and_mode(uid, 0o700, false));
+        assert!(!trusted_owner_and_mode(uid, 0o720, false));
+        assert!(!trusted_owner_and_mode(uid, 0o702, false));
+        assert!(!trusted_owner_and_mode(uid, 0o4755, false));
+        assert!(!trusted_owner_and_mode(uid, 0o2755, false));
         assert!(!trusted_owner_and_mode(
             if uid == 1 { 2 } else { 1 },
             0o755,
@@ -327,34 +393,35 @@ mod tests {
         // Small native executable: just report the argument supplied at launch.
         let bytes = fs::read("/bin/echo").unwrap();
         let expected = Sha256::digest(&bytes).into();
-        for pin_expected in [Some(expected), None] {
+        for (label, pin_expected) in [("cant-janet", Some(expected)), ("cant-monty", None)] {
             fs::write(&path, &bytes).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
-            let target = RunnerExecutable::pin_janet(&path, pin_expected).unwrap();
+            let target = RunnerExecutable::pin(&path, pin_expected, label).unwrap();
             fs::write(&path, b"changed").unwrap();
             fs::rename(&path, dir.path().join("old")).unwrap();
             fs::write(&path, b"replacement").unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                RunnerExecutable::pin_janet(&path, Some(expected))
+                RunnerExecutable::pin(&path, Some(expected), label)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::InvalidData
             );
 
-            let RunnerExecutable::PinnedJanet(pin) = &target else {
+            let RunnerExecutable::Pinned(pin) = &target else {
                 panic!()
             };
-            assert!(fcntl_getfd(&pin.0).unwrap().contains(FdFlags::CLOEXEC));
+            assert_eq!(pin.label(), label);
+            assert!(fcntl_getfd(&pin.file).unwrap().contains(FdFlags::CLOEXEC));
             assert_eq!(
-                fcntl_getfl(&pin.0).unwrap() & OFlags::ACCMODE,
+                fcntl_getfl(&pin.file).unwrap() & OFlags::ACCMODE,
                 OFlags::RDONLY
             );
-            assert!(fcntl_get_seals(&pin.0).unwrap().contains(
+            assert!(fcntl_get_seals(&pin.file).unwrap().contains(
                 SealFlags::SEAL | SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE
             ));
-            let mut first = target.janet_reader().unwrap();
-            let mut second = target.clone().janet_reader().unwrap();
+            let mut first = target.checkpoint_reader().unwrap();
+            let mut second = target.clone().checkpoint_reader().unwrap();
             let (mut a, mut b) = (Vec::new(), Vec::new());
             first.read_to_end(&mut a).unwrap();
             second.read_to_end(&mut b).unwrap();

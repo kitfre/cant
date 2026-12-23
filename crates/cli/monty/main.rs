@@ -40,8 +40,8 @@ fn charge(usage: &mut RunnerUsage, source: &str) -> io::Result<()> {
     }))
 }
 
-fn run(wire: &mut Wire) -> io::Result<()> {
-    let mut vm = Vm::new();
+fn run(wire: &mut Wire, memory_bytes: usize) -> io::Result<()> {
+    let mut vm = Vm::new_with_memory(memory_bytes);
     let mut registry = Registry::default();
     let mut results = Results::default();
     let mut usage = RunnerUsage {
@@ -67,6 +67,7 @@ fn run(wire: &mut Wire) -> io::Result<()> {
             inputs,
             bindings,
             preludes,
+            checkpoint: _,
         } = frame
         else {
             if matches!(frame, ParentMessage::Shutdown) {
@@ -126,9 +127,12 @@ fn run(wire: &mut Wire) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let (input, output) = process_setup::private_protocol()?;
+    let memory_bytes = process_setup::configured_live_memory_mb()
+        .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
+        .unwrap_or(vm::MEMORY);
     process_setup::resource_limits()?;
     monty_alloc::set_hard_limit(monty_types::memory_limit_with_headroom(
-        Some(vm::MEMORY),
+        Some(memory_bytes),
         false,
     ))
     .map_err(io::Error::other)?;
@@ -138,7 +142,7 @@ fn main() -> io::Result<()> {
         Some(_) => Err(io::Error::other("Unexpected argument")),
         None => {
             let mut wire = Wire::new(input, output);
-            let result = run(&mut wire);
+            let result = run(&mut wire, memory_bytes);
             if let Err(e) = &result {
                 let budget = e
                     .get_ref()

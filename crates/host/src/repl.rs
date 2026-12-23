@@ -27,6 +27,8 @@ use cant_protocol::runner::{
     MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
 };
 use catalog::{CallCatalog, GenerationContracts, WorkspaceCatalog};
+#[doc(hidden)]
+pub use janet::WorkspaceCheckpointStats;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -179,6 +181,9 @@ struct ReplWorkspace {
     pins: Arc<crate::capabilities::workspace::Pins>,
     executor: Option<RunnerExecutor>,
     durable: Option<janet::Durable>,
+    budgets: crate::config::ReplBudgets,
+    last_activity: Instant,
+    weak_self: std::sync::Weak<Mutex<ReplWorkspace>>,
     installed_catalog: Option<WorkspaceCatalog>,
     generation: u64,
     /// Last runner-reported usage in this generation; it survives the runner's death
@@ -251,6 +256,9 @@ impl ReplWorkspace {
             pins: Default::default(),
             executor: None,
             durable: None,
+            budgets: manager.budgets,
+            last_activity: Instant::now(),
+            weak_self: std::sync::Weak::new(),
             installed_catalog: None,
             generation: 1,
             usage: None,
@@ -760,13 +768,23 @@ impl ReplWorkspace {
             _ => (None, None),
         };
 
+        self.last_activity = Instant::now();
         if self.executor.is_none() {
             let command = match self.language.runner_command() {
                 Ok(p) => p,
                 Err(msg) => return self.error_reply(None, "RunnerLaunchError", &msg, None),
             };
-            self.executor = Some(RunnerExecutor::new(command));
+            self.executor =
+                Some(RunnerExecutor::new(command).with_live_memory_mb(self.budgets.live_memory_mb));
         }
+        let eval_input_bytes: u64 =
+            (source.len() + inputs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()) as u64;
+        let is_eval = submission_id.is_some();
+        let checkpoint_mode = if self.durable.is_some() && is_eval {
+            self.select_checkpoint_mode(eval_input_bytes)
+        } else {
+            cant_protocol::runner::CheckpointMode::Inline
+        };
         let bindings = catalog.bindings();
         let execution = RunnerExecution {
             program: Program {
@@ -783,10 +801,11 @@ impl ReplWorkspace {
             .executor
             .as_mut()
             .unwrap()
-            .prepare(
+            .prepare_with_checkpoint(
                 execution,
                 self.sessions.language,
                 std::mem::take(&mut catalog.preludes),
+                checkpoint_mode,
             )
             .await
         {
@@ -800,12 +819,14 @@ impl ReplWorkspace {
             Err(PrepareError::Startup(error)) => Err(error),
             Ok(prepared) => Ok(prepared),
         };
-        let is_eval = submission_id.is_some();
         let (attempt, readonly_ticket) = if self.durable.is_some() && is_eval {
             let (Ok(run), Some(reservations)) = (&prepared, reservations) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
-            let Some(attempt) = self.begin_janet(run, reservations, submission_id).await else {
+            let Some(attempt) = self
+                .begin_durable(run, reservations, submission_id, checkpoint_mode)
+                .await
+            else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
             (Some(attempt), None)
@@ -813,12 +834,12 @@ impl ReplWorkspace {
             let idle = self
                 .executor
                 .as_mut()
-                .is_some_and(RunnerExecutor::janet_idle);
+                .is_some_and(RunnerExecutor::checkpoint_idle);
             let d = self.durable.as_ref().unwrap();
             if d.scope.is_revoked() || self.catalog.version() != d.version || !idle {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             }
-            let Ok(ticket) = self.sessions.janet_ticket(&d.scope) else {
+            let Ok(ticket) = self.sessions.checkpoint_ticket(&d.scope) else {
                 return self.janet_loss(WorkspaceLoss::Cancelled);
             };
             if d.scope.is_revoked() {
@@ -867,6 +888,7 @@ impl ReplWorkspace {
             Err(error) => Err(error),
         };
         drop(readonly_ticket);
+        self.last_activity = Instant::now();
         if !executor.additive_bindings() {
             self.meta.contracts.lock().unwrap().sealed = true;
         }
@@ -939,8 +961,10 @@ impl ReplWorkspace {
             "repl · {} · g{}{sub} · {status}{suffix}",
             self.workspace_id, self.generation
         );
+        let language_name = self.language.identity().name;
+        let spec = self.checkpoint_spec();
         if let Some(d) = &mut self.durable {
-            return header + &d.take_notice();
+            return header + &d.take_notice(language_name, spec);
         }
         header
     }
@@ -1214,6 +1238,7 @@ pub struct ReplManager {
     sessions: Arc<SessionManager>,
     workspaces: Arc<Slots>,
     checkpoints: bool,
+    budgets: crate::config::ReplBudgets,
     janet_runner_pin: Option<&'static str>,
     language_switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -1278,6 +1303,7 @@ impl ReplManager {
             Arc::clone(&jobs),
             language.identity(),
         ));
+        let budgets = store.persistence_config().repl_budgets();
         Self {
             pool_config: Default::default(),
             language,
@@ -1289,6 +1315,7 @@ impl ReplManager {
             sessions,
             workspaces: Default::default(),
             checkpoints: false,
+            budgets,
             janet_runner_pin: None,
             language_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -1314,9 +1341,10 @@ impl ReplManager {
             self.sessions.launch.clone(),
         )
         .with_pool_config(self.pool_config.clone())
+        .with_repl_budgets(self.budgets)
         .with_janet_runner_pin(self.janet_runner_pin);
         let manager = if self.checkpoints {
-            manager.with_janet_checkpoints()?
+            manager.with_durable_checkpoints()?
         } else {
             manager
         };
@@ -1324,6 +1352,7 @@ impl ReplManager {
     }
 
     pub fn with_pool_config(mut self, cfg: crate::config::CantConfig) -> Self {
+        self.budgets = cfg.persistence.repl_budgets();
         self.pool_config = cfg;
         self
     }
@@ -1489,19 +1518,26 @@ impl ReplManager {
                 guard
                     .entry(map_key.clone())
                     .or_insert_with(|| {
-                        let ws = ReplWorkspace::new(key, self);
-                        let mut ws = ws;
-                        WorkspaceSlot {
-                            watch: selection.as_ref().map(|selected| {
+                        let mut watch = None;
+                        let mut meta = None;
+                        let workspace = Arc::new_cyclic(|weak| {
+                            let mut ws = ReplWorkspace::new(key, self);
+                            ws.weak_self = weak.clone();
+                            watch = selection.as_ref().map(|selected| {
                                 janet::Watch::install(
                                     selected,
                                     &mut ws,
                                     &self.workspaces,
                                     map_key.clone(),
                                 )
-                            }),
-                            meta: Arc::clone(&ws.meta),
-                            workspace: Arc::new(Mutex::new(ws)),
+                            });
+                            meta = Some(Arc::clone(&ws.meta));
+                            Mutex::new(ws)
+                        });
+                        WorkspaceSlot {
+                            watch,
+                            meta: meta.unwrap(),
+                            workspace,
                         }
                     })
                     .workspace
@@ -1738,6 +1774,7 @@ impl ReplManager {
                     bindings: plan.bindings(),
                 },
                 plan.preludes,
+                cant_protocol::runner::CheckpointMode::Inline,
             )?;
         }
         let description = plan.projection.tool_description();
@@ -1808,6 +1845,10 @@ impl ReplManager {
     }
 
     pub async fn shutdown(&self) {
+        if self.checkpoints {
+            let budget = self.sessions.drain_flush_budget();
+            self.flush_deferred_checkpoints(budget).await;
+        }
         self.sessions.shutdown_all();
         self.jobs.shutdown_all();
         self.sessions.finish_shutdown().await;

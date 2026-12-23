@@ -92,6 +92,7 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
         bindings: snapshot(plan.as_ref()),
         inputs: Default::default(),
         preludes: vec![],
+        checkpoint: Default::default(),
     };
     let frame = encode_frame(&request, DEFAULT_MAX_PROTOCOL_BYTES).unwrap();
     let ParentMessage::Execute { bindings, .. } = serde_json::from_str(&frame).unwrap() else {

@@ -114,7 +114,12 @@ impl SessionManager {
         f(&entry.summary, stop).ok_or_else(|| stale.into())
     }
 
+    #[cfg(test)]
     pub(crate) fn enable_janet_launches(&self) {
+        self.enable_durable_launches();
+    }
+
+    pub(crate) fn enable_durable_launches(&self) {
         self.janet_launches.get_or_init(|| ());
     }
 
@@ -179,8 +184,21 @@ impl SessionManager {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn janet_scope(
         &self,
+        sid: &str,
+        cwd: &str,
+        alias: Option<&str>,
+        writer: &Writer,
+        observation: &JanetObservation,
+    ) -> Result<ScopeGuard, Fault> {
+        self.checkpoint_scope("janet", sid, cwd, alias, writer, observation)
+    }
+
+    pub(crate) fn checkpoint_scope(
+        &self,
+        language: &str,
         sid: &str,
         cwd: &str,
         alias: Option<&str>,
@@ -237,7 +255,8 @@ impl SessionManager {
             (None, JanetObservation::Direct) => (Partition::Unbound, None, None),
             _ => return Err(Fault::Stale),
         };
-        self.store.as_ref().ok_or(Fault::Private)?.janet_guard(
+        self.store.as_ref().ok_or(Fault::Private)?.checkpoint_guard(
+            language,
             Scope {
                 sid: sid.into(),
                 cwd: cwd.into(),
@@ -265,6 +284,10 @@ impl SessionManager {
 
     // A ticket is held for execution through the save acknowledgement, never while
     // idle. The separate REPL_RESPONSE ticket covers a self-requested restart.
+    pub(crate) fn checkpoint_ticket(&self, guard: &ScopeGuard) -> Result<impl Send + use<>, Fault> {
+        self.janet_ticket(guard)
+    }
+
     pub(crate) fn janet_ticket(&self, guard: &ScopeGuard) -> Result<impl Send + use<>, Fault> {
         let _gate = self.admit().map_err(|_| Fault::Stale)?;
         let _inner = self.inner.lock().unwrap();

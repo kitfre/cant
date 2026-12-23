@@ -685,6 +685,7 @@ impl Idle {
             frontier: Frontier::default(),
             restored: None,
             evicted_reason: None,
+            raw_bytes: None,
         }
     }
 

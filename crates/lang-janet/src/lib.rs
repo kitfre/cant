@@ -14,7 +14,9 @@ pub use plan::{validate_snapshot, CheckedBinding};
 pub use vocabulary::field_keyword;
 
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
+use cant_host::language::{
+    Binding, BindingPlan, CheckpointSpec, DurabilitySupport, GuestLanguage, Language,
+};
 use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::Value;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -49,6 +51,10 @@ impl GuestLanguage for JanetLanguage {
             executable: self.executable.clone(),
             args: vec![],
         })
+    }
+
+    fn durability(&self) -> DurabilitySupport {
+        DurabilitySupport::Supported(CheckpointSpec::janet())
     }
 
     fn live_namespaces(&self) -> bool {

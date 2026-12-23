@@ -457,6 +457,17 @@ impl SessionManager {
         )
     }
 
+    /// Bounded time budget available for flushing deferred REPL checkpoints during drain/shutdown.
+    pub(crate) fn drain_flush_budget(&self) -> Duration {
+        let phase = self.gate();
+        match *phase {
+            Phase::Draining { deadline, .. } => deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(500), Duration::from_secs(15)),
+            _ => Duration::from_secs(5),
+        }
+    }
+
     pub fn shutdown_all(&self) {
         self.stop_locked(&mut self.gate());
         self.comms.coordination_ready.notify_one();

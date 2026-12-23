@@ -8,11 +8,19 @@ pub(super) use admission::{Intent, Pending};
 
 use super::*;
 use crate::{
-    executor::{janet::SnapshotOutcome, ExecutionOutput, PreparedRun},
+    config::ReplBudgets,
+    executor::{
+        janet::{Snapshot as CheckpointSnapshot, SnapshotOutcome},
+        ExecutionOutput, PreparedRun,
+    },
+    language::{CheckpointSpec, DurabilitySupport},
     sessions::JanetObservation,
     store::janet::{Cursor, Flight, Outcome, ResumeMeta, Save, ScopeGuard},
 };
-use cant_protocol::runner::janet::{Frontier, Issue, MountId};
+use cant_protocol::runner::{
+    checkpoint::{Frontier, Issue, MountId},
+    CheckpointMode,
+};
 use tokio_util::task::AbortOnDropHandle;
 
 pub(super) const STALE: &str = "Janet workspace expired; check the current attachment.";
@@ -164,7 +172,7 @@ impl LiveOnlyReason {
         }
     }
 
-    fn format_warning(&self) -> String {
+    fn format_warning(&self, spec: CheckpointSpec) -> String {
         match self {
             Self::LimitBytes {
                 limit_bytes,
@@ -179,8 +187,8 @@ impl LiveOnlyReason {
                 if !top_bindings.is_empty() {
                     msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
                     msg.push_str(&format!(
-                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
-                        top_bindings[0].0
+                        " Clear large bindings to restore durability, e.g. `{}`.",
+                        spec.format_drop_hint(&top_bindings[0].0)
                     ));
                 } else {
                     msg.push_str(" Clear large bindings to restore durability.");
@@ -197,8 +205,8 @@ impl LiveOnlyReason {
                 if !top_bindings.is_empty() {
                     msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
                     msg.push_str(&format!(
-                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
-                        top_bindings[0].0
+                        " Clear large bindings to restore durability, e.g. `{}`.",
+                        spec.format_drop_hint(&top_bindings[0].0)
                     ));
                 } else {
                     msg.push_str(" Clear large bindings to restore durability.");
@@ -215,8 +223,8 @@ impl LiveOnlyReason {
                 if !top_bindings.is_empty() {
                     msg.push_str(&format!(" Largest bindings: {}.", format_top_bindings(top_bindings)));
                     msg.push_str(&format!(
-                        " Clear large bindings to restore durability, e.g. `(def {} nil)`.",
-                        top_bindings[0].0
+                        " Clear large bindings to restore durability, e.g. `{}`.",
+                        spec.format_drop_hint(&top_bindings[0].0)
                     ));
                 } else {
                     msg.push_str(" Clear large bindings to restore durability.");
@@ -228,7 +236,8 @@ impl LiveOnlyReason {
                 limit_depth,
             } => match binding {
                 Some(name) => format!(
-                    "Warning: this workspace is live only (nesting depth in `{name}` exceeds {limit_depth} limit). Its latest state cannot survive worker exit. Flatten or clear it to restore durability, e.g. `(def {name} nil)`."
+                    "Warning: this workspace is live only (nesting depth in `{name}` exceeds {limit_depth} limit). Its latest state cannot survive worker exit. Flatten or clear it to restore durability, e.g. `{}`."
+                    , spec.format_drop_hint(name)
                 ),
                 None => format!(
                     "Warning: this workspace is live only (nesting depth exceeds {limit_depth} limit). Its latest state cannot survive worker exit. Flatten deeply nested bindings to restore durability."
@@ -239,7 +248,8 @@ impl LiveOnlyReason {
             ),
             Self::Unsupported { binding, detail } => match binding {
                 Some(name) => format!(
-                    "Warning: this workspace is live only (unsupported value in `{name}`: {detail}). Its latest state cannot survive worker exit. Clear or replace it to restore durability, e.g. `(def {name} nil)`."
+                    "Warning: this workspace is live only (unsupported value in `{name}`: {detail}). Its latest state cannot survive worker exit. Clear or replace it to restore durability, e.g. `{}`."
+                    , spec.format_drop_hint(name)
                 ),
                 None => format!(
                     "Warning: this workspace is live only (unsupported value: {detail}). Its latest state cannot survive worker exit. Clear or replace it to restore durability."
@@ -263,6 +273,37 @@ enum DurabilityNotice {
     Evicted(String),
 }
 
+/// Diagnostic snapshot of a durable workspace's checkpoint lifecycle.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceCheckpointStats {
+    pub alive: bool,
+    pub deferred: bool,
+    pub cold: bool,
+    pub live_only: bool,
+    pub lost: bool,
+    pub checkpoint_saves: u64,
+    pub approx_bytes: Option<u64>,
+}
+
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct DeferredState {
+    flight: Flight,
+    frontier: Frontier,
+    mounts: MountId,
+    meta: ResumeMeta,
+    live_only: Option<LiveOnlyReason>,
+    token: u64,
+    _cancel: CancelOnDrop,
+}
+
 pub(super) struct Durable {
     pub scope: ScopeGuard,
     phase: Phase,
@@ -272,6 +313,8 @@ pub(super) struct Durable {
     announced_live_only: Option<LiveOnlyReason>,
     pending_notice: Option<DurabilityNotice>,
     approx_bytes: Option<u64>,
+    deferred_seq: u64,
+    checkpoint_saves: u64,
 }
 
 enum Phase {
@@ -282,6 +325,8 @@ enum Phase {
         mounts: MountId,
         live_only: Option<LiveOnlyReason>,
     },
+    /// DB row is already in `phase = 'flight'`; pending idle-coalesced checkpoint flush.
+    Deferred(Box<DeferredState>),
     // Also the cancellation default while a fence or commit is outstanding.
     Lost,
 }
@@ -290,14 +335,18 @@ impl Durable {
     pub fn lost(&self) -> bool {
         matches!(self.phase, Phase::Lost)
     }
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.phase, Phase::Deferred(_))
+    }
+    pub fn is_cold(&self) -> bool {
+        matches!(self.phase, Phase::Cold(_))
+    }
     pub fn is_live_only(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Idle {
-                live_only: Some(_),
-                ..
-            }
-        )
+        match &self.phase {
+            Phase::Idle { live_only, .. } => live_only.is_some(),
+            Phase::Deferred(state) => state.live_only.is_some(),
+            Phase::Cold(_) | Phase::Lost => false,
+        }
     }
     pub fn durability_label(&self) -> &'static str {
         match &self.phase {
@@ -305,9 +354,11 @@ impl Durable {
             Phase::Idle {
                 live_only: Some(_), ..
             } => "live_only",
+            Phase::Deferred(state) if state.live_only.is_some() => "live_only",
             Phase::Idle {
                 live_only: None, ..
             }
+            | Phase::Deferred(_)
             | Phase::Cold(_) => "durable",
         }
     }
@@ -321,10 +372,12 @@ impl Durable {
             ""
         }
     }
-    pub fn take_notice(&mut self) -> String {
+    pub fn take_notice(&mut self, language_name: &str, spec: CheckpointSpec) -> String {
         let mut text = String::new();
         if std::mem::take(&mut self.restored) {
-            text.push_str("\n\nRestored Janet definitions. Earlier result IDs, history and captured output are unavailable.");
+            text.push_str(&format!(
+                "\n\nRestored {language_name} definitions. Earlier result IDs, history and captured output are unavailable."
+            ));
         }
         if matches!(self.phase, Phase::Lost) {
             self.pending_notice = None;
@@ -339,7 +392,7 @@ impl Durable {
         match self.pending_notice.take() {
             Some(DurabilityNotice::EnteredLiveOnly(reason)) => {
                 text.push_str("\n\n");
-                text.push_str(&reason.format_warning());
+                text.push_str(&reason.format_warning(spec));
             }
             Some(DurabilityNotice::Restored) => {
                 text.push_str("\n\nWorkspace durability restored.");
@@ -395,7 +448,14 @@ impl ReplManager {
         };
         let scope = self
             .sessions
-            .janet_scope(&key.session_id, &key.cwd, alias, writer, &observation)
+            .checkpoint_scope(
+                self.language.identity().id,
+                &key.session_id,
+                &key.cwd,
+                alias,
+                writer,
+                &observation,
+            )
             .map_err(|e| e.to_string())?;
         if prior.is_some_and(|old| !old.same_epoch(&scope)) {
             return Err(STALE.into());
@@ -419,28 +479,175 @@ impl ReplManager {
         })
     }
 
-    /// Explicit, private integration opt-in. The caller must supply a trusted
-    /// direct Janet executable, not a wrapper, and a private persistent store.
+    /// Explicit, private integration opt-in for any guest language declaring
+    /// `DurabilitySupport::Supported(_)`. Requires a direct executable and a
+    /// private persistent store.
     #[doc(hidden)]
-    pub fn with_janet_checkpoints(mut self) -> Result<Self, String> {
+    pub fn with_durable_checkpoints(mut self) -> Result<Self, String> {
         let id = self.language.identity();
         let command = self.language.runner_command()?;
-        if id.id != "janet"
-            || id.program_format != "janet"
+        if !matches!(self.language.durability(), DurabilitySupport::Supported(_))
             || !self.language.live_namespaces()
             || !command.args.is_empty()
             || !command.executable.is_direct()
             || !self.workspaces.try_lock().is_ok_and(|m| m.is_empty())
         {
-            return Err("Expected a fresh direct Janet manager.".into());
+            return Err(format!(
+                "Expected a fresh direct durable {} manager.",
+                id.name
+            ));
         }
         let rows = self.sessions.preludes.snapshot()?;
         GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
-        self.store.enable_janet().map_err(|e| e.to_string())?;
+        self.store.enable_checkpoints().map_err(|e| e.to_string())?;
         self.comms.enable_repl_routes();
-        self.sessions.enable_janet_launches();
+        self.sessions.enable_durable_launches();
         self.checkpoints = true;
         Ok(self)
+    }
+
+    /// Backwards-compatible opt-in alias delegating to `with_durable_checkpoints`.
+    #[doc(hidden)]
+    pub fn with_janet_checkpoints(self) -> Result<Self, String> {
+        self.with_durable_checkpoints()
+    }
+
+    /// Override resolved REPL durability budgets (for integration tests).
+    #[doc(hidden)]
+    pub fn with_repl_budgets(mut self, budgets: ReplBudgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    /// Flush all workspaces currently in `Phase::Deferred` to `Clean` concurrently,
+    /// bounded by `budget` (used during graceful daemon drain/shutdown).
+    pub async fn flush_deferred_checkpoints(&self, budget: std::time::Duration) -> usize {
+        let list: Vec<Arc<Mutex<ReplWorkspace>>> = {
+            let guard = self.workspaces.lock().await;
+            guard.values().map(|v| Arc::clone(&v.workspace)).collect()
+        };
+        if list.is_empty() {
+            return 0;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for ws in list {
+            set.spawn(async move { ws.lock().await.flush_deferred_for_shutdown().await });
+        }
+        let mut flushed = 0usize;
+        let _ = tokio::time::timeout(budget, async {
+            while let Some(res) = set.join_next().await {
+                if matches!(res, Ok(true)) {
+                    flushed += 1;
+                }
+            }
+        })
+        .await;
+        set.abort_all();
+        flushed
+    }
+
+    /// Reap idle durable workers whose checkpoint is Clean on disk and idle for
+    /// at least `budgets.idle_reap_after`. Never reaps busy, `Deferred`,
+    /// `live_only`, or `Ephemeral` workspaces.
+    pub async fn reap_idle_workers(&self) -> usize {
+        let Some(reap_after) = self.budgets.idle_reap_after else {
+            return 0;
+        };
+        let list: Vec<Arc<Mutex<ReplWorkspace>>> = {
+            let guard = self.workspaces.lock().await;
+            guard.values().map(|v| Arc::clone(&v.workspace)).collect()
+        };
+        let mut reaped = 0usize;
+        for ws in list {
+            if let Ok(mut guard) = ws.try_lock() {
+                if guard.reap_if_idle(reap_after).await {
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
+    }
+
+    /// Spawn the background clean idle worker reaper tied to daemon lifecycle.
+    /// Returns `None` when reaping is disabled (`repl_idle_reap_secs == 0`).
+    pub(crate) fn spawn_idle_reaper(
+        self: &Arc<Self>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let reap_after = self.budgets.idle_reap_after?;
+        let interval = (reap_after / 4).clamp(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(60),
+        );
+        let mgr = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await; // consume immediate 0s tick
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tick.tick() => {
+                        let _ = mgr.reap_idle_workers().await;
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Start the background idle reaper returning an abort-on-drop guard (for integration tests).
+    #[doc(hidden)]
+    pub fn start_idle_reaper_for_test(self: &Arc<Self>) -> Option<AbortOnDropHandle<()>> {
+        let stop = tokio_util::sync::CancellationToken::new();
+        self.spawn_idle_reaper(stop).map(AbortOnDropHandle::new)
+    }
+
+    #[doc(hidden)]
+    pub async fn workspace_checkpoint_stats(
+        &self,
+        key: &WorkspaceKey,
+    ) -> Option<WorkspaceCheckpointStats> {
+        let ws = {
+            let guard = self.workspaces.lock().await;
+            guard
+                .iter()
+                .find(|(k, _)| k.sid == key.session_id && k.cwd == key.cwd)
+                .map(|(_, v)| Arc::clone(&v.workspace))
+        }?;
+        let guard = ws.lock().await;
+        let d = guard.durable.as_ref()?;
+        Some(WorkspaceCheckpointStats {
+            alive: guard.executor.as_ref().is_some_and(|e| e.is_alive()),
+            deferred: d.is_deferred(),
+            cold: d.is_cold(),
+            live_only: d.is_live_only(),
+            lost: d.lost(),
+            checkpoint_saves: d.checkpoint_saves,
+            approx_bytes: d.approx_bytes,
+        })
+    }
+
+    /// Abruptly terminate a workspace's runner child process without flushing
+    /// deferred checkpoints (for crash-safety tests).
+    #[doc(hidden)]
+    pub async fn kill_workspace_runner_for_test(&self, key: &WorkspaceKey) -> bool {
+        let ws = {
+            let guard = self.workspaces.lock().await;
+            guard
+                .iter()
+                .find(|(k, _)| k.sid == key.session_id && k.cwd == key.cwd)
+                .map(|(_, v)| Arc::clone(&v.workspace))
+        };
+        let Some(ws) = ws else {
+            return false;
+        };
+        let mut guard = ws.lock().await;
+        if let Some(mut exec) = guard.executor.take() {
+            exec.dispose().await;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -474,6 +681,8 @@ impl Watch {
             announced_live_only: None,
             pending_notice: None,
             approx_bytes: None,
+            deferred_seq: 0,
+            checkpoint_saves: 0,
         });
         let old = scope.clone();
         let weak = Arc::downgrade(slots);
@@ -577,42 +786,96 @@ impl ReplWorkspace {
         }
     }
 
-    pub async fn begin_janet(
+    pub(super) fn checkpoint_spec(&self) -> CheckpointSpec {
+        match self.language.durability() {
+            DurabilitySupport::Supported(spec) => spec,
+            DurabilitySupport::Ephemeral => CheckpointSpec::janet(),
+        }
+    }
+
+    pub(super) fn select_checkpoint_mode(&self, eval_input_bytes: u64) -> CheckpointMode {
+        let Some(d) = &self.durable else {
+            return CheckpointMode::Inline;
+        };
+        let threshold = self.budgets.inline_checkpoint_max_bytes;
+        if threshold == 0 {
+            return CheckpointMode::Deferred;
+        }
+        if threshold >= self.budgets.max_snapshot_bytes as u64 {
+            return CheckpointMode::Inline;
+        }
+        if matches!(d.phase, Phase::Deferred(_)) {
+            return CheckpointMode::Deferred;
+        }
+        // When already live-only (no valid checkpoint on disk), run inline so a
+        // recovery eval (e.g. clearing a huge binding) restores durability immediately.
+        if d.is_live_only() {
+            return CheckpointMode::Inline;
+        }
+        if d.approx_bytes.is_some_and(|b| b > threshold) || eval_input_bytes > threshold {
+            CheckpointMode::Deferred
+        } else {
+            CheckpointMode::Inline
+        }
+    }
+
+    pub async fn begin_durable(
         &mut self,
         run: &PreparedRun,
         reservations: Vec<u8>,
         submission: Option<u64>,
+        mode: CheckpointMode,
     ) -> Option<Attempt<impl Send + use<>>> {
         let d = self.durable.as_mut()?;
-        let Phase::Idle {
-            cursor,
-            mut frontier,
-            mounts,
-            ..
-        } = std::mem::replace(&mut d.phase, Phase::Lost)
-        else {
-            return None;
-        };
-        frontier.attempt = frontier.attempt.checked_add(1)?;
-        if let Some(id) = submission {
-            frontier.submission = id;
-        }
+        let previous = std::mem::replace(&mut d.phase, Phase::Lost);
         let meta = ResumeMeta {
             generation: self.generation,
             usage: self.usage,
             reservations,
         };
         let mut executor = self.executor.take()?;
-        if !executor.janet_idle() || self.catalog.version() != d.version {
+        if !executor.checkpoint_idle() || self.catalog.version() != d.version {
             return None;
         }
-        let ticket = self.sessions.janet_ticket(&d.scope).ok()?;
-        let flight = self
-            .store
-            .begin(&d.scope, &cursor, frontier.attempt)
-            .await
-            .map_err(|fault| d.failure = Some(fault.to_string()))
-            .ok()?;
+        let ticket = self.sessions.checkpoint_ticket(&d.scope).ok()?;
+        let (flight, frontier, mounts, live_only) = match previous {
+            Phase::Idle {
+                cursor,
+                mut frontier,
+                mounts,
+                live_only,
+            } => {
+                frontier.attempt = frontier.attempt.checked_add(1)?;
+                if let Some(id) = submission {
+                    frontier.submission = id;
+                }
+                let flight = self
+                    .store
+                    .begin(&d.scope, &cursor, frontier.attempt)
+                    .await
+                    .map_err(|fault| d.failure = Some(fault.to_string()))
+                    .ok()?;
+                (flight, frontier, mounts, live_only)
+            }
+            Phase::Deferred(state) => {
+                // Burst coalescing: DB row is already in `phase = 'flight'` with the
+                // prior checkpoint invalidated. Drop the old timer and reuse the flight.
+                let DeferredState {
+                    flight,
+                    mut frontier,
+                    mounts,
+                    live_only,
+                    _cancel,
+                    ..
+                } = *state;
+                drop(_cancel);
+                if let Some(id) = submission {
+                    frontier.submission = id;
+                }
+                (flight, frontier, mounts, live_only)
+            }
+            Phase::Cold(_) | Phase::Lost => return None,
+        };
         if d.scope.is_revoked() || self.catalog.version() != d.version {
             return None;
         }
@@ -623,8 +886,253 @@ impl ReplWorkspace {
             mounts,
             meta,
             run_id: run.id().to_owned(),
+            live_only,
+            mode,
             _ticket: ticket,
         })
+    }
+
+    fn arm_deferred(
+        &mut self,
+        flight: Flight,
+        frontier: Frontier,
+        mounts: MountId,
+        meta: ResumeMeta,
+        live_only: Option<LiveOnlyReason>,
+    ) {
+        let d = self.durable.as_mut().unwrap();
+        d.deferred_seq = d.deferred_seq.wrapping_add(1);
+        let token = d.deferred_seq;
+        let scope = d.scope.clone();
+        let generation = self.generation;
+        let weak = self.weak_self.clone();
+        let delay = self.budgets.idle_checkpoint_delay;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let timer_cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = scope.revoked() => return,
+                _ = timer_cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let Some(ws_arc) = weak.upgrade() else {
+                return;
+            };
+            let mut ws = tokio::select! {
+                biased;
+                _ = scope.revoked() => return,
+                _ = timer_cancel.cancelled() => return,
+                ws = ws_arc.lock() => ws,
+            };
+            ws.flush_deferred_if_matching(&scope, generation, token)
+                .await;
+        });
+        d.phase = Phase::Deferred(Box::new(DeferredState {
+            flight,
+            frontier,
+            mounts,
+            meta,
+            live_only,
+            token,
+            _cancel: CancelOnDrop(cancel),
+        }));
+    }
+
+    async fn commit_snapshot_report(
+        &mut self,
+        flight: Flight,
+        mounts: MountId,
+        meta: ResumeMeta,
+        report: CheckpointSnapshot,
+    ) -> bool {
+        let d = self.durable.as_mut().unwrap();
+        let frontier = report.frontier;
+        d.approx_bytes = Some(report.approx_bytes);
+        let (save, report_issue) = match report.outcome {
+            SnapshotOutcome::Image(body) => (
+                Save::Image {
+                    offer: report.offer,
+                    frontier,
+                    meta,
+                    body,
+                },
+                None,
+            ),
+            SnapshotOutcome::Unavailable(issue) => {
+                (Save::Unavailable, Some(LiveOnlyReason::from(issue)))
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = d.scope.revoked() => return false,
+            res = self.store.finish(&d.scope, flight, save) => res,
+        };
+        let Ok(outcome) = outcome else {
+            return false;
+        };
+        if d.scope.is_revoked() {
+            return false;
+        }
+        d.checkpoint_saves = d.checkpoint_saves.saturating_add(1);
+        self.last_activity = Instant::now();
+        match outcome {
+            Outcome::Clean(cursor) => {
+                if d.announced_live_only.take().is_some() {
+                    d.pending_notice = Some(DurabilityNotice::Restored);
+                } else {
+                    d.pending_notice = None;
+                }
+                d.phase = Phase::Idle {
+                    cursor,
+                    frontier,
+                    mounts,
+                    live_only: None,
+                };
+            }
+            Outcome::LiveOnly { cursor, quota } => {
+                let reason = report_issue.unwrap_or_else(|| {
+                    if let Some((used_bytes, cap_bytes)) = quota {
+                        LiveOnlyReason::GlobalQuota {
+                            used_bytes,
+                            cap_bytes,
+                        }
+                    } else {
+                        LiveOnlyReason::Unsupported {
+                            binding: None,
+                            detail: "snapshot unavailable".into(),
+                        }
+                    }
+                });
+                if d.announced_live_only.as_ref().map(LiveOnlyReason::key) != Some(reason.key()) {
+                    d.announced_live_only = Some(reason.clone());
+                    d.pending_notice = Some(DurabilityNotice::EnteredLiveOnly(reason.clone()));
+                } else {
+                    d.pending_notice = None;
+                }
+                d.phase = Phase::Idle {
+                    cursor,
+                    frontier,
+                    mounts,
+                    live_only: Some(reason),
+                };
+            }
+        }
+        true
+    }
+
+    async fn flush_deferred_if_matching(
+        &mut self,
+        scope: &ScopeGuard,
+        generation: u64,
+        token: u64,
+    ) -> bool {
+        let matches = self.durable.as_ref().is_some_and(|d| {
+            d.scope.same_epoch(scope)
+                && !d.scope.is_revoked()
+                && self.generation == generation
+                && self.catalog.version() == d.version
+                && matches!(&d.phase, Phase::Deferred(state) if state.token == token)
+        });
+        if !matches {
+            return false;
+        }
+        let scope_ref = self.durable.as_ref().unwrap().scope.clone();
+        let Ok(_ticket) = self.sessions.checkpoint_ticket(&scope_ref) else {
+            return false;
+        };
+        self.flush_deferred_inner().await
+    }
+
+    pub(super) async fn flush_deferred_for_shutdown(&mut self) -> bool {
+        let ready = self.durable.as_ref().is_some_and(|d| {
+            !d.scope.is_revoked()
+                && self.catalog.version() == d.version
+                && matches!(&d.phase, Phase::Deferred(_))
+        });
+        if !ready {
+            return false;
+        }
+        self.flush_deferred_inner().await
+    }
+
+    async fn flush_deferred_inner(&mut self) -> bool {
+        let d = self.durable.as_mut().unwrap();
+        let scope = d.scope.clone();
+        let Phase::Deferred(state) = std::mem::replace(&mut d.phase, Phase::Lost) else {
+            return false;
+        };
+        let DeferredState {
+            flight,
+            frontier,
+            mounts,
+            meta,
+            _cancel,
+            ..
+        } = *state;
+        drop(_cancel);
+        let Some(mut executor) = self.executor.take() else {
+            self.sync_meta();
+            return false;
+        };
+        let report = tokio::select! {
+            biased;
+            _ = scope.revoked() => None,
+            report = executor.request_checkpoint(frontier) => report,
+        };
+        let Some(report) = report else {
+            executor.dispose().await;
+            self.sync_meta();
+            return false;
+        };
+        self.executor = Some(executor);
+        let committed = self
+            .commit_snapshot_report(flight, mounts, meta, report)
+            .await;
+        if !committed {
+            if let Some(mut exec) = self.executor.take() {
+                exec.dispose().await;
+            }
+        }
+        self.sync_meta();
+        committed
+    }
+
+    pub(super) async fn reap_if_idle(&mut self, reap_after: std::time::Duration) -> bool {
+        if self.last_activity.elapsed() < reap_after {
+            return false;
+        }
+        let can_reap = self.durable.as_ref().is_some_and(|d| {
+            !d.scope.is_revoked()
+                && matches!(
+                    d.phase,
+                    Phase::Idle {
+                        live_only: None,
+                        ..
+                    }
+                )
+        });
+        if !can_reap {
+            return false;
+        }
+        let Some(mut executor) = self.executor.take() else {
+            return false;
+        };
+        let d = self.durable.as_mut().unwrap();
+        let Phase::Idle {
+            frontier,
+            mounts,
+            live_only: None,
+            ..
+        } = std::mem::replace(&mut d.phase, Phase::Lost)
+        else {
+            unreachable!()
+        };
+        d.phase = Phase::Cold(Some((frontier, mounts)));
+        self.installed_catalog = None;
+        self.sync_meta();
+        executor.dispose().await;
+        true
     }
 }
 
@@ -634,6 +1142,8 @@ pub(super) struct Attempt<T> {
     mounts: MountId,
     meta: ResumeMeta,
     run_id: String,
+    live_only: Option<LiveOnlyReason>,
+    mode: CheckpointMode,
     _ticket: T,
 }
 
@@ -645,86 +1155,40 @@ impl<T> Attempt<T> {
         run: PreparedRun,
         dispatch: Dispatch,
     ) -> Result<ExecutionOutput, ExecutorError> {
-        let d = ws.durable.as_mut().unwrap();
+        let scope = ws.durable.as_ref().unwrap().scope.clone();
         let complete = tokio::select! {
             biased;
-            _ = d.scope.revoked() => return Err(ExecutorError::Runtime {
+            _ = scope.revoked() => return Err(ExecutorError::Runtime {
                 name: "WorkspaceExpired".into(), message: STALE.into(), console: vec![],
             }),
             result = executor.execute_prepared(run, dispatch) => result,
         };
+        ws.last_activity = Instant::now();
         // After Complete, report/commit failure affects durability, not the
         // result of a possibly effectful call (including a guest error).
         if matches!(complete, Ok(_) | Err(ExecutorError::Guest { .. })) {
-            let report = tokio::select! {
-                biased;
-                _ = d.scope.revoked() => None,
-                report = executor.janet_report(self.run_id, self.frontier) => report,
-            };
-            if let Some(report) = report {
-                let frontier = report.frontier;
-                d.approx_bytes = Some(report.approx_bytes);
-                let (save, report_issue) = match report.outcome {
-                    SnapshotOutcome::Image(body) => (
-                        Save::Image {
-                            offer: report.offer,
-                            frontier,
-                            meta: self.meta,
-                            body,
-                        },
-                        None,
-                    ),
-                    SnapshotOutcome::Unavailable(issue) => {
-                        (Save::Unavailable, Some(LiveOnlyReason::from(issue)))
+            match self.mode {
+                CheckpointMode::Inline => {
+                    let report = tokio::select! {
+                        biased;
+                        _ = scope.revoked() => None,
+                        report = executor.checkpoint_report(self.run_id, self.frontier) => report,
+                    };
+                    if let Some(report) = report {
+                        let _ = ws
+                            .commit_snapshot_report(self.flight, self.mounts, self.meta, report)
+                            .await;
                     }
-                };
-                if let Ok(outcome) = ws.store.finish(&d.scope, self.flight, save).await {
-                    if !d.scope.is_revoked() {
-                        match outcome {
-                            Outcome::Clean(cursor) => {
-                                if d.announced_live_only.take().is_some() {
-                                    d.pending_notice = Some(DurabilityNotice::Restored);
-                                } else {
-                                    d.pending_notice = None;
-                                }
-                                d.phase = Phase::Idle {
-                                    cursor,
-                                    frontier,
-                                    mounts: self.mounts,
-                                    live_only: None,
-                                };
-                            }
-                            Outcome::LiveOnly { cursor, quota } => {
-                                let reason = report_issue.unwrap_or_else(|| {
-                                    if let Some((used_bytes, cap_bytes)) = quota {
-                                        LiveOnlyReason::GlobalQuota {
-                                            used_bytes,
-                                            cap_bytes,
-                                        }
-                                    } else {
-                                        LiveOnlyReason::Unsupported {
-                                            binding: None,
-                                            detail: "snapshot unavailable".into(),
-                                        }
-                                    }
-                                });
-                                if d.announced_live_only.as_ref().map(LiveOnlyReason::key)
-                                    != Some(reason.key())
-                                {
-                                    d.announced_live_only = Some(reason.clone());
-                                    d.pending_notice =
-                                        Some(DurabilityNotice::EnteredLiveOnly(reason.clone()));
-                                } else {
-                                    d.pending_notice = None;
-                                }
-                                d.phase = Phase::Idle {
-                                    cursor,
-                                    frontier,
-                                    mounts: self.mounts,
-                                    live_only: Some(reason),
-                                };
-                            }
-                        }
+                }
+                CheckpointMode::Deferred => {
+                    if !scope.is_revoked() {
+                        ws.arm_deferred(
+                            self.flight,
+                            self.frontier,
+                            self.mounts,
+                            self.meta,
+                            self.live_only,
+                        );
                     }
                 }
             }

@@ -31,8 +31,12 @@ pub struct Vm(Option<MontyRepl>);
 
 impl Vm {
     pub fn new() -> Self {
+        Self::new_with_memory(MEMORY)
+    }
+
+    pub fn new_with_memory(memory_bytes: usize) -> Self {
         let limits = ResourceLimits::default()
-            .max_memory(MEMORY)
+            .max_memory(memory_bytes)
             .max_feed_duration(Duration::from_secs(3))
             .max_recursion_depth(128);
         let policy = OsPolicy {

@@ -5,7 +5,7 @@ use crate::store::{
     janet::{Cursor, Load, Reason, ResumeMeta, ScopeGuard},
     StateStore,
 };
-use cant_protocol::runner::{janet::*, MountedPrelude};
+use cant_protocol::runner::{checkpoint::*, MountedPrelude};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -74,6 +74,7 @@ impl Link {
         frontier: Frontier,
         body: &[u8],
         snapshot: EncodedMounts,
+        max_body: Option<u32>,
         deadline: Instant,
     ) -> io::Result<Admitted> {
         let mut wire = Transfer::new(&self.socket, deadline.into_std());
@@ -91,6 +92,7 @@ impl Link {
             mounts_len: snapshot.bytes.len() as u32,
             mounts: snapshot.id,
             start,
+            max_body,
         })?;
         wire.write_all(&snapshot.bytes)?;
         wire.write_all(body)?;
@@ -206,6 +208,7 @@ pub(crate) struct Opened<T> {
     pub frontier: Frontier,
     pub restored: Option<T>,
     pub evicted_reason: Option<String>,
+    pub raw_bytes: Option<u64>,
 }
 
 pub(crate) struct Snapshot {
@@ -227,8 +230,10 @@ impl PreparedRun {
 }
 
 impl RunnerExecutor {
-    pub(crate) async fn open_janet<T>(
+    pub(crate) async fn open_checkpoint<T>(
         command: RunnerCommand,
+        expected_language: crate::language::Language,
+        budgets: crate::config::ReplBudgets,
         store: &StateStore,
         scope: &ScopeGuard,
         mounts: EncodedMounts,
@@ -240,11 +245,13 @@ impl RunnerExecutor {
             let launch = NEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| INVALID)?;
-            let (process, pinned, socket) = command.spawn_janet().map_err(|_| INVALID)?;
+            let (process, pinned, socket) = command
+                .spawn_checkpoint(Some(budgets.live_memory_mb))
+                .map_err(|_| INVALID)?;
             let mut child = Self::ready(process, true).await.map_err(|_| INVALID)?;
             let id = &child.identity;
-            if id.id != "janet"
-                || id.program_format != "janet"
+            if id.id != expected_language.id
+                || id.program_format != expected_language.program_format
                 || !id.submission_ids
                 || !id.additive_bindings
                 || !id.mounted_preludes
@@ -263,41 +270,55 @@ impl RunnerExecutor {
             })
             .await
             .map_err(|_| INVALID)??;
-            let (cursor, frontier, restored, evicted_reason, body) =
+            let (cursor, frontier, restored, evicted_reason, raw_bytes, body) =
                 match store.load(scope, link.offer).await.map_err(|_| INVALID)? {
-                    Load::Empty(cursor) => (cursor, Frontier::default(), None, None, vec![]),
-                    Load::Evicted { cursor, reason } => {
-                        (cursor, Frontier::default(), None, Some(reason), vec![])
-                    }
+                    Load::Empty(cursor) => (cursor, Frontier::default(), None, None, None, vec![]),
+                    Load::Evicted { cursor, reason } => (
+                        cursor,
+                        Frontier::default(),
+                        None,
+                        Some(reason),
+                        None,
+                        vec![],
+                    ),
                     Load::Clean(cursor, verified) => {
                         let (frontier, meta, body) = verified.into_parts();
                         if frontier.attempt == 0
-                            || frontier.submission > frontier.attempt
                             || frontier.serial > i32::MAX as u32
-                            || !(1..=MAX_BODY).contains(&body.len())
+                            || !(1..=MAX_BODY_HARD).contains(&body.len())
                         {
                             return Err(INVALID);
                         }
+                        let raw = body.len() as u64;
                         // Check the authenticated reservations (including mount identity)
                         // before handing the link or the original body to the writer.
-                        (cursor, frontier, Some(validate(meta)?), None, body)
+                        (
+                            cursor,
+                            frontier,
+                            Some(validate(meta)?),
+                            None,
+                            Some(raw),
+                            body,
+                        )
                     }
                     Load::Lost(reason) => return Err(OpenError::Lost(reason)),
                 };
+            let max_body_u32 =
+                u32::try_from(budgets.max_snapshot_bytes.clamp(1, MAX_BODY_HARD)).ok();
             let guard = scope.clone();
             let admitted = tokio::task::spawn_blocking(move || {
                 // The blocking pool may have queued us after validation.
                 if guard.is_revoked() {
                     return Err(INVALID);
                 }
-                link.admit(frontier, &body, mounts, deadline)
+                link.admit(frontier, &body, mounts, max_body_u32, deadline)
                     .map_err(|_| INVALID)
             })
             .await
             .map_err(|_| INVALID)??;
             child.link = Some(admitted.link);
             child.frozen_mounts = Some(admitted.pairs);
-            let mut executor = Self::new(command);
+            let mut executor = Self::new(command).with_live_memory_mb(budgets.live_memory_mb);
             executor.child = Some(child);
             Ok(Opened {
                 executor,
@@ -305,6 +326,7 @@ impl RunnerExecutor {
                 frontier,
                 restored,
                 evicted_reason,
+                raw_bytes,
             })
         })
         .await
@@ -313,7 +335,7 @@ impl RunnerExecutor {
 
     /// Only probe between attempts. After the fence even a failed first write
     /// is an ambiguous submission, not permission to restart the process.
-    pub(crate) fn janet_idle(&mut self) -> bool {
+    pub(crate) fn checkpoint_idle(&mut self) -> bool {
         let Some(child) = self.child.as_mut() else {
             return false;
         };
@@ -343,9 +365,41 @@ impl RunnerExecutor {
         }
     }
 
+    /// Ask an idle durable runner with pending deferred mutations to emit its
+    /// checkpoint now over the private socket.
+    pub(crate) async fn request_checkpoint(&mut self, expected: Frontier) -> Option<Snapshot> {
+        if !self.checkpoint_idle() {
+            return None;
+        }
+        let next = self.next_run_id.checked_add(1)?;
+        let run_id = format!("r{next}");
+        let frame = cant_protocol::runner::encode_frame(
+            &ParentMessage::Checkpoint {
+                run_id: run_id.clone(),
+            },
+            DEFAULT_MAX_PROTOCOL_BYTES,
+        )
+        .ok()?;
+        self.next_run_id = next;
+        let write_ok = {
+            let child = self.child.as_mut()?;
+            timeout(Duration::from_secs(5), async {
+                child.stdin.write_all(frame.as_bytes()).await?;
+                child.stdin.flush().await
+            })
+            .await
+            .is_ok_and(|res| res.is_ok())
+        };
+        if !write_ok {
+            let _ = self.child.take();
+            return None;
+        }
+        self.checkpoint_report(run_id, expected).await
+    }
+
     /// The caller already has a valid Complete. Never replace it with an
     /// image-transport error, and never leave a failed link reusable.
-    pub(crate) async fn janet_report(
+    pub(crate) async fn checkpoint_report(
         &mut self,
         run_id: String,
         expected: Frontier,
@@ -370,7 +424,9 @@ impl RunnerExecutor {
                 }
                 let outcome = match report.outcome {
                     Outcome::Unavailable(issue) => SnapshotOutcome::Unavailable(issue),
-                    Outcome::Image { length } if (1..=MAX_BODY).contains(&(length as usize)) => {
+                    Outcome::Image { length }
+                        if (1..=MAX_BODY_HARD).contains(&(length as usize)) =>
+                    {
                         let mut buf = vec![0; length as usize];
                         wire.read_exact(&mut buf).ok()?;
                         SnapshotOutcome::Image(buf)
@@ -447,7 +503,13 @@ fn admission_returns_ordered_pairs_only_after_exact_ack() {
                 launch,
                 offer,
             };
-            let result = link.admit(frontier, &[], EncodedMounts::new(&rows).unwrap(), deadline);
+            let result = link.admit(
+                frontier,
+                &[],
+                EncodedMounts::new(&rows).unwrap(),
+                None,
+                deadline,
+            );
             let admission: Admission = wire.receive().unwrap();
             assert!(matches!(admission.start, Start::Fresh));
             assert!(admission.mounts == mounts && admission.mounts_len as usize == expected.len());

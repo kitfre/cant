@@ -120,12 +120,55 @@ pub const JANET: Language = Language {
     program_format: "janet",
 };
 
+/// Backend-specific checkpoint presentation and recovery hints for a durable guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointSpec {
+    /// Prefix placed before the binding name in recovery drop hints.
+    pub drop_binding_prefix: &'static str,
+    /// Suffix placed after the binding name in recovery drop hints.
+    pub drop_binding_suffix: &'static str,
+}
+
+impl CheckpointSpec {
+    pub fn janet() -> Self {
+        Self {
+            drop_binding_prefix: "(def ",
+            drop_binding_suffix: " nil)",
+        }
+    }
+
+    pub fn monty() -> Self {
+        Self {
+            drop_binding_prefix: "del ",
+            drop_binding_suffix: "",
+        }
+    }
+
+    pub fn format_drop_hint(&self, binding: &str) -> String {
+        format!(
+            "{}{binding}{}",
+            self.drop_binding_prefix, self.drop_binding_suffix
+        )
+    }
+}
+
+/// Whether a guest language supports authenticated persistent checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurabilitySupport {
+    Ephemeral,
+    Supported(CheckpointSpec),
+}
+
 pub trait GuestLanguage: Send + Sync {
     fn identity(&self) -> Language;
     fn runner_command(&self) -> Result<RunnerCommand, String>;
     /// Paths that would compete for the same native name must have equal keys.
     fn binding_key(&self, path: &[String]) -> String;
     fn project(&self, metas: Vec<CapabilityMeta>) -> Arc<dyn BindingPlan>;
+    /// Whether this guest language supports persistent checkpoints.
+    fn durability(&self) -> DurabilitySupport {
+        DurabilitySupport::Ephemeral
+    }
     /// Opt in only if the runner can retire old callables and reissue namespaces.
     fn live_namespaces(&self) -> bool {
         false

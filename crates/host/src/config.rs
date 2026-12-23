@@ -97,6 +97,9 @@ pub struct CantConfig {
     /// Disables automatic rotation safely and prevents `save_to` from overwriting a malformed config.
     #[serde(skip)]
     pub context_parse_error: bool,
+    /// Set when `config.json` could not be read or its `persistence` subsection failed to parse/validate.
+    #[serde(skip)]
+    pub persistence_parse_error: bool,
     #[serde(skip)]
     pub loaded_from: Option<PathBuf>,
 }
@@ -528,6 +531,26 @@ fn default_repl_snapshots_max_mb() -> u64 {
     512
 }
 
+fn default_repl_max_snapshot_mb() -> u64 {
+    64
+}
+
+fn default_repl_inline_checkpoint_max_mb() -> u64 {
+    8
+}
+
+fn default_repl_idle_checkpoint_delay_ms() -> u64 {
+    1500
+}
+
+fn default_repl_idle_reap_secs() -> u64 {
+    1200
+}
+
+fn default_repl_live_memory_mb() -> u64 {
+    512
+}
+
 fn default_stopped_session_ttl_days() -> u32 {
     14
 }
@@ -580,6 +603,21 @@ pub struct PersistenceConfig {
     /// Compressed sidecar REPL checkpoint pool cap in MiB (default: 512 MiB; `0` = unbounded up to `max_total_mb`).
     #[serde(default = "default_repl_snapshots_max_mb")]
     pub repl_snapshots_max_mb: u64,
+    /// Per-workspace uncompressed REPL snapshot cap in MiB (default: 64 MiB; validated `1..=256`).
+    #[serde(default = "default_repl_max_snapshot_mb")]
+    pub repl_max_snapshot_mb: u64,
+    /// Uncompressed snapshot size threshold in MiB for synchronous inline saves (default: 8 MiB; `0` = always defer, `>= repl_max_snapshot_mb` = always inline).
+    #[serde(default = "default_repl_inline_checkpoint_max_mb")]
+    pub repl_inline_checkpoint_max_mb: u64,
+    /// Idle debounce delay in milliseconds before flushing a deferred large checkpoint (default: 1500 ms).
+    #[serde(default = "default_repl_idle_checkpoint_delay_ms")]
+    pub repl_idle_checkpoint_delay_ms: u64,
+    /// Idle time in seconds before reaping clean durable REPL worker processes (default: 1200 s / 20 min; `0` = disable reaping).
+    #[serde(default = "default_repl_idle_reap_secs")]
+    pub repl_idle_reap_secs: u64,
+    /// Per-runner live memory budget in MiB (default: 512 MiB; validated `64..=1024`).
+    #[serde(default = "default_repl_live_memory_mb")]
+    pub repl_live_memory_mb: u64,
     /// Age in days before stopped sessions in open, unpinned rooms have heavy artifacts pruned (`0` = disabled; default: 14).
     #[serde(default = "default_stopped_session_ttl_days")]
     pub stopped_session_ttl_days: u32,
@@ -609,6 +647,22 @@ pub struct PersistenceConfig {
     pub max_context_frames_per_session: usize,
 }
 
+/// Resolved per-workspace REPL durability and lifecycle budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplBudgets {
+    pub max_snapshot_bytes: usize,
+    pub inline_checkpoint_max_bytes: u64,
+    pub idle_checkpoint_delay: std::time::Duration,
+    pub idle_reap_after: Option<std::time::Duration>,
+    pub live_memory_mb: u64,
+}
+
+impl Default for ReplBudgets {
+    fn default() -> Self {
+        PersistenceConfig::default().repl_budgets()
+    }
+}
+
 impl Default for PersistenceConfig {
     fn default() -> Self {
         Self {
@@ -616,6 +670,11 @@ impl Default for PersistenceConfig {
             data_dir: None,
             max_total_mb: default_max_total_mb(),
             repl_snapshots_max_mb: default_repl_snapshots_max_mb(),
+            repl_max_snapshot_mb: default_repl_max_snapshot_mb(),
+            repl_inline_checkpoint_max_mb: default_repl_inline_checkpoint_max_mb(),
+            repl_idle_checkpoint_delay_ms: default_repl_idle_checkpoint_delay_ms(),
+            repl_idle_reap_secs: default_repl_idle_reap_secs(),
+            repl_live_memory_mb: default_repl_live_memory_mb(),
             stopped_session_ttl_days: default_stopped_session_ttl_days(),
             hibernated_checkpoint_ttl_days: default_hibernated_checkpoint_ttl_days(),
             standalone_checkpoint_ttl_days: default_standalone_checkpoint_ttl_days(),
@@ -657,6 +716,54 @@ impl PersistenceConfig {
 
     pub fn repl_snapshots_max_bytes(&self) -> u64 {
         self.repl_snapshots_max_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=256).contains(&self.repl_max_snapshot_mb) {
+            return Err(format!(
+                "persistence.replMaxSnapshotMb must be in 1..=256 (got {})",
+                self.repl_max_snapshot_mb
+            ));
+        }
+        if !(64..=1024).contains(&self.repl_live_memory_mb) {
+            return Err(format!(
+                "persistence.replLiveMemoryMb must be in 64..=1024 (got {})",
+                self.repl_live_memory_mb
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn repl_max_snapshot_bytes(&self) -> usize {
+        (self.repl_max_snapshot_mb.clamp(1, 256) as usize).saturating_mul(1024 * 1024)
+    }
+
+    pub fn repl_inline_checkpoint_max_bytes(&self) -> u64 {
+        self.repl_inline_checkpoint_max_mb
+            .saturating_mul(1024 * 1024)
+    }
+
+    pub fn repl_idle_checkpoint_delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.repl_idle_checkpoint_delay_ms)
+    }
+
+    pub fn repl_idle_reap_after(&self) -> Option<std::time::Duration> {
+        (self.repl_idle_reap_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.repl_idle_reap_secs))
+    }
+
+    pub fn repl_live_memory_mb_clamped(&self) -> u64 {
+        self.repl_live_memory_mb.clamp(64, 1024)
+    }
+
+    pub fn repl_budgets(&self) -> ReplBudgets {
+        ReplBudgets {
+            max_snapshot_bytes: self.repl_max_snapshot_bytes(),
+            inline_checkpoint_max_bytes: self.repl_inline_checkpoint_max_bytes(),
+            idle_checkpoint_delay: self.repl_idle_checkpoint_delay(),
+            idle_reap_after: self.repl_idle_reap_after(),
+            live_memory_mb: self.repl_live_memory_mb_clamped(),
+        }
     }
 
     pub fn ephemeral_room_ttl_ms(&self) -> u64 {
@@ -716,7 +823,7 @@ impl CantConfig {
             return Self::invalid();
         }
         if let Ok(config) = serde_json::from_str::<Self>(text) {
-            if config.context.validate().is_ok() {
+            if config.context.validate().is_ok() && config.persistence.validate().is_ok() {
                 return config;
             }
         }
@@ -753,6 +860,12 @@ impl CantConfig {
                 .and_then(|c| c.validate().map_err(|_| ()))
                 .is_err()
         });
+        let persistence_bad = fields.get("persistence").is_some_and(|v| {
+            serde_json::from_value::<PersistenceConfig>(v.clone())
+                .map_err(|_| ())
+                .and_then(|p| p.validate().map_err(|_| ()))
+                .is_err()
+        });
         if pool_bad {
             fields.remove("pool");
             fields.remove("poolDir");
@@ -763,18 +876,23 @@ impl CantConfig {
         if context_bad {
             fields.remove("context");
         }
-        let any_known_bad = pool_bad || llm_bad || context_bad || language_bad;
+        if persistence_bad {
+            fields.remove("persistence");
+        }
+        let any_known_bad = pool_bad || llm_bad || context_bad || persistence_bad || language_bad;
         if !any_known_bad {
             fields.remove("pool");
             fields.remove("poolDir");
             fields.remove("llm");
             fields.remove("context");
+            fields.remove("persistence");
         }
         match serde_json::from_value::<Self>(value) {
             Ok(mut config) => {
                 config.pool_parse_error = pool_bad || !any_known_bad;
                 config.llm_parse_error = llm_bad || !any_known_bad;
                 config.context_parse_error = context_bad || !any_known_bad;
+                config.persistence_parse_error = persistence_bad || !any_known_bad;
                 config.language_parse_error = language_bad || !any_known_bad;
                 config.language_steel_removed = language_steel;
                 config
@@ -789,6 +907,7 @@ impl CantConfig {
             pool_parse_error: true,
             llm_parse_error: true,
             context_parse_error: true,
+            persistence_parse_error: true,
             ..Self::default()
         }
     }
@@ -797,6 +916,7 @@ impl CantConfig {
         self.pool_parse_error
             || self.llm_parse_error
             || self.context_parse_error
+            || self.persistence_parse_error
             || self.language_parse_error
     }
 
@@ -1574,5 +1694,70 @@ mod tests {
         let dangling = dir.path().join("dangling.json");
         symlink(dir.path().join("missing.json"), &dangling).unwrap();
         assert!(CantConfig::prepare_language_update(&dangling, GuestId::Monty).is_err());
+    }
+
+    #[test]
+    fn repl_durability_budget_defaults_backwards_compat_and_validation() {
+        let defaults = PersistenceConfig::default();
+        assert_eq!(defaults.repl_max_snapshot_mb, 64);
+        assert_eq!(defaults.repl_inline_checkpoint_max_mb, 8);
+        assert_eq!(defaults.repl_idle_checkpoint_delay_ms, 1500);
+        assert_eq!(defaults.repl_idle_reap_secs, 1200);
+        assert_eq!(defaults.repl_live_memory_mb, 512);
+        assert!(defaults.validate().is_ok());
+        let b = defaults.repl_budgets();
+        assert_eq!(b.max_snapshot_bytes, 64 * 1024 * 1024);
+        assert_eq!(b.inline_checkpoint_max_bytes, 8 * 1024 * 1024);
+        assert_eq!(
+            b.idle_checkpoint_delay,
+            std::time::Duration::from_millis(1500)
+        );
+        assert_eq!(
+            b.idle_reap_after,
+            Some(std::time::Duration::from_secs(1200))
+        );
+        assert_eq!(b.live_memory_mb, 512);
+
+        // Existing configs omitting the new fields parse with exact defaults.
+        let legacy =
+            CantConfig::from_json_str(r#"{"language":"janet","persistence":{"enabled":true}}"#);
+        assert!(!legacy.has_parse_errors());
+        assert_eq!(legacy.persistence.repl_max_snapshot_mb, 64);
+        assert_eq!(legacy.persistence.repl_live_memory_mb, 512);
+
+        // Custom valid values + reap disabled (0).
+        let custom = CantConfig::from_json_str(
+            r#"{
+            "persistence": {
+                "replMaxSnapshotMb": 128,
+                "replInlineCheckpointMaxMb": 0,
+                "replIdleCheckpointDelayMs": 2500,
+                "replIdleReapSecs": 0,
+                "replLiveMemoryMb": 1024
+            }
+        }"#,
+        );
+        assert!(!custom.has_parse_errors());
+        let cb = custom.persistence.repl_budgets();
+        assert_eq!(cb.max_snapshot_bytes, 128 * 1024 * 1024);
+        assert_eq!(cb.inline_checkpoint_max_bytes, 0);
+        assert_eq!(
+            cb.idle_checkpoint_delay,
+            std::time::Duration::from_millis(2500)
+        );
+        assert_eq!(cb.idle_reap_after, None);
+        assert_eq!(cb.live_memory_mb, 1024);
+
+        // Out-of-range snapshot or live memory values flag persistence_parse_error.
+        for bad in [
+            r#"{"persistence":{"replMaxSnapshotMb":0}}"#,
+            r#"{"persistence":{"replMaxSnapshotMb":257}}"#,
+            r#"{"persistence":{"replLiveMemoryMb":63}}"#,
+            r#"{"persistence":{"replLiveMemoryMb":1025}}"#,
+        ] {
+            let parsed = CantConfig::from_json_str(bad);
+            assert!(parsed.persistence_parse_error, "{bad}");
+            assert!(parsed.has_parse_errors(), "{bad}");
+        }
     }
 }

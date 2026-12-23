@@ -5,12 +5,15 @@ use std::{
 use tempfile::{Builder, TempDir};
 use tokio::process::{Child, Command};
 
-mod janet;
+mod pinned;
+pub use pinned::PinnedRunner;
+
+pub const RUNNER_LIVE_MEMORY_ENV: &str = "CANT_RUNNER_LIVE_MEMORY_MB";
 
 #[derive(Clone)]
 pub enum RunnerExecutable {
     Path(PathBuf),
-    PinnedJanet(janet::PinnedJanet),
+    Pinned(PinnedRunner),
 }
 
 impl From<PathBuf> for RunnerExecutable {
@@ -29,7 +32,7 @@ impl std::fmt::Display for RunnerExecutable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Path(path) => write!(f, "{}", path.display()),
-            Self::PinnedJanet(_) => f.write_str("pinned Janet runner"),
+            Self::Pinned(pin) => write!(f, "pinned {} runner", pin.label()),
         }
     }
 }
@@ -53,21 +56,28 @@ pub(crate) struct RunnerProcess {
 
 impl RunnerCommand {
     pub(crate) fn spawn(&self) -> io::Result<RunnerProcess> {
+        self.spawn_with_memory_mb(None)
+    }
+
+    pub(crate) fn spawn_with_memory_mb(
+        &self,
+        live_memory_mb: Option<u64>,
+    ) -> io::Result<RunnerProcess> {
         // Resolve relative overrides before changing the child's working directory.
         let mut command = match &self.executable {
             RunnerExecutable::Path(path) => Command::new(std::path::absolute(path)?),
-            RunnerExecutable::PinnedJanet(pin) => pin.command(),
+            RunnerExecutable::Pinned(pin) => pin.command(),
         };
         command.args(&self.args);
-        Self::launch(command)
+        Self::launch(command, live_memory_mb)
     }
 
-    fn launch(mut command: Command) -> io::Result<RunnerProcess> {
+    fn launch(mut command: Command, live_memory_mb: Option<u64>) -> io::Result<RunnerProcess> {
         let scratch = Builder::new()
             .prefix("cant-runner-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
-        let child = command
+        command
             .current_dir(scratch.path())
             .env_clear()
             .env("HOME", scratch.path())
@@ -75,8 +85,11 @@ impl RunnerCommand {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        if let Some(mb) = live_memory_mb {
+            command.env(RUNNER_LIVE_MEMORY_ENV, mb.to_string());
+        }
+        let child = command.spawn()?;
         Ok(RunnerProcess {
             child,
             _scratch: scratch,
@@ -85,24 +98,25 @@ impl RunnerCommand {
 }
 
 impl RunnerCommand {
-    pub(crate) fn spawn_janet(
+    pub(crate) fn spawn_checkpoint(
         &self,
+        live_memory_mb: Option<u64>,
     ) -> io::Result<(RunnerProcess, std::fs::File, std::os::unix::net::UnixStream)> {
         use std::os::{fd::AsRawFd, unix::net::UnixStream};
         if !self.args.is_empty() || !self.executable.is_direct() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let exe = self.executable.janet_reader()?;
+        let exe = self.executable.checkpoint_reader()?;
         let (socket, passed) = UnixStream::pair()?;
         let fd = passed.as_raw_fd();
         if !exe.metadata()?.is_file() || exe.as_raw_fd() < 3 || fd < 3 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         #[cfg(target_os = "linux")]
-        let mut command = Command::new(janet::proc_fd(&exe));
+        let mut command = Command::new(pinned::proc_fd(&exe));
         #[cfg(not(target_os = "linux"))]
-        let mut command = Command::new(self.executable.janet_exec_path()?);
-        command.arg(format!("{}{fd}", cant_protocol::runner::janet::FD_ARG));
+        let mut command = Command::new(self.executable.checkpoint_exec_path()?);
+        command.arg(format!("{}{fd}", cant_protocol::runner::checkpoint::FD_ARG));
         // SAFETY: only async-signal-safe fcntl in the child. Never clear
         // CLOEXEC in the parent, which may be launching unrelated processes.
         unsafe {
@@ -113,7 +127,7 @@ impl RunnerCommand {
                 Ok(())
             });
         }
-        Ok((Self::launch(command)?, exe, socket))
+        Ok((Self::launch(command, live_memory_mb)?, exe, socket))
     }
 }
 

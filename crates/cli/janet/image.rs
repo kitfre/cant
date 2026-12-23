@@ -2,10 +2,12 @@
 //! image socket is never a Janet port or part of the execution protocol.
 use crate::{bindings::Registry, mounts::Frozen};
 use cant_host::sessions::encode_janet_mounts;
-use cant_janet_vm::{Mode, SaveIssue, Snapshot, Vm, MAX_IMAGE_BYTES};
-use cant_protocol::runner::janet::{
+use cant_janet_vm::{
+    Mode, SaveIssue, Snapshot, SnapshotLimits, Vm, MAX_IMAGE_BYTES, MAX_IMAGE_BYTES_HARD,
+};
+use cant_protocol::runner::checkpoint::{
     Accepted, Admission, Frontier, Issue, Offer, Outcome, Report, Start, Transfer, FD_ARG,
-    MAX_BODY, MAX_MOUNTS, VERSION,
+    LEGACY_JANET_FD_ARG, MAX_BODY, MAX_BODY_HARD, MAX_MOUNTS, VERSION,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +21,7 @@ use std::{
 };
 
 const _: () = assert!(MAX_BODY == MAX_IMAGE_BYTES);
+const _: () = assert!(MAX_BODY_HARD == MAX_IMAGE_BYTES_HARD);
 
 pub struct Inherited(UnixStream);
 
@@ -102,7 +105,10 @@ pub fn inherited() -> io::Result<Option<Inherited>> {
     };
     let fd: RawFd = selector
         .to_str()
-        .and_then(|s| s.strip_prefix(FD_ARG))
+        .and_then(|s| {
+            s.strip_prefix(FD_ARG)
+                .or_else(|| s.strip_prefix(LEGACY_JANET_FD_ARG))
+        })
         .and_then(|s| s.parse().ok())
         .filter(|&n| n >= 3)
         .ok_or_else(invalid)?;
@@ -175,22 +181,29 @@ pub struct Channel {
     launch: u64,
     attempt: u64,
     run: u64,
+    deferred: bool,
+    max_body: usize,
 }
 
 fn receive_start(
     wire: &mut Transfer<'_>,
     identity: Offer,
-) -> io::Result<(Accepted, Frozen, Vec<u8>)> {
+) -> io::Result<(Accepted, Frozen, Vec<u8>, usize)> {
     let admission: Admission = wire.receive()?;
     let launch = admission.launch;
     let mounts_len = admission.mounts_len as usize;
+    let max_body = match admission.max_body {
+        Some(n) if (1..=MAX_BODY_HARD).contains(&(n as usize)) => n as usize,
+        None => MAX_BODY,
+        Some(_) => return Err(invalid()),
+    };
     if launch == 0 || admission.offer != identity || !(2..=MAX_MOUNTS).contains(&mounts_len) {
         return Err(invalid());
     }
     let (frontier, length) = match admission.start {
         Start::Fresh => (Frontier::default(), 0),
         Start::Restore { frontier, length }
-            if (1..=MAX_BODY).contains(&(length as usize))
+            if (1..=MAX_BODY_HARD).contains(&(length as usize))
                 && frontier.attempt > 0
                 && frontier.serial <= i32::MAX as u32 =>
         {
@@ -220,6 +233,7 @@ fn receive_start(
         },
         frozen,
         body,
+        max_body,
     ))
 }
 
@@ -233,17 +247,23 @@ impl Inherited {
         let mut wire = Transfer::new(&self.0, Instant::now() + Duration::from_secs(30));
         let identity = offer()?;
         wire.send(&identity)?;
-        let (accepted, frozen, body) = receive_start(&mut wire, identity)?;
+        let (accepted, frozen, body, max_body) = receive_start(&mut wire, identity)?;
         let Accepted {
             launch, frontier, ..
         } = accepted;
         frozen.install(vm, Mode::Live)?;
         if !body.is_empty() {
+            let restore_limits = SnapshotLimits {
+                max_image_bytes: MAX_BODY_HARD,
+                max_heap_bytes: MAX_IMAGE_BYTES_HARD * 2,
+                ..SnapshotLimits::default()
+            };
             // SAFETY: only the trusted direct launcher supplies complete original
             // images and their matching ordered mount identity from this exact
             // executable and ABI. We checked the canonical manifest against that
             // identity and installed it Live on the pristine VM before decoding.
-            unsafe { vm.restore_verified(&body) }.map_err(|_| invalid())?;
+            unsafe { vm.restore_verified_with_limits(&body, restore_limits) }
+                .map_err(|_| invalid())?;
         }
         registry.reseed(vm, frontier.serial)?;
         *submission = frontier.submission;
@@ -254,6 +274,8 @@ impl Inherited {
                 launch,
                 attempt: frontier.attempt,
                 run: 0,
+                deferred: false,
+                max_body,
             },
             frozen,
         ))
@@ -271,73 +293,104 @@ impl Channel {
 
     pub fn begin(&mut self, run_id: &str) -> io::Result<()> {
         self.run = self.run.checked_add(1).ok_or_else(invalid)?;
-        self.attempt = self.attempt.checked_add(1).ok_or_else(invalid)?;
+        if !self.deferred {
+            self.attempt = self.attempt.checked_add(1).ok_or_else(invalid)?;
+        }
         if run_id != format!("r{}", self.run) {
             return Err(invalid());
         }
         Ok(())
     }
 
-    pub fn save(&self, vm: &mut Vm, serial: u32, submission: u64) -> io::Result<()> {
+    pub fn mark_deferred(&mut self) {
+        self.deferred = true;
+    }
+
+    pub fn begin_checkpoint(&mut self, run_id: &str) -> io::Result<()> {
+        if !self.deferred {
+            return Err(invalid());
+        }
+        self.run = self.run.checked_add(1).ok_or_else(invalid)?;
+        if run_id != format!("r{}", self.run) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn save_limits(&self) -> SnapshotLimits {
+        let max_heap_bytes = self
+            .max_body
+            .saturating_mul(2)
+            .clamp(self.max_body, MAX_IMAGE_BYTES_HARD * 2);
+        SnapshotLimits {
+            max_image_bytes: self.max_body,
+            max_heap_bytes,
+            ..SnapshotLimits::default()
+        }
+    }
+
+    pub fn save(&mut self, vm: &mut Vm, serial: u32, submission: u64) -> io::Result<()> {
         let mut wire = Transfer::new(&self.socket, Instant::now() + Duration::from_secs(15));
-        let (outcome, body, approx_bytes) = match vm.snapshot().map_err(|_| invalid())? {
-            Snapshot::Saved {
-                bytes,
-                approx_bytes,
-            } if (1..=MAX_BODY).contains(&bytes.len()) => (
-                Outcome::Image {
-                    length: bytes.len() as u32,
-                },
-                bytes,
-                approx_bytes,
-            ),
-            Snapshot::Saved { .. } => return Err(invalid()),
-            Snapshot::Unavailable {
-                issue,
-                approx_bytes,
-            } => (
-                Outcome::Unavailable(match issue {
-                    SaveIssue::LimitBytes {
-                        limit_bytes,
-                        approx_bytes,
-                        top_bindings,
-                    } => Issue::LimitBytes {
-                        limit_bytes,
-                        approx_bytes,
-                        top_bindings,
+        let limits = self.save_limits();
+        let (outcome, body, approx_bytes) =
+            match vm.snapshot_with_limits(limits).map_err(|_| invalid())? {
+                Snapshot::Saved {
+                    bytes,
+                    approx_bytes,
+                } if (1..=self.max_body).contains(&bytes.len()) => (
+                    Outcome::Image {
+                        length: bytes.len() as u32,
                     },
-                    SaveIssue::LimitNodes {
-                        limit_nodes,
-                        top_bindings,
-                    } => Issue::LimitNodes {
-                        limit_nodes,
-                        top_bindings,
-                    },
-                    SaveIssue::LimitSlots {
-                        limit_slots,
-                        top_bindings,
-                    } => Issue::LimitSlots {
-                        limit_slots,
-                        top_bindings,
-                    },
-                    SaveIssue::LimitDepth {
-                        binding,
-                        limit_depth,
-                    } => Issue::LimitDepth {
-                        binding,
-                        limit_depth,
-                    },
-                    SaveIssue::LimitDefsOrEnvs { kind, limit } => {
-                        Issue::LimitDefsOrEnvs { kind, limit }
-                    }
-                    SaveIssue::Unsupported { binding, detail } => {
-                        Issue::Unsupported { binding, detail }
-                    }
-                }),
-                Vec::new(),
-                approx_bytes,
-            ),
-        };
+                    bytes,
+                    approx_bytes,
+                ),
+                Snapshot::Saved { .. } => return Err(invalid()),
+                Snapshot::Unavailable {
+                    issue,
+                    approx_bytes,
+                } => (
+                    Outcome::Unavailable(match issue {
+                        SaveIssue::LimitBytes {
+                            limit_bytes,
+                            approx_bytes,
+                            top_bindings,
+                        } => Issue::LimitBytes {
+                            limit_bytes,
+                            approx_bytes,
+                            top_bindings,
+                        },
+                        SaveIssue::LimitNodes {
+                            limit_nodes,
+                            top_bindings,
+                        } => Issue::LimitNodes {
+                            limit_nodes,
+                            top_bindings,
+                        },
+                        SaveIssue::LimitSlots {
+                            limit_slots,
+                            top_bindings,
+                        } => Issue::LimitSlots {
+                            limit_slots,
+                            top_bindings,
+                        },
+                        SaveIssue::LimitDepth {
+                            binding,
+                            limit_depth,
+                        } => Issue::LimitDepth {
+                            binding,
+                            limit_depth,
+                        },
+                        SaveIssue::LimitDefsOrEnvs { kind, limit } => {
+                            Issue::LimitDefsOrEnvs { kind, limit }
+                        }
+                        SaveIssue::Unsupported { binding, detail } => {
+                            Issue::Unsupported { binding, detail }
+                        }
+                    }),
+                    Vec::new(),
+                    approx_bytes,
+                ),
+            };
         wire.send(&Report {
             launch: self.launch,
             run_id: format!("r{}", self.run),
@@ -349,7 +402,9 @@ impl Channel {
             outcome,
             approx_bytes,
         })?;
-        wire.write_all(&body)
+        wire.write_all(&body)?;
+        self.deferred = false;
+        Ok(())
     }
 }
 
@@ -379,6 +434,7 @@ mod tests {
             mounts_len: bytes.len() as u32,
             mounts: MountId(hash.finalize().into()),
             start: Start::Fresh,
+            max_body: None,
         }
     }
 
@@ -392,7 +448,7 @@ mod tests {
         } else {
             Instant::now() + Duration::from_millis(100)
         };
-        receive_start(&mut Transfer::new(&rx, deadline), ID).map(|(accepted, _, _)| accepted)
+        receive_start(&mut Transfer::new(&rx, deadline), ID).map(|(accepted, _, _, _)| accepted)
     }
 
     fn frame(msg: &Admission, bytes: &[u8]) -> io::Result<Accepted> {
@@ -481,7 +537,7 @@ mod tests {
         use io::ErrorKind::{InvalidData, TimedOut, UnexpectedEof, WouldBlock};
         for (attempt, serial, length, expected) in [
             (1, 0, 0, InvalidData),
-            (1, 0, MAX_BODY as u32 + 1, InvalidData),
+            (1, 0, MAX_BODY_HARD as u32 + 1, InvalidData),
             (0, 0, 1, InvalidData),
             (1, u32::MAX, 1, InvalidData),
             (1, 0, 1, UnexpectedEof),
