@@ -18,6 +18,7 @@ use crate::capability::{
 };
 use crate::config::{CantConfig, LlmConfig, LlmDriver};
 use crate::pool::runtime::GroupChild;
+use crate::quota::is_quota_exhausted;
 use async_trait::async_trait;
 use cant_protocol::daemon::SUB_LLM_ENV;
 use cant_protocol::runner::DEFAULT_MAX_PROTOCOL_BYTES;
@@ -37,6 +38,13 @@ use tokio_util::task::AbortOnDropHandle;
 const DEFAULT_MODEL: &str = "gemini-helium-low";
 
 impl LlmDriver {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Pi => "pi",
+        }
+    }
+
     fn native_model(self) -> &'static str {
         match self {
             Self::Agy => DEFAULT_MODEL,
@@ -103,6 +111,7 @@ struct Backend {
     pi: OnceLock<Result<pi::Launch, &'static str>>,
     agy_binary: OsString,
     default_model: String,
+    fallback: Option<(LlmDriver, String)>,
     max_concurrency: usize,
     default_timeout_secs: u64,
     /// Optional real user home directory from which cached OAuth credentials are copied into
@@ -119,6 +128,16 @@ struct Backend {
 impl Backend {
     fn from_config(config: &LlmConfig) -> Self {
         let default_driver = config.default_driver.unwrap_or_default();
+        let fallback = config.fallback_driver.map(|driver| {
+            let model = config
+                .fallback_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| driver.native_model().into());
+            (driver, model)
+        });
         Self {
             default_driver,
             pi: OnceLock::new(),
@@ -136,6 +155,7 @@ impl Backend {
                 .filter(|m| !m.is_empty())
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| default_driver.native_model().into()),
+            fallback,
             max_concurrency: config
                 .max_concurrency
                 .unwrap_or(MAX_CONCURRENCY)
@@ -187,6 +207,7 @@ struct Turn {
     driver: LlmDriver,
     model: String,
     schema: Option<String>,
+    schema_value: Option<Value>,
     timeout_secs: u64,
 }
 
@@ -215,14 +236,14 @@ impl Turn {
         if driver == LlmDriver::Pi && !pi::valid_model(&model) {
             return Err(invalid(tool, "Pi requires an exact provider/model ID."));
         }
-        let schema = match args.get("schema") {
-            None | Some(Value::Null) => None,
+        let (schema, schema_value) = match args.get("schema") {
+            None | Some(Value::Null) => (None, None),
             Some(schema) => {
                 let text = validate_schema(tool, schema)?;
                 if driver == LlmDriver::Pi {
                     pi::validate_schema(&model, schema).map_err(|msg| invalid(tool, msg))?;
                 }
-                Some(text)
+                (Some(text), Some(schema.clone()))
             }
         };
         let timeout_secs = opt_u64(tool, args, "timeoutSeconds")?
@@ -232,6 +253,7 @@ impl Turn {
             driver,
             model,
             schema,
+            schema_value,
             timeout_secs,
         })
     }
@@ -601,6 +623,8 @@ enum TurnError {
     Timeout(u64),
     #[error("Pi: {0}")]
     PiStatus(&'static str),
+    #[error("Pi: provider quota exhausted")]
+    PiQuota,
     #[error("agy finished with status {status}: {message}")]
     Status { status: String, message: String },
     #[error("sub-LM protocol error: {0}")]
@@ -617,9 +641,26 @@ impl TurnError {
             Self::Spawn(_) => "spawn",
             Self::Io(_) => "io",
             Self::Timeout(_) => "timeout",
-            Self::Status { .. } | Self::PiStatus(_) => "status",
+            Self::Status { .. } | Self::PiStatus(_) | Self::PiQuota => "status",
             Self::Protocol(_) => "protocol",
             Self::Unstructured | Self::PiSchema(_) => "schema",
+        }
+    }
+
+    fn is_quota_exhausted(&self) -> bool {
+        match self {
+            Self::Status { status, message } => {
+                let combined = format!("{status}: {message}");
+                is_quota_exhausted(Some(&combined), "")
+            }
+            Self::PiQuota => true,
+            Self::Protocol(detail) => is_quota_exhausted(Some(detail), ""),
+            Self::Spawn(_)
+            | Self::Io(_)
+            | Self::Timeout(_)
+            | Self::PiStatus(_)
+            | Self::Unstructured
+            | Self::PiSchema(_) => false,
         }
     }
 }
@@ -825,10 +866,106 @@ fn evict_excess(slots: &mut [Option<CompactItem>], batch_budget: usize) -> usize
     retained_compact
 }
 
-async fn run_turn(backend: &Backend, turn: &Turn, content: &str) -> Outcome {
+struct ExecutedTurn {
+    outcome: Outcome,
+    driver: LlmDriver,
+    model: String,
+    fallback_from: Option<(LlmDriver, String)>,
+}
+
+async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -> ExecutedTurn {
+    let total_timeout = backend.effective_timeout(turn.timeout_secs);
+    let primary = run_turn_with_timeout(backend, turn, content, total_timeout).await;
+    let quota_hit = primary
+        .reply
+        .as_ref()
+        .is_err_and(TurnError::is_quota_exhausted);
+    if !quota_hit {
+        return ExecutedTurn {
+            outcome: primary,
+            driver: turn.driver,
+            model: turn.model.clone(),
+            fallback_from: None,
+        };
+    }
+    let Some((fb_driver, fb_model)) = backend.fallback.as_ref() else {
+        return ExecutedTurn {
+            outcome: primary,
+            driver: turn.driver,
+            model: turn.model.clone(),
+            fallback_from: None,
+        };
+    };
+    if *fb_driver == turn.driver && fb_model == &turn.model {
+        return ExecutedTurn {
+            outcome: primary,
+            driver: turn.driver,
+            model: turn.model.clone(),
+            fallback_from: None,
+        };
+    }
+    let remaining = total_timeout.saturating_sub(primary.duration);
+    if remaining.is_zero() {
+        return ExecutedTurn {
+            outcome: primary,
+            driver: turn.driver,
+            model: turn.model.clone(),
+            fallback_from: None,
+        };
+    }
+    if *fb_driver == LlmDriver::Pi {
+        if !pi::valid_model(fb_model) {
+            return ExecutedTurn {
+                outcome: primary,
+                driver: turn.driver,
+                model: turn.model.clone(),
+                fallback_from: None,
+            };
+        }
+        if let Some(ref schema_val) = turn.schema_value {
+            if let Err(msg) = pi::validate_schema(fb_model, schema_val) {
+                return ExecutedTurn {
+                    outcome: Outcome {
+                        duration: primary.duration,
+                        usage: None,
+                        reply: Err(TurnError::PiSchema(msg)),
+                    },
+                    driver: *fb_driver,
+                    model: fb_model.clone(),
+                    fallback_from: Some((turn.driver, turn.model.clone())),
+                };
+            }
+        }
+    }
+    let fallback_turn = Turn {
+        driver: *fb_driver,
+        model: fb_model.clone(),
+        schema: turn.schema.clone(),
+        schema_value: turn.schema_value.clone(),
+        timeout_secs: remaining.as_secs().max(1),
+    };
+    let backup = run_turn_with_timeout(backend, &fallback_turn, content, remaining).await;
+    ExecutedTurn {
+        outcome: Outcome {
+            duration: primary.duration.saturating_add(backup.duration),
+            usage: backup.usage,
+            reply: backup.reply,
+        },
+        driver: *fb_driver,
+        model: fb_model.clone(),
+        fallback_from: Some((turn.driver, turn.model.clone())),
+    }
+}
+
+async fn run_turn_with_timeout(
+    backend: &Backend,
+    turn: &Turn,
+    content: &str,
+    timeout: Duration,
+) -> Outcome {
     let started = Instant::now();
     let mut usage = None;
-    let reply = execute(backend, turn, content, &mut usage).await;
+    let reply = execute(backend, turn, content, timeout, &mut usage).await;
     Outcome {
         duration: started.elapsed(),
         usage,
@@ -840,6 +977,7 @@ async fn execute(
     backend: &Backend,
     turn: &Turn,
     content: &str,
+    timeout: Duration,
     usage: &mut Option<Usage>,
 ) -> Result<Reply, TurnError> {
     let (sandbox, mut cmd) = match turn.driver {
@@ -894,7 +1032,6 @@ async fn execute(
         let _ = stdin.shutdown().await;
     }));
     let stderr_task = stderr.map(|s| AbortOnDropHandle::new(tokio::spawn(read_tail(s))));
-    let timeout = backend.effective_timeout(turn.timeout_secs);
     let max_stdout = backend.effective_max_stdout();
 
     enum Output {
@@ -1053,13 +1190,24 @@ async fn ask(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
         Some(input) => Some(render_input(TOOL, "'input'", input)?),
     };
     let turn = Turn::parse(TOOL, args, backend)?;
-    let outcome = run_turn(backend, &turn, &compose(prompt, input.as_deref())).await;
-    let extras = [
+    let executed = run_turn_with_failover(backend, &turn, &compose(prompt, input.as_deref())).await;
+    let mut extras = vec![
         ("structured", Value::Bool(turn.schema.is_some())),
-        ("model", Value::String(turn.model)),
+        ("driver", Value::String(executed.driver.as_str().into())),
+        ("model", Value::String(executed.model)),
     ];
+    if let Some((from_driver, from_model)) = executed.fallback_from {
+        extras.push(("failover", Value::Bool(true)));
+        extras.push((
+            "fallbackFrom",
+            json!({
+                "driver": from_driver.as_str(),
+                "model": from_model,
+            }),
+        ));
+    }
     let budget = backend.effective_max_reply_bytes();
-    let mut item = CompactItem::from_outcome(0, outcome, &extras, budget);
+    let mut item = CompactItem::from_outcome(0, executed.outcome, &extras, budget);
     if item.ok
         && item
             .extra_text_bytes
@@ -1127,13 +1275,21 @@ async fn map(backend: &Backend, args: &Value) -> Result<Value, CapabilityError> 
     let spawn_one = |set: &mut JoinSet<CompactItem>, index: usize, content: String| {
         let (backend, turn) = (backend.clone(), turn.clone());
         set.spawn(async move {
-            let outcome = run_turn(&backend, &turn, &content).await;
-            CompactItem::from_outcome(
-                index,
-                outcome,
-                &[("index", json!(index))],
-                max_single_row_bytes,
-            )
+            let executed = run_turn_with_failover(&backend, &turn, &content).await;
+            let mut extras = vec![("index", json!(index))];
+            if let Some((from_driver, from_model)) = executed.fallback_from {
+                extras.push(("driver", Value::String(executed.driver.as_str().into())));
+                extras.push(("model", Value::String(executed.model)));
+                extras.push(("failover", Value::Bool(true)));
+                extras.push((
+                    "fallbackFrom",
+                    json!({
+                        "driver": from_driver.as_str(),
+                        "model": from_model,
+                    }),
+                ));
+            }
+            CompactItem::from_outcome(index, executed.outcome, &extras, max_single_row_bytes)
         });
     };
     while in_flight.len() < concurrency {
@@ -1284,14 +1440,29 @@ pub fn register(catalog: &CapabilityCatalog) {
         Value::Object(merged)
     };
 
+    let fallback_from_schema = json!({
+        "type": "object",
+        "required": ["driver", "model"],
+        "properties": {
+            "driver": { "type": "string", "enum": ["agy", "pi"] },
+            "model": { "type": "string" }
+        }
+    });
+
     let mut ask_result = turn_properties();
     ask_result.insert("structured".into(), json!({ "type": "boolean" }));
+    ask_result.insert(
+        "driver".into(),
+        json!({ "type": "string", "enum": ["agy", "pi"] }),
+    );
     ask_result.insert("model".into(), json!({ "type": "string" }));
+    ask_result.insert("failover".into(), json!({ "type": "boolean" }));
+    ask_result.insert("fallbackFrom".into(), fallback_from_schema.clone());
     catalog.register(Arc::new(LlmAsk(CapabilityMeta {
         tool_name: "llm_ask".into(),
         api_path: vec!["llm".into(), "ask".into()],
         description: format!(
-            "One pure sub-LM turn. `driver` overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). `model` wins, then llm.defaultModel only on the configured driver. No fallback. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with `schema`, a structured value (agy or Pi openai-codex; Pi requires a strict closed object with all properties required). Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
+            "One pure sub-LM turn. `driver` overrides llm.defaultDriver: agy (default; cached Google OAuth, {DEFAULT_MODEL}) or pi (read-only Pi OAuth, {pi_model}; exact provider/model). `model` wins, then llm.defaultModel only on the configured driver. When llm.fallbackDriver is configured, quota/429 failures fail over at most once to the configured backup (preserving schema and remaining timeout budget); non-quota errors never fail over. Isolated temp HOME/workspace, no hooks/tools/MCP, CANT_SUB_LLM=1 depth guard (not an OS sandbox). `input` (string or compact JSON, max 128 KiB) follows `prompt` (max 32 KiB). `value` is text or, with `schema`, a structured value (agy or Pi openai-codex; Pi requires a strict closed object with all properties required). Reply budget {} KiB. Failures return ok=false with error {{kind, message}}; invalid args raise upfront.",
             MAX_REPLY_BYTES / 1024, pi_model = pi::DEFAULT_MODEL
         ),
         params_schema: json!({
@@ -1313,6 +1484,13 @@ pub fn register(catalog: &CapabilityCatalog) {
 
     let mut item_result = turn_properties();
     item_result.insert("index".into(), json!({ "type": "integer" }));
+    item_result.insert(
+        "driver".into(),
+        json!({ "type": "string", "enum": ["agy", "pi"] }),
+    );
+    item_result.insert("model".into(), json!({ "type": "string" }));
+    item_result.insert("failover".into(), json!({ "type": "boolean" }));
+    item_result.insert("fallbackFrom".into(), fallback_from_schema);
     catalog.register(Arc::new(LlmMap(CapabilityMeta {
         tool_name: "llm_map".into(),
         api_path: vec!["llm".into(), "map".into()],
@@ -1384,6 +1562,7 @@ mod tests {
             pi: OnceLock::new(),
             agy_binary: binary.into_os_string(),
             default_model: DEFAULT_MODEL.into(),
+            fallback: None,
             max_concurrency: MAX_CONCURRENCY,
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
             auth_profile_home: None,
@@ -1499,6 +1678,7 @@ mod tests {
             max_concurrency: Some(99),
             default_timeout_seconds: Some(999),
             binary: Some(PathBuf::from("/workspace/demo/agy")),
+            ..Default::default()
         };
         let backend = Backend::from_config(&cfg);
         assert_eq!(backend.default_model, DEFAULT_MODEL);
@@ -2407,5 +2587,199 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
         assert_eq!(empty["succeeded"], 0);
         assert_eq!(empty["failed"], 0);
         assert_eq!(empty["results"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn quota_failover_switches_once_skips_non_quota_and_reloads_live_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_log = dir.path().join("calls.log");
+        let fake = write_fake_agy(
+            dir.path(),
+            "fake-agy-failover",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+model = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--model=")), "")
+msg = json.loads(sys.stdin.readline())
+content = msg["message"]["content"]
+with open({calls_log:?}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{model}}\n")
+if "case=non-quota" in content:
+    print(json.dumps({{"event": "result", "result": {{"status": "ERROR", "error": "invalid JSON schema"}}}}))
+    sys.exit(1)
+if "case=both-quota" in content:
+    print(json.dumps({{"event": "result", "result": {{"status": "ERROR", "error": "HTTP 429 Too Many Requests"}}}}))
+    sys.exit(1)
+if model == "primary-model":
+    if "item=ok" in content:
+        print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "primary-ok"}}}}))
+    else:
+        print(json.dumps({{"event": "result", "result": {{"status": "ERROR", "error": "model quota exceeded"}}}}))
+        sys.exit(1)
+elif model == "backup-model":
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": f"backup-answer:{{content}}"}}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{"status": "ERROR", "error": f"unexpected model {{model}}"}}}}))
+    sys.exit(1)
+"#,
+                calls_log = calls_log.to_string_lossy()
+            ),
+        );
+
+        let reset_log = || {
+            let _ = std::fs::remove_file(&calls_log);
+        };
+        let call_count = || {
+            std::fs::read_to_string(&calls_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 1. Live config reload: start WITHOUT fallbackDriver -> quota fails without retry.
+        let cfg_path = dir.path().join("config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "llm": {
+                    "defaultDriver": "agy",
+                    "defaultModel": "primary-model",
+                    "binary": fake,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg1 = CantConfig::load_from(&cfg_path);
+        let backend1 = Backend::from_config(cfg1.validated_llm().unwrap());
+        reset_log();
+        let no_fb = ask(&backend1, &json!({ "prompt": "hello" })).await.unwrap();
+        assert_eq!(no_fb["ok"], false);
+        assert_eq!(no_fb["model"], "primary-model");
+        assert!(no_fb.get("failover").is_none());
+        assert_eq!(call_count(), 1);
+
+        // Update config.json live with fallbackDriver + fallbackModel -> next call fails over ONCE!
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "llm": {
+                    "defaultDriver": "agy",
+                    "defaultModel": "primary-model",
+                    "fallbackDriver": "agy",
+                    "fallbackModel": "backup-model",
+                    "binary": fake,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg2 = CantConfig::load_from(&cfg_path);
+        let backend = Backend::from_config(cfg2.validated_llm().unwrap());
+
+        reset_log();
+        let ok = ask(&backend, &json!({ "prompt": "hello" })).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["driver"], "agy");
+        assert_eq!(ok["model"], "backup-model");
+        assert_eq!(ok["failover"], true);
+        assert_eq!(
+            ok["fallbackFrom"],
+            json!({ "driver": "agy", "model": "primary-model" })
+        );
+        assert_eq!(ok["value"], "backup-answer:hello");
+        assert_eq!(call_count(), 2);
+
+        // 2. Non-quota error MUST NOT trigger failover (exactly 1 attempt).
+        reset_log();
+        let non_quota = ask(&backend, &json!({ "prompt": "case=non-quota" }))
+            .await
+            .unwrap();
+        assert_eq!(non_quota["ok"], false);
+        assert_eq!(non_quota["model"], "primary-model");
+        assert!(non_quota.get("failover").is_none());
+        assert_eq!(call_count(), 1);
+
+        // 3. Both primary and backup return 429 -> fails cleanly after 1 fallback attempt (2 total).
+        reset_log();
+        let both = ask(&backend, &json!({ "prompt": "case=both-quota" }))
+            .await
+            .unwrap();
+        assert_eq!(both["ok"], false);
+        assert_eq!(both["model"], "backup-model");
+        assert_eq!(both["failover"], true);
+        assert_eq!(
+            both["fallbackFrom"],
+            json!({ "driver": "agy", "model": "primary-model" })
+        );
+        assert_eq!(call_count(), 2);
+
+        // 4. Primary already equals backup (driver, model) -> MUST NOT self-retry (1 attempt).
+        reset_log();
+        let same = ask(
+            &backend,
+            &json!({ "prompt": "case=both-quota", "model": "backup-model" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(same["ok"], false);
+        assert_eq!(same["model"], "backup-model");
+        assert!(same.get("failover").is_none());
+        assert_eq!(call_count(), 1);
+
+        // 5. llm/map fails over only quota-exhausted items and preserves order and non-quota isolation.
+        reset_log();
+        let mapped = map(
+            &backend,
+            &json!({
+                "prompt": "classify",
+                "items": ["item=ok", "item=quota", "case=non-quota"],
+                "concurrency": 2
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mapped["total"], 3);
+        assert_eq!(mapped["succeeded"], 2);
+        assert_eq!(mapped["failed"], 1);
+        let rows = mapped["results"].as_array().unwrap();
+        assert_eq!(rows[0]["ok"], true);
+        assert_eq!(rows[0]["value"], "primary-ok");
+        assert!(rows[0].get("failover").is_none());
+        assert_eq!(rows[1]["ok"], true);
+        assert_eq!(rows[1]["driver"], "agy");
+        assert_eq!(rows[1]["model"], "backup-model");
+        assert_eq!(rows[1]["failover"], true);
+        assert!(rows[1]["value"]
+            .as_str()
+            .unwrap()
+            .contains("backup-answer:"));
+        assert_eq!(rows[2]["ok"], false);
+        assert!(rows[2].get("failover").is_none());
+        assert_eq!(call_count(), 4);
+
+        // 6. Schema compatibility is never silently ignored when failing over from agy -> pi.
+        let pi_fb_backend = Backend::from_config(&LlmConfig {
+            default_driver: Some(LlmDriver::Agy),
+            default_model: Some("primary-model".into()),
+            fallback_driver: Some(LlmDriver::Pi),
+            fallback_model: Some("openai-codex/gpt-6-luna".into()),
+            binary: Some(fake),
+            ..Default::default()
+        });
+        reset_log();
+        let bad_schema = ask(
+            &pi_fb_backend,
+            &json!({
+                "prompt": "structured",
+                "schema": { "type": "object", "properties": { "a": { "type": "integer" } } }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_schema["ok"], false);
+        assert_eq!(bad_schema["error"]["kind"], "schema");
+        assert_eq!(bad_schema["driver"], "pi");
+        assert_eq!(bad_schema["failover"], true);
+        assert_eq!(call_count(), 1);
     }
 }

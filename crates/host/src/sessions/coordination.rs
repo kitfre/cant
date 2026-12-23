@@ -373,68 +373,7 @@ fn render_reports(notice: &Coordination) -> Option<String> {
 pub(super) const QUOTA_PAUSE: &str =
     "Provider quota exhausted; coordination paused until resume or sessions/set-model";
 
-/// Protocol errors may wrap a provider diagnostic in transport details. In
-/// assistant output accept only an error line, never a mention in prose.
-fn is_quota_exhausted(error: Option<&str>, text: &str) -> bool {
-    use std::sync::LazyLock;
-    const DIAGNOSTIC: &str = concat!(
-        r"(?:individual quota reached|quota (?:reached|exceeded)|insufficient_quota|",
-        r"(?:you (?:have )?)?exceeded your current quota|rate[ _-]limit[ _-]exceeded|",
-        r"(?:\d+[- ]hour )?(?:third-party )?usage limit reached|you(?:'|’| ha)ve hit your usage limit|",
-        r"too many requests|(?:http(?:/\d(?:\.\d)?)?|status(?: code)?|code|error)[\s\x22:=]+429)\b"
-    );
-    static PROTOCOL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(&format!(
-            r"(?i)\b{DIAGNOSTIC}|(?:^|:\s*)429\b|\(429\)\s*$|\busageLimitExceeded\b"
-        ))
-        .unwrap()
-    });
-    static WARNING: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(&format!(
-            r"(?i)^(?:(?:⚠️?\s*|(?:api )?error:\s*){DIAGNOSTIC}(?:[.:!…,;].*|\s+too many requests)?|{DIAGNOSTIC}(?:\s+too many requests)?[.!…]*)$"
-        ))
-        .unwrap()
-    });
-    let line = text.trim();
-    error.is_some_and(|e| PROTOCOL.is_match(e))
-        || (line.len() <= 512 && !line.contains('\n') && WARNING.is_match(line))
-}
-
-#[test]
-fn quota_classifier_distinguishes_provider_lines_from_discussion() {
-    for line in [
-        "⚠ Individual quota reached...",
-        "⚠ 5-hour third-party usage limit reached. Resets later.",
-        "insufficient_quota",
-        "Error: rate limit exceeded",
-        "quota exceeded",
-        "HTTP 429 Too Many Requests",
-    ] {
-        assert!(is_quota_exhausted(None, line), "{line}");
-        assert!(is_quota_exhausted(Some(&format!("provider: {line}")), ""));
-    }
-    for error in [
-        "agy ACP session/prompt: Resource exhausted (429)",
-        "Codex turn failed: You’ve hit your usage limit",
-        "Codex turn failed: 429 Too Many Requests",
-        "Codex turn failed: 429",
-    ] {
-        assert!(is_quota_exhausted(Some(error), ""), "{error}");
-    }
-    for text in [
-        "HTTP 429 is our retry case",
-        "HTTP 429: the retry example is documented.",
-        "Quota exceeded. I added a test for this message.",
-        "Documented quota exceeded and rate limit exceeded.",
-        "⚠ Test HTTP 429 handling",
-        "Error: tests expected insufficient_quota",
-        "Here is the output:\n⚠ Individual quota reached",
-        "quota exceeded checks passed",
-        "HTTP 4290",
-    ] {
-        assert!(!is_quota_exhausted(None, text), "{text}");
-    }
-}
+pub(crate) use crate::quota::is_quota_exhausted;
 
 impl SessionManager {
     pub(super) fn is_recovering(&self, id: &str) -> bool {
@@ -860,6 +799,56 @@ impl SessionManager {
         end: TurnEnd,
         post: impl FnOnce(&str, Recipients<'_>) -> Vec<DeliveryReport>,
     ) -> Result<(), String> {
+        self.finalize_turn_with_note(id, stamp, end, None, post)
+    }
+
+    /// Release a quota-exhausted primary turn claim before switching to a backup
+    /// model and retrying the prompt. Suppresses room replies, assistant history,
+    /// and transient `Idle` transitions so the retry appears seamless.
+    pub(super) fn finalize_turn_for_failover(
+        &self,
+        id: &str,
+        stamp: TurnStamp,
+        metrics: Option<cant_protocol::daemon::TurnMetrics>,
+    ) -> Result<(), String> {
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return Err("Daemon stopping".into());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner
+            .sessions
+            .get(id)
+            .filter(|e| e.runtime.owns(stamp) && e.runtime.active())
+            .ok_or("Turn no longer active")?;
+        let context_usage = entry.summary.context_usage.clone();
+        if let Some(store) = &self.store {
+            store.commit(StoreOp::ReleaseTurnClaim {
+                session_id: id.into(),
+                turn_seq: stamp.seq,
+                epoch: store.daemon_epoch_id().into(),
+                status: SessionStatus::Running,
+                clear_interrupted: false,
+                error: None,
+                context_usage,
+            })?;
+        }
+        let entry = inner.sessions.get_mut(id).unwrap();
+        entry.runtime.turn = TurnState::Idle;
+        if let Some(metrics) = metrics {
+            entry.summary.last_turn_metrics = Some(metrics);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finalize_turn_with_note(
+        &self,
+        id: &str,
+        stamp: TurnStamp,
+        end: TurnEnd,
+        quota_note: Option<&str>,
+        post: impl FnOnce(&str, Recipients<'_>) -> Vec<DeliveryReport>,
+    ) -> Result<(), String> {
         let policy = self.context_config_policy();
         let mut guard = self.gate();
         if !self.continuing(&mut guard) {
@@ -886,7 +875,10 @@ impl SessionManager {
             } else {
                 ""
             };
-            Some(format!("{QUOTA_PAUSE}{code}"))
+            match quota_note {
+                Some(note) => Some(format!("{QUOTA_PAUSE}{code}; {}", redact(note.into()))),
+                None => Some(format!("{QUOTA_PAUSE}{code}")),
+            }
         } else {
             error.map(redact)
         };

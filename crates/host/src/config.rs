@@ -82,6 +82,9 @@ pub struct CantConfig {
     /// Pure sub-LM calls (`llm/ask`, `llm/map`) through an isolated backend.
     #[serde(default, skip_serializing_if = "LlmConfig::is_empty")]
     pub llm: LlmConfig,
+    /// Managed session settings (including optional single-backup quota failover).
+    #[serde(default, skip_serializing_if = "SessionsConfig::is_empty")]
+    pub sessions: SessionsConfig,
     /// Durable context frame log, observation masking, and per-harness auto-rotation.
     #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
     pub context: ContextConfig,
@@ -89,10 +92,14 @@ pub struct CantConfig {
     /// authorize a pool (or write defaults back) after a failed parse.
     #[serde(skip)]
     pub pool_parse_error: bool,
-    /// Set when `config.json` could not be read or its `llm` subsection failed to parse.
+    /// Set when `config.json` could not be read or its `llm` subsection failed to parse/validate.
     /// Refuses `llm/*` calls and prevents `save_to` from overwriting a malformed config.
     #[serde(skip)]
     pub llm_parse_error: bool,
+    /// Set when `config.json` could not be read or its `sessions` subsection failed to parse/validate.
+    /// Disables automatic session failover safely and prevents `save_to` from overwriting a malformed config.
+    #[serde(skip)]
+    pub sessions_parse_error: bool,
     /// Set when `config.json` could not be read or its `context` subsection failed to parse/validate.
     /// Disables automatic rotation safely and prevents `save_to` from overwriting a malformed config.
     #[serde(skip)]
@@ -332,6 +339,35 @@ impl TryFrom<String> for LlmDriver {
     }
 }
 
+const MAX_CONFIG_MODEL_BYTES: usize = 128;
+
+fn validate_model_string(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{field} must be non-empty"));
+    }
+    if trimmed.len() > MAX_CONFIG_MODEL_BYTES {
+        return Err(format!("{field} exceeds {MAX_CONFIG_MODEL_BYTES} bytes"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{field} must not start with '-'"));
+    }
+    Ok(())
+}
+
+fn is_valid_pi_llm_model(model: &str) -> bool {
+    model.contains('/')
+        && model.split('/').all(|part| {
+            part.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+
 /// Operator overrides for `llm/*`; every value is clamped to the capability's hard bounds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -342,6 +378,12 @@ pub struct LlmConfig {
     /// Model for the default driver only; switching drivers uses the other driver's own default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Optional single backup driver used when a primary `llm/ask` or `llm/map` turn hits quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_driver: Option<LlmDriver>,
+    /// Optional backup model for `fallback_driver` (defaults to `fallback_driver`'s native model).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_model: Option<String>,
     /// Ceiling for `llm/map` concurrency (default and hard maximum: 4 and 8).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<usize>,
@@ -357,9 +399,70 @@ impl LlmConfig {
     pub fn is_empty(&self) -> bool {
         self.default_driver.is_none()
             && self.default_model.is_none()
+            && self.fallback_driver.is_none()
+            && self.fallback_model.is_none()
             && self.max_concurrency.is_none()
             && self.default_timeout_seconds.is_none()
             && self.binary.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref model) = self.fallback_model {
+            let Some(driver) = self.fallback_driver else {
+                return Err("llm.fallbackModel requires llm.fallbackDriver".into());
+            };
+            validate_model_string("llm.fallbackModel", model)?;
+            if driver == LlmDriver::Pi && !is_valid_pi_llm_model(model.trim()) {
+                return Err(
+                    "llm.fallbackModel requires an exact provider/model ID when llm.fallbackDriver is 'pi'"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Single backup driver and model for automatic managed-session quota failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionFallbackConfig {
+    pub driver: String,
+    pub model: String,
+}
+
+impl SessionFallbackConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(self.driver.as_str(), "agy" | "pi" | "codex") {
+            return Err(format!(
+                "sessions.fallback.driver must be 'agy', 'pi', or 'codex' (got '{}')",
+                self.driver
+            ));
+        }
+        validate_model_string("sessions.fallback.model", &self.model)?;
+        Ok(())
+    }
+}
+
+/// Managed session settings (`sessions` section in `config.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionsConfig {
+    /// Optional single backup driver/model for automatic failover on quota exhaustion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<SessionFallbackConfig>,
+}
+
+impl SessionsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.fallback.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref fallback) = self.fallback {
+            fallback.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -834,7 +937,11 @@ impl CantConfig {
             return Self::invalid();
         }
         if let Ok(config) = serde_json::from_str::<Self>(text) {
-            if config.context.validate().is_ok() && config.persistence.validate().is_ok() {
+            if config.llm.validate().is_ok()
+                && config.sessions.validate().is_ok()
+                && config.context.validate().is_ok()
+                && config.persistence.validate().is_ok()
+            {
                 return config;
             }
         }
@@ -862,9 +969,18 @@ impl CantConfig {
             || fields
                 .get("poolDir")
                 .is_some_and(|v| serde_json::from_value::<Option<PathBuf>>(v.clone()).is_err());
-        let llm_bad = fields
-            .get("llm")
-            .is_some_and(|v| serde_json::from_value::<LlmConfig>(v.clone()).is_err());
+        let llm_bad = fields.get("llm").is_some_and(|v| {
+            serde_json::from_value::<LlmConfig>(v.clone())
+                .map_err(|_| ())
+                .and_then(|c| c.validate().map_err(|_| ()))
+                .is_err()
+        });
+        let sessions_bad = fields.get("sessions").is_some_and(|v| {
+            serde_json::from_value::<SessionsConfig>(v.clone())
+                .map_err(|_| ())
+                .and_then(|s| s.validate().map_err(|_| ()))
+                .is_err()
+        });
         let context_bad = fields.get("context").is_some_and(|v| {
             serde_json::from_value::<ContextConfig>(v.clone())
                 .map_err(|_| ())
@@ -884,17 +1000,22 @@ impl CantConfig {
         if llm_bad {
             fields.remove("llm");
         }
+        if sessions_bad {
+            fields.remove("sessions");
+        }
         if context_bad {
             fields.remove("context");
         }
         if persistence_bad {
             fields.remove("persistence");
         }
-        let any_known_bad = pool_bad || llm_bad || context_bad || persistence_bad || language_bad;
+        let any_known_bad =
+            pool_bad || llm_bad || sessions_bad || context_bad || persistence_bad || language_bad;
         if !any_known_bad {
             fields.remove("pool");
             fields.remove("poolDir");
             fields.remove("llm");
+            fields.remove("sessions");
             fields.remove("context");
             fields.remove("persistence");
         }
@@ -902,6 +1023,7 @@ impl CantConfig {
             Ok(mut config) => {
                 config.pool_parse_error = pool_bad || !any_known_bad;
                 config.llm_parse_error = llm_bad || !any_known_bad;
+                config.sessions_parse_error = sessions_bad || !any_known_bad;
                 config.context_parse_error = context_bad || !any_known_bad;
                 config.persistence_parse_error = persistence_bad || !any_known_bad;
                 config.language_parse_error = language_bad || !any_known_bad;
@@ -917,6 +1039,7 @@ impl CantConfig {
             language_parse_error: true,
             pool_parse_error: true,
             llm_parse_error: true,
+            sessions_parse_error: true,
             context_parse_error: true,
             persistence_parse_error: true,
             ..Self::default()
@@ -926,6 +1049,7 @@ impl CantConfig {
     pub fn has_parse_errors(&self) -> bool {
         self.pool_parse_error
             || self.llm_parse_error
+            || self.sessions_parse_error
             || self.context_parse_error
             || self.persistence_parse_error
             || self.language_parse_error
@@ -954,7 +1078,22 @@ impl CantConfig {
         if self.llm_parse_error {
             return Err("Cant config is unreadable or has an invalid 'llm' section.".into());
         }
+        self.llm.validate()?;
         Ok(&self.llm)
+    }
+
+    pub fn validated_sessions(&self) -> Result<&SessionsConfig, String> {
+        if self.sessions_parse_error {
+            return Err("Cant config is unreadable or has an invalid 'sessions' section.".into());
+        }
+        self.sessions.validate()?;
+        Ok(&self.sessions)
+    }
+
+    pub fn validated_session_fallback(&self) -> Option<&SessionFallbackConfig> {
+        self.validated_sessions()
+            .ok()
+            .and_then(|s| s.fallback.as_ref())
     }
 
     /// Effective auto-rotation threshold for a driver, safely disabled if `context` config failed to parse.
@@ -1789,6 +1928,107 @@ mod tests {
             let parsed = CantConfig::from_json_str(bad);
             assert!(parsed.persistence_parse_error, "{bad}");
             assert!(parsed.has_parse_errors(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fallback_config_backwards_compat_round_trip_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        // 1. Existing configs without sessions.fallback or llm.fallback* load identically.
+        let legacy =
+            CantConfig::from_json_str(r#"{"workerDriver":"agy","llm":{"defaultDriver":"agy"}}"#);
+        assert!(!legacy.has_parse_errors());
+        assert_eq!(legacy.llm.fallback_driver, None);
+        assert_eq!(legacy.llm.fallback_model, None);
+        assert!(legacy.sessions.is_empty());
+        assert_eq!(legacy.validated_session_fallback(), None);
+
+        // 2. Valid llm.fallbackDriver without fallbackModel defaults cleanly, and full config round-trips.
+        let only_driver = CantConfig::from_json_str(r#"{"llm":{"fallbackDriver":"pi"}}"#);
+        assert!(!only_driver.has_parse_errors());
+        assert_eq!(only_driver.llm.fallback_driver, Some(LlmDriver::Pi));
+        assert_eq!(only_driver.llm.fallback_model, None);
+        assert!(only_driver.validated_llm().is_ok());
+
+        let full = CantConfig::from_json_str(
+            r#"{
+                "llm": {
+                    "defaultDriver": "agy",
+                    "defaultModel": "gemini-helium-low",
+                    "fallbackDriver": "pi",
+                    "fallbackModel": "openai-codex/gpt-6-luna"
+                },
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            }"#,
+        );
+        assert!(!full.has_parse_errors());
+        assert_eq!(full.llm.fallback_driver, Some(LlmDriver::Pi));
+        assert_eq!(
+            full.llm.fallback_model.as_deref(),
+            Some("openai-codex/gpt-6-luna")
+        );
+        let fb = full.validated_session_fallback().unwrap();
+        assert_eq!(fb.driver, "pi");
+        assert_eq!(fb.model, "openai-codex/gpt-6.3-astra");
+        let round_tripped: CantConfig =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(round_tripped.llm, full.llm);
+        assert_eq!(round_tripped.sessions, full.sessions);
+
+        // 3. Invalid llm fallback configs set llm_parse_error, block save, and preserve sessions.
+        for bad_llm in [
+            r#"{"llm":{"fallbackModel":"gemini-helium-medium"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+            r#"{"llm":{"fallbackDriver":"agy","fallbackModel":"   "},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+            r#"{"llm":{"fallbackDriver":"agy","fallbackModel":"bad\nmodel"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+            r#"{"llm":{"fallbackDriver":"agy","fallbackModel":"--flag"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi","fallbackModel":"no-provider-slash"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+            r#"{"llm":{"fallbackDriver":"codex"},"sessions":{"fallback":{"driver":"pi","model":"demo/backup"}}}"#,
+        ] {
+            std::fs::write(&path, bad_llm).unwrap();
+            let cfg = CantConfig::load_from(&path);
+            assert!(
+                cfg.llm_parse_error,
+                "expected llm_parse_error for {bad_llm}"
+            );
+            assert!(cfg.validated_llm().is_err(), "{bad_llm}");
+            assert!(
+                !cfg.sessions_parse_error,
+                "sessions should remain valid for {bad_llm}"
+            );
+            assert!(cfg.validated_session_fallback().is_some(), "{bad_llm}");
+            assert!(cfg.save_to(&path).is_err(), "{bad_llm}");
+        }
+
+        // 4. Invalid sessions.fallback configs set sessions_parse_error, block save, and preserve llm.
+        for bad_sessions in [
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"unknown","model":"demo/m"}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"pi","model":"   "}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"pi","model":"bad\u0007model"}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"agy","model":"--evil"}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"fallback":{"driver":"pi","model":"demo/m","extra":true}}}"#,
+            r#"{"llm":{"fallbackDriver":"pi"},"sessions":{"unknownKey":1}}"#,
+        ] {
+            std::fs::write(&path, bad_sessions).unwrap();
+            let cfg = CantConfig::load_from(&path);
+            assert!(
+                cfg.sessions_parse_error,
+                "expected sessions_parse_error for {bad_sessions}"
+            );
+            assert!(cfg.validated_sessions().is_err(), "{bad_sessions}");
+            assert_eq!(cfg.validated_session_fallback(), None, "{bad_sessions}");
+            assert!(
+                !cfg.llm_parse_error,
+                "llm should remain valid for {bad_sessions}"
+            );
+            assert!(cfg.validated_llm().is_ok(), "{bad_sessions}");
+            assert!(cfg.save_to(&path).is_err(), "{bad_sessions}");
         }
     }
 }

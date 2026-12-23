@@ -10,6 +10,7 @@ pub mod jobs;
 pub mod language;
 pub mod mcp;
 pub mod pool;
+pub(crate) mod quota;
 pub mod repl;
 pub mod runner_process;
 pub mod sessions;

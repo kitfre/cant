@@ -165,6 +165,7 @@ struct Handoff {
     init: Ticket,
     pending: Vec<Admitted>,
     overflow: Reservations,
+    failover_origin: Option<String>,
 }
 
 enum SessionCommand {
@@ -173,6 +174,7 @@ enum SessionCommand {
         source_seq: Option<u64>,
         prompt: String,
         audience: TurnAudience,
+        failover_attempted: bool,
     },
     SetModel {
         driver: Option<InteractiveDriver>,
@@ -705,6 +707,8 @@ pub struct SessionManager {
     compaction_config_roots: std::sync::RwLock<compaction::CompactionConfigRoots>,
     compaction_ceilings: Mutex<CompactionCeilingState>,
     #[cfg(test)]
+    config_path_override: std::sync::RwLock<Option<PathBuf>>,
+    #[cfg(test)]
     context_config_override: std::sync::RwLock<Option<crate::config::ContextConfig>>,
     session_pins: Mutex<HashMap<String, PinRegistration>>,
     strict_imports: Mutex<HashSet<String>>,
@@ -977,11 +981,18 @@ impl SessionManager {
             ),
             compaction_ceilings: Mutex::new(compaction_ceilings),
             #[cfg(test)]
+            config_path_override: std::sync::RwLock::new(None),
+            #[cfg(test)]
             context_config_override: std::sync::RwLock::new(None),
             session_pins: Mutex::new(HashMap::new()),
             strict_imports: Mutex::new(strict_imports),
             inner: Mutex::new(sessions_inner),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config_path_override(&self, path: Option<PathBuf>) {
+        *self.config_path_override.write().unwrap() = path;
     }
 
     #[cfg(test)]
@@ -1000,6 +1011,10 @@ impl SessionManager {
 
     pub(crate) fn context_config_policy(&self) -> crate::config::CantConfig {
         #[cfg(test)]
+        if let Some(path) = self.config_path_override.read().unwrap().clone() {
+            return crate::config::CantConfig::load_from(&path);
+        }
+        #[cfg(test)]
         if let Some(ctx) = self.context_config_override.read().unwrap().clone() {
             return crate::config::CantConfig {
                 context: ctx,
@@ -1007,6 +1022,247 @@ impl SessionManager {
             };
         }
         crate::config::CantConfig::load()
+    }
+
+    fn resolve_quota_failover(
+        &self,
+        session_id: &str,
+        current_driver: InteractiveDriver,
+        active_observed_model: Option<&str>,
+    ) -> Result<Option<(InteractiveDriver, String)>, String> {
+        let cfg = self.context_config_policy();
+        let Some(fallback) = cfg.validated_session_fallback() else {
+            return Ok(None);
+        };
+        let target_driver = InteractiveDriver::from_name(&fallback.driver)?;
+        let target_model = fallback.model.trim().to_string();
+        let inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get(session_id) else {
+            return Ok(None);
+        };
+        if target_driver == current_driver
+            && (entry.summary.model.as_deref() == Some(target_model.as_str())
+                || active_observed_model == Some(target_model.as_str()))
+        {
+            return Ok(None);
+        }
+        let switched = (target_driver != current_driver).then_some(target_driver);
+        if entry.imported_through.is_some() && switched.is_some() {
+            return Err("cannot switch native drivers for an imported conversation".into());
+        }
+        self.check_janet_entry(&entry.summary, switched)?;
+        Ok(Some((target_driver, target_model)))
+    }
+
+    fn emit_failover_activity(
+        &self,
+        session_id: &str,
+        turn_seq: u64,
+        from_driver: &str,
+        from_model: Option<&str>,
+        to_driver: &str,
+        to_model: &str,
+    ) {
+        let summary = format!(
+            "Auto-switched to backup {to_driver}/{to_model} after {from_driver} quota exhaustion"
+        );
+        let output = match from_model {
+            Some(m) if !m.is_empty() => format!(
+                "Primary {from_driver}/{m} hit provider quota; switched to backup {to_driver}/{to_model} and retried turn."
+            ),
+            _ => format!(
+                "Primary {from_driver} hit provider quota; switched to backup {to_driver}/{to_model} and retried turn."
+            ),
+        };
+        let call_id = format!("failover-{turn_seq}");
+        if let Some(store) = &self.store {
+            store.send(StoreOp::InsertActivity {
+                session_id: session_id.to_owned(),
+                turn_seq,
+                call_id: Some(call_id.clone()),
+                kind: "model_failover".into(),
+                summary: summary.clone(),
+                code: None,
+                language: None,
+                output: Some(output.clone()),
+                display: None,
+                is_error: false,
+                timestamp_ms: now_ms(),
+            });
+        }
+        self.emit(
+            session_id,
+            DaemonEvent::SessionActivity {
+                session_id: session_id.to_owned(),
+                summary,
+                active: false,
+                call_id: Some(call_id),
+                tool_name: Some("model_failover".into()),
+                code: None,
+                language: None,
+                output: Some(output),
+                display: None,
+            },
+        );
+    }
+
+    fn pause_with_quota_error(
+        &self,
+        session_id: &str,
+        generation: u64,
+        status: SessionStatus,
+        error: String,
+    ) {
+        let policy = self.context_config_policy();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner
+            .sessions
+            .get_mut(session_id)
+            .filter(|e| e.runtime.generation == generation)
+        else {
+            return;
+        };
+        entry.runtime.auto_paused = true;
+        entry.pending_rotation = None;
+        entry.summary.status = status;
+        entry.summary.last_error = Some(redact(error));
+        Self::enrich_summary_with(
+            &policy,
+            &mut entry.summary,
+            entry.imported_through.is_some(),
+        );
+        entry.persist(self.store.as_deref());
+        self.publish_summary(entry);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn perform_quota_failover_handoff(
+        mgr: &Arc<Self>,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_seq: u64,
+        current_driver: InteractiveDriver,
+        target_driver: InteractiveDriver,
+        target_model: String,
+        quota_code: &str,
+        retry_cmd: SessionCommand,
+        proc: InteractiveBackend,
+        push_guard: Option<PushGuard>,
+        stop: &CancellationToken,
+        ticket: Ticket,
+        cmd_rx: &mut mpsc::Receiver<Admitted>,
+    ) {
+        let _ = proc.shutdown().await;
+        drop(push_guard);
+        let ctx_cfg = mgr.context_config_policy();
+        let mut gate = mgr.gate();
+        if !mgr.continuing(&mut gate) {
+            return;
+        }
+        let switched_driver = (target_driver != current_driver).then_some(target_driver);
+        let (prev_state, overflow) = {
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(session_id) else {
+                return;
+            };
+            if entry.runtime.generation != runtime_gen
+                || stop.is_cancelled()
+                || entry.summary.status == SessionStatus::Stopped
+            {
+                return;
+            }
+            let Some(live) = entry.runtime.take_live() else {
+                return;
+            };
+            let prev_state = (
+                entry.summary.driver.clone(),
+                entry.summary.model.clone(),
+                entry.driver_handle_json.clone(),
+                entry.resume_mode.clone(),
+                entry.summary.resume_mode,
+                entry.summary.available_models.clone(),
+            );
+            entry.summary.status = SessionStatus::Hibernated;
+            entry.change_model(switched_driver, target_model.clone());
+            Self::enrich_summary_with(
+                &ctx_cfg,
+                &mut entry.summary,
+                entry.imported_through.is_some(),
+            );
+            entry.persist(mgr.store.as_deref());
+            (prev_state, live.overflow)
+        };
+        let mut saved = Reservations::new();
+        saved.push_back(mgr.admitted(session_id, retry_cmd));
+        while let Ok(command) = cmd_rx.try_recv() {
+            saved.push_back(command);
+        }
+        for command in overflow {
+            saved.push_back(command);
+        }
+        let origin_desc = format!(
+            "{} -> {}/{}",
+            current_driver.name(),
+            target_driver.name(),
+            target_model
+        );
+        let handoff = Handoff {
+            init: ticket,
+            pending: Vec::new(),
+            overflow: saved,
+            failover_origin: Some(origin_desc),
+        };
+        match mgr.resume_locked(session_id, WakeIntent::Internal, Some(handoff)) {
+            Ok(_) => {
+                mgr.emit_failover_activity(
+                    session_id,
+                    turn_seq,
+                    current_driver.name(),
+                    prev_state.1.as_deref(),
+                    target_driver.name(),
+                    &target_model,
+                );
+            }
+            Err(err) => {
+                let (prev_driver, prev_model, prev_handle, prev_rm, prev_summary_rm, prev_models) =
+                    prev_state;
+                let msg = format!(
+                    "{}{quota_code}; auto-failover to {}/{} failed: {}",
+                    coordination::QUOTA_PAUSE,
+                    target_driver.name(),
+                    target_model,
+                    redact(err)
+                );
+                let snapshot = {
+                    let mut inner = mgr.inner.lock().unwrap();
+                    inner
+                        .sessions
+                        .get_mut(session_id)
+                        .filter(|e| e.runtime.generation == runtime_gen && e.runtime.live.is_none())
+                        .map(|entry| {
+                            entry.summary.driver = prev_driver;
+                            entry.summary.model = prev_model;
+                            entry.set_driver_handle(prev_handle);
+                            entry.resume_mode = prev_rm;
+                            entry.summary.resume_mode = prev_summary_rm;
+                            entry.summary.available_models = prev_models;
+                            entry.summary.status = SessionStatus::Error;
+                            entry.runtime.auto_paused = true;
+                            entry.summary.last_error = Some(msg);
+                            Self::enrich_summary_with(
+                                &ctx_cfg,
+                                &mut entry.summary,
+                                entry.imported_through.is_some(),
+                            );
+                            entry.persist(mgr.store.as_deref());
+                            entry.summary.clone()
+                        })
+                };
+                if let Some(summary) = snapshot {
+                    mgr.publish_snapshot(summary);
+                }
+            }
+        }
     }
 
     fn enrich_summary_with(
@@ -1395,6 +1651,7 @@ impl SessionManager {
                 init: ticket,
                 pending: Vec::new(),
                 overflow,
+                failover_origin: None,
             };
             if mgr
                 .resume_locked(session_id, WakeIntent::Internal, Some(handoff))
@@ -2701,6 +2958,7 @@ impl SessionManager {
                         source_seq: None,
                         prompt: turn.text.clone(),
                         audience,
+                        failover_attempted: false,
                     })
                 }
                 _ => intent
@@ -2868,7 +3126,7 @@ impl SessionManager {
             self.comms
                 .register_workbench_skills(&session_id, channel, skills);
         }
-        let (summary, generation, inbox, init) = {
+        let (summary, generation, inbox, init, failover_origin) = {
             let mut inner = self.inner.lock().unwrap();
             let (retry, handoff) = match mode {
                 LaunchMode::Resume { retry, handoff, .. } => (retry, handoff),
@@ -2906,10 +3164,11 @@ impl SessionManager {
             let inbox = entry
                 .runtime
                 .attach(retry.map(|cmd| self.admitted(&session_id, cmd)));
-            let init = if let Some(Handoff {
+            let (init, failover_origin) = if let Some(Handoff {
                 init,
                 pending,
                 overflow,
+                failover_origin,
             }) = handoff
             {
                 // The old bounded inbox is fenced and the new one still private.
@@ -2931,9 +3190,12 @@ impl SessionManager {
                     live.overflow_ready.notify_one();
                 }
                 init.set(DrainPhase::Initializing, None);
-                init
+                (init, failover_origin)
             } else {
-                self.drain.ticket(&session_id, DrainPhase::Initializing)
+                (
+                    self.drain.ticket(&session_id, DrainPhase::Initializing),
+                    None,
+                )
             };
             if let Some(saved) = adopted_handoff.filter(|q| !q.is_empty()) {
                 let live = entry.runtime.live.as_mut().unwrap();
@@ -2952,7 +3214,13 @@ impl SessionManager {
             self.jobs.register_managed(&session_id);
             self.comms
                 .register_managed(&session_id, entry.summary.channel_id.as_deref());
-            (entry.summary.clone(), entry.runtime.generation, inbox, init)
+            (
+                entry.summary.clone(),
+                entry.runtime.generation,
+                inbox,
+                init,
+                failover_origin,
+            )
         };
         self.ensure_channel_router();
         self.comms.coordination_ready.notify_one();
@@ -2975,6 +3243,7 @@ impl SessionManager {
             (inbox, init),
             push_guard,
             is_resume,
+            failover_origin,
         ));
         Ok(summary)
     }
@@ -3095,6 +3364,7 @@ impl SessionManager {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_session(
         exit: RuntimeExit,
         summary: SessionSummary,
@@ -3103,6 +3373,7 @@ impl SessionManager {
         (inbox, init): (Inbox, Ticket),
         mut push_guard: Option<PushGuard>,
         is_resume: bool,
+        failover_origin: Option<String>,
     ) {
         let mgr = &exit.sessions;
         let runtime_gen = exit.generation;
@@ -3132,6 +3403,22 @@ impl SessionManager {
         let init_outcome = match proc.initialize(&cwd_path, &spawn_env, &stop).await {
             Ok(outcome) => outcome,
             Err(err) => {
+                let err = if let Some(origin) = failover_origin {
+                    let msg = format!(
+                        "{}; auto-failover ({origin}) failed: {}",
+                        coordination::QUOTA_PAUSE,
+                        redact(err)
+                    );
+                    mgr.pause_with_quota_error(
+                        &session_id,
+                        runtime_gen,
+                        SessionStatus::Error,
+                        msg.clone(),
+                    );
+                    msg
+                } else {
+                    err
+                };
                 exit.fail(proc, push_guard, &stop, err, None).await;
                 return;
             }
@@ -3329,27 +3616,33 @@ impl SessionManager {
         let syntax = mgr.language.prompt_syntax();
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
 
+        let mut immediate_cmd: Option<Admitted> = None;
+
         loop {
             let Admitted {
                 command: cmd,
                 ticket,
-            } = tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                _ = proc.child().wait(), if mgr.pool.subscribe().is_ok() => {
-                    let stderr = proc.shutdown().await;
-                    drop(push_guard);
-                    mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Error(enrich_error("Session process exited".into(), &stderr)));
-                    return;
+            } = if let Some(cmd) = immediate_cmd.take() {
+                cmd
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = proc.child().wait(), if mgr.pool.subscribe().is_ok() => {
+                        let stderr = proc.shutdown().await;
+                        drop(push_guard);
+                        mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Error(enrich_error("Session process exited".into(), &stderr)));
+                        return;
+                    }
+                    maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                        Some(c) => c,
+                        None => break,
+                    },
+                    _ = overflow_ready.notified() => match mgr.take_overflow(&session_id, runtime_gen, &mut cmd_rx) {
+                        Some(c) => c,
+                        None => continue,
+                    },
                 }
-                maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                    Some(c) => c,
-                    None => break,
-                },
-                _ = overflow_ready.notified() => match mgr.take_overflow(&session_id, runtime_gen, &mut cmd_rx) {
-                    Some(c) => c,
-                    None => continue,
-                },
             };
 
             if !mgr.continuing(&mut mgr.gate()) {
@@ -3364,6 +3657,7 @@ impl SessionManager {
                                 prompt,
                                 source_seq: kind.source_seq(),
                                 audience: kind.audience(),
+                                failover_attempted: false,
                             },
                             Some((seq, kind)),
                         ),
@@ -3394,7 +3688,9 @@ impl SessionManager {
                     prompt,
                     audience,
                     source_seq,
+                    failover_attempted,
                 } => {
+                    let original_prompt = prompt.clone();
                     while cancel_rx.try_recv().is_ok() {}
                     let is_manual_compact_turn = compaction::is_manual_compact_prompt(&prompt);
                     if is_manual_compact_turn {
@@ -3762,14 +4058,210 @@ impl SessionManager {
                         Ok(()) => {
                             let metrics =
                                 timing.finish(Instant::now(), turn_seq, pending_init_ms.take());
-                            let (text, _, error) = turn_outcome.unwrap_or_default();
+                            let (text, stop_reason, error) = turn_outcome.unwrap_or_default();
+                            let cancelled = stop.is_cancelled()
+                                || stop_reason.eq_ignore_ascii_case("cancelled");
+                            let quota = !cancelled
+                                && crate::quota::is_quota_exhausted(error.as_deref(), &text);
+                            let mut quota_note: Option<String> = None;
+
+                            if quota && !failover_attempted && !recovery {
+                                let code = if error.as_deref().is_some_and(|e| e.contains("429")) {
+                                    " (429)"
+                                } else {
+                                    ""
+                                };
+                                match mgr.resolve_quota_failover(
+                                    &session_id,
+                                    current_driver,
+                                    active_observed_model.as_deref(),
+                                ) {
+                                    Ok(Some((target_driver, target_model))) => {
+                                        if mgr
+                                            .finalize_turn_for_failover(
+                                                &session_id,
+                                                stamp,
+                                                Some(metrics.clone()),
+                                            )
+                                            .is_err()
+                                        {
+                                            let _ = proc.shutdown().await;
+                                            drop(push_guard);
+                                            mgr.finish_runtime(
+                                                &session_id,
+                                                runtime_gen,
+                                                RuntimeEnd::Uncommitted(stamp),
+                                            );
+                                            return;
+                                        }
+                                        let retry_cmd = SessionCommand::Prompt {
+                                            source_seq,
+                                            prompt: original_prompt,
+                                            audience,
+                                            failover_attempted: true,
+                                        };
+                                        if target_driver == current_driver {
+                                            if let InteractiveBackend::Agy(agy) = &mut proc {
+                                                match agy.set_model(&target_model, &stop).await {
+                                                    Ok(outcome) => {
+                                                        let policy = mgr.context_config_policy();
+                                                        let prev_model = {
+                                                            let mut inner =
+                                                                mgr.inner.lock().unwrap();
+                                                            let Some(entry) =
+                                                                inner.sessions.get_mut(&session_id)
+                                                            else {
+                                                                return;
+                                                            };
+                                                            if entry.runtime.generation
+                                                                != runtime_gen
+                                                                || !entry.runtime.active()
+                                                            {
+                                                                return;
+                                                            }
+                                                            let prev_model = active_observed_model
+                                                                .clone()
+                                                                .or_else(|| {
+                                                                    entry.summary.model.clone()
+                                                                });
+                                                            if active_observed_model.as_ref()
+                                                                != Some(&outcome.model)
+                                                            {
+                                                                entry.summary.context_usage = None;
+                                                            }
+                                                            entry.sample_origin = None;
+                                                            peak_tracker.reset();
+                                                            active_observed_model =
+                                                                Some(outcome.model.clone());
+                                                            entry.summary.model =
+                                                                Some(outcome.model.clone());
+                                                            if !outcome.available_models.is_empty()
+                                                            {
+                                                                entry.summary.available_models =
+                                                                    outcome.available_models;
+                                                            }
+                                                            entry.runtime.auto_paused = false;
+                                                            entry.summary.last_error = None;
+                                                            Self::enrich_summary_with(
+                                                                &policy,
+                                                                &mut entry.summary,
+                                                                entry.imported_through.is_some(),
+                                                            );
+                                                            entry.persist(mgr.store.as_deref());
+                                                            mgr.publish_summary(entry);
+                                                            prev_model
+                                                        };
+                                                        mgr.emit_failover_activity(
+                                                            &session_id,
+                                                            turn_seq,
+                                                            current_driver.name(),
+                                                            prev_model.as_deref(),
+                                                            target_driver.name(),
+                                                            active_observed_model
+                                                                .as_deref()
+                                                                .unwrap_or(&target_model),
+                                                        );
+                                                        immediate_cmd = Some(
+                                                            mgr.admitted(&session_id, retry_cmd),
+                                                        );
+                                                        turns_on_handle =
+                                                            turns_on_handle.saturating_add(1);
+                                                        continue;
+                                                    }
+                                                    Err(SetModelError::Rejected(err)) => {
+                                                        let msg = format!(
+                                                            "{}{code}; auto-failover to {}/{} failed: {}",
+                                                            coordination::QUOTA_PAUSE,
+                                                            target_driver.name(),
+                                                            target_model,
+                                                            redact(err)
+                                                        );
+                                                        mgr.pause_with_quota_error(
+                                                            &session_id,
+                                                            runtime_gen,
+                                                            SessionStatus::Idle,
+                                                            msg,
+                                                        );
+                                                        continue;
+                                                    }
+                                                    Err(SetModelError::Transport(err)) => {
+                                                        let msg = format!(
+                                                            "{}{code}; auto-failover to {}/{} failed: {}",
+                                                            coordination::QUOTA_PAUSE,
+                                                            target_driver.name(),
+                                                            target_model,
+                                                            redact(err)
+                                                        );
+                                                        mgr.pause_with_quota_error(
+                                                            &session_id,
+                                                            runtime_gen,
+                                                            SessionStatus::Error,
+                                                            msg.clone(),
+                                                        );
+                                                        exit.fail(
+                                                            proc, push_guard, &stop, msg, None,
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Self::perform_quota_failover_handoff(
+                                            mgr,
+                                            &session_id,
+                                            runtime_gen,
+                                            turn_seq,
+                                            current_driver,
+                                            target_driver,
+                                            target_model,
+                                            code,
+                                            retry_cmd,
+                                            proc,
+                                            push_guard,
+                                            &stop,
+                                            ticket,
+                                            &mut cmd_rx,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        quota_note =
+                                            Some(format!("auto-failover unavailable: {err}"));
+                                    }
+                                }
+                            } else if quota && failover_attempted {
+                                let backup_model = active_observed_model
+                                    .clone()
+                                    .or_else(|| {
+                                        mgr.inner
+                                            .lock()
+                                            .unwrap()
+                                            .sessions
+                                            .get(&session_id)
+                                            .and_then(|e| e.summary.model.clone())
+                                    })
+                                    .unwrap_or_else(|| "default".into());
+                                quota_note = Some(format!(
+                                    "backup {}/{} also exhausted quota",
+                                    current_driver.name(),
+                                    backup_model
+                                ));
+                            }
+
                             let end = TurnEnd::Complete {
                                 metrics,
                                 text,
                                 error,
                             };
-                            let committed =
-                                mgr.finalize_turn(&session_id, stamp, end, |text, recipients| {
+                            let committed = mgr.finalize_turn_with_note(
+                                &session_id,
+                                stamp,
+                                end,
+                                quota_note.as_deref(),
+                                |text, recipients| {
                                     reply_channel.map_or_else(Vec::new, |room| {
                                         mgr.comms
                                             .send_message_with_position(
@@ -3783,7 +4275,8 @@ impl SessionManager {
                                             .map(|sent| sent.deliveries)
                                             .unwrap_or_default()
                                     })
-                                });
+                                },
+                            );
                             if committed.is_err() {
                                 let _ = proc.shutdown().await;
                                 drop(push_guard);
@@ -3883,6 +4376,50 @@ impl SessionManager {
                             }
                         }
                         Err(err) => {
+                            if !stop.is_cancelled()
+                                && !failover_attempted
+                                && !recovery
+                                && crate::quota::is_quota_exhausted(Some(&err), "")
+                            {
+                                if let Ok(Some((target_driver, target_model))) = mgr
+                                    .resolve_quota_failover(
+                                        &session_id,
+                                        current_driver,
+                                        active_observed_model.as_deref(),
+                                    )
+                                {
+                                    if mgr
+                                        .finalize_turn_for_failover(&session_id, stamp, None)
+                                        .is_ok()
+                                    {
+                                        let code = if err.contains("429") { " (429)" } else { "" };
+                                        let retry_cmd = SessionCommand::Prompt {
+                                            source_seq,
+                                            prompt: original_prompt,
+                                            audience,
+                                            failover_attempted: true,
+                                        };
+                                        Self::perform_quota_failover_handoff(
+                                            mgr,
+                                            &session_id,
+                                            runtime_gen,
+                                            turn_seq,
+                                            current_driver,
+                                            target_driver,
+                                            target_model,
+                                            code,
+                                            retry_cmd,
+                                            proc,
+                                            push_guard,
+                                            &stop,
+                                            ticket,
+                                            &mut cmd_rx,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
                             exit.fail(proc, push_guard, &stop, err, Some(stamp)).await;
                             return;
                         }
@@ -4021,6 +4558,7 @@ impl SessionManager {
                             init: ticket,
                             pending,
                             overflow,
+                            failover_origin: None,
                         };
                         match mgr.resume_locked(&session_id, WakeIntent::Internal, Some(handoff)) {
                             Ok(summary) => {

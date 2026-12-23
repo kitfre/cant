@@ -6740,6 +6740,7 @@ done
                     prompt: "task".into(),
                     source_seq: None,
                     audience: TurnAudience::Coordination,
+                    failover_attempted: false,
                 },
             ))
             .unwrap();
@@ -17666,5 +17667,678 @@ echo "2.3.4-mock"
             .await;
         assert_eq!(handshake.as_deref(), Some("3.0"));
         assert_eq!(fs::read_to_string(calls_log).unwrap().lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn managed_session_cross_driver_quota_failover_preserves_room_reply_and_emits_activity() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agy_log = dir.path().join("agy_prompts.log");
+        let agy_script = dir.path().join("mock_agy.sh");
+        fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *session/set_config_option*)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-helium-low\"}}]}}}}"
+            ;;
+        *)
+            printf '%s\n' "$line" >> '{}'
+            echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"⚠ Individual quota reached..."}}}}}}}}'
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            ;;
+    esac
+done
+"#,
+                agy_log.display()
+            ),
+        )
+        .unwrap();
+
+        let pi_args_log = dir.path().join("pi_args.log");
+        let pi_prompt_log = dir.path().join("pi_prompts.log");
+        let pi_script = dir.path().join("mock_pi.sh");
+        fs::write(
+            &pi_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{}'
+read -r init
+echo '{{"id":"init-1","type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi-fb","model":{{"provider":"openai-codex","id":"gpt-6.3-astra","contextWindow":200000}}}}}}'
+while read -r line; do
+    case "$line" in
+        *'"type":"prompt"'*)
+            printf '%s\n' "$line" >> '{}'
+            echo '{{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+            echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","delta":"backup-pi-reply"}}}}'
+            echo '{{"type":"message_end","message":{{"role":"assistant","provider":"openai-codex","model":"gpt-6.3-astra","stopReason":"stop","content":[{{"type":"text","text":"backup-pi-reply"}}],"usage":{{"totalTokens":500}}}}}}'
+            echo '{{"type":"agent_settled"}}'
+            ;;
+        *'"type":"get_session_stats"'*)
+            echo '{{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{{"contextUsage":{{"tokens":500,"contextWindow":200000}}}}}}'
+            ;;
+    esac
+done
+"#,
+                pi_args_log.display(),
+                pi_prompt_log.display()
+            ),
+        )
+        .unwrap();
+
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+        let mgr = Arc::new(SessionManager::with_store(
+            Arc::clone(&comms),
+            InteractiveLaunchConfig {
+                agy: super::agy_acp::AgyLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![agy_script.as_os_str().to_os_string()],
+                },
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![pi_script.as_os_str().to_os_string()],
+                },
+                ..Default::default()
+            },
+            Arc::clone(&store),
+        ));
+        mgr.set_config_path_override(Some(cfg_path));
+        mgr.start_channel_router();
+
+        let room = comms
+            .open_channel(
+                "human",
+                dir.path(),
+                crate::comms::OpenChannelOpts {
+                    name: Some("demo".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel;
+        let mut events = mgr.subscribe_events();
+        let started = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                channel: Some(room.id.clone()),
+                handle: Some("worker".into()),
+                model: Some("gemini-helium-low".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+        // Send a room message mentioning @worker: primary agy hits quota -> auto-switches to pi!
+        human_post(&mgr, &room.id, "@worker please solve this");
+
+        let mut saw_failover_activity = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let final_summary = loop {
+            let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("timed out waiting for failover completion")
+                .unwrap();
+            match ev {
+                DaemonEvent::SessionActivity {
+                    session_id,
+                    summary,
+                    tool_name,
+                    ..
+                } if session_id == started.id && tool_name.as_deref() == Some("model_failover") => {
+                    assert!(
+                        summary.contains("Auto-switched to backup pi/openai-codex/gpt-6.3-astra"),
+                        "summary={summary}"
+                    );
+                    saw_failover_activity = true;
+                }
+                DaemonEvent::SessionUpdated { session }
+                    if session.id == started.id
+                        && session.driver == "pi"
+                        && session.status == SessionStatus::Idle =>
+                {
+                    let (_, msgs) = comms
+                        .read_channel(Some("human"), &room.id, false, 10)
+                        .unwrap();
+                    if msgs.iter().any(|m| m.body == "backup-pi-reply") {
+                        break session;
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        assert!(
+            saw_failover_activity,
+            "expected visible model_failover SessionActivity"
+        );
+        assert_eq!(final_summary.id, started.id);
+        assert_eq!(final_summary.driver, "pi");
+        assert_eq!(
+            final_summary.model.as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
+        );
+        assert_eq!(final_summary.channel_id.as_deref(), Some(room.id.as_str()));
+        assert_eq!(final_summary.handle.as_deref(), Some("worker"));
+        assert_eq!(final_summary.last_error, None);
+
+        // Verify zero duplicate room replies and zero leaked quota warning in room chat.
+        let (_, msgs) = comms
+            .read_channel(Some("human"), &room.id, false, 20)
+            .unwrap();
+        let worker_msgs: Vec<_> = msgs.iter().filter(|m| m.from == started.id).collect();
+        assert_eq!(
+            worker_msgs.len(),
+            1,
+            "expected exactly 1 room reply: {worker_msgs:?}"
+        );
+        assert_eq!(worker_msgs[0].body, "backup-pi-reply");
+
+        // Verify agy ran once and pi ran once with the retried prompt and configured backup model.
+        assert_eq!(fs::read_to_string(&agy_log).unwrap().lines().count(), 1);
+        assert_eq!(
+            fs::read_to_string(&pi_prompt_log).unwrap().lines().count(),
+            1
+        );
+        assert!(fs::read_to_string(&pi_args_log)
+            .unwrap()
+            .contains("--model openai-codex/gpt-6.3-astra"));
+        assert!(fs::read_to_string(&pi_prompt_log)
+            .unwrap()
+            .contains("please solve this"));
+        store.flush();
+    }
+
+    #[tokio::test]
+    async fn managed_session_quota_failover_guards_backup_exhaustion_non_quota_and_cancel() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agy_script = dir.path().join("mock_agy.sh");
+        fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *session/set_config_option*)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-helium-low\"}}]}}}}"
+            ;;
+        *non-quota*)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32000,\"message\":\"invalid tool arguments\"}}}}"
+            ;;
+        *cancel-me*)
+            read -r _cancel
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"cancelled\"}}}}"
+            ;;
+        *)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":429,\"message\":\"Resource exhausted\"}}}}"
+            ;;
+    esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let pi_prompt_log = dir.path().join("pi_prompts.log");
+        let pi_script = dir.path().join("mock_pi.sh");
+        fs::write(
+            &pi_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+read -r init
+echo '{{"id":"init-1","type":"response","command":"get_state","success":true,"data":{{"sessionId":"pi-fb","model":{{"provider":"openai-codex","id":"gpt-6.3-astra","contextWindow":200000}}}}}}'
+while read -r line; do
+    case "$line" in
+        *'"type":"prompt"'*)
+            printf '%s\n' "$line" >> '{}'
+            echo '{{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}'
+            echo '{{"type":"message_end","message":{{"role":"assistant","provider":"openai-codex","model":"gpt-6.3-astra","stopReason":"error","errorMessage":"HTTP 429 Too Many Requests"}}}}'
+            echo '{{"type":"agent_settled"}}'
+            ;;
+        *'"type":"get_session_stats"'*)
+            echo '{{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{{"contextUsage":{{"tokens":100,"contextWindow":200000}}}}}}'
+            ;;
+    esac
+done
+"#,
+                pi_prompt_log.display()
+            ),
+        )
+        .unwrap();
+
+        let comms = Arc::new(CommsHub::new());
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            comms,
+            InteractiveLaunchConfig {
+                agy: super::agy_acp::AgyLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![agy_script.as_os_str().to_os_string()],
+                },
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![pi_script.as_os_str().to_os_string()],
+                },
+                ..Default::default()
+            },
+        ));
+        mgr.set_config_path_override(Some(cfg_path));
+        mgr.start_channel_router();
+        let mut events = mgr.subscribe_events();
+
+        // 1. Non-quota error MUST NOT trigger failover.
+        let s_non_quota = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                model: Some("gemini-helium-low".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &s_non_quota.id, SessionStatus::Idle).await;
+        mgr.prompt(&s_non_quota.id, "non-quota failure".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &s_non_quota.id, SessionStatus::Running).await;
+        let after_nq = wait_for_status(&mut events, &s_non_quota.id, SessionStatus::Idle).await;
+        assert_eq!(after_nq.driver, "agy");
+        assert!(
+            !pi_prompt_log.exists(),
+            "non-quota error must never invoke backup"
+        );
+
+        // 2. User cancellation MUST NOT trigger failover.
+        mgr.prompt(&s_non_quota.id, "cancel-me".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &s_non_quota.id, SessionStatus::Running).await;
+        mgr.cancel_turn(&s_non_quota.id).unwrap();
+        let after_cancel = wait_for_status(&mut events, &s_non_quota.id, SessionStatus::Idle).await;
+        assert_eq!(after_cancel.driver, "agy");
+        assert!(
+            !pi_prompt_log.exists(),
+            "cancellation must never invoke backup"
+        );
+
+        // 3. Primary quota -> switches ONCE to backup -> backup also hits 429 -> QUOTA_PAUSE (no loop).
+        mgr.prompt(&s_non_quota.id, "hit-quota".into())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let paused = loop {
+            let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("timed out waiting for backup quota pause")
+                .unwrap();
+            if let DaemonEvent::SessionUpdated { session } = ev {
+                if session.id == s_non_quota.id
+                    && session.driver == "pi"
+                    && session
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(crate::sessions::coordination::QUOTA_PAUSE))
+                {
+                    break session;
+                }
+            }
+        };
+        assert_eq!(paused.driver, "pi");
+        assert!(paused
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("also exhausted quota"));
+        assert!(mgr.coordination_paused(&s_non_quota.id));
+        assert_eq!(
+            fs::read_to_string(&pi_prompt_log).unwrap().lines().count(),
+            1,
+            "backup must be invoked exactly once with zero infinite loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_session_quota_failover_live_reloads_config_without_restart() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        // Start with NO sessions.fallback configured.
+        fs::write(&cfg_path, "{}").unwrap();
+
+        let agy_script = dir.path().join("mock_agy.sh");
+        fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *session/set_config_option*)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"gemini-helium-low\"}}]}}}}"
+            ;;
+        *)
+            echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Error: quota exceeded"}}}}}}}}'
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            ;;
+    esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let pi_script = dir.path().join("mock_pi.sh");
+        fs::write(
+            &pi_script,
+            r#"#!/bin/sh
+set -eu
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-live","model":{"provider":"openai-codex","id":"gpt-6.3-astra","contextWindow":200000}}}'
+while read -r line; do
+    case "$line" in
+        *'"type":"prompt"'*)
+            echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+            echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"live-reloaded-backup-ok"}}'
+            echo '{"type":"message_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.3-astra","stopReason":"stop","content":[{"type":"text","text":"live-reloaded-backup-ok"}],"usage":{"totalTokens":200}}}'
+            echo '{"type":"agent_settled"}'
+            ;;
+        *'"type":"get_session_stats"'*)
+            echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":200,"contextWindow":200000}}}'
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+
+        let comms = Arc::new(CommsHub::new());
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            comms,
+            InteractiveLaunchConfig {
+                agy: super::agy_acp::AgyLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![agy_script.as_os_str().to_os_string()],
+                },
+                pi: PiLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![pi_script.as_os_str().to_os_string()],
+                },
+                ..Default::default()
+            },
+        ));
+        mgr.set_config_path_override(Some(cfg_path.clone()));
+        mgr.start_channel_router();
+        let mut events = mgr.subscribe_events();
+
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                model: Some("gemini-helium-low".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        // 1. Without fallback configured -> pauses at QUOTA_PAUSE on agy.
+        mgr.prompt(&sess.id, "first turn".into()).await.unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let paused = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert_eq!(paused.driver, "agy");
+        assert!(paused
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(crate::sessions::coordination::QUOTA_PAUSE)));
+        assert!(mgr.coordination_paused(&sess.id));
+
+        // 2. Edit config.json live (zero daemon/manager restart!), resume, and send turn 2.
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        mgr.wake_session(&sess.id, false).await.unwrap();
+        assert!(!mgr.coordination_paused(&sess.id));
+
+        mgr.prompt(&sess.id, "second turn after live config edit".into())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let switched = loop {
+            let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("timed out waiting for live-reloaded failover")
+                .unwrap();
+            if let DaemonEvent::SessionUpdated { session } = ev {
+                if session.id == sess.id
+                    && session.driver == "pi"
+                    && session.status == SessionStatus::Idle
+                {
+                    let (_, history) = mgr.session_history(&sess.id).unwrap();
+                    if history.iter().any(|t| t.text == "live-reloaded-backup-ok") {
+                        break session;
+                    }
+                }
+            }
+        };
+        assert_eq!(switched.driver, "pi");
+        assert_eq!(
+            switched.model.as_deref(),
+            Some("openai-codex/gpt-6.3-astra")
+        );
+        assert_eq!(switched.last_error, None);
+    }
+
+    #[tokio::test]
+    async fn managed_session_same_driver_failover_self_guard_and_backup_launch_failure() {
+        use super::pi_rpc::PiLaunchConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "agy",
+                        "model": "fixture-backup"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let set_model_log = dir.path().join("set_model.log");
+        let agy_script = dir.path().join("mock_agy.sh");
+        fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+read -r init_line
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r new_line
+echo '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"acp-1","configOptions":[{{"id":"model","currentValue":"fixture-primary"}}],"models":{{"currentModelId":"fixture-primary"}}}}}}'
+current="fixture-primary"
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *session/set_config_option*)
+            printf '%s\n' "$line" >> '{}'
+            current="fixture-backup"
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"configOptions\":[{{\"id\":\"model\",\"currentValue\":\"fixture-backup\"}}]}}}}"
+            ;;
+        *)
+            if [ "$current" = "fixture-primary" ]; then
+                echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":429,\"message\":\"Resource exhausted\"}}}}"
+            elif printf '%s' "$line" | grep -q "trigger-self-quota"; then
+                echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":429,\"message\":\"Resource exhausted\"}}}}"
+            else
+                echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"in-place-backup-ok"}}}}}}}}'
+                echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            fi
+            ;;
+    esac
+done
+"#,
+                set_model_log.display()
+            ),
+        )
+        .unwrap();
+
+        let comms = Arc::new(CommsHub::new());
+        let mgr = Arc::new(SessionManager::with_launch_config(
+            comms,
+            InteractiveLaunchConfig {
+                agy: super::agy_acp::AgyLaunchConfig {
+                    program: "/bin/sh".into(),
+                    prefix_args: vec![agy_script.as_os_str().to_os_string()],
+                },
+                pi: PiLaunchConfig {
+                    program: dir.path().join("missing-pi-binary").into_os_string(),
+                    prefix_args: Vec::new(),
+                },
+                ..Default::default()
+            },
+        ));
+        mgr.set_config_path_override(Some(cfg_path.clone()));
+        mgr.start_channel_router();
+        let mut events = mgr.subscribe_events();
+
+        let sess = mgr
+            .start_session(StartSessionOpts {
+                driver: "agy".into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+
+        // 1. Same-driver AGY -> AGY switches in place and retries immediately.
+        mgr.prompt(&sess.id, "hello primary".into()).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let switched = loop {
+            let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("timed out waiting for in-place failover")
+                .unwrap();
+            if let DaemonEvent::SessionUpdated { session } = ev {
+                if session.id == sess.id
+                    && session.model.as_deref() == Some("fixture-backup")
+                    && session.status == SessionStatus::Idle
+                {
+                    let (_, history) = mgr.session_history(&sess.id).unwrap();
+                    if history.iter().any(|t| t.text == "in-place-backup-ok") {
+                        break session;
+                    }
+                }
+            }
+        };
+        assert_eq!(switched.driver, "agy");
+        assert_eq!(switched.model.as_deref(), Some("fixture-backup"));
+        assert_eq!(
+            fs::read_to_string(&set_model_log).unwrap().lines().count(),
+            1
+        );
+
+        // 2. Already running on backup (agy/fixture-backup) -> quota pauses directly without self-switch!
+        mgr.prompt(&sess.id, "trigger-self-quota".into())
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &sess.id, SessionStatus::Running).await;
+        let paused = wait_for_status(&mut events, &sess.id, SessionStatus::Idle).await;
+        assert!(paused
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(crate::sessions::coordination::QUOTA_PAUSE)));
+        assert!(mgr.coordination_paused(&sess.id));
+        assert_eq!(
+            fs::read_to_string(&set_model_log).unwrap().lines().count(),
+            1,
+            "self-switch guard must not call set_model again"
+        );
+
+        // 3. Backup driver binary missing -> falls back cleanly to QUOTA_PAUSE with combined error.
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        mgr.wake_session(&sess.id, false).await.unwrap();
+        mgr.prompt(&sess.id, "trigger-self-quota".into())
+            .await
+            .unwrap();
+        let failed_fb = wait_for_status(&mut events, &sess.id, SessionStatus::Error).await;
+        assert_eq!(failed_fb.driver, "agy");
+        assert!(failed_fb.last_error.as_deref().is_some_and(|e| e
+            .starts_with(crate::sessions::coordination::QUOTA_PAUSE)
+            && e.contains("auto-failover to pi/openai-codex/gpt-6.3-astra failed")));
+        assert!(mgr.coordination_paused(&sess.id));
     }
 }

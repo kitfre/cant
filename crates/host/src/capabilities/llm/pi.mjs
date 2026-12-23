@@ -73,6 +73,13 @@ function parseJson(raw) {
     });
 }
 
+function isQuotaError(err, text) {
+    if (err?.status === 429 || err?.statusCode === 429) return true;
+    const msg = [text, err?.message].filter(s => typeof s === "string" && s.length > 0).join(" ");
+    if (!msg) return false;
+    return /(?:individual quota reached|quota[ _-](?:reached|exceeded|exhausted)|insufficient_quota|exceeded your current quota|rate[ _-]limit[ _-](?:exceeded|reached)|usage limit reached|you(?:'|’| ha)ve hit your usage limit|too many requests|usageLimitExceeded|resource_exhausted|(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|code|error)[\s":=]+429|\(429\)\s*$)/i.test(msg);
+}
+
 async function complete() {
     // Use Pi's storage API without resolving command-backed keys. Never invoke
     // modify's callback: it can rotate a single-use OAuth token even in a copy.
@@ -134,6 +141,7 @@ async function complete() {
     }, options);
     if (needsLogin) return auth;
     if (reply.stopReason === "length") return { status: "length" };
+    if (reply.errorMessage && isQuotaError(null, reply.errorMessage)) return { status: "quota" };
     if (reply.role !== "assistant" || reply.stopReason !== "stop" ||
         reply.provider !== provider || reply.model !== id || reply.errorMessage ||
         (reply.responseModel !== undefined && reply.responseModel !== id)) return failed;
@@ -157,5 +165,5 @@ async function complete() {
 }
 
 // Provider errors can contain request data. Return fixed codes, never exceptions.
-const result = await complete().catch(() => needsLogin ? auth : failed);
+const result = await complete().catch((err) => needsLogin ? auth : (isQuotaError(err, null) ? { status: "quota" } : failed));
 process.stdout.write(JSON.stringify(result));

@@ -179,6 +179,7 @@ enum Response {
     Model,
     Auth,
     Length,
+    Quota,
     Failed,
 }
 
@@ -229,6 +230,7 @@ pub(super) fn finish(
             "a current Pi OAuth login is required; refresh it in Pi",
         )),
         Response::Length => Err(TurnError::PiStatus("response was truncated")),
+        Response::Quota => Err(TurnError::PiQuota),
         Response::Failed => Err(TurnError::PiStatus("completion failed")),
     }
 }
@@ -333,6 +335,7 @@ export class ModelRuntime {
                 } else assert.equal(options,undefined);
                 if (item === 'slow') await new Promise(r=>setTimeout(r,100));
                 if (item === 'fail') throw new Error('sensitive');
+                if (item === 'quota_throw') { const e = new Error('rate limit exceeded'); e.status = 429; throw e; }
                 if (item === 'refresh') await credentials.modify(model.provider, () => { throw Error('unexpected'); });
                 if (item === 'trailing') process.stdout.write('sensitive');
                 if (item === 'exit') { console.error('sensitive'); process.exitCode=1; }
@@ -345,7 +348,7 @@ export class ModelRuntime {
                 return {role:'assistant', provider:item === 'provider' ? 'other' : model.provider,
                     model:item === 'model' ? 'other' : model.id,
                     responseModel:item === 'fallback' ? 'alternate' : item === 'final' ? model.id : undefined,
-                    errorMessage:item === 'error' ? 'sensitive' : undefined,
+                    errorMessage:item === 'error' ? 'sensitive' : item === 'quota' ? 'HTTP 429 Too Many Requests' : undefined,
                     stopReason:item === 'length' ? 'length' : 'stop', content,
                     usage:{input:11, output:7, reasoning:2, cacheRead:3, totalTokens:21}};
             },
@@ -561,5 +564,56 @@ export function compile(shape, options) {
                 .unwrap()["error"]["kind"],
             "timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn pi_quota_error_fails_over_once_to_configured_agy_backup() {
+        let Some((dir, mut backend, auth)) = fixture() else {
+            return;
+        };
+        fs::write(&auth, "oauth").unwrap();
+        let fake_agy = dir.path().join("fake-agy");
+        let py = if Path::new("/usr/bin/python3").is_file() {
+            "#!/usr/bin/python3"
+        } else {
+            "#!/usr/bin/env python3"
+        };
+        fs::write(
+            &fake_agy,
+            format!(
+                "{py}\nimport json, sys\n_ = sys.stdin.readline()\nprint(json.dumps({{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"agy-backup-ok\"}}}}))\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        backend.agy_binary = fake_agy.into_os_string();
+        backend.fallback = Some((LlmDriver::Agy, "backup-agy".into()));
+
+        for trigger in ["quota", "quota_throw"] {
+            let reply = ask(&backend, &json!({"prompt": "do", "input": trigger}))
+                .await
+                .unwrap();
+            assert_eq!(reply["ok"], true, "{trigger}: {reply}");
+            assert_eq!(reply["driver"], "agy");
+            assert_eq!(reply["model"], "backup-agy");
+            assert_eq!(reply["failover"], true);
+            assert_eq!(
+                reply["fallbackFrom"],
+                json!({"driver": "pi", "model": DEFAULT_MODEL})
+            );
+            assert_eq!(reply["value"], "agy-backup-ok");
+        }
+
+        // Non-quota Pi error must NOT trigger failover.
+        let non_quota = ask(&backend, &json!({"prompt": "do", "input": "error"}))
+            .await
+            .unwrap();
+        assert_eq!(non_quota["ok"], false);
+        assert_eq!(non_quota["driver"], "pi");
+        assert!(non_quota.get("failover").is_none());
     }
 }
