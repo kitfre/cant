@@ -74,10 +74,11 @@ function parseJson(raw) {
 }
 
 function isQuotaError(err, text) {
-    if (err?.status === 429 || err?.statusCode === 429) return true;
-    const msg = [text, err?.message].filter(s => typeof s === "string" && s.length > 0).join(" ");
+    if (err && typeof err === "object" && (err.status === 429 || err.statusCode === 429)) return true;
+    const errMsg = typeof err === "string" ? err : err?.message;
+    const msg = [text, errMsg].filter(s => typeof s === "string" && s.length > 0).join(" ");
     if (!msg) return false;
-    return /(?:individual quota reached|quota[ _-](?:reached|exceeded|exhausted)|insufficient_quota|exceeded your current quota|rate[ _-]limit[ _-](?:exceeded|reached)|usage limit reached|you(?:'|’| ha)ve hit your usage limit|too many requests|usageLimitExceeded|resource_exhausted|(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|code|error)[\s":=]+429|\(429\)\s*$)/i.test(msg);
+    return /\b(?:individual quota reached|quota[ _-](?:reached|exceeded|exhausted)|insufficient_quota|(?:you (?:have )?)?exceeded your current quota|rate[ _-]limit[ _-](?:exceeded|reached)|(?:\d+[- ]hour )?(?:third-party )?usage limit reached|you(?:'|’| ha)ve hit your usage limit|too many requests|usageLimitExceeded|resource_exhausted|(?:http(?:\/\d(?:\.\d)?)?|status(?: code)?|code|error)[\s":=]+429)\b|(?:^|:\s*)429\b|\(429\)\s*$/i.test(msg);
 }
 
 async function complete() {

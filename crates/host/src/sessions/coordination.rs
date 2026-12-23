@@ -731,6 +731,48 @@ impl SessionManager {
         Ok(Some(seq))
     }
 
+    /// Re-claim an already-recorded user turn sequence for a single automatic quota-failover
+    /// retry without inserting a duplicate user turn or duplicate `FrameKind::User` frame.
+    pub(super) fn reclaim_turn_for_failover(
+        &self,
+        id: &str,
+        generation: u64,
+        turn_seq: u64,
+    ) -> Result<Option<u64>, String> {
+        let policy = self.context_config_policy();
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return Err("Daemon stopping".into());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.sessions.get_mut(id).filter(|e| {
+            e.runtime.active()
+                && e.runtime.generation == generation
+                && matches!(e.runtime.turn, TurnState::Idle)
+        }) else {
+            return Ok(None);
+        };
+        if let Some(store) = &self.store {
+            store.commit(StoreOp::ClaimTurn {
+                session_id: id.into(),
+                turn_seq,
+                daemon_epoch_id: store.daemon_epoch_id().into(),
+                parked: None,
+            })?;
+        }
+        entry.runtime.turn = TurnState::InFlight(turn_seq);
+        entry.summary.status = SessionStatus::Running;
+        entry.summary.last_error = None;
+        Self::enrich_summary_with(
+            &policy,
+            &mut entry.summary,
+            entry.imported_through.is_some(),
+        );
+        self.publish_summary(entry);
+        self.retire_idle_handoffs(id);
+        Ok(Some(turn_seq))
+    }
+
     fn commit_claim(
         &self,
         id: &str,

@@ -873,6 +873,12 @@ struct ExecutedTurn {
     fallback_from: Option<(LlmDriver, String)>,
 }
 
+fn llm_model_matches(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b)
+}
+
 async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -> ExecutedTurn {
     let total_timeout = backend.effective_timeout(turn.timeout_secs);
     let primary = run_turn_with_timeout(backend, turn, content, total_timeout).await;
@@ -896,7 +902,7 @@ async fn run_turn_with_failover(backend: &Backend, turn: &Turn, content: &str) -
             fallback_from: None,
         };
     };
-    if *fb_driver == turn.driver && fb_model == &turn.model {
+    if *fb_driver == turn.driver && llm_model_matches(fb_model, &turn.model) {
         return ExecutedTurn {
             outcome: primary,
             driver: turn.driver,
@@ -2713,18 +2719,23 @@ else:
         );
         assert_eq!(call_count(), 2);
 
-        // 4. Primary already equals backup (driver, model) -> MUST NOT self-retry (1 attempt).
-        reset_log();
-        let same = ask(
-            &backend,
-            &json!({ "prompt": "case=both-quota", "model": "backup-model" }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(same["ok"], false);
-        assert_eq!(same["model"], "backup-model");
-        assert!(same.get("failover").is_none());
-        assert_eq!(call_count(), 1);
+        // 4. Primary already equals backup (driver, model), including different casing -> MUST NOT self-retry (1 attempt).
+        for same_model in ["backup-model", "BACKUP-MODEL"] {
+            reset_log();
+            let same = ask(
+                &backend,
+                &json!({ "prompt": "case=both-quota", "model": same_model }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(same["ok"], false);
+            assert!(same["model"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case("backup-model"));
+            assert!(same.get("failover").is_none());
+            assert_eq!(call_count(), 1);
+        }
 
         // 5. llm/map fails over only quota-exhausted items and preserves order and non-quota isolation.
         reset_log();

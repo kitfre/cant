@@ -161,11 +161,27 @@ struct Admitted {
     ticket: Ticket,
 }
 
+struct FailoverRetry {
+    turn_seq: u64,
+    origin: NoticeKind,
+    before: Option<u64>,
+}
+
+struct FailoverOrigin {
+    turn_seq: u64,
+    from_driver: &'static str,
+    from_model: Option<String>,
+    to_driver: &'static str,
+    to_model: String,
+    quota_code: &'static str,
+    handoff_stamp: TurnStamp,
+}
+
 struct Handoff {
     init: Ticket,
     pending: Vec<Admitted>,
     overflow: Reservations,
-    failover_origin: Option<String>,
+    failover_origin: Option<Box<FailoverOrigin>>,
 }
 
 enum SessionCommand {
@@ -174,7 +190,7 @@ enum SessionCommand {
         source_seq: Option<u64>,
         prompt: String,
         audience: TurnAudience,
-        failover_attempted: bool,
+        failover_retry: Option<FailoverRetry>,
     },
     SetModel {
         driver: Option<InteractiveDriver>,
@@ -1041,8 +1057,12 @@ impl SessionManager {
             return Ok(None);
         };
         if target_driver == current_driver
-            && (entry.summary.model.as_deref() == Some(target_model.as_str())
-                || active_observed_model == Some(target_model.as_str()))
+            && (entry
+                .summary
+                .model
+                .as_deref()
+                .is_some_and(|m| model_matches_strict(m, &target_model))
+                || active_observed_model.is_some_and(|m| model_matches_strict(m, &target_model)))
         {
             return Ok(None);
         }
@@ -1112,26 +1132,70 @@ impl SessionManager {
         generation: u64,
         status: SessionStatus,
         error: String,
+        handoff_stamp: Option<TurnStamp>,
+        completed_metrics: Option<cant_protocol::daemon::TurnMetrics>,
     ) {
         let policy = self.context_config_policy();
+        let mut guard = self.gate();
+        if !self.continuing(&mut guard) {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap();
-        let Some(entry) = inner
-            .sessions
-            .get_mut(session_id)
-            .filter(|e| e.runtime.generation == generation)
-        else {
+        let Some(entry) = inner.sessions.get(session_id).filter(|e| {
+            e.runtime.generation == generation
+                && e.summary.status != SessionStatus::Stopped
+                && e.runtime.active()
+        }) else {
             return;
         };
+        let redacted = redact(error);
+        let handoff = handoff_stamp.and_then(|stamp| {
+            self.handoff_candidate(&inner, session_id, stamp, &[], "", Some(&redacted))
+        });
+        let mut updated = entry.summary.clone();
+        updated.status = status;
+        updated.last_error = Some(redacted.clone());
+        Self::enrich_summary_with(&policy, &mut updated, entry.imported_through.is_some());
+        let row = self.store.as_ref().map(|store| {
+            let mut row = entry.to_store_row(Some(store.daemon_epoch_id().to_owned()));
+            row.summary = updated.clone();
+            row
+        });
+        let commit = |notice: Option<StoreOp>| {
+            if let Some(store) = &self.store {
+                let mut ops = vec![
+                    StoreOp::UpsertSession(row.clone().unwrap()),
+                    StoreOp::SetPendingRotation {
+                        session_id: session_id.into(),
+                        checkpoint_id: None,
+                    },
+                ];
+                ops.extend(notice);
+                store.commit(StoreOp::Atomic(ops))?;
+            }
+            Ok(())
+        };
+        let committed = match handoff {
+            Some(candidate) => self.comms.commit_handoff(candidate, commit),
+            None => commit(None),
+        };
+        if committed.is_err() {
+            return;
+        }
+        let entry = inner.sessions.get_mut(session_id).unwrap();
         entry.runtime.auto_paused = true;
         entry.pending_rotation = None;
-        entry.summary.status = status;
-        entry.summary.last_error = Some(redact(error));
-        Self::enrich_summary_with(
-            &policy,
-            &mut entry.summary,
-            entry.imported_through.is_some(),
-        );
-        entry.persist(self.store.as_deref());
+        entry.summary = updated;
+        if let Some(metrics) = completed_metrics {
+            entry.summary.last_turn_metrics = Some(metrics.clone());
+            self.emit(
+                session_id,
+                DaemonEvent::SessionTurnCompleted {
+                    session_id: session_id.into(),
+                    metrics,
+                },
+            );
+        }
         self.publish_summary(entry);
     }
 
@@ -1140,11 +1204,12 @@ impl SessionManager {
         mgr: &Arc<Self>,
         session_id: &str,
         runtime_gen: u64,
-        turn_seq: u64,
+        stamp: TurnStamp,
         current_driver: InteractiveDriver,
         target_driver: InteractiveDriver,
         target_model: String,
-        quota_code: &str,
+        quota_code: &'static str,
+        restore_checkpoint_seed: bool,
         retry_cmd: SessionCommand,
         proc: InteractiveBackend,
         push_guard: Option<PushGuard>,
@@ -1181,9 +1246,13 @@ impl SessionManager {
                 entry.resume_mode.clone(),
                 entry.summary.resume_mode,
                 entry.summary.available_models.clone(),
+                entry.checkpoint_seed_pending,
             );
             entry.summary.status = SessionStatus::Hibernated;
             entry.change_model(switched_driver, target_model.clone());
+            if restore_checkpoint_seed {
+                entry.checkpoint_seed_pending = true;
+            }
             Self::enrich_summary_with(
                 &ctx_cfg,
                 &mut entry.summary,
@@ -1192,75 +1261,117 @@ impl SessionManager {
             entry.persist(mgr.store.as_deref());
             (prev_state, live.overflow)
         };
-        let mut saved = Reservations::new();
-        saved.push_back(mgr.admitted(session_id, retry_cmd));
+        let mut all_queued = Reservations::new();
+        all_queued.push_back(mgr.admitted(session_id, retry_cmd));
         while let Ok(command) = cmd_rx.try_recv() {
-            saved.push_back(command);
+            all_queued.push_back(command);
         }
         for command in overflow {
-            saved.push_back(command);
+            all_queued.push_back(command);
         }
-        let origin_desc = format!(
-            "{} -> {}/{}",
-            current_driver.name(),
-            target_driver.name(),
-            target_model
-        );
+        let mut pending = Vec::with_capacity(all_queued.len().min(SESSION_INBOX_CAPACITY));
+        while pending.len() < SESSION_INBOX_CAPACITY {
+            let Some(cmd) = all_queued.pop_front() else {
+                break;
+            };
+            pending.push(cmd);
+        }
+        let origin = FailoverOrigin {
+            turn_seq: stamp.seq,
+            from_driver: current_driver.name(),
+            from_model: prev_state.1.clone(),
+            to_driver: target_driver.name(),
+            to_model: target_model.clone(),
+            quota_code,
+            handoff_stamp: stamp,
+        };
         let handoff = Handoff {
             init: ticket,
-            pending: Vec::new(),
-            overflow: saved,
-            failover_origin: Some(origin_desc),
+            pending,
+            overflow: all_queued,
+            failover_origin: Some(Box::new(origin)),
         };
-        match mgr.resume_locked(session_id, WakeIntent::Internal, Some(handoff)) {
-            Ok(_) => {
-                mgr.emit_failover_activity(
-                    session_id,
-                    turn_seq,
-                    current_driver.name(),
-                    prev_state.1.as_deref(),
-                    target_driver.name(),
-                    &target_model,
-                );
+        if let Err(err) = mgr.resume_locked(session_id, WakeIntent::Internal, Some(handoff)) {
+            if stop.is_cancelled() {
+                return;
             }
-            Err(err) => {
-                let (prev_driver, prev_model, prev_handle, prev_rm, prev_summary_rm, prev_models) =
-                    prev_state;
-                let msg = format!(
-                    "{}{quota_code}; auto-failover to {}/{} failed: {}",
-                    coordination::QUOTA_PAUSE,
-                    target_driver.name(),
-                    target_model,
-                    redact(err)
-                );
-                let snapshot = {
-                    let mut inner = mgr.inner.lock().unwrap();
-                    inner
-                        .sessions
-                        .get_mut(session_id)
-                        .filter(|e| e.runtime.generation == runtime_gen && e.runtime.live.is_none())
-                        .map(|entry| {
-                            entry.summary.driver = prev_driver;
-                            entry.summary.model = prev_model;
-                            entry.set_driver_handle(prev_handle);
-                            entry.resume_mode = prev_rm;
-                            entry.summary.resume_mode = prev_summary_rm;
-                            entry.summary.available_models = prev_models;
-                            entry.summary.status = SessionStatus::Error;
-                            entry.runtime.auto_paused = true;
-                            entry.summary.last_error = Some(msg);
-                            Self::enrich_summary_with(
-                                &ctx_cfg,
-                                &mut entry.summary,
-                                entry.imported_through.is_some(),
-                            );
-                            entry.persist(mgr.store.as_deref());
-                            entry.summary.clone()
-                        })
-                };
-                if let Some(summary) = snapshot {
-                    mgr.publish_snapshot(summary);
+            let (
+                prev_driver,
+                prev_model,
+                prev_handle,
+                prev_rm,
+                prev_summary_rm,
+                prev_models,
+                prev_seed_pending,
+            ) = prev_state;
+            let msg = redact(format!(
+                "{}{quota_code}; auto-failover to {}/{} failed: {err}",
+                coordination::QUOTA_PAUSE,
+                target_driver.name(),
+                target_model,
+            ));
+            let snapshot = {
+                let mut inner = mgr.inner.lock().unwrap();
+                let eligible = inner.sessions.get(session_id).is_some_and(|e| {
+                    e.runtime.generation == runtime_gen
+                        && e.runtime.live.is_none()
+                        && e.summary.status != SessionStatus::Stopped
+                });
+                if !eligible {
+                    None
+                } else {
+                    let handoff =
+                        mgr.handoff_candidate(&inner, session_id, stamp, &[], "", Some(&msg));
+                    let entry = inner.sessions.get_mut(session_id).unwrap();
+                    let in_room = entry.summary.channel_id.is_some();
+                    entry.summary.driver = prev_driver;
+                    entry.summary.model = prev_model;
+                    entry.set_driver_handle(prev_handle);
+                    entry.resume_mode = prev_rm;
+                    entry.summary.resume_mode = prev_summary_rm;
+                    entry.summary.available_models = prev_models;
+                    entry.checkpoint_seed_pending = prev_seed_pending;
+                    entry.summary.status = SessionStatus::Error;
+                    entry.runtime.auto_paused = true;
+                    entry.pending_rotation = None;
+                    entry.summary.last_error = Some(msg);
+                    Self::enrich_summary_with(
+                        &ctx_cfg,
+                        &mut entry.summary,
+                        entry.imported_through.is_some(),
+                    );
+                    let row = mgr
+                        .store
+                        .as_ref()
+                        .map(|store| entry.to_store_row(Some(store.daemon_epoch_id().to_owned())));
+                    let summary = entry.summary.clone();
+                    let commit = |notice: Option<StoreOp>| {
+                        if let Some(store) = &mgr.store {
+                            let mut ops = vec![
+                                StoreOp::UpsertSession(row.clone().unwrap()),
+                                StoreOp::SetPendingRotation {
+                                    session_id: session_id.into(),
+                                    checkpoint_id: None,
+                                },
+                            ];
+                            ops.extend(notice);
+                            store.commit(StoreOp::Atomic(ops))?;
+                        }
+                        Ok(())
+                    };
+                    let _ = match handoff {
+                        Some(candidate) => mgr.comms.commit_handoff(candidate, commit),
+                        None => commit(None),
+                    };
+                    if in_room {
+                        mgr.comms.detach_peer(session_id);
+                    }
+                    Some(summary)
                 }
+            };
+            mgr.comms.coordination_ready.notify_one();
+            if let Some(summary) = snapshot {
+                mgr.publish_snapshot(summary);
             }
         }
     }
@@ -2958,7 +3069,7 @@ impl SessionManager {
                         source_seq: None,
                         prompt: turn.text.clone(),
                         audience,
-                        failover_attempted: false,
+                        failover_retry: None,
                     })
                 }
                 _ => intent
@@ -3373,7 +3484,7 @@ impl SessionManager {
         (inbox, init): (Inbox, Ticket),
         mut push_guard: Option<PushGuard>,
         is_resume: bool,
-        failover_origin: Option<String>,
+        failover_origin: Option<Box<FailoverOrigin>>,
     ) {
         let mgr = &exit.sessions;
         let runtime_gen = exit.generation;
@@ -3403,19 +3514,29 @@ impl SessionManager {
         let init_outcome = match proc.initialize(&cwd_path, &spawn_env, &stop).await {
             Ok(outcome) => outcome,
             Err(err) => {
-                let err = if let Some(origin) = failover_origin {
-                    let msg = format!(
-                        "{}; auto-failover ({origin}) failed: {}",
-                        coordination::QUOTA_PAUSE,
-                        redact(err)
-                    );
-                    mgr.pause_with_quota_error(
-                        &session_id,
-                        runtime_gen,
-                        SessionStatus::Error,
-                        msg.clone(),
-                    );
-                    msg
+                let err = if !stop.is_cancelled() {
+                    if let Some(origin) = failover_origin {
+                        let msg = format!(
+                            "{}{}; auto-failover ({} -> {}/{}) failed: {}",
+                            coordination::QUOTA_PAUSE,
+                            origin.quota_code,
+                            origin.from_driver,
+                            origin.to_driver,
+                            origin.to_model,
+                            redact(err)
+                        );
+                        mgr.pause_with_quota_error(
+                            &session_id,
+                            runtime_gen,
+                            SessionStatus::Error,
+                            msg.clone(),
+                            Some(origin.handoff_stamp),
+                            None,
+                        );
+                        msg
+                    } else {
+                        err
+                    }
                 } else {
                     err
                 };
@@ -3593,6 +3714,16 @@ impl SessionManager {
             mgr.finish_runtime(&session_id, runtime_gen, RuntimeEnd::Stopped);
             return;
         }
+        if let Some(origin) = failover_origin {
+            mgr.emit_failover_activity(
+                &session_id,
+                origin.turn_seq,
+                origin.from_driver,
+                origin.from_model.as_deref(),
+                origin.to_driver,
+                active_observed_model.as_deref().unwrap_or(&origin.to_model),
+            );
+        }
 
         let mut pending_init_ms = Some(init_started.elapsed().as_millis() as u64);
         drop(init);
@@ -3617,6 +3748,7 @@ impl SessionManager {
         let mut skill_context = spawn_env.session_skills.format_prompt_context(syntax);
 
         let mut immediate_cmd: Option<Admitted> = None;
+        let mut pending_failover_seed: Option<String> = None;
 
         loop {
             let Admitted {
@@ -3657,7 +3789,7 @@ impl SessionManager {
                                 prompt,
                                 source_seq: kind.source_seq(),
                                 audience: kind.audience(),
-                                failover_attempted: false,
+                                failover_retry: None,
                             },
                             Some((seq, kind)),
                         ),
@@ -3688,9 +3820,10 @@ impl SessionManager {
                     prompt,
                     audience,
                     source_seq,
-                    failover_attempted,
+                    failover_retry,
                 } => {
                     let original_prompt = prompt.clone();
+                    let failover_attempted = failover_retry.is_some();
                     while cancel_rx.try_recv().is_ok() {}
                     let is_manual_compact_turn = compaction::is_manual_compact_prompt(&prompt);
                     if is_manual_compact_turn {
@@ -3703,34 +3836,60 @@ impl SessionManager {
                     // A direct thread has its own reply instruction. Never forward
                     // its response excerpt to a home-room parent as a handoff.
                     let direct = audience == TurnAudience::Direct;
-                    let turn_seq = match claim {
-                        Some((seq, _)) => seq,
-                        None => match mgr.begin_prompt(&session_id, runtime_gen, &prompt, audience)
-                        {
-                            Ok(Some(seq)) => seq,
+                    let (turn_seq, turn_origin, before) = if let Some(retry) = failover_retry {
+                        match mgr.reclaim_turn_for_failover(
+                            &session_id,
+                            runtime_gen,
+                            retry.turn_seq,
+                        ) {
+                            Ok(Some(seq)) => (seq, retry.origin, retry.before),
                             Ok(None) => break,
                             Err(_) => {
                                 exit.fail(
                                     proc,
                                     push_guard,
                                     &stop,
-                                    "Could not claim session turn".into(),
+                                    "Could not re-claim session turn for failover".into(),
                                     None,
                                 )
                                 .await;
                                 return;
                             }
-                        },
+                        }
+                    } else {
+                        let turn_seq = match claim {
+                            Some((seq, _)) => seq,
+                            None => {
+                                match mgr.begin_prompt(&session_id, runtime_gen, &prompt, audience)
+                                {
+                                    Ok(Some(seq)) => seq,
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        exit.fail(
+                                            proc,
+                                            push_guard,
+                                            &stop,
+                                            "Could not claim session turn".into(),
+                                            None,
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        let before = channel_id
+                            .as_deref()
+                            .filter(|_| !recovery && !direct)
+                            .and_then(|ch_id| mgr.snapshot_child_room_rev(&session_id, ch_id));
+                        let turn_origin = claim.map_or(NoticeKind::Ordinary, |(_, kind)| kind);
+                        (turn_seq, turn_origin, before)
                     };
 
-                    let before = channel_id
-                        .as_deref()
-                        .filter(|_| !recovery && !direct)
-                        .and_then(|ch_id| mgr.snapshot_child_room_rev(&session_id, ch_id));
                     let stamp = TurnStamp {
                         generation: runtime_gen,
                         seq: turn_seq,
-                        origin: claim.map_or(NoticeKind::Ordinary, |(_, kind)| kind),
+                        origin: turn_origin,
                         audience,
                         before,
                     };
@@ -3743,10 +3902,15 @@ impl SessionManager {
 
                     // Atomically fetch + consume durable checkpoint seed ONLY after an eligible
                     // non-recovery turn is claimed; propagate storage/missing-seed failures cleanly.
-                    let context = if !recovery {
+                    let mut consumed_checkpoint_seed: Option<String> = None;
+                    let context = if let Some(seed) = pending_failover_seed.take() {
+                        consumed_checkpoint_seed = Some(seed.clone());
+                        Some(seed)
+                    } else if !recovery {
                         match mgr.consume_pending_checkpoint_seed(&session_id) {
                             Ok(Some(seed)) => {
                                 seed_delivered_this_handle = true;
+                                consumed_checkpoint_seed = Some(seed.clone());
                                 Some(seed)
                             }
                             Ok(None) if context_resume && turns_on_handle == 0 => {
@@ -3827,7 +3991,8 @@ impl SessionManager {
                         None => effective_prompt,
                     };
 
-                    let effective_prompt = match skill_context.take() {
+                    let saved_skill_context = skill_context.take();
+                    let effective_prompt = match saved_skill_context.as_deref() {
                         Some(ctx) => format!("{ctx}\n\n{effective_prompt}"),
                         None => effective_prompt,
                     };
@@ -4098,7 +4263,11 @@ impl SessionManager {
                                             source_seq,
                                             prompt: original_prompt,
                                             audience,
-                                            failover_attempted: true,
+                                            failover_retry: Some(FailoverRetry {
+                                                turn_seq: stamp.seq,
+                                                origin: stamp.origin,
+                                                before: stamp.before,
+                                            }),
                                         };
                                         if target_driver == current_driver {
                                             if let InteractiveBackend::Agy(agy) = &mut proc {
@@ -4108,17 +4277,18 @@ impl SessionManager {
                                                         let prev_model = {
                                                             let mut inner =
                                                                 mgr.inner.lock().unwrap();
-                                                            let Some(entry) =
-                                                                inner.sessions.get_mut(&session_id)
+                                                            let Some(entry) = inner
+                                                                .sessions
+                                                                .get_mut(&session_id)
+                                                                .filter(|e| {
+                                                                    e.runtime.generation
+                                                                        == runtime_gen
+                                                                        && e.runtime.active()
+                                                                        && !stop.is_cancelled()
+                                                                })
                                                             else {
-                                                                return;
+                                                                break;
                                                             };
-                                                            if entry.runtime.generation
-                                                                != runtime_gen
-                                                                || !entry.runtime.active()
-                                                            {
-                                                                return;
-                                                            }
                                                             let prev_model = active_observed_model
                                                                 .clone()
                                                                 .or_else(|| {
@@ -4161,14 +4331,23 @@ impl SessionManager {
                                                                 .as_deref()
                                                                 .unwrap_or(&target_model),
                                                         );
+                                                        if turns_on_handle == 0 {
+                                                            skill_context = saved_skill_context;
+                                                            pending_failover_seed =
+                                                                consumed_checkpoint_seed;
+                                                        } else {
+                                                            turns_on_handle =
+                                                                turns_on_handle.saturating_add(1);
+                                                        }
                                                         immediate_cmd = Some(
                                                             mgr.admitted(&session_id, retry_cmd),
                                                         );
-                                                        turns_on_handle =
-                                                            turns_on_handle.saturating_add(1);
                                                         continue;
                                                     }
                                                     Err(SetModelError::Rejected(err)) => {
+                                                        if stop.is_cancelled() {
+                                                            break;
+                                                        }
                                                         let msg = format!(
                                                             "{}{code}; auto-failover to {}/{} failed: {}",
                                                             coordination::QUOTA_PAUSE,
@@ -4181,6 +4360,8 @@ impl SessionManager {
                                                             runtime_gen,
                                                             SessionStatus::Idle,
                                                             msg,
+                                                            Some(stamp),
+                                                            Some(metrics),
                                                         );
                                                         continue;
                                                     }
@@ -4192,12 +4373,16 @@ impl SessionManager {
                                                             target_model,
                                                             redact(err)
                                                         );
-                                                        mgr.pause_with_quota_error(
-                                                            &session_id,
-                                                            runtime_gen,
-                                                            SessionStatus::Error,
-                                                            msg.clone(),
-                                                        );
+                                                        if !stop.is_cancelled() {
+                                                            mgr.pause_with_quota_error(
+                                                                &session_id,
+                                                                runtime_gen,
+                                                                SessionStatus::Error,
+                                                                msg.clone(),
+                                                                Some(stamp),
+                                                                None,
+                                                            );
+                                                        }
                                                         exit.fail(
                                                             proc, push_guard, &stop, msg, None,
                                                         )
@@ -4211,11 +4396,12 @@ impl SessionManager {
                                             mgr,
                                             &session_id,
                                             runtime_gen,
-                                            turn_seq,
+                                            stamp,
                                             current_driver,
                                             target_driver,
                                             target_model,
                                             code,
+                                            consumed_checkpoint_seed.is_some(),
                                             retry_cmd,
                                             proc,
                                             push_guard,
@@ -4397,17 +4583,22 @@ impl SessionManager {
                                             source_seq,
                                             prompt: original_prompt,
                                             audience,
-                                            failover_attempted: true,
+                                            failover_retry: Some(FailoverRetry {
+                                                turn_seq: stamp.seq,
+                                                origin: stamp.origin,
+                                                before: stamp.before,
+                                            }),
                                         };
                                         Self::perform_quota_failover_handoff(
                                             mgr,
                                             &session_id,
                                             runtime_gen,
-                                            turn_seq,
+                                            stamp,
                                             current_driver,
                                             target_driver,
                                             target_model,
                                             code,
+                                            consumed_checkpoint_seed.is_some(),
                                             retry_cmd,
                                             proc,
                                             push_guard,
@@ -6143,15 +6334,27 @@ fn observed_model_matches_configured(configured: &str, observed: &str) -> bool {
     if cfg.is_empty() || obs.is_empty() {
         return true;
     }
-    if cfg.eq_ignore_ascii_case(obs) {
+    model_matches_strict(cfg, obs)
+}
+
+/// Strict non-empty normalized model equality for quota self-switch guards:
+/// ASCII case-insensitive, strips optional `:thinking` suffix, and matches a
+/// bare model name against `provider/model` (e.g. `gpt-6.3-astra` == `openai-codex/gpt-6.3-astra`).
+fn model_matches_strict(a: &str, b: &str) -> bool {
+    let a = a.trim().split(':').next().unwrap_or("").trim();
+    let b = b.trim().split(':').next().unwrap_or("").trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
         return true;
     }
-    match (cfg.split_once('/'), obs.split_once('/')) {
-        (Some((cp, cm)), Some((op, om))) => {
-            cp.eq_ignore_ascii_case(op) && cm.eq_ignore_ascii_case(om)
+    match (a.split_once('/'), b.split_once('/')) {
+        (Some((ap, am)), Some((bp, bm))) => {
+            ap.eq_ignore_ascii_case(bp) && am.eq_ignore_ascii_case(bm)
         }
-        (None, Some((_, om))) => cfg.eq_ignore_ascii_case(om),
-        (Some((_, cm)), None) => cm.eq_ignore_ascii_case(obs),
+        (None, Some((_, bm))) => a.eq_ignore_ascii_case(bm),
+        (Some((_, am)), None) => am.eq_ignore_ascii_case(b),
         (None, None) => false,
     }
 }

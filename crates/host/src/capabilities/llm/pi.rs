@@ -336,6 +336,8 @@ export class ModelRuntime {
                 if (item === 'slow') await new Promise(r=>setTimeout(r,100));
                 if (item === 'fail') throw new Error('sensitive');
                 if (item === 'quota_throw') { const e = new Error('rate limit exceeded'); e.status = 429; throw e; }
+                if (item === 'quota_str_throw') throw 'rate limit exceeded';
+                if (item === 'error_4290') throw new Error('HTTP 4290 unrelated error');
                 if (item === 'refresh') await credentials.modify(model.provider, () => { throw Error('unexpected'); });
                 if (item === 'trailing') process.stdout.write('sensitive');
                 if (item === 'exit') { console.error('sensitive'); process.exitCode=1; }
@@ -593,7 +595,7 @@ export function compile(shape, options) {
         backend.agy_binary = fake_agy.into_os_string();
         backend.fallback = Some((LlmDriver::Agy, "backup-agy".into()));
 
-        for trigger in ["quota", "quota_throw"] {
+        for trigger in ["quota", "quota_throw", "quota_str_throw"] {
             let reply = ask(&backend, &json!({"prompt": "do", "input": trigger}))
                 .await
                 .unwrap();
@@ -608,12 +610,14 @@ export function compile(shape, options) {
             assert_eq!(reply["value"], "agy-backup-ok");
         }
 
-        // Non-quota Pi error must NOT trigger failover.
-        let non_quota = ask(&backend, &json!({"prompt": "do", "input": "error"}))
-            .await
-            .unwrap();
-        assert_eq!(non_quota["ok"], false);
-        assert_eq!(non_quota["driver"], "pi");
-        assert!(non_quota.get("failover").is_none());
+        // Non-quota Pi errors (including 4290 boundary check) must NOT trigger failover.
+        for non_quota_case in ["error", "error_4290"] {
+            let non_quota = ask(&backend, &json!({"prompt": "do", "input": non_quota_case}))
+                .await
+                .unwrap();
+            assert_eq!(non_quota["ok"], false, "{non_quota_case}: {non_quota}");
+            assert_eq!(non_quota["driver"], "pi");
+            assert!(non_quota.get("failover").is_none());
+        }
     }
 }
