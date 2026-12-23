@@ -5024,4 +5024,113 @@ done
             .iter()
             .any(|d| d.driver == "pi" && d.mode == SkillDeliveryMode::StagedExact));
     }
+
+    #[test]
+    fn set_workbench_skills_heals_stale_steel_template_for_launch_without_touching_scoped_state() {
+        const STALE_STEEL: &str = "---\nname: kea-apps\ndescription: Build Kea views.\n---\n<!--cant:skill-v1-->\n<!--cant:slot mount steel-->(mount-steel)<!--cant:end-->\n";
+        const FRESH_JANET: &str = "---\nname: kea-apps\ndescription: Build Kea views.\n---\n<!--cant:skill-v1-->\n<!--cant:slot mount janet-->(mount-janet)<!--cant:end-->\n";
+        const ROOM_SCOPED: &str =
+            "---\nname: room-note\ndescription: Room note.\n---\nRoom guidance.\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().join("state")),
+            ..Default::default()
+        };
+        let (store, _) = StateStore::open(&cfg).unwrap();
+        let store = Arc::new(store);
+        let comms = Arc::new(CommsHub::with_store(store.clone()));
+        let room_id = comms
+            .open_private_room("owner", "owner", &cwd, None, Default::default())
+            .unwrap()
+            .id;
+        let mgr = SessionManager::build(
+            comms.clone(),
+            InteractiveLaunchConfig::default(),
+            Some(store.clone()),
+            Arc::new(crate::jobs::JobManager::new(Default::default())),
+            crate::language::TEST_JANET,
+        );
+
+        let room_scope = SkillScope::Room(room_id.clone());
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: room_scope.clone(),
+                markdown: ROOM_SCOPED.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::SetEnabled {
+                scope: room_scope.clone(),
+                name: "room-note".into(),
+                enabled: Some(false),
+            },
+        )
+        .unwrap();
+
+        // Seed stale Steel-only template and verify launch_skills withholds kea-apps on Janet.
+        comms.register_workbench_skills(
+            "owner",
+            &room_id,
+            WorkbenchSkills::try_from(vec![STALE_STEEL.into()]).unwrap(),
+        );
+        let before = mgr.launch_skills("owner", InteractiveDriver::Pi, Some(&room_id), &cwd, None);
+        assert!(before.pi_skills.is_empty());
+        assert!(before.notice.as_deref().unwrap().contains("kea-apps"));
+
+        // Heal with fresh Janet template via CommsHub::set_workbench_skills.
+        let fresh = WorkbenchSkills::try_from(vec![FRESH_JANET.into()]).unwrap();
+        comms.set_workbench_skills(&room_id, fresh.clone()).unwrap();
+        let after = mgr.launch_skills("owner", InteractiveDriver::Pi, Some(&room_id), &cwd, None);
+        assert!(after.notice.is_none());
+        assert_eq!(after.pi_skills.len(), 1);
+        assert_eq!(after.pi_skills[0].name, "kea-apps");
+        assert!(after.pi_skills[0].markdown.contains("(mount-janet)"));
+        assert!(!after.pi_skills[0].markdown.contains("(mount-steel)"));
+
+        // Scoped room skill and its disabled override remain untouched.
+        let rows = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::List {
+                    scope: room_scope.clone(),
+                    cwd: cwd.display().to_string(),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let note = rows.iter().find(|r| r.name == "room-note").unwrap();
+        assert_eq!(note.room_override, Some(false));
+        assert!(!note.effective_enabled);
+
+        // Persists across store reload.
+        store.flush();
+        store.shutdown();
+        drop(mgr);
+        drop(comms);
+        drop(store);
+
+        let (store2, _) = StateStore::open(&cfg).unwrap();
+        let store2 = Arc::new(store2);
+        let comms2 = Arc::new(CommsHub::with_store(store2.clone()));
+        let mgr2 = SessionManager::build(
+            comms2,
+            InteractiveLaunchConfig::default(),
+            Some(store2.clone()),
+            Arc::new(crate::jobs::JobManager::new(Default::default())),
+            crate::language::TEST_JANET,
+        );
+        let reloaded =
+            mgr2.launch_skills("owner", InteractiveDriver::Pi, Some(&room_id), &cwd, None);
+        assert!(reloaded.notice.is_none());
+        assert_eq!(reloaded.pi_skills.len(), 1);
+        assert_eq!(reloaded.pi_skills[0].name, "kea-apps");
+        assert!(reloaded.pi_skills[0].markdown.contains("(mount-janet)"));
+        store2.shutdown();
+    }
 }

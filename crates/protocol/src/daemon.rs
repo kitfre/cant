@@ -1476,6 +1476,11 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Local workbench only. Refresh an open room's workbench skill snapshot without starting a session.
+    ChannelSetWorkbenchSkills {
+        channel_id: String,
+        documents: Vec<String>,
+    },
     /// Patch an open room. Omitted fields are unchanged; an empty topic clears it.
     ChannelUpdate {
         channel: String,
@@ -3078,5 +3083,34 @@ mod tests {
         let parsed: SessionTurn = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed, with_metrics);
         assert_eq!(parsed.metrics, Some(metrics));
+    }
+
+    #[test]
+    fn channel_set_workbench_skills_round_trips_and_requires_documents() {
+        use super::DaemonRequest;
+        use serde_json::json;
+
+        for wire in [
+            json!({
+                "type": "channel_set_workbench_skills",
+                "channel_id": "ch-1",
+                "documents": ["---\nname: kea-apps\ndescription: Views.\n---\nBody.\n"]
+            }),
+            json!({
+                "type": "channel_set_workbench_skills",
+                "channel_id": "ch-1",
+                "documents": []
+            }),
+        ] {
+            let parsed: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        }
+
+        // Omitting `documents` must fail so callers cannot accidentally wipe room skills.
+        let missing_docs = json!({
+            "type": "channel_set_workbench_skills",
+            "channel_id": "ch-1"
+        });
+        assert!(serde_json::from_value::<DaemonRequest>(missing_docs).is_err());
     }
 }

@@ -1108,6 +1108,46 @@ impl CommsHub {
         }
     }
 
+    /// Trusted local-admin refresh of an open room's workbench skill snapshot.
+    /// Skill bodies are not prompts or Room Env entries, and must not be
+    /// broadcast with ordinary room updates.
+    pub(crate) fn set_workbench_skills(
+        &self,
+        channel_id: &str,
+        skills: WorkbenchSkills,
+    ) -> Result<ChannelSummary, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let CommsInner {
+            channels, peers, ..
+        } = &mut *inner;
+        let ch = channels
+            .get_mut(channel_id)
+            .ok_or_else(|| format!("Unknown channel '{channel_id}'."))?;
+        if ch.kind != ChannelKind::Room {
+            return Err(format!("Channel '{}' is not a room.", ch.display_label()));
+        }
+        if ch.closed {
+            return Err(format!("Channel '{}' is closed.", ch.display_label()));
+        }
+        if ch.archived_at.is_some() {
+            return Err(format!(
+                "Channel '{}' is archived; restore it before updating workbench skills.",
+                ch.display_label()
+            ));
+        }
+        debug_assert!(ch.is_open_room());
+        if ch.workbench_skills != skills {
+            if let Some(store) = &self.store {
+                store.commit(StoreOp::SetWorkbenchSkills {
+                    channel_id: channel_id.to_owned(),
+                    documents: skills.iter().map(|(_, text)| text.to_owned()).collect(),
+                })?;
+            }
+            ch.workbench_skills = skills;
+        }
+        Ok(ch.summary(None, peers, self.ephemeral_ttl_ms))
+    }
+
     // Non-message updates only. Posts commit their own row and message atomically.
     fn publish_locked(&self, inner: &mut CommsInner, id: String) {
         if let Some(store) = &self.store {

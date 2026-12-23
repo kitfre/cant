@@ -1022,6 +1022,16 @@ pub(crate) async fn handle_client(
                 Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
                 Err(message) => DaemonResponse::Error { message },
             },
+            // Trusted local control socket only. Never expose as a REPL/MCP capability.
+            DaemonRequest::ChannelSetWorkbenchSkills {
+                channel_id,
+                documents,
+            } => match crate::sessions::skills::WorkbenchSkills::try_from(documents)
+                .and_then(|skills| manager.comms().set_workbench_skills(&channel_id, skills))
+            {
+                Ok(channel) => DaemonResponse::ChannelUpdatedResp { channel },
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelUpdate {
                 channel,
                 group,
@@ -5921,5 +5931,465 @@ pub(crate) mod tests {
         let _ = gc_task.await;
         let _ = sub_task2.await;
         manager2.store().shutdown();
+    }
+
+    #[tokio::test]
+    async fn channel_set_workbench_skills_heals_stale_templates_persists_and_enforces_invariants() {
+        use cant_protocol::daemon::{ChannelKind, SkillRequest, SkillScope};
+
+        const STALE_STEEL: &str = "---\nname: kea-apps\ndescription: Build Kea views.\n---\n<!--cant:skill-v1-->\n<!--cant:slot mount steel-->(mount-steel)<!--cant:end-->\n";
+        const FRESH_JANET: &str = "---\nname: kea-apps\ndescription: Build Kea views.\n---\n<!--cant:skill-v1-->\n<!--cant:slot mount janet-->SECRET_JANET_MOUNT_BODY<!--cant:end-->\n";
+        const ROOM_SCOPED: &str =
+            "---\nname: room-custom\ndescription: Room guidance.\n---\nKeep room notes tidy.\n";
+        const WS_SCOPED: &str = "---\nname: ws-custom\ndescription: Workspace guidance.\n---\nFollow workspace style.\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_dir = dir.path().join("demo-ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws_canon = ws_dir.canonicalize().unwrap();
+        let ws_path = ws_canon.display().to_string();
+
+        let cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let boot = |cfg: &crate::config::PersistenceConfig| {
+            let (store, _) = crate::store::StateStore::open(cfg).unwrap();
+            Arc::new(ReplManager::with_store(
+                Arc::new(StubLang),
+                Arc::new(CapabilityCatalog::new()),
+                Arc::new(AdapterHub::new()),
+                Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
+                Arc::new(store),
+            ))
+        };
+
+        let manager = boot(&cfg);
+        let owner = "owner-1".to_owned();
+        let peer_b = "peer-b".to_owned();
+        manager
+            .comms()
+            .announce(&owner, &ws_canon, Some("owner"), None, None)
+            .unwrap();
+        manager
+            .comms()
+            .announce(&peer_b, &ws_canon, Some("bob"), None, None)
+            .unwrap();
+
+        // Open room with workspace mounted.
+        let DaemonResponse::ChannelOpened { channel: room, .. } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                group: None,
+                name: Some("kea".into()),
+                topic: None,
+                workspaces: vec![cant_protocol::daemon::ChannelWorkspace {
+                    path: ws_path.clone(),
+                    label: None,
+                    added_by: None,
+                }],
+                prompts: None,
+                message: None,
+                session_id: Some(owner.clone()),
+                handle: Some("owner".into()),
+                cwd: Some(ws_path.clone()),
+                ephemeral: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelOpened");
+        };
+
+        // Scenario 4 setup: add room-scoped skill, workspace-scoped skill, and override.
+        for req in [
+            SkillRequest::Add {
+                scope: SkillScope::Room(room.id.clone()),
+                markdown: ROOM_SCOPED.into(),
+            },
+            SkillRequest::Add {
+                scope: SkillScope::Workspace(ws_path.clone()),
+                markdown: WS_SCOPED.into(),
+            },
+            SkillRequest::SetEnabled {
+                scope: SkillScope::Room(room.id.clone()),
+                name: "room-custom".into(),
+                enabled: Some(false),
+            },
+        ] {
+            assert!(matches!(
+                rpc(
+                    &manager,
+                    &DaemonRequest::Skills {
+                        session_id: owner.clone(),
+                        request: req,
+                    },
+                )
+                .await,
+                DaemonResponse::Ok
+            ));
+        }
+
+        // Seed stale Steel-only template (simulating legacy pre-Janet room).
+        let stale_skills =
+            crate::sessions::skills::WorkbenchSkills::try_from(vec![STALE_STEEL.into()]).unwrap();
+        manager
+            .comms()
+            .register_workbench_skills(&owner, &room.id, stale_skills);
+
+        let list_skills = |mgr: &Arc<ReplManager>, room_id: &str| {
+            let mgr = Arc::clone(mgr);
+            let owner = owner.clone();
+            let room_id = room_id.to_owned();
+            let ws_path = ws_path.clone();
+            async move {
+                let DaemonResponse::SkillCatalog { entries } = rpc(
+                    &mgr,
+                    &DaemonRequest::Skills {
+                        session_id: owner,
+                        request: SkillRequest::List {
+                            scope: SkillScope::Room(room_id),
+                            cwd: ws_path,
+                        },
+                    },
+                )
+                .await
+                else {
+                    panic!("expected SkillCatalog");
+                };
+                entries
+            }
+        };
+
+        // Verify stale Steel template is withheld on Janet before refresh.
+        let before = list_skills(&manager, &room.id).await;
+        let stale_row = before.iter().find(|e| e.name == "kea-apps").unwrap();
+        assert!(!stale_row.effective_enabled);
+
+        // Attach a live ChannelUpdated subscriber to assert ZERO broadcasts and ZERO body leakage.
+        let (sub_srv, sub_cli) = UnixStream::pair().unwrap();
+        let (srv_r, srv_w) = sub_srv.into_split();
+        let stop = CancellationToken::new();
+        let sub_task = tokio::spawn(run_subscription(
+            SubscriptionFilter {
+                session_id: None,
+                include_channels: false,
+                include_channel_updates: true,
+                include_workspace_pool: false,
+                include_output: false,
+            },
+            BufReader::new(srv_r),
+            srv_w,
+            Arc::clone(&manager),
+            stop.clone(),
+        ));
+        let mut sub_reader = BufReader::new(sub_cli);
+        let mut line = String::new();
+        sub_reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonResponse>(line.trim_end()).unwrap(),
+            DaemonResponse::Ok
+        ));
+
+        // Scenario 1: Heal stale Steel template with fresh Janet template via local-admin RPC.
+        let DaemonResponse::ChannelUpdatedResp { channel: updated } = rpc(
+            &manager,
+            &DaemonRequest::ChannelSetWorkbenchSkills {
+                channel_id: room.id.clone(),
+                documents: vec![FRESH_JANET.into()],
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelUpdatedResp on workbench skill refresh");
+        };
+        assert_eq!(updated.id, room.id);
+
+        // Idempotent second call with identical documents succeeds as a no-op.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: room.id.clone(),
+                    documents: vec![FRESH_JANET.into()],
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { ref channel } if channel.id == room.id
+        ));
+
+        // Fence the subscription stream with ChannelPin: the very first event must be the pin,
+        // proving ChannelSetWorkbenchSkills emitted NO ChannelUpdated events or skill bodies.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelPin {
+                    channel: room.id.clone(),
+                    pinned: true,
+                    session_id: None,
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+        line.clear();
+        timeout(Duration::from_secs(1), sub_reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!line.contains("SECRET_JANET_MOUNT_BODY"));
+        assert!(!line.contains("kea-apps"));
+        let DaemonResponse::Event(DaemonEvent::ChannelUpdated { channel: ev_ch, .. }) =
+            serde_json::from_str(line.trim_end()).unwrap()
+        else {
+            panic!("expected ChannelUpdated for ChannelPin fence, got {line}");
+        };
+        assert!(ev_ch.pinned);
+        assert_eq!(ev_ch.id, room.id);
+
+        stop.cancel();
+        let _ = sub_task.await;
+
+        // Verify fresh Janet skill is immediately enabled AND scoped_skills/overrides are untouched.
+        let after = list_skills(&manager, &room.id).await;
+        let healed = after.iter().find(|e| e.name == "kea-apps").unwrap();
+        assert!(healed.effective_enabled);
+        let room_custom = after.iter().find(|e| e.name == "room-custom").unwrap();
+        assert_eq!(room_custom.room_override, Some(false));
+        assert!(!room_custom.effective_enabled);
+        let ws_custom = after.iter().find(|e| e.name == "ws-custom").unwrap();
+        assert!(ws_custom.effective_enabled);
+
+        // Scenario 3: Invalid workbench skills rejected without mutating existing room skills.
+        let malformed = vec!["not valid skill frontmatter".to_owned()];
+        let duplicate = vec![FRESH_JANET.to_owned(), FRESH_JANET.to_owned()];
+        let too_many: Vec<String> = (0..33)
+            .map(|i| format!("---\nname: skill-{i}\ndescription: Skill {i}.\n---\nBody {i}.\n"))
+            .collect();
+        let oversized = vec![format!(
+            "---\nname: huge-skill\ndescription: Oversized.\n---\n{}\n",
+            "x".repeat(260 * 1024)
+        )];
+        for bad_docs in [malformed, duplicate, too_many, oversized] {
+            assert!(matches!(
+                rpc(
+                    &manager,
+                    &DaemonRequest::ChannelSetWorkbenchSkills {
+                        channel_id: room.id.clone(),
+                        documents: bad_docs,
+                    },
+                )
+                .await,
+                DaemonResponse::Error { .. }
+            ));
+        }
+        // Existing healed skill must remain untouched after all rejected writes.
+        let still_healed = list_skills(&manager, &room.id).await;
+        assert!(
+            still_healed
+                .iter()
+                .find(|e| e.name == "kea-apps")
+                .unwrap()
+                .effective_enabled
+        );
+
+        // Scenario 2: Missing, alias, direct, archived, and closed channels rejected without mutation.
+        // 2a. Nonexistent channel & name alias (must require channel_id).
+        for missing in ["ch-does-not-exist", "#kea"] {
+            assert!(matches!(
+                rpc(
+                    &manager,
+                    &DaemonRequest::ChannelSetWorkbenchSkills {
+                        channel_id: missing.into(),
+                        documents: vec![],
+                    },
+                )
+                .await,
+                DaemonResponse::Error { .. }
+            ));
+        }
+
+        // 2b. Direct channel.
+        let DaemonResponse::ChannelSent {
+            channel_id: dm_id, ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::ChannelSend {
+                target: "@bob".into(),
+                body: "hi".into(),
+                session_id: Some(owner.clone()),
+                handle: Some("owner".into()),
+                cwd: Some(ws_path.clone()),
+                reply_capabilities: vec![],
+            },
+        )
+        .await
+        else {
+            panic!("expected direct ChannelSent");
+        };
+        assert_eq!(
+            manager
+                .comms()
+                .channel_summary(Some(&owner), &dm_id)
+                .unwrap()
+                .kind,
+            ChannelKind::Direct
+        );
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: dm_id,
+                    documents: vec![FRESH_JANET.into()],
+                },
+            )
+            .await,
+            DaemonResponse::Error { .. }
+        ));
+
+        // 2c. Archived room rejected and existing workbench skills stay intact once restored.
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelArchive {
+                    channel: room.id.clone(),
+                    archived: true,
+                    session_id: None,
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: room.id.clone(),
+                    documents: vec![],
+                },
+            )
+            .await,
+            DaemonResponse::Error { .. }
+        ));
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelArchive {
+                    channel: room.id.clone(),
+                    archived: false,
+                    session_id: None,
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+        assert!(
+            list_skills(&manager, &room.id)
+                .await
+                .iter()
+                .find(|e| e.name == "kea-apps")
+                .unwrap()
+                .effective_enabled
+        );
+
+        // 2d. Closed room rejected without mutating stored skills.
+        let DaemonResponse::ChannelOpened {
+            channel: doomed, ..
+        } = rpc(
+            &manager,
+            &DaemonRequest::ChannelOpen {
+                group: None,
+                name: Some("doomed".into()),
+                topic: None,
+                workspaces: vec![],
+                prompts: None,
+                message: None,
+                session_id: Some(owner.clone()),
+                handle: Some("owner".into()),
+                cwd: Some(ws_path.clone()),
+                ephemeral: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected ChannelOpened for doomed room");
+        };
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelClose {
+                    channel: doomed.id.clone(),
+                    summary: None,
+                    session_id: None,
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+        assert!(matches!(
+            rpc(
+                &manager,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: doomed.id.clone(),
+                    documents: vec![FRESH_JANET.into()],
+                },
+            )
+            .await,
+            DaemonResponse::Error { .. }
+        ));
+
+        // Scenario 1 persistence: shut down manager1 and boot manager2 from the same SQLite store.
+        manager.store().flush();
+        manager.store().shutdown();
+        drop(manager);
+
+        let manager2 = boot(&cfg);
+        let reloaded = list_skills(&manager2, &room.id).await;
+        let reloaded_kea = reloaded.iter().find(|e| e.name == "kea-apps").unwrap();
+        assert!(reloaded_kea.effective_enabled);
+        assert_eq!(
+            reloaded
+                .iter()
+                .find(|e| e.name == "room-custom")
+                .unwrap()
+                .room_override,
+            Some(false)
+        );
+        assert!(
+            reloaded
+                .iter()
+                .find(|e| e.name == "ws-custom")
+                .unwrap()
+                .effective_enabled
+        );
+
+        // Clearing workbench skills with [] persists across reload too, without touching scoped skills.
+        assert!(matches!(
+            rpc(
+                &manager2,
+                &DaemonRequest::ChannelSetWorkbenchSkills {
+                    channel_id: room.id.clone(),
+                    documents: vec![],
+                },
+            )
+            .await,
+            DaemonResponse::ChannelUpdatedResp { .. }
+        ));
+        let cleared = list_skills(&manager2, &room.id).await;
+        assert!(cleared.iter().all(|e| e.name != "kea-apps"));
+        assert!(cleared.iter().any(|e| e.name == "room-custom"));
+        assert!(cleared.iter().any(|e| e.name == "ws-custom"));
+
+        manager2.store().flush();
+        manager2.store().shutdown();
+        drop(manager2);
+
+        let manager3 = boot(&cfg);
+        let after_clear_reload = list_skills(&manager3, &room.id).await;
+        assert!(after_clear_reload.iter().all(|e| e.name != "kea-apps"));
+        assert!(after_clear_reload.iter().any(|e| e.name == "room-custom"));
+        assert!(after_clear_reload.iter().any(|e| e.name == "ws-custom"));
+        manager3.store().shutdown();
     }
 }
