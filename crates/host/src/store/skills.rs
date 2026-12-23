@@ -209,23 +209,32 @@ fn remove(conn: &Connection, scope: SkillScope, name: &str) -> Result<(), String
 
 fn read(conn: &Connection, scope: SkillScope, name: &str) -> Result<Option<String>, String> {
     let (room, workspace) = keys(scope);
-    let markdown: Option<String> = conn
+    let row: Option<(usize, Option<String>)> = conn
         .query_row(
-            "SELECT markdown FROM scoped_skills
+            "SELECT octet_length(markdown),
+                    CASE WHEN octet_length(markdown) <= ?4 THEN markdown END
+             FROM scoped_skills
              WHERE (channel_id = ?1 OR workspace = ?2) AND name = ?3",
-            params![room, workspace, name],
-            |row| row.get(0),
+            params![room, workspace, name, MAX_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|e| format!("read skill: {e}"))?;
-    if let Some(ref text) = markdown {
-        if text.len() > MAX_BYTES {
-            return Err(format!(
-                "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
-            ));
+    match row {
+        None => Ok(None),
+        Some((len, None)) if len > MAX_BYTES => Err(format!(
+            "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+        )),
+        Some((_, Some(markdown))) => {
+            if markdown.len() > MAX_BYTES {
+                return Err(format!(
+                    "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
+                ));
+            }
+            Ok(Some(markdown))
         }
+        Some((_, None)) => Err(format!("read skill '{name}': unexpected NULL markdown")),
     }
-    Ok(markdown)
 }
 
 fn load(

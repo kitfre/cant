@@ -2510,27 +2510,38 @@ impl SessionManager {
                         .comms
                         .skill_context(session, &id)
                         .ok_or("Expected an open room ID with explicit membership")?;
-                    if let Some(markdown) = store.read_skill(SkillScope::Room(id), name.clone())? {
-                        let actual_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
-                        if digest.as_deref().is_none_or(|d| d == actual_digest) {
-                            return Ok(SkillDocumentRecord {
-                                name,
-                                origin: SkillOrigin::Room,
-                                digest: actual_digest,
-                                path: None,
-                                markdown,
-                                editable: true,
-                            });
-                        }
-                    }
-                    if let Some((_, raw)) = builtins.iter().find(|(n, _)| *n == name) {
+                    let db_doc = store.read_skill(SkillScope::Room(id), name.clone())?;
+                    let wb_doc = builtins
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, raw)| raw);
+
+                    if let Some(raw) = wb_doc {
                         if raw.len() > MAX_BYTES {
                             return Err(format!(
                                 "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
                             ));
                         }
-                        let actual_digest = blake3::hash(raw.as_bytes()).to_hex().to_string();
-                        if digest.as_deref().is_none_or(|d| d == actual_digest) {
+                    }
+
+                    // Check both Room DB and registered Workbench built-ins so conflicts match
+                    // `List` and `Read(cwd: Some)` semantics; deduplicate identical raw bytes to Room.
+                    let conflict = matches!((&db_doc, wb_doc), (Some(db), Some(wb)) if db != wb);
+                    let mut candidates: Vec<SkillDocumentRecord> = Vec::new();
+                    if let Some(markdown) = db_doc {
+                        let actual_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
+                        candidates.push(SkillDocumentRecord {
+                            name: name.clone(),
+                            origin: SkillOrigin::Room,
+                            digest: actual_digest,
+                            path: None,
+                            markdown,
+                            editable: !conflict,
+                        });
+                    }
+                    if let Some(raw) = wb_doc {
+                        if candidates.is_empty() || conflict {
+                            let actual_digest = blake3::hash(raw.as_bytes()).to_hex().to_string();
                             let markdown = if render::is_template(raw) {
                                 render(raw, self.language.id).unwrap_or_else(|_| raw.to_owned())
                             } else {
@@ -2541,8 +2552,8 @@ impl SessionManager {
                                     "Skill '{name}' exceeds maximum size of {MAX_BYTES} bytes"
                                 ));
                             }
-                            return Ok(SkillDocumentRecord {
-                                name,
+                            candidates.push(SkillDocumentRecord {
+                                name: name.clone(),
                                 origin: SkillOrigin::Workbench,
                                 digest: actual_digest,
                                 path: None,
@@ -2551,13 +2562,28 @@ impl SessionManager {
                             });
                         }
                     }
-                    if digest.is_some() {
-                        Err(format!(
-                            "Skill '{name}' matching requested digest not found in this scope"
-                        ))
-                    } else {
-                        Err(format!("Skill '{name}' not found in this scope"))
+
+                    if candidates.is_empty() {
+                        return Err(format!("Skill '{name}' not found in this scope"));
                     }
+                    let mut matches: Vec<SkillDocumentRecord> = match digest.as_deref() {
+                        Some(wanted) => candidates
+                            .into_iter()
+                            .filter(|doc| doc.digest == wanted)
+                            .collect(),
+                        None => candidates,
+                    };
+                    if matches.is_empty() {
+                        return Err(format!(
+                            "Skill '{name}' matching requested digest not found in this scope"
+                        ));
+                    }
+                    if matches.len() > 1 {
+                        return Err(format!(
+                            "Skill '{name}' has multiple conflicting variants in this scope; specify digest to disambiguate"
+                        ));
+                    }
+                    Ok(matches.pop().unwrap())
                 }
                 SkillScope::Workspace(path) => {
                     let root = workspace_root(Path::new(&path))
@@ -2596,18 +2622,19 @@ impl SessionManager {
                     .comms
                     .skill_context(session, &id)
                     .ok_or("Expected an open room ID with explicit membership")?;
-                let root = self.authorized_room_workspace(session, cwd_path, None, &mounts);
-                // If the room has explicit workspace mounts and `cwd` is outside all of them,
-                // never scan that unmounted workspace's repository directories.
-                let scan_cwd = if !mounts.is_empty() && root.is_none() {
-                    None
-                } else {
-                    Some(cwd_path)
-                };
+                // Derive the room mount strictly from `cwd_path` itself (never from
+                // `self.pool.bound_repo(session)`), and never scan repo directories outside
+                // the room's explicit mounts (including when `mounts` is empty).
+                let cwd_mount = self
+                    .pool
+                    .repo_for_slot_path(cwd_path)
+                    .and_then(|repo| active_workspace(&repo, &mounts))
+                    .or_else(|| active_workspace(cwd_path, &mounts));
+                let scan_cwd = cwd_mount.as_ref().map(|_| cwd_path);
                 self.resolve_catalog(
                     Some(&id),
-                    root.as_deref(),
-                    root.as_deref(),
+                    cwd_mount.as_deref(),
+                    cwd_mount.as_deref(),
                     scan_cwd,
                     &builtins,
                 )?
@@ -5949,5 +5976,355 @@ done
 
         // Restore permissions so tempdir cleanup always succeeds cleanly.
         let _ = fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn skill_request_read_room_without_cwd_detects_workbench_conflicts_and_empty_mounts_never_scan_unmounted_cwd(
+    ) {
+        const CLASH_ROOM: &str =
+            "---\nname: shared-guide\ndescription: Room copy.\n---\nRoom custom body.\n";
+        const CLASH_WB: &str =
+            "---\nname: shared-guide\ndescription: Builtin copy.\n---\nWorkbench builtin body.\n";
+        const SAME_DOC: &str =
+            "---\nname: twin-guide\ndescription: Identical copy.\n---\nIdentical body.\n";
+        const UNMOUNTED_DISK: &str =
+            "---\nname: stray-disk\ndescription: Stray repo skill.\n---\nStray disk body.\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("unmounted-ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        write_skill(&ws.join(".agents/skills"), "stray-disk", UNMOUNTED_DISK);
+
+        let store = Arc::new(StateStore::in_memory());
+        let comms = Arc::new(CommsHub::with_store(store.clone()));
+        // Open room with no mounted workspaces (`mounts.is_empty()`).
+        let room_id = comms
+            .open_channel(
+                "owner",
+                &ws,
+                crate::comms::OpenChannelOpts {
+                    name: Some("mountless".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .channel
+            .id;
+        let mgr = SessionManager::build(
+            comms.clone(),
+            InteractiveLaunchConfig::default(),
+            Some(store),
+            Arc::new(crate::jobs::JobManager::new(Default::default())),
+            crate::language::TEST_JANET,
+        );
+        let room_scope = SkillScope::Room(room_id.clone());
+
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: room_scope.clone(),
+                markdown: CLASH_ROOM.into(),
+            },
+        )
+        .unwrap();
+        mgr.manage_skills(
+            "owner",
+            SkillRequest::Add {
+                scope: room_scope.clone(),
+                markdown: SAME_DOC.into(),
+            },
+        )
+        .unwrap();
+        comms.register_workbench_skills(
+            "owner",
+            &room_id,
+            WorkbenchSkills::try_from(vec![CLASH_WB.into(), SAME_DOC.into()]).unwrap(),
+        );
+
+        // 1. Distinct Room-DB vs Workbench bodies with `cwd: None` must conflict and require digest.
+        let ambig = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope.clone(),
+                    name: "shared-guide".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .unwrap_err();
+        assert!(ambig.contains("digest"), "unexpected err: {ambig}");
+
+        let room_digest = blake3::hash(CLASH_ROOM.as_bytes()).to_hex().to_string();
+        let wb_digest = blake3::hash(CLASH_WB.as_bytes()).to_hex().to_string();
+
+        let room_variant = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope.clone(),
+                    name: "shared-guide".into(),
+                    cwd: None,
+                    digest: Some(room_digest.clone()),
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(room_variant.origin, SkillOrigin::Room);
+        assert_eq!(room_variant.digest, room_digest);
+        assert_eq!(room_variant.markdown, CLASH_ROOM);
+        assert!(!room_variant.editable);
+
+        let wb_variant = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope.clone(),
+                    name: "shared-guide".into(),
+                    cwd: None,
+                    digest: Some(wb_digest.clone()),
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(wb_variant.origin, SkillOrigin::Workbench);
+        assert_eq!(wb_variant.digest, wb_digest);
+        assert_eq!(wb_variant.markdown, CLASH_WB);
+        assert!(!wb_variant.editable);
+
+        // 2. Identical Room-DB and Workbench bytes with `cwd: None` deduplicate to Room (editable=true).
+        let deduped = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope.clone(),
+                    name: "twin-guide".into(),
+                    cwd: None,
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(deduped.origin, SkillOrigin::Room);
+        assert_eq!(deduped.markdown, SAME_DOC);
+        assert!(deduped.editable);
+
+        // 3. Empty-mounts room passing an unmounted `cwd` must NEVER scan that directory's disk skills.
+        let unmounted_err = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope.clone(),
+                    name: "stray-disk".into(),
+                    cwd: Some(ws.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            unmounted_err.contains("not found"),
+            "unexpected err: {unmounted_err}"
+        );
+        // Room-scoped skills remain readable even when `cwd` is unmounted.
+        let still_ok = mgr
+            .manage_skills(
+                "owner",
+                SkillRequest::Read {
+                    scope: room_scope,
+                    name: "twin-guide".into(),
+                    cwd: Some(ws.display().to_string()),
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(still_ok.origin, SkillOrigin::Room);
+        assert!(still_ok.editable);
+    }
+
+    #[tokio::test]
+    async fn skill_request_read_pooled_session_cannot_read_unmounted_cwd_skills() {
+        use crate::adapter::AdapterHub;
+        use crate::capabilities::register_builtin_capabilities;
+        use crate::capability::CapabilityCatalog;
+        use crate::config::{CantConfig, PersistenceConfig, PoolConfig, RepoPoolConfig};
+        use crate::jobs::{driver::WorkerDriverRegistry, JobManager};
+        use crate::language::StubLang;
+        use crate::repl::ReplManager;
+        use cant_protocol::pool::WorkspaceOptions;
+        use std::process::Command as StdCommand;
+
+        const REPO_WS_DOC: &str =
+            "---\nname: mounted-ws-skill\ndescription: Mounted workspace skill.\n---\nMounted DB body.\n";
+        const OTHER_DISK_DOC: &str =
+            "---\nname: unmounted-secret\ndescription: Unmounted repo skill.\n---\nUnmounted disk secret.\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("demo-repo");
+        let other_ws = tmp.path().join("other-ws");
+        let pool_dir = tmp.path().join("pool-cache");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&other_ws).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = StdCommand::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Demo")
+                .env("GIT_AUTHOR_EMAIL", "demo@example.com")
+                .env("GIT_COMMITTER_NAME", "Demo")
+                .env("GIT_COMMITTER_EMAIL", "demo@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+        let repo = repo.canonicalize().unwrap();
+        let other_ws = other_ws.canonicalize().unwrap();
+
+        write_skill(
+            &other_ws.join(".agents/skills"),
+            "unmounted-secret",
+            OTHER_DISK_DOC,
+        );
+
+        let pi_script = tmp.path().join("mock_pi.sh");
+        fs::write(
+            &pi_script,
+            "read -r init\necho '{\"id\":\"init-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{}}'\nexec sleep 30\n",
+        )
+        .unwrap();
+
+        let mut cfg = CantConfig {
+            persistence: PersistenceConfig {
+                enabled: true,
+                data_dir: Some(data_dir),
+                ..Default::default()
+            },
+            pool_dir: Some(pool_dir),
+            pool: PoolConfig::default(),
+            ..Default::default()
+        };
+        cfg.pool.repos.insert(
+            repo.clone(),
+            RepoPoolConfig {
+                base_ref: Some("main".into()),
+                slots: Some(1),
+                ..Default::default()
+            },
+        );
+        let store = Arc::new(StateStore::open(&cfg.persistence).unwrap().0);
+        let catalog = Arc::new(CapabilityCatalog::new());
+        register_builtin_capabilities(&catalog);
+        let jobs = Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new())));
+        let launch = InteractiveLaunchConfig {
+            pi: PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![pi_script.into_os_string()],
+            },
+            ..Default::default()
+        };
+        let repl = Arc::new(
+            ReplManager::with_launch(
+                Arc::new(StubLang),
+                catalog,
+                Arc::new(AdapterHub::new()),
+                jobs,
+                store,
+                launch,
+            )
+            .with_pool_config(cfg.clone()),
+        );
+        repl.sessions()
+            .set_skill_roots(SkillDiscoveryRoots::from_home(&home));
+        repl.sessions().pool().boot(&repl, &cfg).await.unwrap();
+
+        let room = repl
+            .comms()
+            .open_private_room("steward", "steward", &repo, None, Default::default())
+            .unwrap();
+        repl.sessions()
+            .manage_skills(
+                "steward",
+                SkillRequest::Add {
+                    scope: SkillScope::Workspace(repo.display().to_string()),
+                    markdown: REPO_WS_DOC.into(),
+                },
+            )
+            .unwrap();
+
+        let mut events = repl.sessions().subscribe_events();
+        let peer = repl
+            .sessions()
+            .start_pooled(
+                StartSessionOpts {
+                    driver: "pi".into(),
+                    cwd: repo.display().to_string(),
+                    channel: Some(room.id.clone()),
+                    ..Default::default()
+                },
+                WorkspaceOptions {
+                    task: Some("verify read cwd mount isolation".into()),
+                    base_ref: None,
+                },
+                SessionAdmission::LocalAdmin,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&mut events, &peer.id, SessionStatus::Idle).await;
+
+        // Confirm the peer session holds a pooled-slot binding to `repo`.
+        assert_eq!(
+            repl.sessions().pool().bound_repo(&peer.id).as_deref(),
+            Some(repo.as_path())
+        );
+
+        // Reading with `cwd` = peer's pooled slot checkout resolves `repo`'s mounted workspace skill.
+        let from_slot = repl
+            .sessions()
+            .manage_skills(
+                &peer.id,
+                SkillRequest::Read {
+                    scope: SkillScope::Room(room.id.clone()),
+                    name: "mounted-ws-skill".into(),
+                    cwd: Some(peer.cwd.clone()),
+                    digest: None,
+                },
+            )
+            .unwrap()
+            .into_document();
+        assert_eq!(from_slot.origin, SkillOrigin::Workspace);
+        assert_eq!(from_slot.markdown, REPO_WS_DOC);
+        assert!(from_slot.editable);
+
+        // Passing an unmounted `cwd` from the pooled-bound session must NOT scan `other_ws`
+        // and must NOT inherit `bound_repo` to expose `repo`'s workspace DB skill.
+        for forbidden_name in ["unmounted-secret", "mounted-ws-skill"] {
+            let err = repl
+                .sessions()
+                .manage_skills(
+                    &peer.id,
+                    SkillRequest::Read {
+                        scope: SkillScope::Room(room.id.clone()),
+                        name: forbidden_name.into(),
+                        cwd: Some(other_ws.display().to_string()),
+                        digest: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("not found"),
+                "expected not found for '{forbidden_name}' with unmounted cwd, got '{err}'"
+            );
+        }
+
+        repl.shutdown().await;
     }
 }
