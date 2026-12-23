@@ -250,14 +250,16 @@ impl Results {
         let mut budget = Budget::with_records(records);
         let reject = |mut reply: Value, reason: &str| {
             reply["retentionReason"] = json!(reason);
-            let note = if cutoff == Some(preview::Cutoff::Work) {
-                "Preview exceeds work limit. "
-            } else {
-                ""
-            };
-            reply["resultHint"] = json!(format!(
-                "{note}Result not retained: {reason}. Assign a name to keep it."
-            ));
+            if cutoff.is_some() {
+                let note = if cutoff == Some(preview::Cutoff::Work) {
+                    "Preview exceeds work limit. "
+                } else {
+                    "Preview truncated. "
+                };
+                reply["resultHint"] = json!(format!(
+                    "{note}Result not retained: {reason}. Assign a name to keep it."
+                ));
+            }
             reply
         };
         let data = match budget.json(value.as_ref()) {

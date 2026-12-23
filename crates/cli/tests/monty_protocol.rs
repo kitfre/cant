@@ -57,7 +57,7 @@ fn native(mut frame: Value) -> Value {
         result_schema: Value::Null,
         arguments: Arguments::positional(&["record"]),
     };
-    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage.project(vec![meta]).descriptors()});
+    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage::default().project(vec![meta]).descriptors()});
     frame
 }
 fn answer(value: Value) -> Value {
@@ -75,7 +75,7 @@ fn sdk(frame: Value) -> Value {
 }
 
 fn bind_read(mut frame: Value, meta: CapabilityMeta) -> Value {
-    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage.project(vec![meta]).descriptors()});
+    frame["bindings"] = json!({"apiPaths":[meta.api_path],"languageBindings":MontyLanguage::default().project(vec![meta]).descriptors()});
     frame
 }
 
@@ -94,7 +94,7 @@ fn full_catalog(mut frame: Value) -> Value {
         .filter(|meta| meta.arguments == Arguments::Spread)
         .map(|meta| &meta.api_path)
         .collect();
-    frame["bindings"] = json!({"apiPaths":paths,"spreadApiPaths":spread,"languageBindings":MontyLanguage.project(metas.clone()).descriptors()});
+    frame["bindings"] = json!({"apiPaths":paths,"spreadApiPaths":spread,"languageBindings":MontyLanguage::default().project(metas.clone()).descriptors()});
     frame
 }
 

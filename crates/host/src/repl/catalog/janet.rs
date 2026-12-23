@@ -49,11 +49,18 @@ impl GenerationContracts {
         let exports: HashSet<_> = export_globals(language, rows).collect();
         if !exports.is_empty()
             && catalog.metas().iter().any(|m| {
-                exports.contains(language.binding_key(&m.api_path).as_str())
-                    || exports.contains(language.raw_binding_key(&m.api_path).as_str())
+                let key = language.binding_key(&m.api_path);
+                let raw = language.raw_binding_key(&m.api_path);
+                exports.contains(key.as_str())
+                    || exports.contains(raw.as_str())
+                    || exports.contains(language.binding_root(&key))
+                    || exports.contains(language.binding_root(&raw))
             })
         {
-            return Err("Janet prelude conflicts with a builtin binding".into());
+            return Err(format!(
+                "{} prelude conflicts with a builtin binding",
+                language.identity().name
+            ));
         }
         Ok(())
     }

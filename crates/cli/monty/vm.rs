@@ -9,7 +9,7 @@ use monty_types::{
 };
 use std::{io, time::Duration};
 
-pub const MEMORY: usize = 192 * 1024 * 1024;
+pub const MEMORY: usize = 512 * 1024 * 1024;
 const SUSPENSIONS: usize = 1024;
 
 pub fn error(message: impl std::fmt::Display) -> SerializedError {
@@ -34,25 +34,57 @@ impl Vm {
         Self::new_with_memory(MEMORY)
     }
 
-    pub fn new_with_memory(memory_bytes: usize) -> Self {
-        let limits = ResourceLimits::default()
-            .max_memory(memory_bytes)
-            .max_feed_duration(Duration::from_secs(3))
-            .max_recursion_depth(128);
-        let policy = OsPolicy {
+    pub fn os_policy() -> OsPolicy {
+        OsPolicy {
             datetime: DateTimeSource::CallHost,
             sleep: SleepMode::CallHost,
             random_start: RandomStart::CallHost,
             ..OsPolicy::default()
-        };
+        }
+    }
+
+    pub fn resource_limits(memory_bytes: usize) -> ResourceLimits {
+        ResourceLimits::default()
+            .max_memory(memory_bytes)
+            .max_feed_duration(Duration::from_secs(3))
+            .max_recursion_depth(128)
+    }
+
+    pub fn new_with_memory(memory_bytes: usize) -> Self {
         Self(Some(
             MontyRepl::new(
                 "cant.py",
-                ResourceTracker::new(limits),
+                ResourceTracker::new(Self::resource_limits(memory_bytes)),
                 CompileOptions::default(),
             )
-            .with_os_policy(policy),
+            .with_os_policy(Self::os_policy()),
         ))
+    }
+
+    /// Read-only serialization of the live `MontyRepl`. Never consumes or
+    /// mutates `self.0`, so any error leaves the live VM completely intact.
+    pub fn dump_state(&self) -> Result<Vec<u8>, String> {
+        let repl = self
+            .0
+            .as_ref()
+            .ok_or_else(|| "Monty VM is not initialized".to_string())?;
+        monty::dump("cant.py", None, &[], monty::SessionRef::Idle(repl)).map_err(|e| e.to_string())
+    }
+
+    /// Restore a `MontyRepl` from a verified dump, re-applying the host's
+    /// `OsPolicy` and `ResourceLimits` (including any updated memory budget).
+    pub fn restore_state(bytes: &[u8], memory_bytes: usize) -> io::Result<Self> {
+        let dump = monty::Dump::load(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let monty::Session::Idle(mut repl) = dump.state else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected idle Monty REPL dump",
+            ));
+        };
+        repl.set_os_policy(Self::os_policy());
+        *repl.tracker_mut() = ResourceTracker::new(Self::resource_limits(memory_bytes));
+        Ok(Self(Some(*repl)))
     }
 
     pub fn has_function(&self, name: &str) -> bool {

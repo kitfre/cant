@@ -1,8 +1,15 @@
 //! Never dispatch by a bare Python name: Monty also suspends for calls to
 //! unknown globals. Only injected callables carry a non-identifier route.
-use crate::{mounts, records::Records, sdk, vm::Vm};
+use crate::{
+    image::CheckpointMeta,
+    mounts::{self, MountedRoleMeta},
+    records::Records,
+    sdk,
+    vm::Vm,
+};
 use cant_host::language::MountNames;
 use cant_lang_monty::{validate_sdk_paths, MontyBinding, BUILTINS};
+use cant_protocol::runner::RunnerUsage;
 use cant_protocol::runner::{Bindings, MountedPrelude, DEFAULT_MAX_PROTOCOL_BYTES};
 use monty_types::{BuiltinsFunctions, MontyObject, NamedValues};
 use std::{
@@ -112,6 +119,7 @@ pub struct Registry {
     pub mounts: Vec<MountedPrelude>,
     pub routes: BTreeMap<String, MontyBinding>,
     pub baseline: BTreeMap<String, String>,
+    mounted_roles: Vec<MountedRoleMeta>,
     sdk: sdk::Sdk,
     serial: u64,
     // A refused refresh still revokes methods. Republish their roots on retry.
@@ -141,6 +149,69 @@ impl Registry {
         self.sdk.owns_to_wire(vm)
     }
 
+    /// Fresh durable admission: install SDK and mounted preludes once on a pristine VM.
+    pub fn init_fresh(&mut self, vm: &mut Vm, mounts: Vec<MountedPrelude>) -> io::Result<()> {
+        self.sdk = sdk::install(vm)?;
+        self.mounted_roles = mounts::install(
+            vm,
+            &mounts,
+            BTreeSet::new(),
+            &mut self.sdk.records,
+            Some(&self.sdk.pin),
+        )?;
+        self.mounts = mounts;
+        self.baseline = globals(vm, NamedValues::new())?;
+        Ok(())
+    }
+
+    /// Durable cold-restore: rebuild host registry state from an already-restored
+    /// `MontyRepl` without re-executing SDK or mounted prelude source.
+    pub fn restore_from_checkpoint(
+        &mut self,
+        vm: &mut Vm,
+        mounts: Vec<MountedPrelude>,
+        meta: CheckpointMeta,
+        serial: u32,
+    ) -> io::Result<()> {
+        self.sdk = sdk::restore(vm, meta.pin, &meta.mounted_roles)?;
+        self.mounts = mounts;
+        self.mounted_roles = meta.mounted_roles;
+        self.baseline = meta.baseline;
+        self.serial = serial as u64;
+        self.routes.clear();
+        self.active_bytes.clear();
+        // Force refresh of previously published SDK namespace roots on first sync
+        // so any newly disabled capabilities are withdrawn cleanly.
+        self.dirty = meta.active_roots.into_iter().collect();
+        Ok(())
+    }
+
+    pub fn checkpoint_meta(&self, usage: RunnerUsage) -> CheckpointMeta {
+        CheckpointMeta {
+            pin: self.sdk.pin.clone(),
+            baseline: self.baseline.clone(),
+            mounted_roles: self.mounted_roles.clone(),
+            active_roots: self.active_bytes.keys().cloned().collect(),
+            usage,
+        }
+    }
+
+    pub fn high_water(&self) -> io::Result<u32> {
+        u32::try_from(self.serial)
+            .ok()
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or_else(|| io::Error::other("Monty binding serial exhausted"))
+    }
+
+    pub fn user_global_names(&self, vm: &mut Vm) -> io::Result<Vec<String>> {
+        let current = globals(vm, NamedValues::new())?;
+        Ok(current
+            .into_iter()
+            .filter(|(name, id)| self.baseline.get(name) != Some(id))
+            .map(|(name, _)| name)
+            .collect())
+    }
+
     /// Some(message) refuses this submission without executing it or losing the VM.
     pub fn sync(
         &mut self,
@@ -150,16 +221,7 @@ impl Registry {
     ) -> io::Result<Option<String>> {
         let mut next = descriptors(bindings)?;
         if self.baseline.is_empty() {
-            self.sdk = sdk::install(vm)?;
-            mounts::install(
-                vm,
-                &mounts,
-                BTreeSet::new(),
-                &mut self.sdk.records,
-                Some(&self.sdk.pin),
-            )?;
-            self.mounts = mounts;
-            self.baseline = globals(vm, NamedValues::new())?;
+            self.init_fresh(vm, mounts)?;
         } else if self.mounts != mounts {
             return Err(io::Error::other("Monty mounts changed; reset workspace"));
         }
@@ -205,6 +267,9 @@ impl Registry {
         }
         let mut added = BTreeMap::new();
         for (name, binding) in next {
+            if self.serial >= i32::MAX as u64 {
+                return Err(io::Error::other("Monty binding serial exhausted"));
+            }
             self.serial += 1;
             groups.entry(root(&name).to_owned()).or_default();
             added.insert(format!("cant:{}:{name}", self.serial), binding);
@@ -278,7 +343,7 @@ fn incremental_catalog_growth_cannot_prevent_complete_withdrawal() {
             })
             .collect();
         let methods: Vec<MontyBinding> =
-            serde_json::from_value(MontyLanguage.project(metas).descriptors()).unwrap();
+            serde_json::from_value(MontyLanguage::default().project(metas).descriptors()).unwrap();
         assert_eq!(methods.len(), count);
         methods.into_iter().map(|b| (b.name.clone(), b)).collect()
     };

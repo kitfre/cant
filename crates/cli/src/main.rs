@@ -343,10 +343,20 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     let manager = ReplManager::with_store(language, catalog, adapters, jobs, store)
         .with_pool_config(cfg.clone())
         .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"));
-    let manager = if id == GuestId::Janet {
-        manager.with_janet_checkpoints()?
-    } else {
-        manager
+    let manager = match id {
+        GuestId::Janet => manager.with_durable_checkpoints()?,
+        GuestId::Monty => {
+            let override_set = std::env::var_os("CANT_MONTY_RUNNER")
+                .filter(|s| !s.is_empty())
+                .is_some();
+            if !override_set
+                && StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_ok()
+            {
+                manager.with_durable_checkpoints()?
+            } else {
+                manager
+            }
+        }
     };
     Ok(Arc::new(manager))
 }

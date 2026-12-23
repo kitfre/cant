@@ -109,7 +109,11 @@ impl<'w> Pending<'_, 'w> {
     }
 }
 
-type Candidate = Opened<(u64, GenerationContracts)>;
+type Candidate = Opened<(
+    u64,
+    Option<cant_protocol::runner::RunnerUsage>,
+    GenerationContracts,
+)>;
 
 pub(super) enum Stage {
     Lost(Option<String>),
@@ -177,9 +181,11 @@ impl ReplWorkspace {
                 &d.scope,
                 encoded,
                 |meta| {
+                    let usage_invalid =
+                        self.language.identity().id == "janet" && meta.usage.is_some();
                     if meta.generation == 0
                         || meta.generation == u64::MAX
-                        || meta.usage.is_some()
+                        || usage_invalid
                         || self.catalog.version() != d.version
                     {
                         return Err(RestoreError::Invalid);
@@ -191,7 +197,7 @@ impl ReplWorkspace {
                         id,
                         &rows,
                     )?;
-                    Ok((meta.generation, locks))
+                    Ok((meta.generation, meta.usage, locks))
                 },
             );
             let result = tokio::select! {
@@ -230,7 +236,7 @@ impl ReplWorkspace {
             (_, Some(candidate)) => candidate
                 .restored
                 .as_ref()
-                .map(|(_, locks)| locks.clone())
+                .map(|(_, _, locks)| locks.clone())
                 .unwrap_or_default(),
             (_, None) => self.meta.contracts.lock().unwrap().clone(),
         };
@@ -281,8 +287,9 @@ impl Stage {
         if let Some(opened) = opened {
             ws.rotate_dead();
             let d = ws.durable.as_mut().unwrap();
-            if let Some((generation, locks)) = opened.restored {
+            if let Some((generation, usage, locks)) = opened.restored {
                 ws.generation = generation;
+                ws.usage = usage;
                 *ws.meta.contracts.lock().unwrap() = locks;
                 d.restored = true;
             } else if let Some(reason) = opened.evicted_reason {

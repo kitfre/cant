@@ -431,20 +431,6 @@ impl Registry {
         self.seal.get()
     }
 
-    pub(in crate::store) fn has_live_scope(
-        &self,
-        sid: &str,
-        cwd: &str,
-        home: Option<&str>,
-    ) -> bool {
-        let entries = self.scopes.lock().unwrap();
-        entries.iter().filter_map(Weak::upgrade).any(|entry| {
-            !entry.expired()
-                && entry.scope.sid == sid
-                && entry.scope.cwd == cwd
-                && entry.scope.partition.channel() == home
-        })
-    }
     pub(in crate::store) fn has_live_scope_for(
         &self,
         language: &str,

@@ -13,13 +13,29 @@ pub use cant_host::capability::semantic::{
 };
 
 use cant_host::capability::CapabilityMeta;
-use cant_host::language::{Binding, BindingPlan, GuestLanguage, Language};
-use cant_host::runner_process::RunnerCommand;
+use cant_host::language::{
+    Binding, BindingPlan, CheckpointSpec, DurabilitySupport, GuestLanguage, Language,
+};
+use cant_host::runner_process::{RunnerCommand, RunnerExecutable};
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Default)]
-pub struct MontyLanguage;
+pub struct MontyLanguage {
+    executable: Option<RunnerExecutable>,
+}
+
+impl MontyLanguage {
+    pub fn new(executable: PathBuf) -> Self {
+        Self::with_runner(executable.into())
+    }
+
+    pub fn with_runner(executable: RunnerExecutable) -> Self {
+        Self {
+            executable: Some(executable),
+        }
+    }
+}
 
 impl GuestLanguage for MontyLanguage {
     fn identity(&self) -> Language {
@@ -31,8 +47,14 @@ impl GuestLanguage for MontyLanguage {
     }
 
     fn runner_command(&self) -> Result<RunnerCommand, String> {
+        if let Some(executable) = &self.executable {
+            return Ok(RunnerCommand {
+                executable: executable.clone(),
+                args: vec![],
+            });
+        }
         let executable = match std::env::var_os("CANT_MONTY_RUNNER").filter(|s| !s.is_empty()) {
-            Some(path) => path.into(),
+            Some(path) => PathBuf::from(path),
             None => {
                 let path = std::env::current_exe()
                     .map_err(|e| format!("Cannot locate cant executable: {e}"))?
@@ -50,6 +72,10 @@ impl GuestLanguage for MontyLanguage {
             executable: executable.into(),
             args: vec![],
         })
+    }
+
+    fn durability(&self) -> DurabilitySupport {
+        DurabilitySupport::Supported(CheckpointSpec::monty())
     }
 
     fn binding_key(&self, path: &[String]) -> String {

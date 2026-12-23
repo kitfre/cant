@@ -3,6 +3,7 @@
 use crate::{
     bindings::{globals, Registry},
     bridge::HELPERS,
+    size,
     values::{bounded, PreviewBudget},
     vm::Vm,
 };
@@ -111,6 +112,7 @@ impl Registry {
 
 pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result<Value> {
     let describe = matches!(op, RunnerReplOp::Describe { .. });
+    let is_inspect = matches!(op, RunnerReplOp::Inspect { .. });
     let (name, query, origin, offset, limit) = match op {
         RunnerReplOp::Describe { name } => (Some(name), None, ReplOrigin::All, None, None),
         RunnerReplOp::Inspect {
@@ -190,7 +192,12 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             "origin":if item.user {"user"} else {"builtin"}, "shadowsBuiltin":item.shadows,
         });
         if item.user {
-            keys.push((items.len(), vm.has_function(&key), MontyObject::string(key)));
+            keys.push((
+                items.len(),
+                vm.has_function(&key),
+                key.clone(),
+                MontyObject::string(key),
+            ));
         }
         if item.capability {
             row["provenance"] = json!("capability-catalog");
@@ -204,11 +211,17 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
         items.push(row);
     }
     if !keys.is_empty() {
+        let size_map = if is_inspect {
+            let names: Vec<String> = keys.iter().map(|(_, _, name, _)| name.clone()).collect();
+            Some(size::estimate_user_globals(vm, &names)?.per_binding)
+        } else {
+            None
+        };
         let mut input = NamedValues::new();
         input.push(
             "__cant_names",
             MontyObject::tuple([
-                MontyObject::list(keys.iter().map(|(_, _, k)| k.clone())),
+                MontyObject::list(keys.iter().map(|(_, _, _, k)| k.clone())),
                 MontyObject::type_object(MontyType::Type),
             ]),
         );
@@ -229,7 +242,7 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             .items()
             .ok_or_else(|| io::Error::other("Invalid binding values"))?;
         let mut work = PreviewBudget::default();
-        for ((index, is_function, _), value) in keys.into_iter().zip(values) {
+        for ((index, is_function, key_name, _), value) in keys.into_iter().zip(values) {
             let parts = value
                 .items()
                 .ok_or_else(|| io::Error::other("Invalid binding preview"))?;
@@ -248,6 +261,9 @@ pub fn inspect(vm: &mut Vm, registry: &Registry, op: RunnerReplOp) -> io::Result
             }
             row["preview"] = json!(text);
             row["previewTruncated"] = json!(truncated);
+            if let Some(bytes) = size_map.as_ref().and_then(|m| m.get(&key_name)) {
+                row["approxBytes"] = json!(bytes);
+            }
         }
     }
     if let Some(name) = name {
@@ -272,7 +288,7 @@ fn completion_uses_only_live_owned_roots_and_never_evaluates_names() {
 
     let catalog = CapabilityCatalog::new();
     register_builtin_capabilities(&catalog);
-    let plan = MontyLanguage.project(
+    let plan = MontyLanguage::default().project(
         ["read", "llm_ask"]
             .map(|tool| catalog.get_by_tool_name(tool).unwrap().meta().clone())
             .into(),

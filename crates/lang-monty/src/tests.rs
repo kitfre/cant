@@ -26,7 +26,7 @@ fn kw(k: &str, v: Value) -> (String, Value) {
 
 #[test]
 fn one_projection_for_real_calls_help_and_lookup() {
-    let plan = MontyLanguage.project(builtins());
+    let plan = MontyLanguage::default().project(builtins());
     let descriptors: Vec<MontyBinding> = serde_json::from_value(plan.descriptors()).unwrap();
     let help = plan.tool_description();
     let entries = plan.discovery();
@@ -37,7 +37,7 @@ fn one_projection_for_real_calls_help_and_lookup() {
         b.validate(entry.meta.arguments == Arguments::Spread)
             .unwrap();
         assert!(names.insert(&b.name));
-        assert_eq!(b.name, MontyLanguage.binding_key(&b.path));
+        assert_eq!(b.name, MontyLanguage::default().binding_key(&b.path));
         assert_eq!(b.name, entry.name);
         // Only the binding is callable; a wire tool ID can itself contain underscores.
         assert!(entry.name.contains('.'), "flat binding: {}", entry.name);
@@ -84,7 +84,7 @@ fn one_projection_for_real_calls_help_and_lookup() {
 
 #[test]
 fn describe_only_enriches_current_builtin_bindings() {
-    let plan = MontyLanguage.project(builtins());
+    let plan = MontyLanguage::default().project(builtins());
     let mounted = json!({"origin":"builtin","kind":"binding","initialized":true});
     assert_eq!(plan.post_describe("files.read", mounted.clone()), mounted);
     let value = json!({"origin":"builtin","kind":"binding","initialized":true,"provenance":"capability-catalog"});
@@ -96,7 +96,7 @@ fn describe_only_enriches_current_builtin_bindings() {
     assert_eq!(cap["resultSchema"]["type"], "object");
     let shadow = json!({"origin":"user","kind":"binding","initialized":true});
     assert_eq!(plan.post_describe("files.read", shadow.clone()), shadow);
-    let filtered = MontyLanguage.project(
+    let filtered = MontyLanguage::default().project(
         builtins()
             .into_iter()
             .filter(|m| m.api_path[0] != "files")
@@ -109,7 +109,7 @@ fn describe_only_enriches_current_builtin_bindings() {
         .iter()
         .any(|b| b.name.starts_with("files.")));
     assert_eq!(
-        MontyLanguage.format_metadata(&json!({"raw":[true,null,false,"true\n"]})),
+        MontyLanguage::default().format_metadata(&json!({"raw":[true,null,false,"true\n"]})),
         "{\"raw\": [True, None, False, \"true\\n\"]}"
     );
 }
@@ -127,8 +127,8 @@ fn projected_names_reserve_both_sides_of_exact_wire_remaps() {
         let b = binding(wire);
         assert_eq!(b.name, public);
         assert_eq!(b.path.join("."), wire);
-        assert_eq!(MontyLanguage.raw_binding_key(&b.path), wire);
-        assert!(MontyLanguage.admits_path(&b.path));
+        assert_eq!(MontyLanguage::default().raw_binding_key(&b.path), wire);
+        assert!(MontyLanguage::default().admits_path(&b.path));
         for impostor in [
             public.to_owned(),
             wire.to_ascii_uppercase(),
@@ -136,7 +136,7 @@ fn projected_names_reserve_both_sides_of_exact_wire_remaps() {
             format!("{public}.sub"),
         ] {
             let path: Vec<_> = impostor.split('.').map(str::to_owned).collect();
-            assert!(!MontyLanguage.admits_path(&path), "{impostor}");
+            assert!(!MontyLanguage::default().admits_path(&path), "{impostor}");
         }
     }
     for path in ["jobs.cancel", "jobs.list", "jobs.tail", "scripts.run"] {
@@ -151,7 +151,7 @@ fn inherited_adapter_identity_rotates_without_mutating_the_wire_path() {
     let op = demo(&["saveHTTPData"]);
     let live = |incarnation| {
         let map = HashMap::from([(op.api_path.clone(), incarnation)]);
-        let plan = MontyLanguage.project_live(vec![op.clone()], &map);
+        let plan = MontyLanguage::default().project_live(vec![op.clone()], &map);
         serde_json::from_value::<Vec<MontyBinding>>(plan.descriptors())
             .unwrap()
             .remove(0)
@@ -164,7 +164,7 @@ fn inherited_adapter_identity_rotates_without_mutating_the_wire_path() {
     assert_ne!(first, live(2));
     assert_eq!(first.call, live(2).call);
     assert_eq!(first.incarnation, 1);
-    assert!(MontyLanguage.live_namespaces());
+    assert!(MontyLanguage::default().live_namespaces());
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn collisions_do_not_pick_a_winner_or_shadow_helpers() {
 fn malformed_descriptors_cannot_change_call_shape_or_shadow_a_builtin() {
     let mut op = demo(&["demo", "read"]);
     op.params_schema = json!({"type":"object","properties":{"name":{},"size":{}}});
-    let wire = MontyLanguage.project(vec![op]).descriptors()[0].clone();
+    let wire = MontyLanguage::default().project(vec![op]).descriptors()[0].clone();
     for (pointer, bad) in [
         ("/name", json!("len")),
         ("/signature", json!("demo.read()")),
@@ -498,7 +498,7 @@ fn sdk_paths_reject_normalized_duplicates_and_prefixes_in_either_order() {
         ["tools", "x"],
     ] {
         let op = demo(&reserved);
-        assert!(!MontyLanguage.admits_path(&op.api_path));
+        assert!(!MontyLanguage::default().admits_path(&op.api_path));
         let bindings = binding::project(&[op]);
         assert!(validate_sdk_paths(&bindings).is_err());
         assert!(bindings[0].validate(false).is_err());

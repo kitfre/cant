@@ -672,7 +672,13 @@ async fn attach_never_relaxes_the_callers_disabled_namespaces() {
 }
 
 impl Idle {
-    async fn empty_candidate(&self) -> crate::executor::janet::Opened<(u64, GenerationContracts)> {
+    async fn empty_candidate(
+        &self,
+    ) -> crate::executor::janet::Opened<(
+        u64,
+        Option<cant_protocol::runner::RunnerUsage>,
+        GenerationContracts,
+    )> {
         let Load::Empty(cursor) = self.mgr.store.load(&self.owner, OFFER).await.unwrap() else {
             panic!("expected no checkpoint")
         };
@@ -881,7 +887,7 @@ async fn remount_before_publication_drops_only_the_open_candidate() {
     let id = crate::sessions::encode_janet_mounts(&rows).unwrap().0;
     let mut opened = f.empty_candidate().await;
     opened.frontier = LAST;
-    opened.restored = Some((9, GenerationContracts::default()));
+    opened.restored = Some((9, None, GenerationContracts::default()));
     let mut ws = f.slot.lock().await;
     // Open has returned, but its locks, runner and counters are still off-side.
     let stage = ws

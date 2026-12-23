@@ -51,7 +51,25 @@ pub(super) fn prepare(
 ) -> Result<(GuestId, Arc<dyn GuestLanguage>), String> {
     let id = preflight(cfg, socket)?;
     match id {
-        GuestId::Monty => Ok((id, Arc::new(cant_lang_monty::MontyLanguage))),
+        GuestId::Monty => {
+            if std::env::var_os("CANT_MONTY_RUNNER")
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
+                Ok((id, Arc::new(cant_lang_monty::MontyLanguage::default())))
+            } else {
+                let exe = std::env::current_exe()
+                    .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
+                let runner = cant_host::runner_process::RunnerExecutable::pin_sibling_monty(
+                    &exe,
+                    option_env!("CANT_BUILD_MONTY_SHA256"),
+                )?;
+                Ok((
+                    id,
+                    Arc::new(cant_lang_monty::MontyLanguage::with_runner(runner)),
+                ))
+            }
+        }
         GuestId::Janet => {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;

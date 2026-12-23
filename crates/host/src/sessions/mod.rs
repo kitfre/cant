@@ -24,6 +24,7 @@ pub mod driver;
 pub mod pi_rpc;
 mod preludes;
 pub use preludes::encode_janet_mounts;
+pub use preludes::encode_janet_mounts as encode_mounts;
 pub use preludes::validate_mounts;
 mod previews;
 #[cfg(test)]

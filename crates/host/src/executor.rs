@@ -442,7 +442,10 @@ impl RunnerExecutor {
         // JoinSet aborts outstanding host work on timeout, protocol loss or cancellation.
         let mut calls = JoinSet::<(ParentMessage, PendingDelivery)>::new();
         let mut line = Vec::new();
-        let mut sequence = child.link.as_ref().map(|_| janet::Sequence::default());
+        let mut sequence = child
+            .link
+            .as_ref()
+            .map(|_| janet::Sequence::for_runner(&child.identity.id));
         budget
             .write_frame(&mut child.stdin, &frame, &console)
             .await?;

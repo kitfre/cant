@@ -203,8 +203,9 @@ fn compute_repl_checkpoint_stats(
 
     let mut entries: Vec<ReplCheckpointEntry> = Vec::new();
     for row in rows.flatten() {
-        let live_scope =
-            janet.is_some_and(|r| r.has_live_scope(&row.sid, &row.cwd, row.home.as_deref()));
+        let live_scope = janet.is_some_and(|r| {
+            r.has_live_scope_for(&row.language, &row.sid, &row.cwd, row.home.as_deref())
+        });
         let tier = if row.home_pinned != 0
             || row.sess_pinned != 0
             || row.active_lease != 0
@@ -1241,6 +1242,7 @@ fn run_gc_inner(
             // (a) Clean, unpinned, non-leased, non-live REPL checkpoints owned by this stopped session.
             struct StoppedCkptRow {
                 rowid: i64,
+                language: String,
                 sid: String,
                 cwd: String,
                 home: Option<String>,
@@ -1250,7 +1252,7 @@ fn run_gc_inner(
             let ckpts: Vec<StoppedCkptRow> = {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT rc.rowid, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
+                        "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
                          FROM repl_checkpoints rc
                          LEFT JOIN channels ch_home ON ch_home.id = rc.home
                          WHERE rc.owner = ?1
@@ -1270,11 +1272,12 @@ fn run_gc_inner(
                     .query_map(params![sid], |r| {
                         Ok(StoppedCkptRow {
                             rowid: r.get(0)?,
-                            sid: r.get(1)?,
-                            cwd: r.get(2)?,
-                            home: r.get(3)?,
-                            blob_id: r.get(4)?,
-                            compressed_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                            language: r.get(1)?,
+                            sid: r.get(2)?,
+                            cwd: r.get(3)?,
+                            home: r.get(4)?,
+                            blob_id: r.get(5)?,
+                            compressed_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                         })
                     })
                     .map_err(|e| format!("query stopped session ckpts: {e}"))?
@@ -1283,8 +1286,9 @@ fn run_gc_inner(
                 out
             };
             for row in ckpts {
-                if janet.is_some_and(|r| r.has_live_scope(&row.sid, &row.cwd, row.home.as_deref()))
-                {
+                if janet.is_some_and(|r| {
+                    r.has_live_scope_for(&row.language, &row.sid, &row.cwd, row.home.as_deref())
+                }) {
                     continue;
                 }
                 pruned_any = true;
@@ -1464,9 +1468,9 @@ fn run_gc_inner(
                 cfg.hibernated_checkpoint_ttl_days
             );
             for cand in expired_hibernated {
-                if janet
-                    .is_some_and(|r| r.has_live_scope(&cand.sid, &cand.cwd, cand.home.as_deref()))
-                {
+                if janet.is_some_and(|r| {
+                    r.has_live_scope_for(&cand.language, &cand.sid, &cand.cwd, cand.home.as_deref())
+                }) {
                     continue;
                 }
                 report.pruned_checkpoints += 1;
@@ -1493,6 +1497,7 @@ fn run_gc_inner(
         ) as i64;
         struct ExpiredStandaloneRow {
             rowid: i64,
+            language: String,
             sid: String,
             cwd: String,
             home: Option<String>,
@@ -1502,7 +1507,7 @@ fn run_gc_inner(
         let expired_standalone: Vec<ExpiredStandaloneRow> = {
             let mut stmt = conn
                 .prepare(
-                    "SELECT rc.rowid, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
+                    "SELECT rc.rowid, rc.language, rc.sid, rc.cwd, rc.home, rc.blob_id, rc.compressed_bytes
                      FROM repl_checkpoints rc
                      LEFT JOIN channels ch_home ON ch_home.id = rc.home
                      WHERE rc.owner IS NULL
@@ -1524,11 +1529,12 @@ fn run_gc_inner(
                 .query_map(params![cutoff], |r| {
                     Ok(ExpiredStandaloneRow {
                         rowid: r.get::<_, i64>(0)?,
-                        sid: r.get::<_, String>(1)?,
-                        cwd: r.get::<_, String>(2)?,
-                        home: r.get::<_, Option<String>>(3)?,
-                        blob_id: r.get::<_, Option<String>>(4)?,
-                        compressed_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                        language: r.get::<_, String>(1)?,
+                        sid: r.get::<_, String>(2)?,
+                        cwd: r.get::<_, String>(3)?,
+                        home: r.get::<_, Option<String>>(4)?,
+                        blob_id: r.get::<_, Option<String>>(5)?,
+                        compressed_bytes: r.get::<_, i64>(6)?.max(0) as u64,
                     })
                 })
                 .map_err(|e| format!("query standalone ckpt gc: {e}"))?
@@ -1539,13 +1545,14 @@ fn run_gc_inner(
         for row in expired_standalone {
             let ExpiredStandaloneRow {
                 rowid,
+                language,
                 sid,
                 cwd,
                 home,
                 blob_id,
                 compressed_bytes: comp,
             } = row;
-            if janet.is_some_and(|r| r.has_live_scope(&sid, &cwd, home.as_deref())) {
+            if janet.is_some_and(|r| r.has_live_scope_for(&language, &sid, &cwd, home.as_deref())) {
                 continue;
             }
             report.pruned_checkpoints += 1;

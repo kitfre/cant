@@ -138,9 +138,10 @@ impl CheckpointSpec {
     }
 
     pub fn monty() -> Self {
+        // Monty 1.7 does not implement Python's `del` statement; rebinding to `None` frees the value.
         Self {
-            drop_binding_prefix: "del ",
-            drop_binding_suffix: "",
+            drop_binding_prefix: "",
+            drop_binding_suffix: " = None",
         }
     }
 

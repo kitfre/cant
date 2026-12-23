@@ -108,27 +108,51 @@ impl Link {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Sequence(u32);
+pub(super) struct Sequence {
+    next: u32,
+    monty: bool,
+}
 impl Sequence {
+    pub(super) fn for_runner(runner_id: &str) -> Self {
+        let monty = matches!(runner_id, "monty" | "monty-repl");
+        Self {
+            next: if monty { 0 } else { 1 },
+            monty,
+        }
+    }
+
     pub(super) fn accept(&mut self, msg: &ChildMessage, line: &[u8], idle: bool) -> bool {
         if line.last() != Some(&b'\n') || !idle {
             return false;
         }
         match msg {
             ChildMessage::ToolCall { call_id, .. } => {
-                let Ok(n) = call_id.parse::<u32>() else {
+                let parsed = if self.monty {
+                    call_id
+                        .strip_prefix("call_")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .filter(|n| call_id == &format!("call_{n}"))
+                } else {
+                    call_id
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| call_id == &n.to_string())
+                };
+                let Some(n) = parsed else {
                     return false;
                 };
-                if n <= self.0 || call_id != &n.to_string() {
+                if n < self.next {
                     return false;
                 }
-                self.0 = n;
+                self.next = match n.checked_add(1) {
+                    Some(next) => next,
+                    None => return false,
+                };
                 true
             }
             ChildMessage::Complete {
                 ok, error, usage, ..
-            } => *ok == error.is_none() && usage.is_none(),
+            } => *ok == error.is_none() && (self.monty || usage.is_none()),
             _ => true,
         }
     }
@@ -250,7 +274,9 @@ impl RunnerExecutor {
                 .map_err(|_| INVALID)?;
             let mut child = Self::ready(process, true).await.map_err(|_| INVALID)?;
             let id = &child.identity;
-            if id.id != expected_language.id
+            let id_ok = id.id == expected_language.id
+                || (expected_language.id == "monty" && id.id == "monty-repl");
+            if !id_ok
                 || id.program_format != expected_language.program_format
                 || !id.submission_ids
                 || !id.additive_bindings

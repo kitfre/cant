@@ -1,6 +1,6 @@
 //! Client text may supply plain private functions, never the factory,
 //! decorators, classes, defaults with effects or publication expressions.
-use crate::{records::Records, vm::Vm};
+use crate::{mounts::MountedRoleMeta, records::Records, vm::Vm};
 use cant_host::language::MountNames;
 use cant_protocol::runner::MountedPrelude;
 use monty_types::{ModuleFile, MontyObject, NamedValues};
@@ -139,7 +139,7 @@ impl<'a> Module<'a> {
         root: &str,
         records: &mut Records,
         remaining: &mut usize,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<MountedRoleMeta>> {
         let mut source = format!(
             "def _cant_build(_cant_resolve, _cant_restore):\n{}",
             self.body
@@ -243,9 +243,15 @@ _cant_calls = None
         if samples.len() != self.roles.len() {
             return Err(io::Error::other("Invalid mounted class samples"));
         }
-        for ((role, (_, kinds)), sample) in self.roles.iter().zip(samples) {
+        let mut out = Vec::with_capacity(self.roles.len());
+        for ((role, (scope, kinds)), sample) in self.roles.iter().zip(samples) {
             records.register_mounted(role, sample, kinds)?;
+            out.push(MountedRoleMeta {
+                path: format!("{scope}.{role}"),
+                role: role.clone(),
+                preview_kinds: kinds.to_vec(),
+            });
         }
-        Ok(())
+        Ok(out)
     }
 }

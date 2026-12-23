@@ -21,15 +21,22 @@ use std::{
     io::{self, Read, Write},
 };
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MountedRoleMeta {
+    pub path: String,
+    pub role: String,
+    pub preview_kinds: Vec<String>,
+}
+
 pub fn install(
     vm: &mut Vm,
     mounts: &[MountedPrelude],
     mut taken: BTreeSet<String>,
     records: &mut Records,
     pin: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<Vec<MountedRoleMeta>> {
     if mounts.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     taken.extend(reserved());
     taken.extend(monty::builtin_module_names().into_iter().map(String::from));
@@ -71,11 +78,12 @@ pub fn install(
     };
     vm.isolated(&setup, NamedValues::new())?;
     let mut remaining = DEFAULT_MAX_PROTOCOL_BYTES;
+    let mut roles = Vec::new();
     for (root, module) in modules {
-        module.publish(vm, root, records, &mut remaining)?;
+        roles.extend(module.publish(vm, root, records, &mut remaining)?);
     }
     vm.isolated("_cant_bank = _cant_check = None", NamedValues::new())?;
-    Ok(())
+    Ok(roles)
 }
 
 /// Probe the pinned module and original namespace objects only. In particular,

@@ -116,7 +116,7 @@ mod tests {
     fn describe_distinguishes_projected_python_from_exact_wire_data() {
         let catalog = CapabilityCatalog::new();
         register_builtin_capabilities(&catalog);
-        let plan = MontyLanguage.project(catalog.metas());
+        let plan = MontyLanguage::default().project(catalog.metas());
         let row = json!({"origin":"builtin","kind":"binding","initialized":true,"provenance":"capability-catalog"});
         let run = plan.post_describe("system.run", row.clone());
         let cap = &run["capability"];
@@ -133,7 +133,7 @@ mod tests {
         let mut shadow = row;
         shadow["origin"] = json!("user");
         assert_eq!(plan.post_describe("files.read", shadow.clone()), shadow);
-        let filtered = MontyLanguage.project(vec![]).tool_description();
+        let filtered = MontyLanguage::default().project(vec![]).tool_description();
         assert!(filtered.contains("inputs['key']") && filtered.contains("results.get(n)"));
         assert!(!filtered.contains("files.read") && !filtered.contains("capabilities.search"));
     }

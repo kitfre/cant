@@ -1,10 +1,10 @@
 //! Only Rust-generated declarations enter the bootstrap module cache. Neither
 //! later imports nor namespace refreshes receive an OS or host-call resolver.
-use crate::{records::Records, values, vm::Vm};
+use crate::{mounts::MountedRoleMeta, records::Records, values, vm::Vm};
 use cant_lang_monty::{sdk, MontyBinding};
 use monty_types::{
     unstable::{node, MontyNode},
-    BuiltinsFunctions, ModuleFile, MontyObject, NamedValues,
+    BuiltinsFunctions, ModuleFile, MontyObject, MontyType, NamedValues,
 };
 use std::io;
 
@@ -103,6 +103,89 @@ pub fn install(vm: &mut Vm) -> io::Result<Sdk> {
             },
         )),
     )?;
+    Ok(Sdk { records, pin })
+}
+
+/// Reconstruct host-side `Records` and `Sdk` from an already-restored
+/// `MontyRepl` without re-executing SDK or mounted prelude source code.
+pub fn restore(vm: &mut Vm, pin: String, mounted_roles: &[MountedRoleMeta]) -> io::Result<Sdk> {
+    if !pin.starts_with("_cant_pin_")
+        || !pin.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Monty SDK pin module",
+        ));
+    }
+    let bank = sdk::bank().map_err(io::Error::other)?;
+    let mut args = NamedValues::new();
+    args.push(
+        "__cant_names",
+        MontyObject::tuple([
+            MontyObject::type_object(MontyType::Object),
+            MontyObject::type_object(MontyType::Tuple),
+        ]),
+    );
+    let samples = vm.isolated(
+        &format!(
+            r#"import {pin} as _cant_pin
+_cant_check = __cant_names[1](__cant_names[0].__new__(cls) for cls in _cant_pin._roots)
+_cant_pin = None
+__cant_names = None
+_cant_check"#
+        ),
+        args,
+    )?;
+    let mut records = Records::new(&bank, &samples)?;
+    if !mounted_roles.is_empty() {
+        let mut margs = NamedValues::new();
+        margs.push(
+            "__cant_names",
+            MontyObject::tuple([
+                MontyObject::type_object(MontyType::Object),
+                MontyObject::type_object(MontyType::Tuple),
+                MontyObject::type_object(MontyType::Dict),
+                MontyObject::list(
+                    mounted_roles
+                        .iter()
+                        .map(|m| MontyObject::string(m.path.clone())),
+                ),
+            ]),
+        );
+        let msamples = vm.isolated(
+            &format!(
+                r#"import {pin} as _cant_pin
+def _cant_make(obj_t, tup_t, dict_t, paths, members):
+    by_path = dict_t((p, orig) for p, _, _, orig in members)
+    out = []
+    for path in paths:
+        cls = by_path[path]
+        inst = obj_t.__new__(cls)
+        obj_t.__setattr__(inst, 'payload', dict_t())
+        out.append(inst)
+    return tup_t(out)
+_cant_check = _cant_make(__cant_names[0], __cant_names[1], __cant_names[2], __cant_names[3], _cant_pin._members)
+_cant_make = None
+_cant_pin = None
+__cant_names = None
+_cant_check"#
+            ),
+            margs,
+        )?;
+        let items = msamples
+            .as_ref()
+            .items()
+            .ok_or_else(|| io::Error::other("Expected restored mounted class samples"))?;
+        if items.len() != mounted_roles.len() {
+            return Err(io::Error::other(
+                "Mismatched restored mounted class samples",
+            ));
+        }
+        for (meta, sample) in mounted_roles.iter().zip(items) {
+            records.register_mounted(&meta.role, sample, &meta.preview_kinds)?;
+        }
+    }
+    vm.isolated("_cant_check = None", NamedValues::new())?;
     Ok(Sdk { records, pin })
 }
 

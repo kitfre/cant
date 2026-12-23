@@ -1,20 +1,22 @@
 //! Private NDJSON worker. Only this binary installs Monty's process allocator.
 mod bindings;
 mod bridge;
+mod image;
 mod metadata;
 mod mounts;
 #[path = "../process_setup.rs"]
 mod process_setup;
 mod records;
 mod sdk;
+mod size;
 mod values;
 mod vm;
 
 use bindings::Registry;
 use bridge::{Bridge, Wire};
 use cant_protocol::runner::{
-    BudgetExceeded, BudgetKind, ChildMessage, MountedPrelude, ParentMessage, RoomComputation,
-    RunnerIdentity, RunnerReplOp, RunnerUsage, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
+    BudgetExceeded, BudgetKind, CheckpointMode, ChildMessage, MountedPrelude, ParentMessage,
+    RoomComputation, RunnerIdentity, RunnerReplOp, RunnerUsage, MAX_INPUTS_BYTES, MAX_SOURCE_BYTES,
     RUNNER_PROTOCOL_VERSION,
 };
 use std::io;
@@ -40,10 +42,15 @@ fn charge(usage: &mut RunnerUsage, source: &str) -> io::Result<()> {
     }))
 }
 
-fn run(wire: &mut Wire, memory_bytes: usize) -> io::Result<()> {
+fn run(
+    wire: &mut Wire,
+    inherited: Option<image::Inherited>,
+    memory_bytes: usize,
+) -> io::Result<()> {
     let mut vm = Vm::new_with_memory(memory_bytes);
     let mut registry = Registry::default();
     let mut results = Results::default();
+    let mut last_submission: u64 = 0;
     let mut usage = RunnerUsage {
         max_evaluations: 10_000,
         max_sources: 1024 * 1024 * 1024,
@@ -59,21 +66,44 @@ fn run(wire: &mut Wire, memory_bytes: usize) -> io::Result<()> {
             mounted_preludes: true,
         },
     })?;
+    let mut images = if let Some(port) = inherited {
+        Some(
+            port.admit(
+                &mut vm,
+                &mut registry,
+                &mut usage,
+                &mut last_submission,
+                memory_bytes,
+            )
+            .map_err(|_| io::Error::other("Monty checkpoint admission failed"))?,
+        )
+    } else {
+        None
+    };
     loop {
         let frame = wire.read()?;
-        let ParentMessage::Execute {
-            run_id,
-            program,
-            inputs,
-            bindings,
-            preludes,
-            checkpoint: _,
-        } = frame
-        else {
-            if matches!(frame, ParentMessage::Shutdown) {
-                return Ok(());
+        let (run_id, program, inputs, bindings, preludes, checkpoint) = match frame {
+            ParentMessage::Execute {
+                run_id,
+                program,
+                inputs,
+                bindings,
+                preludes,
+                checkpoint,
+            } => (run_id, program, inputs, bindings, preludes, checkpoint),
+            ParentMessage::Checkpoint { run_id } => {
+                let Some(port) = &mut images else {
+                    return Err(io::Error::other(
+                        "Checkpoint requested without checkpoint port",
+                    ));
+                };
+                port.begin_checkpoint(&run_id)?;
+                port.save(&mut vm, &registry, usage, last_submission)
+                    .map_err(|_| io::Error::other("Monty checkpoint transfer failed"))?;
+                continue;
             }
-            return Err(io::Error::other("Expected execute or shutdown"));
+            ParentMessage::Shutdown => return Ok(()),
+            _ => return Err(io::Error::other("Expected execute, checkpoint or shutdown")),
         };
         if run_id.is_empty()
             || program.format != "python"
@@ -82,34 +112,43 @@ fn run(wire: &mut Wire, memory_bytes: usize) -> io::Result<()> {
         {
             return Err(io::Error::other("Invalid Monty program"));
         }
-        if let Some(reason) = registry.sync(&mut vm, bindings, preludes)? {
-            wire.send(ChildMessage::Complete {
-                run_id,
-                ok: false,
-                value: Default::default(),
-                error: Some(vm::error(reason)),
-                usage: Some(usage),
-            })?;
-            continue;
-        }
         let op = program
             .repl
             .ok_or_else(|| io::Error::other("Missing REPL operation"))?;
-        let result = match op {
-            RunnerReplOp::Eval { submission_id } => {
-                charge(&mut usage, &program.source)?;
-                let bridge = Bridge {
-                    wire,
-                    run: &run_id,
-                    inputs: &inputs,
-                    results: &results,
-                    records: registry.records(),
-                    routes: &registry.routes,
-                };
-                vm.eval(&program.source, bridge)?
-                    .map(|value| results.reply(value, submission_id, registry.records()))
+        let is_eval = matches!(op, RunnerReplOp::Eval { .. });
+        if let Some(port) = &mut images {
+            if let RunnerReplOp::Eval { submission_id } = op {
+                let id = submission_id
+                    .filter(|&id| id > 0)
+                    .ok_or_else(|| io::Error::other("Missing Monty submission ID"))?;
+                if id <= last_submission {
+                    return Err(io::Error::other("Non-increasing Monty submission ID"));
+                }
+                last_submission = id;
+                port.begin(&run_id)?;
+            } else {
+                port.note_readonly(&run_id)?;
             }
-            _ => metadata::inspect(&mut vm, &registry, op).map_err(vm::error),
+        }
+        let result = if let Some(reason) = registry.sync(&mut vm, bindings, preludes)? {
+            Err(vm::error(reason))
+        } else {
+            match op {
+                RunnerReplOp::Eval { submission_id } => {
+                    charge(&mut usage, &program.source)?;
+                    let bridge = Bridge {
+                        wire,
+                        run: &run_id,
+                        inputs: &inputs,
+                        results: &results,
+                        records: registry.records(),
+                        routes: &registry.routes,
+                    };
+                    vm.eval(&program.source, bridge)?
+                        .map(|value| results.reply(value, submission_id, registry.records()))
+                }
+                _ => metadata::inspect(&mut vm, &registry, op).map_err(vm::error),
+            }
         };
         let (value, error) = match result {
             Ok(value) => (value, None),
@@ -122,10 +161,34 @@ fn run(wire: &mut Wire, memory_bytes: usize) -> io::Result<()> {
             error,
             usage: Some(usage),
         })?;
+        if is_eval {
+            if let Some(port) = &mut images {
+                match checkpoint {
+                    CheckpointMode::Inline => {
+                        port.save(&mut vm, &registry, usage, last_submission)
+                            .map_err(|_| io::Error::other("Monty checkpoint transfer failed"))?;
+                    }
+                    CheckpointMode::Deferred => {
+                        port.mark_deferred();
+                    }
+                }
+            }
+        }
     }
 }
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let one_shot = match (args.next(), args.next()) {
+        (Some(flag), None) if flag == MountedPrelude::CHECK_FLAG => Some(true),
+        (Some(flag), None) if flag == RoomComputation::FLAG => Some(false),
+        _ => None,
+    };
+    let inherited = if one_shot.is_some() {
+        None
+    } else {
+        image::inherited()?
+    };
     let (input, output) = process_setup::private_protocol()?;
     let memory_bytes = process_setup::configured_live_memory_mb()
         .map(|mb| (mb as usize).saturating_mul(1024 * 1024))
@@ -136,13 +199,11 @@ fn main() -> io::Result<()> {
         false,
     ))
     .map_err(io::Error::other)?;
-    match std::env::args().nth(1).as_deref() {
-        Some(MountedPrelude::CHECK_FLAG) => mounts::one_shot(input, output, true),
-        Some(RoomComputation::FLAG) => mounts::one_shot(input, output, false),
-        Some(_) => Err(io::Error::other("Unexpected argument")),
+    match one_shot {
+        Some(check) => mounts::one_shot(input, output, check),
         None => {
             let mut wire = Wire::new(input, output);
-            let result = run(&mut wire, memory_bytes);
+            let result = run(&mut wire, inherited, memory_bytes);
             if let Err(e) = &result {
                 let budget = e
                     .get_ref()

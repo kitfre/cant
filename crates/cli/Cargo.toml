@@ -21,6 +21,10 @@ path = "janet/main.rs"
 name = "janet_host"
 path = "tests/janet_host.rs"
 
+[[test]]
+name = "monty_host"
+path = "tests/monty_host.rs"
+
 [dependencies]
 cant-host = { path = "../host" }
 cant-janet-vm = { path = "../janet-vm" }
