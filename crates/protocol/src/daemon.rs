@@ -1110,6 +1110,8 @@ pub struct SessionTurn {
     pub role: String,
     pub text: String,
     pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<TurnMetrics>,
 }
 
 /// Explicit registration and override targets. Workbench built-ins come from SessionStart only.
@@ -2985,5 +2987,41 @@ mod tests {
                 active_turns: 2,
             } if language == "monty" && previous == "janet"
         ));
+    }
+
+    #[test]
+    fn session_turn_metrics_serde_backwards_compatible() {
+        use super::{SessionTurn, TurnMetrics};
+
+        let legacy: SessionTurn =
+            serde_json::from_str(r#"{"seq":1,"role":"assistant","text":"hello","timestampMs":42}"#)
+                .unwrap();
+        assert_eq!(legacy.metrics, None);
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_wire.get("metrics").is_none());
+
+        let metrics = TurnMetrics {
+            turn_seq: 1,
+            init_ms: Some(120),
+            ttft_ms: Some(250),
+            first_text_ms: Some(310),
+            tool_calls: 2,
+            tool_exec_ms: 400,
+            turn_total_ms: 900,
+        };
+        let with_metrics = SessionTurn {
+            seq: 2,
+            role: "assistant".into(),
+            text: "done".into(),
+            timestamp_ms: 99,
+            metrics: Some(metrics.clone()),
+        };
+        let wire = serde_json::to_value(&with_metrics).unwrap();
+        assert_eq!(wire["metrics"]["turnSeq"], 1);
+        assert_eq!(wire["metrics"]["toolCalls"], 2);
+        assert_eq!(wire["metrics"]["turnTotalMs"], 900);
+        let parsed: SessionTurn = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed, with_metrics);
+        assert_eq!(parsed.metrics, Some(metrics));
     }
 }

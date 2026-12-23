@@ -887,6 +887,10 @@ impl SessionManager {
                             && ps.row.summary.active_checkpoint_id.is_some();
                         let hydrate_cfg = crate::config::CantConfig::load();
                         let mut hydrated_summary = ps.row.summary;
+                        if hydrated_summary.last_turn_metrics.is_none() {
+                            hydrated_summary.last_turn_metrics =
+                                turns.iter().rev().find_map(|t| t.metrics.clone());
+                        }
                         Self::enrich_summary_with(
                             &hydrate_cfg,
                             &mut hydrated_summary,

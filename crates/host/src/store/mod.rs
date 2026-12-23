@@ -29,7 +29,7 @@ use cant_protocol::daemon::{
     AgentRole, ChannelKind, ChannelMessage, ChannelVisibility, ChannelWorkspace,
     CompactionCeilingSource, ContextUsage, ModelOption, ResumeMode, RoomBinding, RoomBindingKind,
     RoomBindingRevision, RoomChangeOp, RoomEnvChange, RoomPrompts, SessionStatus, SessionSummary,
-    SessionTurn,
+    SessionTurn, TurnMetrics,
 };
 pub use cant_protocol::daemon::{
     SearchMessageHit as SearchHit, SessionActivityRecord as PersistedActivity, StorageGcReport,
@@ -1961,10 +1961,17 @@ fn apply_op_collecting(
             if let Some(ref h) = payload.blob_hash {
                 record_blob_meta(conn, h, payload.raw_bytes, payload.compressed_bytes);
             }
+            let metrics_json = turn
+                .metrics
+                .as_ref()
+                .map(|m| {
+                    serde_json::to_string(m).map_err(|e| format!("serialize turn metrics: {e}"))
+                })
+                .transpose()?;
             let n = conn.execute(
                 "INSERT INTO session_turns(
-                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    session_id, seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct, metrics_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     session_id,
                     turn.seq as i64,
@@ -1975,6 +1982,7 @@ fn apply_op_collecting(
                     turn.timestamp_ms as i64,
                     *audience == TurnAudience::Room,
                     *audience == TurnAudience::Direct,
+                    metrics_json,
                 ],
             )
             .map_err(|e| format!("insert turn {session_id}#{}: {e}", turn.seq))?;
@@ -2669,22 +2677,26 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         let turns = {
             let mut tstmt = conn
                 .prepare(
-                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct
+                    "SELECT seq, role, text, text_blob_hash, text_raw_bytes, timestamp_ms, room_reply, direct, metrics_json
                      FROM session_turns WHERE session_id = ?1 ORDER BY seq ASC",
                 )
                 .map_err(|e| format!("prepare load turns: {e}"))?;
             let out: Vec<SessionTurn> = tstmt
                 .query_map(params![&sid], |r| {
+                    let seq: u64 = r.get(0)?;
                     let inline: String = r.get(2)?;
                     let hash: Option<String> = r.get(3)?;
                     let raw_bytes = r.get::<_, i64>(4)?.max(0) as usize;
                     let text = blobs.resolve_text(&inline, hash.as_deref(), raw_bytes);
                     let unavailable = text.is_err();
+                    let metrics =
+                        parse_turn_metrics(&sid, seq, r.get::<_, rusqlite::types::Value>(8)?);
                     let turn = SessionTurn {
-                        seq: r.get(0)?,
+                        seq,
                         role: r.get(1)?,
                         text: text.unwrap_or_else(|preview| preview),
                         timestamp_ms: r.get::<_, i64>(5)?.max(0) as u64,
+                        metrics,
                     };
                     if Some(turn.seq) == row.interrupted_turn_seq && turn.role == "user" {
                         interrupted_audience = if r.get::<_, bool>(7)? {
@@ -2719,6 +2731,39 @@ fn load_sessions(conn: &Connection, blobs: &BlobStore) -> Result<SessionsSnapsho
         });
     }
     Ok(SessionsSnapshot { sessions })
+}
+
+fn parse_turn_metrics(
+    session_id: &str,
+    seq: u64,
+    value: rusqlite::types::Value,
+) -> Option<TurnMetrics> {
+    match value {
+        rusqlite::types::Value::Null => None,
+        rusqlite::types::Value::Text(raw) => {
+            match serde_json::from_str::<TurnMetrics>(raw.trim()) {
+                Ok(metrics) => Some(metrics),
+                Err(error) => {
+                    tracing::warn!(
+                        session_id,
+                        seq,
+                        %error,
+                        "ignoring malformed session_turns.metrics_json"
+                    );
+                    None
+                }
+            }
+        }
+        other => {
+            tracing::warn!(
+                session_id,
+                seq,
+                column_type = ?other.data_type(),
+                "ignoring non-text session_turns.metrics_json"
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn validate_compaction_ceiling_row(
@@ -3761,6 +3806,7 @@ mod tests {
                 "DROP INDEX idx_channels_ephemeral_updated;
                  ALTER TABLE channels DROP COLUMN ephemeral;
                  DROP TABLE repl_checkpoints;
+                 ALTER TABLE session_turns DROP COLUMN metrics_json;
                  ALTER TABLE session_activities DROP COLUMN display_json;
                  ALTER TABLE session_activities DROP COLUMN language;
                  DROP TABLE context_compaction_ceilings;
@@ -4572,6 +4618,117 @@ mod tests {
             .unwrap();
         assert_eq!(hib_phase, "clean");
 
+        store.shutdown();
+    }
+
+    #[test]
+    fn session_turns_metrics_round_trip_and_corrupt_json_resilience() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_path_buf()),
+            ..PersistenceConfig::default()
+        };
+        let valid_metrics = TurnMetrics {
+            turn_seq: 1,
+            init_ms: Some(80),
+            ttft_ms: Some(140),
+            first_text_ms: Some(190),
+            tool_calls: 2,
+            tool_exec_ms: 300,
+            turn_total_ms: 750,
+        };
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("open store");
+            assert!(notice.is_none());
+            store
+                .commit(StoreOp::UpsertSession(SessionRow {
+                    summary: SessionSummary {
+                        id: "sess-metrics".into(),
+                        channel_id: None,
+                        parent_session_id: None,
+                        driver: "pi".into(),
+                        cwd: "/workspace/demo".into(),
+                        model: None,
+                        available_models: Vec::new(),
+                        handle: None,
+                        role: AgentRole::Peer,
+                        status: SessionStatus::Idle,
+                        last_error: None,
+                        resume_mode: None,
+                        interrupted_turn_seq: None,
+                        last_turn_metrics: None,
+                        context_usage: None,
+                        active_checkpoint_id: None,
+                        auto_rotate_percent: None,
+                    },
+                    daemon_epoch_id: None,
+                    driver_handle_json: None,
+                    in_flight_turn_seq: None,
+                    interrupted_turn_seq: None,
+                    resume_mode: None,
+                    system_prompt: None,
+                    next_turn_seq: 0,
+                    created_at: 100,
+                    updated_at: 100,
+                    checkpoint_seed_pending: false,
+                }))
+                .unwrap();
+            for (seq, role, text, metrics) in [
+                (1, "user", "prompt 1", None),
+                (2, "assistant", "reply 1", Some(valid_metrics.clone())),
+                (3, "assistant", "corrupt json", None),
+                (4, "assistant", "wrong shape", None),
+                (5, "assistant", "blob cell", None),
+            ] {
+                store
+                    .commit(StoreOp::InsertTurn {
+                        session_id: "sess-metrics".into(),
+                        next_turn_seq: seq,
+                        turn: SessionTurn {
+                            seq,
+                            role: role.into(),
+                            text: text.into(),
+                            timestamp_ms: 100 + seq,
+                            metrics,
+                        },
+                        audience: TurnAudience::Coordination,
+                    })
+                    .unwrap();
+            }
+            store.shutdown();
+        }
+
+        // Inject malformed JSON, wrong JSON schema, and a non-text BLOB cell directly into SQLite.
+        {
+            let db = Connection::open(dir.path().join("cant.db")).unwrap();
+            db.execute_batch(
+                "UPDATE session_turns SET metrics_json = '{not valid json' WHERE session_id = 'sess-metrics' AND seq = 3;
+                 UPDATE session_turns SET metrics_json = '{\"turnSeq\":\"oops\"}' WHERE session_id = 'sess-metrics' AND seq = 4;
+                 UPDATE session_turns SET metrics_json = X'deadbeef' WHERE session_id = 'sess-metrics' AND seq = 5;",
+            )
+            .unwrap();
+        }
+
+        let (store, notice) = StateStore::open(&cfg).expect("reopen with corrupt metrics_json");
+        assert!(
+            notice.is_none(),
+            "corrupt metrics_json must never quarantine db"
+        );
+        let snap = store
+            .load_sessions_snapshot()
+            .expect("load snapshot must succeed");
+        assert_eq!(snap.sessions.len(), 1);
+        let turns = &snap.sessions[0].turns;
+        assert_eq!(turns.len(), 5);
+        assert_eq!(turns[0].metrics, None);
+        assert_eq!(turns[1].metrics, Some(valid_metrics));
+        assert_eq!(turns[2].text, "corrupt json");
+        assert_eq!(turns[2].metrics, None);
+        assert_eq!(turns[3].text, "wrong shape");
+        assert_eq!(turns[3].metrics, None);
+        assert_eq!(turns[4].text, "blob cell");
+        assert_eq!(turns[4].metrics, None);
         store.shutdown();
     }
 }

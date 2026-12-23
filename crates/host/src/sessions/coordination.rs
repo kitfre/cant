@@ -723,6 +723,7 @@ impl SessionManager {
             role: "user".into(),
             text: redact(prompt.into()),
             timestamp_ms: now_ms(),
+            metrics: None,
         };
         self.commit_claim(id, &turn, audience, None, None)?;
         entry.summary.interrupted_turn_seq = None;
@@ -936,6 +937,7 @@ impl SessionManager {
             role: "assistant".into(),
             text: redact(text),
             timestamp_ms: now_ms(),
+            metrics: metrics.clone(),
         });
         let recovery_resolved =
             entry.runtime.recovering() && metrics.is_some() && !quota && error.is_none();
@@ -1120,6 +1122,7 @@ impl SessionManager {
                         role: "user".into(),
                         text: redact(prompt),
                         timestamp_ms: now_ms(),
+                        metrics: None,
                     };
                     self.commit_claim(id, &turn, kind.audience(), parked_seq, Some(consume))?;
                     Ok(Some((turn, kind)))

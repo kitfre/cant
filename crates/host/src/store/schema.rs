@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 25;
+pub const CURRENT_SCHEMA_VERSION: u32 = 26;
 
 pub(crate) const DEFAULT_DB_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 const DB_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -930,6 +930,9 @@ fn run_migrations_with_dir(
     if version < 25 {
         migrate_v25_repl_checkpoints(conn, data_dir)?;
     }
+    if version < 26 {
+        migrate_v26_turn_metrics(conn)?;
+    }
     // Some v22 stores predate the optional display extension.
     ensure_activity_display(conn)
 }
@@ -1071,6 +1074,35 @@ fn migrate_v25_repl_checkpoints(
         super::janet::sidecar::delete_sidecars(checkpoints_dir.as_deref(), &created_blobs);
     }
     result
+}
+
+fn migrate_v26_turn_metrics(conn: &mut Connection) -> Result<(), DbOpenError> {
+    let migration = |e| classify_migration_error("v26 turn_metrics", e);
+    let tx = conn.transaction().map_err(migration)?;
+    let compatible = tx
+        .query_row(
+            "SELECT type = 'TEXT' COLLATE NOCASE AND [notnull] = 0 AND dflt_value IS NULL
+             FROM pragma_table_info('session_turns') WHERE name = 'metrics_json' COLLATE NOCASE",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(migration)?;
+    match compatible {
+        None => tx
+            .execute_batch("ALTER TABLE session_turns ADD COLUMN metrics_json TEXT;")
+            .map_err(migration)?,
+        Some(true) => (),
+        Some(false) => {
+            return Err(DbOpenError::Migration {
+                context: "v26 turn_metrics",
+                detail: "expected nullable metrics_json TEXT without a default".into(),
+            })
+        }
+    }
+    tx.pragma_update(None, "user_version", 26u32)
+        .map_err(migration)?;
+    tx.commit().map_err(migration)
 }
 
 fn ensure_activity_display(conn: &mut Connection) -> Result<(), DbOpenError> {
@@ -1920,6 +1952,7 @@ mod tests {
                         role: role.into(),
                         text: format!("Turn {seq}"),
                         timestamp_ms: seq,
+                        metrics: None,
                     },
                     audience,
                 });
@@ -2189,5 +2222,130 @@ mod tests {
         };
         assert!(idx_sql(&upgraded).is_some());
         assert_eq!(idx_sql(&upgraded), idx_sql(&fresh));
+    }
+
+    #[test]
+    fn migrates_v25_to_v26_session_turns_metrics_json() {
+        use cant_protocol::daemon::{SessionTurn, TurnMetrics};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cant.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            configure_connection(&conn, true).unwrap();
+            for (ver, sql) in [
+                (1u32, MIGRATION_V1),
+                (2, MIGRATION_V2),
+                (3, MIGRATION_V3),
+                (4, MIGRATION_V4),
+                (5, MIGRATION_V5),
+                (6, MIGRATION_V6),
+                (7, MIGRATION_V7),
+                (8, MIGRATION_V8),
+                (9, MIGRATION_V9),
+                (10, MIGRATION_V10),
+                (11, MIGRATION_V11),
+                (12, MIGRATION_V12),
+                (13, MIGRATION_V13),
+                (14, MIGRATION_V14),
+                (15, MIGRATION_V15),
+                (16, MIGRATION_V16),
+                (17, MIGRATION_V17),
+                (18, MIGRATION_V18),
+                (19, MIGRATION_V19),
+                (20, MIGRATION_V20),
+                (21, MIGRATION_V21),
+                (22, MIGRATION_V22),
+                (23, MIGRATION_V23),
+                (24, MIGRATION_V24),
+            ] {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", ver).unwrap();
+            }
+            migrate_v25_repl_checkpoints(&mut conn, Some(dir.path())).unwrap();
+            ensure_activity_display(&mut conn).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions(id, driver, cwd, role, status, next_turn_seq, created_at, updated_at)
+                 VALUES ('sess-v25', 'pi', '/workspace/demo', 'peer', 'idle', 2, 100, 200);
+                 INSERT INTO session_turns(session_id, seq, role, text, timestamp_ms)
+                 VALUES
+                   ('sess-v25', 1, 'user', 'legacy question', 110),
+                   ('sess-v25', 2, 'assistant', 'legacy answer', 120);",
+            )
+            .unwrap();
+        }
+
+        let cfg = PersistenceConfig {
+            enabled: true,
+            data_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let expected_metrics = TurnMetrics {
+            turn_seq: 3,
+            init_ms: Some(45),
+            ttft_ms: Some(120),
+            first_text_ms: Some(150),
+            tool_calls: 3,
+            tool_exec_ms: 210,
+            turn_total_ms: 600,
+        };
+        {
+            let (store, notice) = StateStore::open(&cfg).expect("migrate v25 to v26");
+            assert!(notice.is_none(), "unexpected notice: {notice:?}");
+            let snap = store.load_sessions_snapshot().unwrap();
+            assert_eq!(snap.sessions.len(), 1);
+            let turns = &snap.sessions[0].turns;
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].metrics, None);
+            assert_eq!(turns[1].metrics, None);
+
+            store.send(StoreOp::InsertTurn {
+                session_id: "sess-v25".into(),
+                next_turn_seq: 3,
+                turn: SessionTurn {
+                    seq: 3,
+                    role: "user".into(),
+                    text: "new question".into(),
+                    timestamp_ms: 210,
+                    metrics: None,
+                },
+                audience: crate::sessions::TurnAudience::Coordination,
+            });
+            store.send(StoreOp::InsertTurn {
+                session_id: "sess-v25".into(),
+                next_turn_seq: 4,
+                turn: SessionTurn {
+                    seq: 4,
+                    role: "assistant".into(),
+                    text: "new answer".into(),
+                    timestamp_ms: 220,
+                    metrics: Some(expected_metrics.clone()),
+                },
+                audience: crate::sessions::TurnAudience::Coordination,
+            });
+            store.flush();
+            store.shutdown();
+        }
+
+        // Verify idempotency: rewinding user_version to 25 when metrics_json already exists succeeds cleanly.
+        {
+            let db = Connection::open(&path).unwrap();
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                CURRENT_SCHEMA_VERSION
+            );
+            db.pragma_update(None, "user_version", 25u32).unwrap();
+        }
+        let (store, notice) = StateStore::open(&cfg).expect("idempotent v25->v26 reopen");
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        let snap = store.load_sessions_snapshot().unwrap();
+        let turns = &snap.sessions[0].turns;
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0].metrics, None);
+        assert_eq!(turns[1].metrics, None);
+        assert_eq!(turns[2].metrics, None);
+        assert_eq!(turns[3].metrics, Some(expected_metrics));
+        store.shutdown();
     }
 }

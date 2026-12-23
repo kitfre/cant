@@ -3747,6 +3747,7 @@ async fn remove_session_cleans_up_stopped_and_errored_sessions_and_never_resurre
                     role: "user".into(),
                     text: "hello".into(),
                     timestamp_ms: 100,
+                    metrics: None,
                 },
             });
         }
@@ -5798,6 +5799,7 @@ async fn reset_session_clears_context_turns_transcript_and_advances_cursor() {
             role: "user".into(),
             text: "old bloated prompt".into(),
             timestamp_ms: 1,
+            metrics: None,
         });
         entry.next_turn_seq = 2;
         entry.driver_handle_json = Some("{\"kind\":\"agy\",\"session_id\":\"old\"}".into());
@@ -14882,6 +14884,7 @@ done
                     role: "user".into(),
                     text: "legacy goal alpha".into(),
                     timestamp_ms: 101,
+                    metrics: None,
                 },
                 audience: TurnAudience::Coordination,
             });
@@ -14893,6 +14896,7 @@ done
                     role: "assistant".into(),
                     text: "legacy answer beta".into(),
                     timestamp_ms: 102,
+                    metrics: None,
                 },
                 audience: TurnAudience::Coordination,
             });
@@ -17882,6 +17886,16 @@ done
             "expected 1 assistant turn: {turns:?}"
         );
         assert_eq!(user_turns[0].seq, 1);
+        assert_eq!(user_turns[0].metrics, None);
+        let assistant_metrics = assistant_turns[0]
+            .metrics
+            .as_ref()
+            .expect("winning failover assistant turn must carry persisted TurnMetrics");
+        assert_eq!(assistant_metrics.turn_seq, 1);
+        assert_eq!(
+            final_summary.last_turn_metrics.as_ref(),
+            Some(assistant_metrics)
+        );
         store.flush();
         let frames = store
             .list_context_frames(&started.id, None, None, None, 20)
@@ -19097,5 +19111,223 @@ done
         .expect("parent steward must receive error handoff on sync backup spawn failure");
         store.flush();
         store2.flush();
+    }
+
+    #[tokio::test]
+    async fn session_turn_metrics_persists_across_restart_for_normal_and_failover_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("state");
+        let cfg_path = dir.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "sessions": {
+                    "fallback": {
+                        "driver": "pi",
+                        "model": "openai-codex/gpt-6.3-astra"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let agy_script = dir.path().join("mock_agy.sh");
+        fs::write(
+            &agy_script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+{HANDSHAKE}
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *normal-turn*)
+            echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"files/read","kind":"read","status":"in_progress"}}}}}}'
+            echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}}}}'
+            echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"normal-reply"}}}}}}}}'
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            ;;
+        *failover-turn*)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":429,\"message\":\"Resource exhausted\"}}}}"
+            ;;
+        *)
+            echo "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+            ;;
+    esac
+done
+"#
+            ),
+        )
+        .unwrap();
+
+        let pi_script = dir.path().join("mock_pi.sh");
+        fs::write(
+            &pi_script,
+            r#"#!/bin/sh
+set -eu
+read -r init
+echo '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-1","model":{"provider":"openai-codex","id":"gpt-6.3-astra","contextWindow":200000}}}'
+while read -r line; do
+    case "$line" in
+        *'"type":"prompt"'*)
+            echo '{"id":"prompt-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}'
+            echo '{"type":"tool_execution_start","toolCallId":"pi-tc-1","toolName":"bash","args":{"command":"true"}}'
+            echo '{"type":"tool_execution_end","toolCallId":"pi-tc-1","toolName":"bash","isError":false}'
+            echo '{"type":"tool_execution_start","toolCallId":"pi-tc-2","toolName":"bash","args":{"command":"true"}}'
+            echo '{"type":"tool_execution_end","toolCallId":"pi-tc-2","toolName":"bash","isError":false}'
+            echo '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"failover-reply"}}'
+            echo '{"type":"message_end","message":{"role":"assistant","provider":"openai-codex","model":"gpt-6.3-astra","stopReason":"stop","content":[{"type":"text","text":"failover-reply"}],"usage":{"totalTokens":500}}}'
+            echo '{"type":"agent_settled"}'
+            ;;
+        *'"type":"get_session_stats"'*)
+            echo '{"id":"stats-3","type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":500,"contextWindow":200000}}}'
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+
+        let persistence_cfg = crate::config::PersistenceConfig {
+            enabled: true,
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+        let launch_cfg = InteractiveLaunchConfig {
+            agy: super::agy_acp::AgyLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![agy_script.as_os_str().to_os_string()],
+            },
+            pi: crate::sessions::pi_rpc::PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec![pi_script.as_os_str().to_os_string()],
+            },
+            ..Default::default()
+        };
+
+        let (sid, emitted_turn1, emitted_turn2) = {
+            let (store, notice) = StateStore::open(&persistence_cfg).unwrap();
+            assert!(notice.is_none());
+            let store = Arc::new(store);
+            let comms = Arc::new(CommsHub::with_store(Arc::clone(&store)));
+            let mgr = Arc::new(SessionManager::with_store(
+                Arc::clone(&comms),
+                launch_cfg.clone(),
+                Arc::clone(&store),
+            ));
+            mgr.set_config_path_override(Some(cfg_path.clone()));
+            let mut events = mgr.subscribe_events();
+
+            let started = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    handle: Some("metrics-worker".into()),
+                    role: AgentRole::Peer,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            wait_for_status(&mut events, &started.id, SessionStatus::Idle).await;
+
+            // Turn 1: normal agy turn with 1 tool call.
+            mgr.prompt(&started.id, "normal-turn".into()).await.unwrap();
+            let mut turn1_metrics = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                    .await
+                    .expect("turn 1 timed out")
+                    .unwrap();
+                match ev {
+                    DaemonEvent::SessionTurnCompleted {
+                        session_id,
+                        metrics,
+                    } if session_id == started.id => {
+                        turn1_metrics = Some(metrics);
+                    }
+                    DaemonEvent::SessionUpdated { session }
+                        if session.id == started.id
+                            && session.status == SessionStatus::Idle
+                            && turn1_metrics.is_some() =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let turn1_metrics = turn1_metrics.unwrap();
+            assert_eq!(turn1_metrics.turn_seq, 1);
+            assert_eq!(turn1_metrics.tool_calls, 1);
+
+            // Turn 2: agy returns 429 -> failover to pi with 2 tool calls on reclaimed seq 3.
+            mgr.prompt(&started.id, "failover-turn".into())
+                .await
+                .unwrap();
+            let mut turn2_metrics = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let (_, ev) = tokio::time::timeout_at(deadline, events.recv())
+                    .await
+                    .expect("turn 2 failover timed out")
+                    .unwrap();
+                match ev {
+                    DaemonEvent::SessionTurnCompleted {
+                        session_id,
+                        metrics,
+                    } if session_id == started.id => {
+                        turn2_metrics = Some(metrics);
+                    }
+                    DaemonEvent::SessionUpdated { session }
+                        if session.id == started.id
+                            && session.driver == "pi"
+                            && session.status == SessionStatus::Idle
+                            && turn2_metrics.is_some() =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let turn2_metrics = turn2_metrics.unwrap();
+            assert_eq!(turn2_metrics.turn_seq, 3);
+            assert_eq!(turn2_metrics.tool_calls, 2);
+
+            let (_, live_turns) = mgr.session_history(&started.id).unwrap();
+            assert_eq!(live_turns.len(), 4);
+            assert_eq!(live_turns[0].metrics, None);
+            assert_eq!(live_turns[1].metrics.as_ref(), Some(&turn1_metrics));
+            assert_eq!(live_turns[2].metrics, None);
+            assert_eq!(live_turns[3].metrics.as_ref(), Some(&turn2_metrics));
+
+            mgr.shutdown_all();
+            store.flush();
+            store.shutdown();
+            (started.id, turn1_metrics, turn2_metrics)
+        };
+
+        // Reopen store + SessionManager (simulated daemon restart / detached client backfill).
+        let (store2, notice2) = StateStore::open(&persistence_cfg).unwrap();
+        assert!(notice2.is_none());
+        let store2 = Arc::new(store2);
+        let comms2 = Arc::new(CommsHub::with_store(Arc::clone(&store2)));
+        let mgr2 = SessionManager::with_store(comms2, launch_cfg, Arc::clone(&store2));
+
+        let (hydrated_summary, hydrated_turns) = mgr2.session_history(&sid).unwrap();
+        assert_eq!(hydrated_turns.len(), 4);
+        assert_eq!(hydrated_turns[0].role, "user");
+        assert_eq!(hydrated_turns[0].metrics, None);
+        assert_eq!(hydrated_turns[1].role, "assistant");
+        assert_eq!(hydrated_turns[1].text, "normal-reply");
+        assert_eq!(hydrated_turns[1].metrics, Some(emitted_turn1));
+        assert_eq!(hydrated_turns[2].role, "user");
+        assert_eq!(hydrated_turns[2].seq, 3);
+        assert_eq!(hydrated_turns[2].metrics, None);
+        assert_eq!(hydrated_turns[3].role, "assistant");
+        assert_eq!(hydrated_turns[3].text, "failover-reply");
+        assert_eq!(hydrated_turns[3].metrics.as_ref(), Some(&emitted_turn2));
+        assert_eq!(hydrated_summary.last_turn_metrics, Some(emitted_turn2));
+        store2.shutdown();
     }
 }
