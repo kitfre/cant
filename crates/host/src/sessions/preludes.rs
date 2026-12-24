@@ -23,7 +23,9 @@ pub(crate) struct Registry {
 
 impl Registry {
     pub(super) fn new(store: Option<&StateStore>, language: Language) -> Self {
-        let rows = store.map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
+        let rows = store
+            .filter(|_| !language.standalone_only())
+            .map_or_else(|| Ok(Vec::new()), |s| s.load_preludes(language.id));
         let active = if matches!(language.id, "janet" | "monty") {
             // A durable checkpoint may depend on any row, including a private helper.
             // Never publish a subset or let a failed load match an empty image.
@@ -343,6 +345,7 @@ impl SessionManager {
         catalog: &CapabilityCatalog,
         mut p: MountedPrelude,
     ) -> Result<(String, bool), String> {
+        self.language.require_integration("mounted preludes")?;
         let active = self.preludes.active()?;
         p.sha256 = validate(&p, self.language)?;
         let mut reserved = BTreeSet::new();
@@ -406,6 +409,7 @@ impl SessionManager {
     }
 
     pub(crate) async fn unmount_prelude(&self, name: String) -> Result<(), String> {
+        self.language.require_integration("mounted preludes")?;
         let active = self.preludes.active()?;
         if !slug(&name, 64, false) {
             return Err("Invalid prelude name.".into());

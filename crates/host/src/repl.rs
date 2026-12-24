@@ -1416,7 +1416,19 @@ impl ReplManager {
                 language.name
             ));
         }
+        if language.standalone_only() && !self.checkpoints {
+            return Err(format!("{} requires durable checkpoints.", language.name));
+        }
         self.sessions.preludes.ready()
+    }
+
+    // Use the same restrictions for discovery, execution bindings and host dispatch.
+    fn disabled_namespaces(&self, requested: &[String]) -> Vec<String> {
+        let mut disabled = requested.to_vec();
+        if self.language.identity().standalone_only() {
+            disabled.extend(["agents", "sessions", "ctx.branch", "room.setFn"].map(String::from));
+        }
+        disabled
     }
 
     pub(crate) fn language(&self) -> &dyn GuestLanguage {
@@ -1470,6 +1482,9 @@ impl ReplManager {
         if key.env.contains_key("CANT_REPL_LAUNCH") {
             return Err("REPL launch must not be forwarded in the workspace environment.".into());
         }
+        if self.language.identity().standalone_only() && !matches!(target, ReplTarget::Plain) {
+            return Err("Only standalone REPL requests are supported by this guest.".into());
+        }
         let checkpoints = self.checkpoints;
         let attached = match target {
             ReplTarget::Attached(id) => Some(id),
@@ -1516,7 +1531,7 @@ impl ReplManager {
         };
         // Forward only this caller's environment; never retain it in the workspace.
         let incoming_env = std::mem::take(&mut key.env);
-        let disabled_namespaces = key.disabled_namespaces.clone();
+        let disabled_namespaces = self.disabled_namespaces(&key.disabled_namespaces);
         let driver = key.worker_driver.clone();
         let workspace = {
             let mut guard = self.workspaces.lock().await;
@@ -1772,7 +1787,7 @@ impl ReplManager {
             adapters,
             rows,
             &reply,
-            disabled_namespaces,
+            &self.disabled_namespaces(disabled_namespaces),
             &mut contracts,
         );
         // No source or runner handshake is available here. Don't advertise an

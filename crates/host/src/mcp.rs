@@ -110,7 +110,7 @@ pub async fn interactive_jobs(
     sid: &str,
 ) -> Result<DaemonResponse, String> {
     if guest != GuestId::Monty {
-        return Err(":jobs is unavailable under Janet.".into());
+        return Err(format!(":jobs is unavailable under {}.", guest.name()));
     }
     let pin = GuestPin::new(Some(guest));
     let endpoint = Endpoint::Legacy {
@@ -153,12 +153,22 @@ fn check_launch(launch: Option<std::ffi::OsString>) -> Result<(), String> {
     Ok(())
 }
 
+fn check_mcp_guest(guest: GuestId) -> Result<(), String> {
+    match guest {
+        GuestId::Janet | GuestId::Monty => Ok(()),
+        GuestId::PsychoScript => {
+            Err("PsychoScript supports standalone CLI access only, not MCP.".into())
+        }
+    }
+}
+
 impl McpTarget {
     pub fn agy() -> Result<Self, String> {
         Self::agy_for(GuestId::Janet)
     }
 
     pub fn agy_for(guest: GuestId) -> Result<Self, String> {
+        check_mcp_guest(guest)?;
         Ok(Self(Route::Janet(janet::Client::agy(guest)?)))
     }
 
@@ -168,6 +178,10 @@ impl McpTarget {
         session: Option<String>,
     ) -> Result<Self, String> {
         check_launch(std::env::var_os("CANT_REPL_LAUNCH"))?;
+        check_mcp_guest(configured)?;
+        if let Some(guest) = language {
+            check_mcp_guest(guest)?;
+        }
         match (configured, language, session) {
             (GuestId::Janet, Some(GuestId::Monty), Some(_)) => {
                 Err("MCP --language monty conflicts with configured Janet.".into())

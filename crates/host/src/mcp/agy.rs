@@ -101,10 +101,7 @@ impl Target {
         guest: GuestId,
     ) -> Result<(), String> {
         if guest != expected {
-            let name = match expected {
-                GuestId::Janet => "Janet",
-                GuestId::Monty => "Monty",
-            };
+            let name = expected.name();
             return Err(format!("Antigravity MCP requires a running {name} daemon."));
         }
         if let Self::Managed {

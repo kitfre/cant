@@ -163,6 +163,7 @@ impl SessionManager {
         parent: Option<&str>,
         channel: Option<&str>,
     ) -> Result<(), String> {
+        self.language.require_integration("managed sessions")?;
         if !self.janet_launches_enabled() {
             return Ok(());
         }
@@ -307,4 +308,43 @@ impl SessionManager {
             DrainPhase::Running,
         ))
     }
+}
+
+#[tokio::test]
+async fn psychoscript_never_falls_back_to_unstamped_managed_launches() {
+    use crate::{config::GuestId, language::Language};
+    use std::sync::Arc;
+
+    let guest = GuestId::PsychoScript;
+    let sessions = Arc::new(SessionManager::build(
+        Default::default(),
+        Default::default(),
+        None,
+        Arc::new(crate::jobs::JobManager::new(Default::default())),
+        Language {
+            id: guest.as_str(),
+            name: guest.name(),
+            program_format: "javascript",
+        },
+    ));
+    assert!(!sessions.janet_launches_enabled());
+    for driver in ["pi", "agy", "codex"] {
+        let error = sessions
+            .start_session(StartSessionOpts {
+                driver: driver.into(),
+                cwd: "/workspace/demo".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("does not support managed sessions"),
+            "{error}"
+        );
+    }
+    assert!(sessions.list_sessions().0.is_empty());
+    sessions.start_channel_router();
+    assert!(!sessions
+        .router_started
+        .load(std::sync::atomic::Ordering::Acquire));
 }

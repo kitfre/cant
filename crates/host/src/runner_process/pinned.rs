@@ -265,6 +265,17 @@ impl RunnerExecutable {
         )
     }
 
+    /// Runtime-only pin: PsychoScript has no runner override or baked digest.
+    pub fn pin_sibling_psychoscript(exe: &Path) -> Result<Self, String> {
+        let runner = exe.with_file_name("cant-psychoscript-runner");
+        Self::pin(&runner, None, "cant-psychoscript").map_err(|e| {
+            format!(
+                "Cannot pin cant-psychoscript runner at {}: {e}",
+                runner.display()
+            )
+        })
+    }
+
     pub(crate) fn is_direct(&self) -> bool {
         match self {
             Self::Path(path) => path.is_absolute(),

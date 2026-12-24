@@ -2,7 +2,7 @@
 
 ## Switching languages
 
-A daemon runs one guest runtime at a time: `janet` (the default when omitted) or `monty`. Both are lowercase; `python` is a program format, not a selector.
+A daemon runs one guest runtime at a time: `janet` (default), `monty`, or the optional [standalone `psychoscript` guest](psychoscript.md). Use lowercase IDs; `python` and `javascript` are program formats, not selectors. The managed client instructions below apply to Janet and Monty.
 
 1. Save anything you need from live sessions and finish running jobs first. Merge `"language": "monty"` (or `"janet"`) into the top-level config file (`$CANT_CONFIG` or `~/.config/cant/config.json`).
 2. From a terminal with the intended binary and environment, run `cant restart --drain 30`. This replaces the daemon on that socket, waiting up to 30 seconds for admitted turns (work still running can be interrupted). Editing config alone doesn't switch a running daemon.

@@ -276,11 +276,16 @@ impl RunnerExecutor {
             let id = &child.identity;
             let id_ok = id.id == expected_language.id
                 || (expected_language.id == "monty" && id.id == "monty-repl");
+            let mounts_ok = if expected_language.standalone_only() {
+                mounts.pairs.is_empty()
+            } else {
+                id.mounted_preludes
+            };
             if !id_ok
                 || id.program_format != expected_language.program_format
                 || !id.submission_ids
                 || !id.additive_bindings
-                || !id.mounted_preludes
+                || !mounts_ok
             {
                 return Err(INVALID);
             }

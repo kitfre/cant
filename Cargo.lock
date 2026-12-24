@@ -286,6 +286,7 @@ dependencies = [
  "cant-janet-vm",
  "cant-lang-janet",
  "cant-lang-monty",
+ "cant-lang-psychoscript",
  "cant-protocol",
  "clap",
  "libc",
@@ -360,6 +361,14 @@ dependencies = [
  "cant-host",
  "cant-protocol",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cant-lang-psychoscript"
+version = "0.1.0"
+dependencies = [
+ "cant-host",
  "serde_json",
 ]
 

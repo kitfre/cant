@@ -24,6 +24,7 @@ impl SessionManager {
         data: Option<&str>,
         mut state: Value,
     ) -> Result<(Value, Option<RoomBindingRevision>), String> {
+        self.language.require_integration("room computations")?;
         if !RoomComputation::valid_state(&state) {
             return Err(INVALID_STATE.into());
         }

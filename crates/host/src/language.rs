@@ -52,6 +52,19 @@ pub struct Language {
 }
 
 impl Language {
+    /// Durable workspace support alone does not imply managed launches,
+    /// room execution or mounted preludes.
+    pub(crate) fn standalone_only(self) -> bool {
+        self.id == crate::config::GuestId::PsychoScript.as_str()
+    }
+
+    pub(crate) fn require_integration(self, feature: &str) -> Result<(), String> {
+        if self.standalone_only() {
+            return Err(format!("{} does not support {feature}.", self.name));
+        }
+        Ok(())
+    }
+
     pub fn mount_names(self) -> MountNames {
         if self.id == "monty" {
             MountNames::Qualified

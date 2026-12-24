@@ -509,8 +509,10 @@ impl ReplManager {
         let rows = self.sessions.preludes.snapshot()?;
         GenerationContracts::check_builtins(&self.catalog, self.language.as_ref(), &rows)?;
         self.store.enable_checkpoints().map_err(|e| e.to_string())?;
-        self.comms.enable_repl_routes();
-        self.sessions.enable_durable_launches();
+        if !id.standalone_only() {
+            self.comms.enable_repl_routes();
+            self.sessions.enable_durable_launches();
+        }
         self.checkpoints = true;
         Ok(self)
     }

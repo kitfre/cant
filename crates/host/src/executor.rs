@@ -736,6 +736,9 @@ async fn dispatch_host_call(
     request: HostCallRequest,
 ) -> Result<(Value, PendingDelivery), CapabilityError> {
     let ctx = &dispatch.ctx;
+    if ctx.sessions.language.standalone_only() && !matches!(request, HostCallRequest::Path { .. }) {
+        return Err(CapabilityError::Disabled("named tool calls".into()));
+    }
     let (capability, args, raw, name) = match request {
         HostCallRequest::Path { path, args } => {
             if crate::capability::is_path_disabled(&path, &ctx.disabled_namespaces) {

@@ -276,6 +276,23 @@ async fn cancellation_cannot_reach_a_replacement_janet_listener() {
 mod direct {
     use super::*;
 
+    #[test]
+    fn psychoscript_cannot_select_mcp_or_fall_through_to_legacy() {
+        let js = GuestId::PsychoScript;
+        assert!(McpTarget::agy_for(js).is_err());
+        for session in [None, Some("demo".into())] {
+            for (configured, selected) in [
+                (js, None),
+                (js, Some(GuestId::Monty)),
+                (GuestId::Janet, Some(js)),
+                (GuestId::Monty, Some(js)),
+            ] {
+                let error = McpTarget::select(configured, selected, session.clone()).unwrap_err();
+                assert!(error.contains("PsychoScript"), "{error}");
+            }
+        }
+    }
+
     fn options() -> McpOptions {
         McpOptions {
             target: McpTarget::select(GuestId::Janet, None, Some("demo".into())).unwrap(),

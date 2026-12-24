@@ -28,7 +28,7 @@ impl Direct {
         ] {
             if get(key).is_some() {
                 return Err(
-                    "Direct Janet access cannot inherit worker, session or room routing.".into(),
+                    "Direct REPL access cannot inherit worker, session or room routing.".into(),
                 );
             }
         }
@@ -52,7 +52,7 @@ impl Direct {
                 .strip_prefix("mcp-")
                 .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
         {
-            return Err("Expected a stable, non-reserved direct Janet session ID.".into());
+            return Err("Expected a stable, non-reserved direct REPL session ID.".into());
         }
         Ok(Self(sid))
     }
@@ -298,10 +298,7 @@ impl Client {
 
 async fn check_guest(stream: &mut UnixStream, expected: GuestId) -> Result<(), String> {
     if pong_guest(exchange(stream, &DaemonRequest::Ping).await?)? != expected {
-        let name = match expected {
-            GuestId::Janet => "Janet",
-            GuestId::Monty => "Monty",
-        };
+        let name = expected.name();
         return Err(format!("{name} MCP requires a running {name} daemon."));
     }
     Ok(())

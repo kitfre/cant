@@ -23,3 +23,12 @@ skills-check:
     python3 scripts/skills.py --check
 
 ci: fmt-check lint test skills-check
+
+# Optional JavaScript guest. Keep Bun out of the normal Cargo build and CI.
+build-psychoscript:
+    cargo build --locked --target-dir target -p cant --bin cant
+    cd crates/lang-psychoscript/runner && bun install --frozen-lockfile --ignore-scripts && bun run build
+
+test-psychoscript: build-psychoscript
+    cd crates/lang-psychoscript/runner && bun run typecheck && bun test
+    just test --target-dir target --test psychoscript_host -- --ignored

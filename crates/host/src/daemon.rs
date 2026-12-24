@@ -2103,7 +2103,7 @@ impl<'a> AdapterConnection<'a> {
         frame: &[u8],
         outbound: mpsc::Sender<DaemonResponse>,
     ) -> Option<(Self, DaemonResponse)> {
-        if !frame.ends_with(b"\n") {
+        if manager.language().identity().standalone_only() || !frame.ends_with(b"\n") {
             return None;
         }
         let (session, rejected_capabilities, revision) = match request {
@@ -2535,6 +2535,9 @@ pub(crate) fn pong_guest(response: DaemonResponse) -> Result<GuestId, String> {
         DaemonResponse::Pong {
             languages, drivers, ..
         } => match languages.as_slice() {
+            [id] if id == GuestId::PsychoScript.as_str() && !drivers.is_empty() => {
+                Err("PsychoScript daemon unexpectedly advertises workers.".into())
+            }
             [id] if id == "janet"
                 && drivers
                     .iter()
@@ -2862,14 +2865,24 @@ fn preflight_guest_switch(
     monty_pin: Option<&str>,
     monty_runner_env: Option<&std::ffi::OsStr>,
 ) -> Result<(), String> {
+    use crate::runner_process::RunnerExecutable;
+    if target.requires_checkpoints() {
+        let socket = socket.ok_or_else(|| {
+            format!(
+                "Daemon socket path unavailable for {} preflight",
+                target.name()
+            )
+        })?;
+        crate::store::StateStore::preflight_checkpoints(
+            target,
+            &cfg.persistence,
+            socket,
+            active_dir,
+        )?;
+    }
     match target {
-        GuestId::Janet => {
-            let socket = socket
-                .ok_or_else(|| "Daemon socket path unavailable for Janet preflight".to_string())?;
-            crate::store::StateStore::preflight_janet(&cfg.persistence, socket, active_dir)?;
-            crate::runner_process::RunnerExecutable::pin_sibling_janet(exe, janet_pin)?;
-            Ok(())
-        }
+        GuestId::Janet => RunnerExecutable::pin_sibling_janet(exe, janet_pin).map(drop),
+        GuestId::PsychoScript => RunnerExecutable::pin_sibling_psychoscript(exe).map(drop),
         GuestId::Monty => preflight_monty_runner(exe, monty_pin, monty_runner_env),
     }
 }
@@ -3050,11 +3063,21 @@ fn daemon_command(socket_path: &Path, launch: Launch<'_>) -> Result<std::process
         Launch::Relaunch(dir) => dir,
         _ => None,
     };
-    // Never turn an invalid relative Janet override into a valid absolute one.
-    if guest == GuestId::Janet {
-        crate::store::StateStore::preflight_janet(&cfg.persistence, &abs_socket, active_dir)?;
+    // Never turn an invalid relative storage override into a valid absolute one.
+    if guest.requires_checkpoints() {
+        crate::store::StateStore::preflight_checkpoints(
+            guest,
+            &cfg.persistence,
+            &abs_socket,
+            active_dir,
+        )?;
     }
-    let mut cmd = std::process::Command::new(daemon_executable()?);
+    let exe = daemon_executable()?;
+    // Report a missing opt-in runner here: detached daemon stderr is discarded.
+    if guest == GuestId::PsychoScript {
+        crate::runner_process::RunnerExecutable::pin_sibling_psychoscript(&exe)?;
+    }
+    let mut cmd = std::process::Command::new(exe);
     cmd.args(["daemon", "--socket"])
         .arg(&abs_socket)
         .stdin(Stdio::null())
@@ -3214,6 +3237,7 @@ pub(crate) mod tests {
         for (languages, accepted) in [
             (vec!["janet"], true),
             (vec!["monty"], false),
+            (vec!["psychoscript"], false),
             (vec!["janet", "monty"], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -5437,21 +5461,26 @@ pub(crate) mod tests {
         assert!(err.contains("CANT_LANGUAGE"));
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
 
-        // 3. Missing cant-janet-runner fails preflight BEFORE mutating config.json.
-        let err = set_guest_language_with(
-            &mgr,
-            None,
-            "janet".into(),
-            true,
-            None,
-            None,
-            || Ok(fake_exe.clone()),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("cant-janet-runner"), "unexpected error: {err}");
-        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+        // 3. A missing sibling runner fails preflight BEFORE mutating config.json.
+        for guest in ["janet", "psychoscript"] {
+            let err = set_guest_language_with(
+                &mgr,
+                None,
+                guest.into(),
+                true,
+                None,
+                None,
+                || Ok(fake_exe.clone()),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains(&format!("cant-{guest}-runner")),
+                "unexpected error: {err}"
+            );
+            assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), before);
+        }
 
         // 4. No-op switch to active language succeeds without restart or write.
         let resp = set_guest_language_with(

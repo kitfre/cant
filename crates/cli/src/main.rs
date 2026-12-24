@@ -98,7 +98,7 @@ enum Commands {
         #[arg(long)]
         driver: Option<String>,
         /// Require this daemon language; to switch, edit config.json and restart Cant
-        #[arg(long, value_name = guest::LANGUAGES, value_parser = guest::parse)]
+        #[arg(long, value_name = "janet|monty", value_parser = guest::parse)]
         language: Option<GuestId>,
         /// Expose the MCP `background` tool (for hosts with native background MCP tools)
         #[arg(long)]
@@ -331,8 +331,10 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
     let plan = LaunchPlan::resolve(id, cfg, socket);
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
-    drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
-    drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
+    if plan.supports_workers() {
+        drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
+        drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
+    }
     // Interactive Pi sessions still use the adapter hub, not this one-shot driver.
     if plan.supports_pi_worker() {
         drivers.register(Arc::new(AdapterWorkerDriver::new(
@@ -417,7 +419,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         } => {
             let configured = guest::configured(&cfg)?;
             if session.is_some() || language == Some(GuestId::Janet) {
-                guest::check_janet(&cfg)?;
+                cfg.require_full_config(GuestId::Janet)?;
             }
             // Match the plugin's explicit flag, not the default worker driver.
             // The hooked agy route depends on the runner override, not checkpoint preflight.
@@ -427,7 +429,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let target = match (configured, driver.as_deref(), session) {
                 (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
                     if guest == GuestId::Janet {
-                        guest::check_janet(&cfg)?;
+                        cfg.require_full_config(GuestId::Janet)?;
                     }
                     if language.is_some_and(|id| id != guest) {
                         return Err(format!(
@@ -968,13 +970,21 @@ async fn run(cli: Cli) -> Result<(), String> {
         } => {
             let configured = guest::configured(&cfg)?;
             let selected = language.unwrap_or(configured);
-            let worker_driver = driver
-                .or_else(|| cfg.worker_driver.clone())
-                .unwrap_or_else(|| "agy".into());
-            let plan = LaunchPlan::resolve(selected, &cfg, &socket);
-            if selected == GuestId::Janet {
-                guest::check_janet(&cfg)?;
+            if selected.requires_checkpoints() {
+                cfg.require_full_config(selected)?;
             }
+            let plan = LaunchPlan::resolve(selected, &cfg, &socket);
+            let worker_driver = if plan.supports_workers() {
+                driver
+                    .or_else(|| cfg.worker_driver.clone())
+                    .unwrap_or_else(|| "agy".into())
+            } else {
+                if driver.is_some() {
+                    return Err("PsychoScript does not support --driver".into());
+                }
+                // WorkspaceKey requires a driver even when none are registered.
+                "agy".into()
+            };
             let destination =
                 Destination::new(plan, &worker_driver, session, cwd, attach, workspace_id)?;
             let connection = Connection::for_guests(&socket, configured, selected);
@@ -1213,7 +1223,7 @@ async fn send_repl(
     request: ReplRequest,
     attached: Option<&str>,
 ) -> Result<DaemonResponse, String> {
-    let pinned = attached.is_some() || key.language == "janet";
+    let pinned = attached.is_some() || key.language != GuestId::Monty.as_str();
     let request = repl_request(key, request, attached);
     connection.request(&request, pinned).await
 }
@@ -1272,7 +1282,7 @@ async fn run_interactive_repl(
         "cant interactive REPL (session={}, lang={}, cwd={})",
         key.session_id, key.language, key.cwd
     );
-    let jobs = active.as_str() != "janet";
+    let jobs = active == GuestId::Monty;
     let jobs_hint = if jobs { ":jobs, " } else { "" };
     println!("Enter one line of source at a time; :vars [name], :history [id], {jobs_hint}:reset, :help, :quit");
     let mut lines = input.lines();
@@ -1303,7 +1313,7 @@ async fn run_interactive_repl(
         }
         if trimmed == ":jobs" {
             if !jobs {
-                eprintln!(":jobs is unavailable under Janet.");
+                eprintln!(":jobs is unavailable under {}.", active.name());
                 continue;
             }
             match interactive_jobs(connection.path(), active, &key.session_id).await {
@@ -1491,7 +1501,7 @@ mod tests {
     #[test]
     fn repl_connection_only_crosses_guests_on_a_running_socket() {
         let socket = Path::new("fixture.sock");
-        for guest in [GuestId::Janet, GuestId::Monty] {
+        for guest in GuestId::ALL {
             assert!(matches!(
                 Connection::for_guests(socket, guest, guest),
                 Connection::Auto(_, g) if g == guest
@@ -1500,6 +1510,8 @@ mod tests {
         for (configured, selected) in [
             (GuestId::Monty, GuestId::Janet),
             (GuestId::Janet, GuestId::Monty),
+            (GuestId::PsychoScript, GuestId::Janet),
+            (GuestId::Monty, GuestId::PsychoScript),
         ] {
             assert!(matches!(
                 Connection::for_guests(socket, configured, selected),
@@ -1637,6 +1649,9 @@ mod tests {
             let parse = |language| Cli::try_parse_from(["cant", command, "--language", language]);
             assert!(parse("janet").is_ok());
             assert!(parse("monty").is_ok());
+            if command == "repl" {
+                assert!(parse("psychoscript").is_ok());
+            }
             assert!(parse("steel").is_err());
             assert!(parse("python").is_err());
             assert!(matches!(

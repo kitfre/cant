@@ -7,6 +7,7 @@ pub(super) mod sidecar;
 mod tests;
 
 use super::{BlobStore, PersistenceConfig, StateStore, StoreCmd, StoreOp};
+use crate::config::GuestId;
 use crate::now_ms;
 #[cfg(test)]
 use cant_protocol::runner::checkpoint::MAX_BODY;
@@ -635,35 +636,37 @@ impl StateStore {
         socket: &Path,
         active_dir: Option<&Path>,
     ) -> std::result::Result<(), String> {
-        Self::preflight_checkpoints(cfg, socket, active_dir)
+        Self::preflight_checkpoints(GuestId::Janet, cfg, socket, active_dir)
     }
 
     /// Language-neutral metadata preflight for durable REPL checkpoints.
     pub fn preflight_checkpoints(
+        guest: GuestId,
         cfg: &PersistenceConfig,
         socket: &Path,
         active_dir: Option<&Path>,
     ) -> std::result::Result<(), String> {
+        let guest = guest.name();
         if !cfg.enabled {
-            return Err("Janet requires persistent storage".into());
+            return Err(format!("{guest} requires persistent storage"));
         }
         if std::env::var_os("CANT_DATA_DIR")
             .is_some_and(|raw| raw.to_str().is_none() || !Path::new(&raw).is_absolute())
         {
-            return Err("Janet requires an absolute UTF-8 CANT_DATA_DIR".into());
+            return Err(format!("{guest} requires an absolute UTF-8 CANT_DATA_DIR"));
         }
         let configured = cfg.resolved_data_dir();
         let dir = active_dir
             .or(configured.as_deref())
             .filter(|dir| dir.is_absolute() && dir.to_str().is_some())
-            .ok_or("Janet requires an absolute UTF-8 data directory")?;
+            .ok_or_else(|| format!("{guest} requires an absolute UTF-8 data directory"))?;
         identity::check_files(dir, false).map_err(|_| {
-            "Janet requires an existing private 0700 data directory with owned, single-link store files and a private key if present"
+            format!("{guest} requires an existing private 0700 data directory with owned, single-link store files and a private key if present")
         })?;
         let socket = crate::daemon::absolute_socket_path(socket)?;
         let lock = crate::daemon::socket_lock_path(&socket);
         identity::check_socket(dir, &socket, &lock)
-            .map_err(|_| "Unsafe Janet socket or lock path near persistent storage".into())
+            .map_err(|_| format!("Unsafe {guest} socket or lock path near persistent storage"))
     }
 
     fn janet_command(

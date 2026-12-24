@@ -77,6 +77,8 @@ Discover operations live with `(doc "files/")` / `(doc files/read)` in Janet, or
 
 ## Runtimes
 
+For persistent JavaScript bindings, try the optional [PsychoScript CLI guest](docs/psychoscript.md). Build it separately with `just build-psychoscript`; the standalone runner bundles Bun.
+
 A daemon serves one guest runtime at a time, chosen via `"language"` in config (omission defaults to `janet`). See [switching languages](docs/operations.md#switching-languages) to switch daemons or try Monty in an isolated temp directory.
 
 - **Janet (default, Linux & macOS):** Embedded Janet 1.43.1 with slash/kebab names, keyword options, macros, and native `(doc)`. Compatible definitions serialize into checkpoints and restore across restarts without replaying side effects. Supported by the CLI, managed interactive Pi, [Antigravity over MCP](#antigravity), and direct stdio `cant mcp --session demo` (standalone Pi, Pi one-shot workers, reverse Pi tools, and the bundled Codex adapter currently require Monty). See the [Janet guide](skills/repl/references/janet/index.md).

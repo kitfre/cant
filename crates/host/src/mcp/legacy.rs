@@ -54,6 +54,7 @@ impl Endpoint<'_> {
     }
 
     fn check(path: &Path, pin: &GuestPin, guest: GuestId) -> Result<(), String> {
+        check_mcp_guest(guest)?;
         pin.check(path, guest)?;
         if guest != GuestId::Monty {
             return Err("Janet MCP requires an explicit --session.".into());

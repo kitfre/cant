@@ -1,0 +1,9 @@
+[package]
+name = "cant-lang-psychoscript"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cant-host = { path = "../host" }
+serde_json = { workspace = true }

@@ -1,0 +1,16 @@
+{
+  "name": "cant-psychoscript-runner",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig wire.ts --outfile ../../../target/debug/cant-psychoscript-runner",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "psychoscript": "0.21.0"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "typescript": "5.9.3"
+  }
+}

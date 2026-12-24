@@ -5,7 +5,7 @@ use cant_host::store::StateStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(super) const LANGUAGES: &str = "janet|monty";
+pub(super) const LANGUAGES: &str = "janet|monty|psychoscript";
 
 pub(super) fn parse(raw: &str) -> Result<GuestId, String> {
     raw.parse::<GuestId>().map_err(str::to_owned)
@@ -15,15 +15,8 @@ pub(super) fn configured(cfg: &CantConfig) -> Result<GuestId, String> {
     cfg.validated_language()
 }
 
-pub(super) fn check_janet(cfg: &CantConfig) -> Result<(), String> {
-    if cfg.has_parse_errors() {
-        return Err("Janet requires a fully parsed Cant config".into());
-    }
-    Ok(())
-}
-
-// CLI assertions win over local defaults. Crossing between Janet and Monty
-// requires an explicit selection and daemon restart.
+// CLI assertions win over local defaults. Crossing guests requires
+// an explicit selection and an already running matching daemon.
 pub(super) fn active(selected: GuestId, observed: GuestId) -> Result<GuestId, String> {
     if selected != observed {
         return Err(format!(
@@ -39,8 +32,8 @@ pub(super) fn active(selected: GuestId, observed: GuestId) -> Result<GuestId, St
 /// paths before binding; the factory checks again before opening the store.
 pub(super) fn preflight(cfg: &CantConfig, socket: &Path) -> Result<GuestId, String> {
     let id = configured(cfg)?;
-    if id == GuestId::Janet {
-        StateStore::preflight_janet(&cfg.persistence, socket, None)?;
+    if id.requires_checkpoints() {
+        StateStore::preflight_checkpoints(id, &cfg.persistence, socket, None)?;
     }
     Ok(id)
 }
@@ -49,11 +42,11 @@ pub(super) fn monty_override() -> bool {
     std::env::var_os("CANT_MONTY_RUNNER").is_some_and(|s| !s.is_empty())
 }
 
-/// Janet requires checkpoints (enforced by daemon preflight); only Monty
-/// can fall back to an ephemeral workspace.
+/// Only Monty can fall back to an ephemeral workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LaunchPlan {
     Janet,
+    PsychoScript,
     DurableMonty,
     EphemeralMonty,
 }
@@ -62,9 +55,11 @@ impl LaunchPlan {
     pub(super) fn resolve(id: GuestId, cfg: &CantConfig, socket: &Path) -> Self {
         match id {
             GuestId::Janet => Self::Janet,
+            GuestId::PsychoScript => Self::PsychoScript,
             GuestId::Monty => {
                 if monty_override()
-                    || StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_err()
+                    || StateStore::preflight_checkpoints(id, &cfg.persistence, socket, None)
+                        .is_err()
                 {
                     Self::EphemeralMonty
                 } else {
@@ -75,7 +70,11 @@ impl LaunchPlan {
     }
 
     pub(super) fn checkpoints(self) -> bool {
-        matches!(self, Self::Janet | Self::DurableMonty)
+        matches!(self, Self::Janet | Self::DurableMonty | Self::PsychoScript)
+    }
+
+    pub(super) fn supports_workers(self) -> bool {
+        !matches!(self, Self::PsychoScript)
     }
 
     pub(super) fn supports_pi_worker(self) -> bool {
@@ -105,6 +104,18 @@ pub(super) fn prepare(
                     Arc::new(cant_lang_monty::MontyLanguage::with_runner(runner)),
                 ))
             }
+        }
+        GuestId::PsychoScript => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Cannot locate Cant executable: {e}"))?;
+            let runner =
+                cant_host::runner_process::RunnerExecutable::pin_sibling_psychoscript(&exe)?;
+            Ok((
+                id,
+                Arc::new(cant_lang_psychoscript::PsychoScriptLanguage::with_runner(
+                    runner,
+                )),
+            ))
         }
         GuestId::Janet => {
             let exe = std::env::current_exe()
@@ -149,10 +160,10 @@ impl Destination {
     ) -> Result<Self, String> {
         if !attach && !plan.supports_pi_worker() && worker_driver.trim().eq_ignore_ascii_case("pi")
         {
-            let guest = if plan == LaunchPlan::Janet {
-                "Janet"
-            } else {
-                "durable Monty"
+            let guest = match plan {
+                LaunchPlan::Janet => "Janet",
+                LaunchPlan::PsychoScript => "PsychoScript",
+                _ => "durable Monty",
             };
             return Err(format!("Pi workers are unavailable under {guest}"));
         }
@@ -160,6 +171,11 @@ impl Destination {
             return Err("A managed REPL launch cannot use the CLI".into());
         }
         if attach {
+            if plan == LaunchPlan::PsychoScript {
+                return Err(
+                    "PsychoScript supports standalone CLI sessions only, not --attach".into(),
+                );
+            }
             if id.as_ref().is_some_and(|id| id.trim().is_empty()) {
                 return Err("Expected a nonblank --workspace-id".into());
             }
@@ -178,13 +194,17 @@ impl Destination {
         }
         let session = session.unwrap_or_else(|| "cli".into());
         let cwd = cwd.or_else(|| std::env::current_dir().ok());
-        if plan == LaunchPlan::Janet {
+        if matches!(plan, LaunchPlan::Janet | LaunchPlan::PsychoScript) {
             let session = cant_host::mcp::Direct::new(session)?.into_session_id();
             let cwd = cwd
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
                 .and_then(|dir| dir.into_os_string().into_string().ok())
                 .filter(|s| s.len() <= 4096)
-                .ok_or("Janet requires an existing absolute UTF-8 directory (max 4096 bytes)")?;
+                .ok_or_else(|| {
+                    format!(
+                        "{plan:?} requires an existing absolute UTF-8 directory (max 4096 bytes)"
+                    )
+                })?;
             return Ok(Self::Direct { session, cwd });
         }
         if plan == LaunchPlan::DurableMonty {
@@ -246,7 +266,7 @@ mod tests {
             context_parse_error: true,
             ..Default::default()
         };
-        assert!(check_janet(&partial).is_err());
+        assert!(partial.require_full_config(GuestId::Janet).is_err());
         assert!(configured(&CantConfig {
             language: GuestId::Janet,
             ..partial
@@ -278,6 +298,42 @@ mod tests {
         assert!(janet.checkpoints());
         assert!(pi(janet).is_err());
         assert!(preflight(&cfg, &socket).is_err());
+    }
+
+    #[test]
+    fn psychoscript_requires_durable_storage_and_unmanaged_direct_access() {
+        let js = GuestId::PsychoScript;
+        assert_eq!(parse("psychoscript").unwrap(), js);
+        assert!(active(js, GuestId::Janet).is_err());
+        assert!(active(GuestId::Monty, js).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("rpc");
+        let mut cfg = CantConfig {
+            language: js,
+            ..Default::default()
+        };
+        cfg.persistence.enabled = false;
+        assert!(preflight(&cfg, &socket)
+            .unwrap_err()
+            .contains("PsychoScript"));
+        let plan = LaunchPlan::resolve(js, &cfg, &socket);
+        assert!(plan.checkpoints());
+        assert!(!plan.supports_workers());
+        let destination = |sid: &str, attach| {
+            Destination::new(
+                plan,
+                "agy",
+                Some(sid.into()),
+                Some(root.path().into()),
+                attach,
+                None,
+            )
+        };
+        assert!(
+            matches!(destination("demo", false), Ok(Destination::Direct { session, .. }) if session == "demo")
+        );
+        assert!(destination("sess_managed", false).is_err());
+        assert!(destination("demo", true).is_err());
     }
 
     #[test]

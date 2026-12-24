@@ -13,11 +13,12 @@ pub enum GuestId {
     #[default]
     Janet,
     Monty,
+    PsychoScript,
 }
 
 impl GuestId {
-    pub const ALL: [Self; 2] = [Self::Janet, Self::Monty];
-    const EXPECTED: &'static str = "expected 'janet' or 'monty'";
+    pub const ALL: [Self; 3] = [Self::Janet, Self::Monty, Self::PsychoScript];
+    const EXPECTED: &'static str = "expected 'janet', 'monty' or 'psychoscript'";
     const STEEL_REMOVED: &'static str =
         "Steel guest has been removed; use 'janet' or 'monty' instead";
 
@@ -25,6 +26,22 @@ impl GuestId {
         match self {
             Self::Janet => "janet",
             Self::Monty => "monty",
+            Self::PsychoScript => "psychoscript",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Janet => "Janet",
+            Self::Monty => "Monty",
+            Self::PsychoScript => "PsychoScript",
+        }
+    }
+
+    pub fn requires_checkpoints(self) -> bool {
+        match self {
+            Self::Janet | Self::PsychoScript => true,
+            Self::Monty => false,
         }
     }
 }
@@ -36,6 +53,7 @@ impl std::str::FromStr for GuestId {
         match id {
             "janet" => Ok(Self::Janet),
             "monty" => Ok(Self::Monty),
+            "psychoscript" => Ok(Self::PsychoScript),
             "steel" => Err(Self::STEEL_REMOVED),
             _ => Err(Self::EXPECTED),
         }
@@ -1068,10 +1086,20 @@ impl CantConfig {
                 GuestId::EXPECTED
             ));
         }
-        if self.language == GuestId::Janet && self.has_parse_errors() {
-            return Err("Janet requires a fully parsed Cant config".into());
+        if self.language.requires_checkpoints() {
+            self.require_full_config(self.language)?;
         }
         Ok(self.language)
+    }
+
+    pub fn require_full_config(&self, guest: GuestId) -> Result<(), String> {
+        if self.has_parse_errors() {
+            return Err(format!(
+                "{} requires a fully parsed Cant config",
+                guest.name()
+            ));
+        }
+        Ok(())
     }
 
     pub fn validated_llm(&self) -> Result<&LlmConfig, String> {
@@ -1359,6 +1387,8 @@ mod tests {
             r#"{"language":"python"}"#,
             r#"{"language":"steel"}"#,
             r#"{"language":"Monty"}"#,
+            r#"{"language":"PsychoScript"}"#,
+            r#"{"language":"psychoscript","persistence":{"replMaxSnapshotMb":0}}"#,
             r#"{"language":null}"#,
             r#"{"language":{"monty":null}}"#,
             r#"{"language":"monty","language":"janet"}"#,
@@ -1384,6 +1414,11 @@ mod tests {
             parse_err.contains("Steel") && parse_err.contains("janet"),
             "{parse_err}"
         );
+        std::fs::write(&path, r#"{"language":"psychoscript"}"#).unwrap();
+        let cfg = load();
+        assert_eq!(cfg.validated_language().unwrap(), GuestId::PsychoScript);
+        cfg.save_to(&path).unwrap();
+        assert_eq!(load().validated_language().unwrap(), GuestId::PsychoScript);
         std::fs::write(&path, r#"{"language":"monty","pool":{"sccache":"bad"}}"#).unwrap();
         assert_eq!(load().validated_language().unwrap(), GuestId::Monty);
         std::fs::write(&path, r#"{"language":"monty"}"#).unwrap();

@@ -30,6 +30,7 @@ cant-host = { path = "../host" }
 cant-janet-vm = { path = "../janet-vm" }
 cant-lang-janet = { path = "../lang-janet" }
 cant-lang-monty = { path = "../lang-monty" }
+cant-lang-psychoscript = { path = "../lang-psychoscript" }
 cant-protocol = { path = "../protocol" }
 clap = { workspace = true }
 libc = { workspace = true }

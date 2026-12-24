@@ -2603,6 +2603,10 @@ impl SessionManager {
     }
 
     fn ensure_channel_router(self: &Arc<Self>) {
+        // Don't claim pending recovery notices when no managed writer can run.
+        if self.language.standalone_only() {
+            return;
+        }
         if self
             .router_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
