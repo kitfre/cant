@@ -515,12 +515,6 @@ impl ReplManager {
         Ok(self)
     }
 
-    /// Backwards-compatible opt-in alias delegating to `with_durable_checkpoints`.
-    #[doc(hidden)]
-    pub fn with_janet_checkpoints(self) -> Result<Self, String> {
-        self.with_durable_checkpoints()
-    }
-
     /// Override resolved REPL durability budgets (for integration tests).
     #[doc(hidden)]
     pub fn with_repl_budgets(mut self, budgets: ReplBudgets) -> Self {

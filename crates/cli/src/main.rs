@@ -23,7 +23,7 @@ use cant_protocol::daemon::{
 };
 use cant_protocol::runner::ReplOrigin;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use guest::Destination;
+use guest::{Destination, LaunchPlan};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -328,19 +328,13 @@ fn render_skill(language: &str) -> Result<(), String> {
 
 fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, String> {
     let (id, language) = guest::prepare(cfg, socket)?;
-    let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
-        .filter(|s| !s.is_empty())
-        .is_some();
-    let durable = id == GuestId::Janet
-        || (id == GuestId::Monty
-            && !monty_override
-            && StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_ok());
+    let plan = LaunchPlan::resolve(id, cfg, socket);
     let adapters = Arc::new(AdapterHub::new());
     let mut drivers = WorkerDriverRegistry::new();
     drivers.register(Arc::new(AgyWorkerDriver::new(cfg.worker_model.clone())));
     drivers.register(Arc::new(CodexWorkerDriver::new(cfg.worker_model.clone())));
     // Interactive Pi sessions still use the adapter hub, not this one-shot driver.
-    if !durable {
+    if plan.supports_pi_worker() {
         drivers.register(Arc::new(AdapterWorkerDriver::new(
             "pi",
             Arc::clone(&adapters),
@@ -361,7 +355,7 @@ fn build_manager(cfg: &CantConfig, socket: &Path) -> Result<Arc<ReplManager>, St
         .with_pool_config(cfg.clone())
         .with_janet_runner_pin(option_env!("CANT_BUILD_JANET_SHA256"))
         .with_monty_runner_pin(option_env!("CANT_BUILD_MONTY_SHA256"));
-    let manager = if durable {
+    let manager = if plan.checkpoints() {
         manager.with_durable_checkpoints()?
     } else {
         manager
@@ -426,14 +420,10 @@ async fn run(cli: Cli) -> Result<(), String> {
                 guest::check_janet(&cfg)?;
             }
             // Match the plugin's explicit flag, not the default worker driver.
-            // Generic Janet MCP still requires --session; managed or durable Monty agy
-            // routes through the same authenticated agy client.
-            let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
-                .filter(|s| !s.is_empty())
-                .is_some();
+            // The hooked agy route depends on the runner override, not checkpoint preflight.
             let use_agy = configured == GuestId::Janet
                 || std::env::var_os("CANT_REPL_LAUNCH").is_some()
-                || !monty_override;
+                || !guest::monty_override();
             let target = match (configured, driver.as_deref(), session) {
                 (guest @ (GuestId::Janet | GuestId::Monty), Some("agy"), None) if use_agy => {
                     if guest == GuestId::Janet {
@@ -981,28 +971,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             let worker_driver = driver
                 .or_else(|| cfg.worker_driver.clone())
                 .unwrap_or_else(|| "agy".into());
-            let monty_override = std::env::var_os("CANT_MONTY_RUNNER")
-                .filter(|s| !s.is_empty())
-                .is_some();
-            let durable_cli = selected == GuestId::Janet
-                || (selected == GuestId::Monty
-                    && !monty_override
-                    && StateStore::preflight_checkpoints(&cfg.persistence, &socket, None).is_ok());
+            let plan = LaunchPlan::resolve(selected, &cfg, &socket);
             if selected == GuestId::Janet {
                 guest::check_janet(&cfg)?;
             }
-            if durable_cli && !attach && worker_driver.trim().eq_ignore_ascii_case("pi") {
-                return Err(format!(
-                    "Pi workers are unavailable under {}",
-                    if selected == GuestId::Janet {
-                        "Janet"
-                    } else {
-                        "durable Monty"
-                    }
-                ));
-            }
             let destination =
-                Destination::new(selected, durable_cli, session, cwd, attach, workspace_id)?;
+                Destination::new(plan, &worker_driver, session, cwd, attach, workspace_id)?;
             let connection = Connection::for_guests(&socket, configured, selected);
             let active =
                 guest::active(selected, connection.resolve(GuestPin::new(language)).await?)?;

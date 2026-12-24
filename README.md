@@ -4,13 +4,13 @@
 
 Cant is a persistent, serializable runtime environment for coding agents.
 
-Instead of stateless tool calls that dump raw output back into the prompt on every turn, agents work inside a live REPL backed by a local daemon. Bindings, parsed data, and helper functions carry forward from turn to turn — and with Janet, live workspace state serializes and restores across restarts without replaying side effects.
+Instead of stateless tool calls that dump raw output back into the prompt on every turn, agents work inside a live REPL backed by a local daemon. Bindings, parsed data, and helper functions carry forward from turn to turn — and checkpoints can restore compatible definitions across restarts without replaying side effects.
 
 Host capabilities are defined once in the daemon and projected idiomatically into swappable embedded runtimes. Cant ships with two guests out of the box: **Janet** (default, a fast Lisp with macros and native `(doc)`) and **Monty** (an embedded Python subset), with no external interpreter or container required. Connect it via the CLI, stdio MCP, or adapters for [Pi](#pi), [Antigravity](#antigravity), [Codex](#codex), and custom clients.
 
 **What it gives you:**
 
-- **Persistent, serializable REPL** — keep search hits, parsed files, and helpers live across turns; Janet checkpoints restore compatible definitions across restarts without replaying code.
+- **Persistent, serializable REPL** — keep search hits, parsed files, and helpers live across turns; Janet and durable Monty can restore compatible definitions across restarts without replaying code.
 - **Language-agnostic capability layer** — files, processes, HTTP, jobs, rooms, workspaces, sub-LM calls, and context tools share one host contract and project into whichever guest runtime is active.
 - **Background jobs & multi-agent rooms** — run async commands, discover local peers, share reactive state (`room/*`), and publish read-on-demand room documents.
 - **Pooled Git/jj workspaces** — lease isolated checkouts for parallel workers and land or discard changes cleanly.
@@ -85,14 +85,17 @@ A daemon serves one guest runtime at a time, chosen via `"language"` in config (
 ### What survives?
 
 - **Next submission:** bindings and definitions persist in the same session and directory. Recent results and captured output are bounded; use `output/*` to search large captured logs.
-- **Runner or daemon restart:** Janet restores compatible saved definitions from bounded checkpoints (history, result IDs, and captured output are not restored). Monty workspaces start fresh; inspect `--op history` or `workspace.pins` for explicitly pinned data. Failed evaluations never roll back or replay external side effects.
-- **Reset or close:** live state, history, and pins are cleared. With persistence enabled, room data, published documents, and `ctx/*` frames live separately in SQLite under retention limits.
+- **Runner or daemon restart:** Janet requires checkpoint storage. Monty uses checkpoints when the daemon pins the bundled runner and storage passes preflight. A nonempty `CANT_MONTY_RUNNER` override or a failed checkpoint preflight disables Monty checkpoints; the workspace starts fresh on restart.
+- **What a checkpoint restores:** compatible bindings and definitions, not permissions, history, result IDs, or captured output. If a saved helper reports a retired binding, check the current tools and redefine it. Failed evaluations never roll back or replay external side effects.
+- **Reset or close:** live state, history, and pins are cleared. With persistence enabled, room data, published documents, `ctx/*` frames, and context briefs live separately in SQLite under retention limits.
 
 ## Connect an agent
 
 For any generic MCP client, configure `cant mcp` as a stdio server with `cant` on `PATH` (for Janet, pass `--session <name>` and include `"language": "janet"` on each `repl` call).
 
 ### Pi
+
+Managed interactive Pi sessions use the adapter hub. Pi as a one-shot worker (`--driver pi`) requires Monty running without checkpoints.
 
 ```sh
 pi install "$PWD/adapters/pi"

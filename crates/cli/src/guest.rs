@@ -1,6 +1,7 @@
 //! Guest selection and CLI guardrails.
 use cant_host::config::{CantConfig, GuestId};
 use cant_host::language::GuestLanguage;
+use cant_host::store::StateStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,9 +40,47 @@ pub(super) fn active(selected: GuestId, observed: GuestId) -> Result<GuestId, St
 pub(super) fn preflight(cfg: &CantConfig, socket: &Path) -> Result<GuestId, String> {
     let id = configured(cfg)?;
     if id == GuestId::Janet {
-        cant_host::store::StateStore::preflight_janet(&cfg.persistence, socket, None)?;
+        StateStore::preflight_janet(&cfg.persistence, socket, None)?;
     }
     Ok(id)
+}
+
+pub(super) fn monty_override() -> bool {
+    std::env::var_os("CANT_MONTY_RUNNER").is_some_and(|s| !s.is_empty())
+}
+
+/// Janet requires checkpoints (enforced by daemon preflight); only Monty
+/// can fall back to an ephemeral workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LaunchPlan {
+    Janet,
+    DurableMonty,
+    EphemeralMonty,
+}
+
+impl LaunchPlan {
+    pub(super) fn resolve(id: GuestId, cfg: &CantConfig, socket: &Path) -> Self {
+        match id {
+            GuestId::Janet => Self::Janet,
+            GuestId::Monty => {
+                if monty_override()
+                    || StateStore::preflight_checkpoints(&cfg.persistence, socket, None).is_err()
+                {
+                    Self::EphemeralMonty
+                } else {
+                    Self::DurableMonty
+                }
+            }
+        }
+    }
+
+    pub(super) fn checkpoints(self) -> bool {
+        matches!(self, Self::Janet | Self::DurableMonty)
+    }
+
+    pub(super) fn supports_pi_worker(self) -> bool {
+        matches!(self, Self::EphemeralMonty)
+    }
 }
 
 /// Used both inside the bind-first factory and before sending a stop request.
@@ -52,10 +91,7 @@ pub(super) fn prepare(
     let id = preflight(cfg, socket)?;
     match id {
         GuestId::Monty => {
-            if std::env::var_os("CANT_MONTY_RUNNER")
-                .filter(|s| !s.is_empty())
-                .is_some()
-            {
+            if monty_override() {
                 Ok((id, Arc::new(cant_lang_monty::MontyLanguage::default())))
             } else {
                 let exe = std::env::current_exe()
@@ -104,13 +140,22 @@ pub(super) enum Destination {
 
 impl Destination {
     pub(super) fn new(
-        selected: GuestId,
-        durable: bool,
+        plan: LaunchPlan,
+        worker_driver: &str,
         session: Option<String>,
         cwd: Option<PathBuf>,
         attach: bool,
         id: Option<String>,
     ) -> Result<Self, String> {
+        if !attach && !plan.supports_pi_worker() && worker_driver.trim().eq_ignore_ascii_case("pi")
+        {
+            let guest = if plan == LaunchPlan::Janet {
+                "Janet"
+            } else {
+                "durable Monty"
+            };
+            return Err(format!("Pi workers are unavailable under {guest}"));
+        }
         if std::env::var_os("CANT_REPL_LAUNCH").is_some() {
             return Err("A managed REPL launch cannot use the CLI".into());
         }
@@ -118,9 +163,9 @@ impl Destination {
             if id.as_ref().is_some_and(|id| id.trim().is_empty()) {
                 return Err("Expected a nonblank --workspace-id".into());
             }
-            if selected == GuestId::Janet || durable {
+            if matches!(plan, LaunchPlan::Janet | LaunchPlan::DurableMonty) {
                 cant_host::mcp::Direct::check_environment()?;
-                if selected == GuestId::Janet && id.is_none() {
+                if plan == LaunchPlan::Janet && id.is_none() {
                     return Err(
                         "Janet --attach requires --workspace-id from `cant workspaces`".into(),
                     );
@@ -133,7 +178,7 @@ impl Destination {
         }
         let session = session.unwrap_or_else(|| "cli".into());
         let cwd = cwd.or_else(|| std::env::current_dir().ok());
-        if selected == GuestId::Janet {
+        if plan == LaunchPlan::Janet {
             let session = cant_host::mcp::Direct::new(session)?.into_session_id();
             let cwd = cwd
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
@@ -142,7 +187,7 @@ impl Destination {
                 .ok_or("Janet requires an existing absolute UTF-8 directory (max 4096 bytes)")?;
             return Ok(Self::Direct { session, cwd });
         }
-        if durable {
+        if plan == LaunchPlan::DurableMonty {
             let session = cant_host::mcp::Direct::new(session)?.into_session_id();
             let resolved = match cwd {
                 Some(dir) if dir.is_absolute() => Some(dir),
@@ -210,12 +255,38 @@ mod tests {
     }
 
     #[test]
+    fn only_monty_can_fall_back_and_run_pi_workers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("rpc");
+        let mut cfg = CantConfig::default(); // Janet configured, Monty explicitly selected.
+        cfg.persistence.data_dir = Some(dir);
+        let pi = |plan| Destination::new(plan, " Pi ", None, None, false, None);
+        let durable = LaunchPlan::resolve(GuestId::Monty, &cfg, &socket);
+        assert_eq!(durable, LaunchPlan::DurableMonty);
+        assert!(durable.checkpoints());
+        assert!(pi(durable).is_err());
+
+        cfg.persistence.enabled = false;
+        let fallback = LaunchPlan::resolve(GuestId::Monty, &cfg, &socket);
+        assert!(!fallback.checkpoints());
+        assert!(pi(fallback).is_ok());
+        let janet = LaunchPlan::resolve(GuestId::Janet, &cfg, &socket);
+        assert!(janet.checkpoints());
+        assert!(pi(janet).is_err());
+        assert!(preflight(&cfg, &socket).is_err());
+    }
+
+    #[test]
     fn janet_destination_separates_literal_sessions_from_exact_attaches() {
         let root = tempfile::tempdir().unwrap();
         let direct = |sid: Option<&str>, path: &Path| {
             Destination::new(
-                GuestId::Janet,
-                true,
+                LaunchPlan::Janet,
+                "agy",
                 sid.map(str::to_owned),
                 Some(path.into()),
                 false,
@@ -232,8 +303,8 @@ mod tests {
         assert!(direct(Some("codex-managed"), root.path()).is_err());
         let attach = |id| {
             Destination::new(
-                GuestId::Janet,
-                true,
+                LaunchPlan::Janet,
+                "pi", // an inherited worker choice doesn't apply to attaches
                 Some("codex-managed".into()),
                 None,
                 true,

@@ -79,7 +79,7 @@ impl Disk {
             Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
             Arc::new(store),
         )
-        .with_janet_checkpoints()
+        .with_durable_checkpoints()
         .unwrap();
         let key = WorkspaceKey {
             session_id: sid.into(),
