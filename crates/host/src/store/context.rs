@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Safe upper bound per durable frame body (256 KiB after secret redaction).
 pub const MAX_FRAME_BODY_BYTES: usize = 256 * 1024;
@@ -939,15 +940,9 @@ fn repl_status_tag(meta: &ContextFrameMeta) -> Option<&'static str> {
     if refs.get("isError").and_then(Value::as_bool) == Some(true) {
         return Some("err");
     }
-    match refs
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("error") => Some("err"),
-        Some("lost") => Some("lost"),
+    match refs.get("status")?.as_str()?.trim() {
+        status if status.eq_ignore_ascii_case("error") => Some("err"),
+        status if status.eq_ignore_ascii_case("lost") => Some("lost"),
         _ => None,
     }
 }
@@ -1207,13 +1202,55 @@ fn total_seed_bytes(header_len: usize, omitted_count: usize, part_lens: &[Option
     }
 }
 
+enum SeedGroup {
+    Single(usize),
+    Burst(Range<usize>),
+}
+
+/// Visit every frame in order, including omitted and folded frames for their refs.
+fn seed_groups<'a>(
+    metas: &'a [ContextFrameMeta],
+    modes: &'a [FrameMode],
+    omitted: &'a HashSet<usize>,
+) -> impl Iterator<Item = SeedGroup> + 'a {
+    let mut frames = metas
+        .iter()
+        .enumerate()
+        .map(|(i, meta)| {
+            let eligible = modes[i] == FrameMode::Stub
+                && !omitted.contains(&i)
+                && is_burst_foldable_repl(meta);
+            (i, eligible)
+        })
+        .peekable();
+    let mut singles = 0..0;
+    std::iter::from_fn(move || {
+        if let Some(i) = singles.next() {
+            return Some(SeedGroup::Single(i));
+        }
+        let (start, eligible) = frames.next()?;
+        if !eligible {
+            return Some(SeedGroup::Single(start));
+        }
+        let mut end = start + 1;
+        while frames.next_if(|&(_, eligible)| eligible).is_some() {
+            end += 1;
+        }
+        if end - start >= REPL_BURST_MIN_LEN {
+            Some(SeedGroup::Burst(start..end))
+        } else {
+            singles = start + 1..end;
+            Some(SeedGroup::Single(start))
+        }
+    })
+}
+
 /// Exact byte length of the rendered seed accounting for contiguous unpinned ok `ReplEval` bursts.
 fn total_seed_bytes_with_bursts(
     header_len: usize,
     metas: &[ContextFrameMeta],
     modes: &[FrameMode],
     omitted: &HashSet<usize>,
-    stub_texts: &[String],
     part_lens: &[Option<usize>],
 ) -> usize {
     let mut count = 0usize;
@@ -1222,34 +1259,14 @@ fn total_seed_bytes_with_bursts(
         count += 1;
         sum += omission_banner(omitted.len()).len();
     }
-    let mut i = 0usize;
-    while i < metas.len() {
-        if modes[i] == FrameMode::Stub && !omitted.contains(&i) && is_burst_foldable_repl(&metas[i])
-        {
-            let mut j = i + 1;
-            while j < metas.len()
-                && modes[j] == FrameMode::Stub
-                && !omitted.contains(&j)
-                && is_burst_foldable_repl(&metas[j])
-            {
-                j += 1;
-            }
-            if j - i >= REPL_BURST_MIN_LEN {
-                count += 1;
-                sum += render_repl_burst_line(&metas[i..j]).len();
-            } else {
-                for stub in &stub_texts[i..j] {
-                    count += 1;
-                    sum += stub.len();
-                }
-            }
-            i = j;
-        } else {
-            if let Some(len) = part_lens[i] {
-                count += 1;
-                sum += len;
-            }
-            i += 1;
+    for group in seed_groups(metas, modes, omitted) {
+        let len = match group {
+            SeedGroup::Single(i) => part_lens[i],
+            SeedGroup::Burst(run) => Some(render_repl_burst_line(&metas[run]).len()),
+        };
+        if let Some(len) = len {
+            count += 1;
+            sum += len;
         }
     }
     if count == 0 {
@@ -1448,7 +1465,7 @@ fn project_with_loader(
         .collect();
 
     let mut total_bytes =
-        total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &stub_texts, &part_lens);
+        total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
 
     // Pass 1 (metadata-only): Demote oldest non-pinned Full ReplEval / Assistant frames to Stub
     // (skipping demotions that would grow the rendered seed).
@@ -1464,14 +1481,8 @@ fn project_with_loader(
                 let prev_len = part_lens[i];
                 modes[i] = FrameMode::Stub;
                 part_lens[i] = Some(stub_texts[i].len());
-                let candidate = total_seed_bytes_with_bursts(
-                    header_len,
-                    metas,
-                    &modes,
-                    &omitted,
-                    &stub_texts,
-                    &part_lens,
-                );
+                let candidate =
+                    total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
                 if candidate < total_bytes {
                     total_bytes = candidate;
                 } else {
@@ -1496,14 +1507,8 @@ fn project_with_loader(
             {
                 modes[i] = FrameMode::Stub;
                 part_lens[i] = Some(stub_texts[i].len());
-                total_bytes = total_seed_bytes_with_bursts(
-                    header_len,
-                    metas,
-                    &modes,
-                    &omitted,
-                    &stub_texts,
-                    &part_lens,
-                );
+                total_bytes =
+                    total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
             }
         }
     }
@@ -1518,14 +1523,8 @@ fn project_with_loader(
             if modes[i] == FrameMode::Stub && !mandatory_protected[i] && !omitted.contains(&i) {
                 omitted.insert(i);
                 part_lens[i] = None;
-                total_bytes = total_seed_bytes_with_bursts(
-                    header_len,
-                    metas,
-                    &modes,
-                    &omitted,
-                    &stub_texts,
-                    &part_lens,
-                );
+                total_bytes =
+                    total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
             }
         }
     }
@@ -1551,8 +1550,7 @@ fn project_with_loader(
             rendered_full.insert(i, block);
         }
     }
-    total_bytes =
-        total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &stub_texts, &part_lens);
+    total_bytes = total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
 
     // Pass 4 (exact bytes): If non-pinned Full frames (e.g. large protected user turns) still push over
     // budget, shrink to bounded retrievable excerpts or demote to retrievable Stubs with a frame ID.
@@ -1572,12 +1570,7 @@ fn project_with_loader(
                     modes[i] = FrameMode::Stub;
                     part_lens[i] = Some(stub_len);
                     let candidate = total_seed_bytes_with_bursts(
-                        header_len,
-                        metas,
-                        &modes,
-                        &omitted,
-                        &stub_texts,
-                        &part_lens,
+                        header_len, metas, &modes, &omitted, &part_lens,
                     );
                     if candidate < total_bytes {
                         rendered_full.remove(&i);
@@ -1597,12 +1590,7 @@ fn project_with_loader(
                         part_lens[i] = Some(shortened.len());
                         rendered_full.insert(i, shortened);
                         total_bytes = total_seed_bytes_with_bursts(
-                            header_len,
-                            metas,
-                            &modes,
-                            &omitted,
-                            &stub_texts,
-                            &part_lens,
+                            header_len, metas, &modes, &omitted, &part_lens,
                         );
                     }
                 }
@@ -1620,14 +1608,8 @@ fn project_with_loader(
             if modes[i] == FrameMode::Stub && !mandatory_protected[i] && !omitted.contains(&i) {
                 omitted.insert(i);
                 part_lens[i] = None;
-                total_bytes = total_seed_bytes_with_bursts(
-                    header_len,
-                    metas,
-                    &modes,
-                    &omitted,
-                    &stub_texts,
-                    &part_lens,
-                );
+                total_bytes =
+                    total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
             }
         }
     }
@@ -1639,14 +1621,8 @@ fn project_with_loader(
             header_text = fallback_header;
             header_len = header_text.len();
             digest_inlined = false;
-            total_bytes = total_seed_bytes_with_bursts(
-                header_len,
-                metas,
-                &modes,
-                &omitted,
-                &stub_texts,
-                &part_lens,
-            );
+            total_bytes =
+                total_seed_bytes_with_bursts(header_len, metas, &modes, &omitted, &part_lens);
         }
     }
 
@@ -1669,88 +1645,45 @@ fn project_with_loader(
     let mut folded_count = 0usize;
     let mut burst_folded_count = 0usize;
 
-    let mut i = 0usize;
-    while i < metas.len() {
-        if modes[i] == FrameMode::Stub && !omitted.contains(&i) && is_burst_foldable_repl(&metas[i])
-        {
-            let mut j = i + 1;
-            while j < metas.len()
-                && modes[j] == FrameMode::Stub
-                && !omitted.contains(&j)
-                && is_burst_foldable_repl(&metas[j])
-            {
-                j += 1;
+    for group in seed_groups(metas, &modes, &omitted) {
+        let (indices, part) = match group {
+            SeedGroup::Burst(run) => {
+                burst_folded_count += run.len();
+                stub_count += run.len();
+                let line = render_repl_burst_line(&metas[run.clone()]);
+                (run, Some(line))
             }
-            if j - i >= REPL_BURST_MIN_LEN {
-                let burst_line = render_repl_burst_line(&metas[i..j]);
-                let burst_tok = approx_tokens(burst_line.len());
-                body_parts.push(burst_line);
-                burst_folded_count += j - i;
-                for (offset, m) in metas[i..j].iter().enumerate() {
-                    stub_count += 1;
-                    frame_refs.push(CheckpointFrameRef {
-                        id: m.id.clone(),
-                        mode: FrameMode::Stub,
-                        approx_tokens: if offset == 0 { burst_tok } else { 0 },
-                        kind: m.kind,
-                        summary: m.summary.clone(),
-                        pinned: m.pinned,
-                    });
-                }
-            } else {
-                for idx in i..j {
-                    let m = &metas[idx];
-                    stub_count += 1;
-                    let tok = approx_tokens(stub_texts[idx].len());
-                    body_parts.push(stub_texts[idx].clone());
-                    frame_refs.push(CheckpointFrameRef {
-                        id: m.id.clone(),
-                        mode: FrameMode::Stub,
-                        approx_tokens: tok,
-                        kind: m.kind,
-                        summary: m.summary.clone(),
-                        pinned: m.pinned,
-                    });
-                }
-            }
-            i = j;
-            continue;
-        }
-
-        let m = &metas[i];
-        let mode = modes[i];
-        let ref_tokens = match mode {
-            FrameMode::Full => {
-                full_count += 1;
-                let block = rendered_full.remove(&i).unwrap_or_default();
-                let tok = approx_tokens(block.len());
-                body_parts.push(block);
-                tok
-            }
-            FrameMode::Stub => {
-                stub_count += 1;
-                if omitted.contains(&i) {
-                    0
-                } else {
-                    let tok = approx_tokens(stub_texts[i].len());
-                    body_parts.push(stub_texts[i].clone());
-                    tok
-                }
-            }
-            FrameMode::Fold => {
-                folded_count += 1;
-                0
+            SeedGroup::Single(i) => {
+                let part = match modes[i] {
+                    FrameMode::Full => {
+                        full_count += 1;
+                        rendered_full.remove(&i)
+                    }
+                    FrameMode::Stub => {
+                        stub_count += 1;
+                        (!omitted.contains(&i)).then(|| stub_texts[i].clone())
+                    }
+                    FrameMode::Fold => {
+                        folded_count += 1;
+                        None
+                    }
+                };
+                (i..i + 1, part)
             }
         };
-        frame_refs.push(CheckpointFrameRef {
-            id: m.id.clone(),
-            mode,
-            approx_tokens: ref_tokens,
-            kind: m.kind,
-            summary: m.summary.clone(),
-            pinned: m.pinned,
-        });
-        i += 1;
+        let tokens = part.as_ref().map_or(0, |text| approx_tokens(text.len()));
+        body_parts.extend(part);
+        for (offset, i) in indices.enumerate() {
+            let m = &metas[i];
+            frame_refs.push(CheckpointFrameRef {
+                id: m.id.clone(),
+                mode: modes[i],
+                approx_tokens: if offset == 0 { tokens } else { 0 },
+                kind: m.kind,
+                summary: m.summary.clone(),
+                pinned: m.pinned,
+            });
+        }
     }
 
     let seed_text = if body_parts.is_empty() {
@@ -3635,7 +3568,7 @@ mod tests {
             (
                 FrameKind::ReplEval,
                 false,
-                "burst A final step",
+                "burst A final step ✓",
                 Some(json!({"submissionId": 6, "status": "ok", "isError": false})),
             ),
             (
@@ -3690,21 +3623,24 @@ mod tests {
             ids.push(m.id);
         }
 
-        let proj = slice_frames_lazy(
-            &conn,
-            &blobs,
-            "sess_burst",
-            None,
-            None,
-            None,
-            &SliceOptions {
-                recent_full_frames: 1,
-                max_seed_tokens: 4_000,
-                header_label: "burst".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let project = |max_seed_tokens| {
+            slice_frames_lazy(
+                &conn,
+                &blobs,
+                "sess_burst",
+                None,
+                None,
+                None,
+                &SliceOptions {
+                    recent_full_frames: 1,
+                    max_seed_tokens,
+                    header_label: "burst".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let proj = project(4_000);
 
         // All 12 frames remain lossless in frame_refs and retrievable via get_frame.
         assert_eq!(proj.frames.len(), 12);
@@ -3716,14 +3652,11 @@ mod tests {
         }
 
         // Short run #1..#2 stays unfolded; legacy `[#1 ok] ` prefix is not duplicated.
-        assert!(
-            proj.seed_text.contains(&format!(
-                "[repl #1 · 4 tok · legacy prefix stripped -> read frame {}]",
-                ids[0]
-            )),
-            "seed:\n{}",
-            proj.seed_text
+        let first_stub = format!(
+            "[repl #1 · 4 tok · legacy prefix stripped -> read frame {}]",
+            ids[0]
         );
+        assert!(proj.seed_text.contains(&first_stub));
         assert!(!proj.seed_text.contains("[#1 ok]"));
         assert!(proj.seed_text.contains(&format!(
             "[repl #2 · 4 tok · second short ok -> read frame {}]",
@@ -3744,14 +3677,14 @@ mod tests {
         assert!(proj.seed_text.contains("Body for step 7"));
 
         // Contiguous ok runs #4..#6 and #8..#10 fold into compact burst lines.
-        assert!(
-            proj.seed_text.contains(&format!(
-                "[repl #4..#6 (3 ok · 12 tok) · last: burst A final step -> frames {}..{}]",
-                ids[3], ids[5]
-            )),
-            "seed:\n{}",
-            proj.seed_text
+        let burst = format!(
+            "[repl #4..#6 (3 ok · 12 tok) · last: burst A final step ✓ -> frames {}..{}]",
+            ids[3], ids[5]
         );
+        assert!(proj.seed_text.contains(&burst));
+        assert_eq!(proj.frames[3].approx_tokens, approx_tokens(burst.len()));
+        assert_eq!(proj.frames[4].approx_tokens, 0);
+        assert_eq!(proj.frames[5].approx_tokens, 0);
         assert!(
             proj.seed_text.contains(&format!(
                 "[repl #8..#10 (3 ok · 12 tok) · last: burst B final step -> frames {}..{}]",
@@ -3760,6 +3693,22 @@ mod tests {
             "seed:\n{}",
             proj.seed_text
         );
+        // Omit through #5: #6 must reappear as a single stub at the UTF-8 byte limit.
+        let (header, _) = proj.seed_text.split_once(&first_stub).unwrap();
+        let (_, tail) = proj.seed_text.split_once(&burst).unwrap();
+        let stub = format!(
+            "[repl #6 · 4 tok · burst A final step ✓ -> read frame {}]",
+            ids[5]
+        );
+        let expected = format!("{header}{}\n\n{stub}{tail}", omission_banner(5));
+        let tight = project(approx_tokens(expected.len()));
+        assert_eq!(tight.seed_text, expected);
+        assert_eq!(tight.burst_folded_count, 3);
+        assert!(tight.frames[..5]
+            .iter()
+            .all(|frame| frame.approx_tokens == 0));
+        assert_eq!(tight.frames[5].approx_tokens, approx_tokens(stub.len()));
+        assert_eq!(tight.frames[6..], proj.frames[6..]);
     }
 
     #[test]
