@@ -1407,6 +1407,11 @@ pub enum DaemonRequest {
         #[serde(default = "default_channel_read_limit")]
         limit: usize,
     },
+    /// Local administration only: forget one absent member by exact IDs.
+    ChannelForget {
+        channel_id: String,
+        member_id: String,
+    },
     ChannelSend {
         target: String,
         /// After ChannelSent, keep this socket open for sequential InvokeCapability calls

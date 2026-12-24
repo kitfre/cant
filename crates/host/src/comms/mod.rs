@@ -227,6 +227,11 @@ pub(crate) enum ManagedExit {
     Remove,
 }
 
+enum RoomExit {
+    Leave,
+    Forget,
+}
+
 enum PeerExit {
     Transient,
     Revoke,
@@ -2114,12 +2119,51 @@ impl CommsHub {
         if ch.visibility == ChannelVisibility::Private {
             return Err("Stop or remove the managed session to leave this room.".into());
         }
+        self.leave_channel_locked(&mut inner, id, caller_id, RoomExit::Leave)
+    }
+
+    /// Local administration only. Never resolve room names or peer handles here.
+    pub(crate) fn forget_channel_member(&self, id: &str, member_id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap();
+        let ch = inner.channels.get(id).ok_or("Unknown channel ID.")?;
+        if !ch.is_open_room()
+            || ch.archived_at.is_some()
+            || ch.visibility != ChannelVisibility::Public
+        {
+            return Err("Can only forget members of open, non-archived public rooms.".into());
+        }
+        if !ch.members.contains(member_id) {
+            return Err("No such member ID in this room.".into());
+        }
+        if inner.managed.contains_key(member_id) || inner.peers.contains_key(member_id) {
+            return Err("Cannot forget a managed session or known peer.".into());
+        }
+        self.leave_channel_locked(&mut inner, id.into(), member_id, RoomExit::Forget)?;
+        Ok(())
+    }
+
+    fn leave_channel_locked(
+        &self,
+        inner: &mut CommsInner,
+        id: String,
+        caller_id: &str,
+        exit: RoomExit,
+    ) -> Result<ChannelSummary, String> {
+        let ch = &inner.channels[&id];
         let now = now_ms();
         if let Some(store) = &self.store {
             let mut row = ch.to_row();
             row.members.remove(caller_id);
             row.updated_at = now;
-            store.commit(StoreOp::LeaveRoom(row, caller_id.into()))?;
+            let leave = StoreOp::LeaveRoom(row, caller_id.into());
+            // Session hydration can fail independently of channel hydration.
+            // Check the durable registry in the same transaction as the leave.
+            store.commit(match exit {
+                RoomExit::Leave => leave,
+                RoomExit::Forget => {
+                    StoreOp::Atomic(vec![StoreOp::RequireUnmanaged(caller_id.into()), leave])
+                }
+            })?;
         }
         // Losing a bound room also invalidates watches of other rooms. Never
         // resurrect their excerpts if the session is explicitly re-admitted.

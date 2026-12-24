@@ -189,6 +189,7 @@ pub enum StoreOp {
         name: String,
     },
     Atomic(Vec<StoreOp>),
+    RequireUnmanaged(String),
     LeaveRoom(ChannelRow, String),
     RevokePeer {
         session_id: String,
@@ -1423,6 +1424,18 @@ fn apply_op_collecting(
                 params![language, name],
             )
             .map_err(|e| e.to_string())?;
+        }
+        StoreOp::RequireUnmanaged(sid) => {
+            let managed: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if managed {
+                return Err("Cannot forget a managed session.".into());
+            }
         }
         StoreOp::LeaveRoom(row, sid) => {
             gc::prune_recovery_child(conn, sid, Some(&row.id))?;

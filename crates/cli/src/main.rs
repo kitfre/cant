@@ -160,7 +160,7 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
-    /// List or read agent communication channels
+    /// Inspect and manage agent communication channels
     Channels {
         /// Optional session ID (required to inspect direct threads)
         #[arg(long, global = true)]
@@ -281,6 +281,11 @@ enum ChannelsCommand {
         /// Include closed channels
         #[arg(long)]
         all: bool,
+    },
+    /// Remove an absent, unmanaged member from an open public room by exact IDs
+    Forget {
+        channel_id: String,
+        member_id: String,
     },
     /// Show recent messages in a channel or #room
     Read {
@@ -609,6 +614,26 @@ async fn run(cli: Cli) -> Result<(), String> {
                         Ok(DaemonResponse::Error { message }) => Err(message),
                         Ok(_) => Err("Unexpected daemon response.".into()),
                         Err(e) => Err(e),
+                    }
+                }
+                ChannelsCommand::Forget {
+                    channel_id,
+                    member_id,
+                } => {
+                    if session.is_some() {
+                        return Err("channels forget is local admin only; omit --session.".into());
+                    }
+                    let request = DaemonRequest::ChannelForget {
+                        channel_id: channel_id.clone(),
+                        member_id: member_id.clone(),
+                    };
+                    match send_daemon_request(&socket, &request).await? {
+                        DaemonResponse::Ok => {
+                            println!("Removed {member_id} from {channel_id}.");
+                            Ok(())
+                        }
+                        DaemonResponse::Error { message } => Err(message),
+                        _ => Err("Unexpected daemon response.".into()),
                     }
                 }
                 ChannelsCommand::Read { channel, limit } => {

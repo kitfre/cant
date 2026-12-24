@@ -570,22 +570,180 @@ fn direct_channel_and_named_room_with_dual_watermarks() {
         .is_err());
 }
 
-#[tokio::test]
-async fn failed_post_rpcs_restore_new_and_existing_senders_and_displaced_handles() {
-    use crate::daemon::tests::rpc;
-    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
-    let dir = tempfile::tempdir().unwrap();
+fn persistent_manager(dir: &tempfile::TempDir) -> Arc<crate::repl::ReplManager> {
     let cfg = crate::config::PersistenceConfig {
         data_dir: Some(dir.path().into()),
         ..Default::default()
     };
-    let manager = Arc::new(crate::repl::ReplManager::with_store(
+    assert_eq!(cfg.resolved_data_dir().as_deref(), Some(dir.path()));
+    Arc::new(crate::repl::ReplManager::with_store(
         Arc::new(StubLang),
         Arc::new(CapabilityCatalog::new()),
         Arc::new(crate::adapter::AdapterHub::new()),
         Arc::new(JobManager::new(Arc::new(WorkerDriverRegistry::new()))),
         Arc::new(StateStore::open(&cfg).unwrap().0),
-    ));
+    ))
+}
+
+#[test]
+fn forget_channel_member_requires_exact_absent_id_and_active_public_room() {
+    let hub = CommsHub::new();
+    let cwd = Path::new("/workspace/demo");
+    hub.announce("guest", cwd, Some("fern"), None, None)
+        .unwrap();
+    let direct = hub
+        .send_to_target("owner", cwd, None, "fern", "hi".into())
+        .unwrap();
+    let room = hub
+        .open_channel(
+            "owner",
+            cwd,
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                members: vec!["guest".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    let private = hub
+        .open_private_room("guest", "fern", cwd, None, RoomPrompts::default())
+        .unwrap();
+    let id = room.id.as_str();
+    hub.join_channel("sleeper", cwd, id).unwrap();
+    hub.register_managed("sleeper", Some(id));
+    hub.detach_peer("sleeper");
+    hub.detach_peer("guest");
+    for member in ["owner", "sleeper", "fern", "missing", "guest "] {
+        assert!(hub.forget_channel_member(id, member).is_err());
+    }
+    for channel in ["#garden", "garden", &private.id, &direct.channel_id] {
+        assert!(hub.forget_channel_member(channel, "guest").is_err());
+    }
+    hub.archive_channel(None, id, true).unwrap();
+    assert!(hub.forget_channel_member(id, "guest").is_err());
+    hub.archive_channel(None, id, false).unwrap();
+    hub.close_channel("owner", id, None).unwrap();
+    assert!(hub.forget_channel_member(id, "guest").is_err());
+    assert_eq!(
+        hub.channel_summary(None, id).unwrap().member_ids,
+        ["guest", "owner", "sleeper"]
+    );
+}
+
+#[tokio::test]
+async fn forget_channel_member_refuses_persisted_only_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = persistent_manager(&dir);
+    let hub = manager.comms();
+    let room = hub
+        .open_channel(
+            "guest",
+            Path::new("/workspace/demo"),
+            OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel;
+    hub.detach_peer("guest");
+    manager.store().flush();
+    // Stand in for a session whose row survived but failed to hydrate.
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    db.execute(
+        "INSERT INTO sessions(id, channel_id, driver, cwd, status, created_at, updated_at)
+         VALUES ('guest',?1,'pi','/workspace/demo','hibernated',1,1)",
+        [&room.id],
+    )
+    .unwrap();
+    assert!(hub
+        .forget_channel_member(&room.id, "guest")
+        .unwrap_err()
+        .contains("managed session"));
+    assert_eq!(
+        hub.channel_summary(None, &room.id).unwrap().member_ids,
+        ["guest"]
+    );
+    assert!(!manager.store().load_sessions_snapshot().unwrap().sessions[0].left_room);
+    manager.store().shutdown();
+}
+
+#[tokio::test]
+async fn forget_channel_member_commits_before_removal_and_changes_next_delivery() {
+    use crate::daemon::tests::rpc;
+    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+    let dir = tempfile::tempdir().unwrap();
+    let manager = persistent_manager(&dir);
+    let hub = manager.comms();
+    let cwd = Path::new("/workspace/demo");
+    let open = |name: &str| {
+        hub.open_channel(
+            "guest",
+            cwd,
+            OpenChannelOpts {
+                name: Some(name.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id
+    };
+    let room = open("garden");
+    let other = open("grove");
+    hub.join_channel("guest-2", cwd, &room).unwrap();
+    hub.join_channel("owner", cwd, &room).unwrap();
+    hub.detach_peer("guest");
+    let send = |body: &str| {
+        hub.send_message("owner", cwd, &room, body.into())
+            .unwrap()
+            .deliveries
+    };
+    assert!(send("before").iter().any(|r| r.peer == "guest"
+        && r.delivery == DeliveryOutcome::Unmanaged(UnmanagedDelivery::Queued)));
+    let request = DaemonRequest::ChannelForget {
+        channel_id: room.clone(),
+        member_id: "guest".into(),
+    };
+    let db = rusqlite::Connection::open(dir.path().join("cant.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_leave BEFORE UPDATE OF members_json ON channels
+         BEGIN SELECT RAISE(ABORT, 'leave rejected'); END;",
+    )
+    .unwrap();
+    assert!(
+        matches!(rpc(&manager, &request).await, DaemonResponse::Error { message } if message.contains("leave rejected"))
+    );
+    assert_eq!(
+        hub.channel_summary(None, &room).unwrap().member_ids,
+        ["guest", "guest-2", "owner"]
+    );
+    db.execute_batch("DROP TRIGGER reject_leave").unwrap();
+    assert!(matches!(rpc(&manager, &request).await, DaemonResponse::Ok));
+    let next = send("after");
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].peer, "guest-2");
+    let restored = CommsHub::with_store(manager.store().clone());
+    let (summary, messages) = restored.peek_channel(None, &room, 10).unwrap();
+    assert_eq!(summary.member_ids, ["guest-2", "owner"]);
+    assert_eq!(
+        messages.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+        ["before", "after"]
+    );
+    assert_eq!(
+        restored.channel_summary(None, &other).unwrap().member_ids,
+        ["guest"]
+    );
+    manager.store().shutdown();
+}
+
+#[tokio::test]
+async fn failed_post_rpcs_restore_new_and_existing_senders_and_displaced_handles() {
+    use crate::daemon::tests::rpc;
+    use cant_protocol::daemon::{DaemonRequest, DaemonResponse};
+    let dir = tempfile::tempdir().unwrap();
+    let manager = persistent_manager(&dir);
     let hub = manager.comms();
     let cwd = Path::new("/workspace/demo");
     hub.announce("host", cwd, Some("garden"), None, None)

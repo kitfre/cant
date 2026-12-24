@@ -854,6 +854,16 @@ pub(crate) async fn handle_client(
                 },
                 Err(message) => DaemonResponse::Error { message },
             },
+            DaemonRequest::ChannelForget {
+                channel_id,
+                member_id,
+            } => match manager
+                .comms()
+                .forget_channel_member(&channel_id, &member_id)
+            {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
             DaemonRequest::ChannelSend {
                 target,
                 body,
