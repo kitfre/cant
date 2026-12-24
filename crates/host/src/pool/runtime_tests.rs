@@ -310,6 +310,10 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
     let crash = start("pi", "crash").await.unwrap();
     wait_for_status(&mut events, &crash.id, SessionStatus::Error).await;
     assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    // Explicit resume of detached Error must rebind the session's slot too.
+    sessions.wake_session(&crash.id, false).await.unwrap();
+    wait_for_status(&mut events, &crash.id, SessionStatus::Error).await;
+    assert_eq!(released(&mgr).await.state, SlotState::Idle);
     let stop = start("pi", "demo").await.unwrap();
     wait_for_status(&mut events, &stop.id, SessionStatus::Idle).await;
     put(Path::new(&stop.cwd), "base", "pending");

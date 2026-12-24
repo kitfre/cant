@@ -184,6 +184,22 @@ struct Handoff {
     failover_origin: Option<Box<FailoverOrigin>>,
 }
 
+impl Handoff {
+    // Called under the admission gate after the old sender is fenced.
+    fn drain(init: Ticket, inbox: &mut mpsc::Receiver<Admitted>, overflow: Reservations) -> Self {
+        let mut pending = Vec::new();
+        while let Ok(command) = inbox.try_recv() {
+            pending.push(command);
+        }
+        Self {
+            init,
+            pending,
+            overflow,
+            failover_origin: None,
+        }
+    }
+}
+
 enum SessionCommand {
     Coordinate(NoticeKey),
     Prompt {
@@ -358,6 +374,7 @@ impl SessionRuntime {
 
 enum TurnEnd {
     Complete {
+        renew: bool,
         metrics: TurnMetrics,
         text: String,
         error: Option<String>,
@@ -584,6 +601,40 @@ struct RuntimeExit {
     _writer: crate::pool::runtime::Writer,
 }
 impl RuntimeExit {
+    // Keep the inbox attached throughout shutdown: concurrent input can still
+    // reserve a ticket, but nothing new can be claimed by the retired process.
+    fn renew_pi(
+        &self,
+        stop: &CancellationToken,
+        ticket: Ticket,
+        inbox: &mut mpsc::Receiver<Admitted>,
+    ) {
+        let mgr = &self.sessions;
+        let mut gate = mgr.gate();
+        if !mgr.continuing(&mut gate) || stop.is_cancelled() {
+            return;
+        }
+        let overflow = {
+            let mut inner = mgr.inner.lock().unwrap();
+            let Some(entry) = inner.sessions.get_mut(&self.id).filter(|entry| {
+                entry.runtime.generation == self.generation && entry.runtime.active()
+            }) else {
+                return;
+            };
+            entry.runtime.take_live().unwrap().overflow
+        };
+        let handoff = Handoff::drain(ticket, inbox, overflow);
+        if let Err(err) = mgr.resume_locked(&self.id, WakeIntent::Internal, Some(handoff)) {
+            // As with async initialization failure, leave the unclaimed notices
+            // durable for explicit resume, not an automatic wake loop.
+            mgr.finish_runtime(
+                &self.id,
+                self.generation,
+                RuntimeEnd::Error(format!("Managed Pi renewal failed: {err}")),
+            );
+        }
+    }
+
     async fn fail(
         &self,
         proc: InteractiveBackend,
@@ -3264,7 +3315,7 @@ impl SessionManager {
         launched
     }
 
-    /// If `session_id` is a detached `Hibernated` or `Interrupted` pooled session
+    /// If `session_id` is a detached pooled session
     /// without an active in-memory lease, re-lease and rebind its own slot via
     /// the pool actor without holding `wake_lock` or `inner`.
     async fn reacquire_for_resume(
@@ -3290,7 +3341,7 @@ impl SessionManager {
             }
             if !matches!(
                 entry.summary.status,
-                SessionStatus::Hibernated | SessionStatus::Interrupted
+                SessionStatus::Hibernated | SessionStatus::Interrupted | SessionStatus::Error
             ) {
                 return Ok(false);
             }
@@ -3322,7 +3373,7 @@ impl SessionManager {
         }
     }
 
-    /// Wake a `Hibernated` or `Interrupted` session lazily (native driver resume when available,
+    /// Wake a detached session, including `Error` (native driver resume when available,
     /// falling back to compact room + turn context replay). Optionally re-enqueues an interrupted turn.
     pub async fn wake_session(
         self: &Arc<Self>,
@@ -4599,12 +4650,14 @@ impl SessionManager {
                     drop(reply_turn);
                     mgr.clear_pending_permissions(&session_id, stamp);
 
+                    let renew = matches!(&proc, InteractiveBackend::Pi(pi) if pi.retired);
                     match turn_res {
                         Ok(()) => {
                             let metrics =
                                 timing.finish(Instant::now(), turn_seq, pending_init_ms.take());
                             let (text, stop_reason, error) = turn_outcome.unwrap_or_default();
-                            let cancelled = stop.is_cancelled()
+                            let cancelled = renew
+                                || stop.is_cancelled()
                                 || stop_reason.eq_ignore_ascii_case("cancelled");
                             let quota = !cancelled
                                 && crate::quota::is_quota_exhausted(error.as_deref(), &text);
@@ -4818,6 +4871,7 @@ impl SessionManager {
                             }
 
                             let end = TurnEnd::Complete {
+                                renew,
                                 metrics,
                                 text,
                                 error,
@@ -4857,14 +4911,14 @@ impl SessionManager {
                                 break;
                             }
                             turns_on_handle = turns_on_handle.saturating_add(1);
-                            if mgr.coordination_paused(&session_id) {
+                            if !renew && mgr.coordination_paused(&session_id) {
                                 continue;
                             }
                             let manual_cp = mgr.take_pending_rotation(&session_id);
                             let is_manual_rotation = manual_cp.is_some();
                             let rotate_cp_id = if let Some(pending) = manual_cp {
                                 Some(pending.checkpoint_id)
-                            } else if !mgr.is_strict_import(&session_id) {
+                            } else if !renew && !mgr.is_strict_import(&session_id) {
                                 let min_turns =
                                     if started_from_checkpoint || seed_delivered_this_handle {
                                         2
@@ -4920,6 +4974,7 @@ impl SessionManager {
                             } else {
                                 None
                             };
+                            let mut ticket = ticket;
                             if let Some(cp_id) = rotate_cp_id {
                                 match Self::perform_deferred_rotation(
                                     mgr,
@@ -4943,12 +4998,21 @@ impl SessionManager {
                                         );
                                         proc = kept_proc;
                                         push_guard = kept_push;
+                                        ticket =
+                                            mgr.drain.ticket(&session_id, DrainPhase::Finalizing);
                                     }
                                 }
                             }
+                            if renew {
+                                let _ = proc.shutdown().await;
+                                drop(push_guard);
+                                exit.renew_pi(&stop, ticket, &mut cmd_rx);
+                                return;
+                            }
                         }
                         Err(err) => {
-                            if !stop.is_cancelled()
+                            if !renew
+                                && !stop.is_cancelled()
                                 && !failover_attempted
                                 && !recovery
                                 && crate::quota::is_quota_exhausted(Some(&err), "")
@@ -5127,16 +5191,7 @@ impl SessionManager {
                         } else {
                             ModelSwitchMode::Resumed
                         };
-                        let mut pending = Vec::new();
-                        while let Ok(command) = cmd_rx.try_recv() {
-                            pending.push(command);
-                        }
-                        let handoff = Handoff {
-                            init: ticket,
-                            pending,
-                            overflow,
-                            failover_origin: None,
-                        };
+                        let handoff = Handoff::drain(ticket, &mut cmd_rx, overflow);
                         match mgr.resume_locked(&session_id, WakeIntent::Internal, Some(handoff)) {
                             Ok(summary) => {
                                 let _ = reply.send(Ok((summary, switch_mode)));

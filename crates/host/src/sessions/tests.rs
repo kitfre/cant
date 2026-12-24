@@ -6280,6 +6280,7 @@ mod coordination {
     }
     fn completed(text: &str) -> TurnEnd {
         TurnEnd::Complete {
+            renew: false,
             metrics: TurnTimingTracker::new(Instant::now()).finish(Instant::now(), 1, None),
             text: text.into(),
             error: None,
@@ -7714,6 +7715,157 @@ done
     }
 
     #[tokio::test]
+    async fn managed_pi_abort_renews_before_claiming_more_work() {
+        use std::os::unix::fs::PermissionsExt;
+        // The original process can still answer RPC after settlement, but its
+        // input gate is dead. Record every prompt, even ones sent to that gate.
+        let script = r#"read -r init
+echo "$CANT_REPL_LAUNCH" >> launches
+n=$(wc -l < launches)
+printf '{"id":"init-1","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"conversation","version":"fixture"}}\n' "$4"
+read -r commands
+if [ "$n" -eq 2 ]; then
+    case "$0" in
+        fail) exit 1;;
+        stop) touch initializing; cat >/dev/null; exit 0;;
+    esac
+fi
+echo '{"id":"commands-2","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"cant-janet-v1","description":"Cant managed Janet v1","source":"extension","sourceInfo":{"path":"/workspace/demo/index.ts","source":"local","scope":"temporary","origin":"top-level"}}]}}'
+retired=false
+while IFS= read -r request; do
+    echo "$n" >> recipients
+    id=$(printf '%s' "$request" | sed -n 's/.*"id":"prompt-\([0-9]*\)".*/\1/p')
+    if $retired; then
+        printf '{"id":"prompt-%s","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}\n' "$id"
+        exit 1
+    fi
+    printf '{"id":"prompt-%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "$id"
+    if [ "$n" -eq 1 ]; then
+        echo history > "$4"
+        echo '{"type":"tool_execution_start","toolName":"repl","toolCallId":"demo"}'
+        retired=true
+        if [ "$0" = idle ]; then
+            echo '{"type":"message_end","message":{"role":"assistant","stopReason":"aborted","errorMessage":"HTTP 429"}}'
+        else
+            read -r abort
+            case "$abort" in *abort*) ;; *) exit 1;; esac
+        fi
+    else
+        [ "$(cat "$4")" = history ]
+        echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+    fi
+    echo '{"type":"agent_settled"}'
+    read -r stats
+    echo "$stats" | sed 's/get_session_stats/response/'
+done"#;
+        for mode in ["queued", "idle", "fail", "stop"] {
+            let w = World::new(false, false);
+            let dir = &w.dir;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut mgr = w.boot();
+            Arc::get_mut(&mut mgr).unwrap().launch.pi = pi_rpc::PiLaunchConfig {
+                program: "/bin/sh".into(),
+                prefix_args: vec!["-ec".into(), script.into(), mode.into()],
+            };
+            mgr.store.as_ref().unwrap().enable_janet().unwrap();
+            mgr.enable_janet_launches();
+            mgr.daemon_socket.set(dir.join("fixture.sock")).unwrap();
+            let mut events = mgr.subscribe_events();
+            let sid = mgr
+                .start_session(StartSessionOpts {
+                    driver: "pi".into(),
+                    cwd: dir.to_str().unwrap().into(),
+                    handle: Some("maple".into()),
+                    channel: Some(w.room.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .id;
+            wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+            let launches = || fs::read_to_string(dir.join("launches")).unwrap();
+            let old = ReplLaunchId(launches().trim().into());
+            let revoked = mgr.with_pi(&sid, &old, Clone::clone).unwrap();
+            mgr.prompt(&sid, "first task".into()).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while !matches!(
+                    events.recv().await.unwrap().1,
+                    DaemonEvent::SessionActivity { active: true, .. }
+                ) {}
+            })
+            .await
+            .unwrap();
+            let send = || post(&mgr, &w.room, "@maple second task").unwrap();
+            if mode != "idle" {
+                send();
+                assert_eq!(w.pending(&mgr).len(), 1);
+                mgr.cancel_turn(&sid).unwrap();
+            }
+            if mode == "stop" {
+                timeout(Duration::from_secs(5), async {
+                    while !dir.join("initializing").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                mgr.stop_session(&sid).unwrap();
+                mgr.shutdown_all();
+                mgr.finish_shutdown().await;
+                assert_eq!(
+                    mgr.session_history(&sid).unwrap().0.status,
+                    SessionStatus::Stopped
+                );
+                assert_eq!(fs::read_to_string(dir.join("recipients")).unwrap(), "1\n");
+                assert_eq!(launches().lines().count(), 2);
+                w.close(mgr);
+                continue;
+            }
+            if mode == "fail" {
+                let failed = wait_for_status(&mut events, &sid, SessionStatus::Error).await;
+                assert_eq!(failed.interrupted_turn_seq, None);
+                assert_eq!(w.pending(&mgr).len(), 1);
+                assert_eq!(mgr.session_history(&sid).unwrap().1.len(), 1);
+                mgr.scan_pending();
+                assert!(mgr.live_summary(&sid).is_none());
+                mgr.wake_session(&sid, false).await.unwrap();
+            }
+            let fresh = wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+            assert_eq!(fresh.resume_mode, Some(ResumeMode::Native));
+            assert!(revoked.is_cancelled());
+            assert!(mgr.with_pi(&sid, &old, |_| ()).is_err());
+            let new = ReplLaunchId(launches().lines().last().unwrap().into());
+            assert_ne!(old, new);
+            if mode == "idle" {
+                send();
+            }
+            wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+            mgr.prompt(&sid, "third task".into()).await.unwrap();
+            wait_for_status(&mut events, &sid, SessionStatus::Idle).await;
+            mgr.with_pi(&sid, &new, |_| ()).unwrap();
+            let count = if mode == "fail" { 3 } else { 2 };
+            assert_eq!(launches().lines().count(), count);
+            assert_eq!(
+                fs::read_to_string(dir.join("recipients")).unwrap(),
+                format!("1\n{count}\n{count}\n")
+            );
+            assert!(w.pending(&mgr).is_empty());
+            let (_, turns) = mgr.session_history(&sid).unwrap();
+            let users: Vec<_> = turns
+                .iter()
+                .filter(|t| t.role == "user")
+                .map(|t| &t.text)
+                .collect();
+            assert_eq!(users.len(), 3);
+            assert_eq!(users[0], "first task");
+            assert!(users[1].contains("second task"));
+            assert_eq!(users[2], "third task");
+            mgr.stop_session(&sid).unwrap();
+            w.close(mgr);
+        }
+    }
+
+    #[tokio::test]
     async fn janet_pi_process_cannot_use_its_launch_until_initialized_or_after_reset() {
         use std::os::unix::fs::PermissionsExt;
         let w = World::new(false, false);
@@ -7814,7 +7966,11 @@ cat >/dev/null"#;
         let active = w.managed(&mgr, &refused, &launch).unwrap();
         mgr.prompt(&refused, "ordinary input".into()).await.unwrap();
         let failed = wait_for_status(&mut events, &refused, SessionStatus::Error).await;
-        assert!(failed.last_error.unwrap().contains("prompt did not start"));
+        assert!(failed
+            .last_error
+            .unwrap()
+            .contains("prompt did not start (handled"));
+        assert_eq!(failed.interrupted_turn_seq, None);
         assert!(active.is_revoked());
         assert!(w.managed(&mgr, &refused, &launch).is_err());
         w.close(mgr);
@@ -11567,6 +11723,7 @@ exec sleep 10"#;
             let reserved = [queued_key(&mgr, &mut parent), queued_key(&mgr, &mut parent)];
             let end = match index {
                 2 => TurnEnd::Complete {
+                    renew: false,
                     metrics: TurnTimingTracker::new(Instant::now()).finish(
                         Instant::now(),
                         seq,

@@ -130,6 +130,8 @@ fn has_janet_marker(commands: &Value) -> bool {
 
 pub struct PiRpcProcess {
     stamped: bool,
+    // Aborting a tool may retire the managed extension even if Pi settles normally.
+    pub(super) retired: bool,
     pub(super) child: crate::pool::runtime::GroupChild,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -257,6 +259,7 @@ impl PiRpcProcess {
             frame: Vec::new(),
             next_req_id: 1,
             stamped: env.launch.is_some(),
+            retired: false,
             session_file,
             resumed_existing_file,
             context_window: None,
@@ -503,8 +506,15 @@ impl PiRpcProcess {
                 _ = tokio::time::sleep(PREFLIGHT_TIMEOUT) => return Err("managed Pi preflight timed out".into()),
                 result = self.stamped_request(request) => result?,
             };
-            if data["disposition"] != "started" {
-                return Err("managed Pi prompt did not start".into());
+            match data["disposition"].as_str() {
+                Some("started") => {}
+                Some("handled") => {
+                    return Err("managed Pi prompt did not start (handled by input gate)".into())
+                }
+                Some("queued") => {
+                    return Err("managed Pi prompt did not start (queued, outcome unknown)".into())
+                }
+                _ => return Err("managed Pi prompt did not start (unknown disposition)".into()),
             }
         } else {
             self.send(request).await?;
@@ -533,6 +543,7 @@ impl PiRpcProcess {
                 Some(()) = cancel_rx.recv() => {
                     if !state.cancelled_sent {
                         state.cancelled_sent = true;
+                        self.retired = self.stamped;
                         let abort_id = format!("abort-{}", self.next_req_id);
                         self.next_req_id += 1;
                         let _ = self.send(json!({"id": abort_id, "type": "abort"})).await;
@@ -691,6 +702,9 @@ impl PiRpcProcess {
                 if msg["role"] == "assistant" {
                     if let Some(sr) = msg["stopReason"].as_str() {
                         state.stop_reason = sr.to_string();
+                        if self.stamped && matches!(sr, "aborted" | "cancelled") {
+                            self.retired = true;
+                        }
                     }
                     if let Some(err) = msg["errorMessage"]
                         .as_str()

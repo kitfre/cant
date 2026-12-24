@@ -903,15 +903,16 @@ impl SessionManager {
             .get(id)
             .filter(|e| e.runtime.owns(stamp) && e.runtime.active())
             .ok_or("Turn no longer active")?;
-        let (metrics, text, error) = match end {
+        let (metrics, text, error, renew) = match end {
             TurnEnd::Complete {
                 metrics,
                 text,
                 error,
-            } => (Some(metrics), text, error),
-            TurnEnd::Failed(error) => (None, String::new(), Some(error)),
+                renew,
+            } => (Some(metrics), text, error, renew),
+            TurnEnd::Failed(error) => (None, String::new(), Some(error), false),
         };
-        let quota = is_quota_exhausted(error.as_deref(), &text);
+        let quota = !renew && is_quota_exhausted(error.as_deref(), &text);
         let error = if quota {
             let code = if error.as_deref().is_some_and(|e| e.contains("429")) {
                 " (429)"
@@ -940,11 +941,12 @@ impl SessionManager {
             metrics: metrics.clone(),
         });
         let recovery_resolved =
-            entry.runtime.recovering() && metrics.is_some() && !quota && error.is_none();
-        let status = if recovery_resolved {
-            SessionStatus::Idle
-        } else if entry.runtime.recovering() {
+            entry.runtime.recovering() && metrics.is_some() && !renew && !quota && error.is_none();
+        let status = if entry.runtime.recovering() && !recovery_resolved {
             SessionStatus::Interrupted
+        } else if renew {
+            // Release the finished claim without ever advertising a reusable writer.
+            SessionStatus::Starting
         } else if metrics.is_some() {
             SessionStatus::Idle
         } else {
@@ -1013,6 +1015,9 @@ impl SessionManager {
             entry.runtime.auto_paused = true;
             entry.pending_rotation = None;
         }
+        if renew {
+            entry.runtime.janet_launch = None;
+        }
         entry.summary.last_error = error;
         // Error and unresolved recovery-only writers publish their terminal state
         // only after generation-checked detach, never a transient reusable Idle.
@@ -1026,10 +1031,14 @@ impl SessionManager {
                 },
             );
             if !entry.runtime.recovering() {
-                entry.summary.status = SessionStatus::Idle;
+                entry.summary.status = status;
             }
         }
-        if entry.summary.status == SessionStatus::Idle || quota {
+        if matches!(
+            entry.summary.status,
+            SessionStatus::Idle | SessionStatus::Starting
+        ) || quota
+        {
             Self::enrich_summary_with(
                 &policy,
                 &mut entry.summary,
