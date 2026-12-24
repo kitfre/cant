@@ -155,6 +155,34 @@ fn old_guards_cannot_change_a_replacement_peers_reachability() {
 }
 
 #[test]
+fn recovery_never_displaces_a_stale_room_handle() {
+    let hub = Arc::new(CommsHub::with_stale_after(Duration::ZERO));
+    let cwd = Path::new("/workspace/demo");
+    let room = hub
+        .open_channel(
+            "original",
+            cwd,
+            OpenChannelOpts {
+                name: Some("canopy".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    hub.detach_peer("original");
+    hub.join_channel("visitor", Path::new("/workspace/oak"), &room)
+        .unwrap();
+    assert!(hub
+        .restore_recovery_peer("original", &room, "oak", cwd, HarnessKind::Pi)
+        .is_err());
+    let peers = hub.list_peers(None, None, true);
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].stale);
+    assert_eq!(peers[0].handle, "oak");
+}
+
+#[test]
 fn stale_peers_are_hidden_by_default_unless_push_or_include_stale() {
     let hub = Arc::new(CommsHub::with_stale_after(Duration::from_millis(10)));
     hub.touch_peer("idle-agy", Path::new("/repo/a"), HarnessKind::Antigravity);

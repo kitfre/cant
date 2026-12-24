@@ -307,9 +307,47 @@ async fn pooled_start_handoff_reset_crash_stop_remove_and_process_groups() {
         .contains("stale"));
     sessions.remove_session(&next.id).unwrap();
     assert_eq!(released(&mgr).await.state, SlotState::Idle);
-    let crash = start("pi", "crash").await.unwrap();
+    let room = mgr
+        .comms()
+        .open_channel(
+            "cli",
+            &r,
+            crate::comms::OpenChannelOpts {
+                name: Some("garden".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .channel
+        .id;
+    mgr.comms()
+        .add_workspace(None, &room, r.to_str().unwrap(), None)
+        .unwrap();
+    let crash = sessions
+        .start_pooled(
+            StartSessionOpts {
+                driver: "pi".into(),
+                cwd: r.to_str().unwrap().into(),
+                model: Some("crash".into()),
+                channel: Some(room.clone()),
+                handle: Some("oak".into()),
+                ..Default::default()
+            },
+            WorkspaceOptions::default(),
+            SessionAdmission::LocalAdmin,
+        )
+        .await
+        .unwrap();
     wait_for_status(&mut events, &crash.id, SessionStatus::Error).await;
-    assert_eq!(released(&mgr).await.state, SlotState::Idle);
+    let idle = released(&mgr).await;
+    assert_eq!(idle.state, SlotState::Idle);
+    // A known conflict must not even advance the released slot generation.
+    mgr.comms()
+        .join_channel("visitor", Path::new("/workspace/oak"), &room)
+        .unwrap();
+    assert!(sessions.wake_session(&crash.id, false).await.is_err());
+    assert_eq!(released(&mgr).await.version, idle.version);
+    mgr.comms().remove_peer("visitor");
     // Explicit resume of detached Error must rebind the session's slot too.
     sessions.wake_session(&crash.id, false).await.unwrap();
     wait_for_status(&mut events, &crash.id, SessionStatus::Error).await;

@@ -7866,6 +7866,123 @@ done"#;
     }
 
     #[tokio::test]
+    async fn detached_pi_error_rechecks_room_identity_before_recovery() {
+        let w = World::new(false, false);
+        let runner = w.dir.join("runner");
+        let boot = || {
+            let mut mgr = w.boot();
+            Arc::get_mut(&mut mgr).unwrap().launch.pi = pi_rpc::PiLaunchConfig {
+                program: runner.clone().into(),
+                prefix_args: vec![
+                    "-ec".into(),
+                    r#"read -r init
+echo init >> starts
+echo '{"type":"response","id":"init-1","success":true,"data":{"version":"fixture"}}'
+read -r input || exit 0
+echo prompt >> starts
+exit 1"#
+                        .into(),
+                ],
+            };
+            mgr
+        };
+        std::os::unix::fs::symlink("/bin/sh", &runner).unwrap();
+        let mgr = boot();
+        let mut events = mgr.subscribe_events();
+        let original = mgr
+            .start_session(StartSessionOpts {
+                driver: "pi".into(),
+                cwd: w.dir.to_str().unwrap().into(),
+                channel: Some("#canopy".into()),
+                handle: Some("oak".into()),
+                role: AgentRole::Steward,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = &original.id;
+        let room = original.channel_id.as_deref().unwrap();
+        wait_for_status(&mut events, sid, SessionStatus::Idle).await;
+        mgr.prompt(sid, "original task".into()).await.unwrap();
+        wait_for_status(&mut events, sid, SessionStatus::Error).await;
+        w.close(mgr);
+
+        let mgr = boot();
+        let snapshot = mgr.session_history(sid).unwrap();
+        assert_eq!(snapshot.0.status, SessionStatus::Error);
+        assert_eq!(snapshot.0.interrupted_turn_seq, None);
+        let peers = || {
+            mgr.comms
+                .list_peers(None, None, true)
+                .into_iter()
+                .map(|p| (p.id, p.handle))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        // The user selected this session before a replacement claimed its
+        // address or role. Even a detached replacement is a durable binding.
+        for (handle, role) in [("oak", AgentRole::Peer), ("elm", AgentRole::Steward)] {
+            let replacement = mgr
+                .start_session(StartSessionOpts {
+                    driver: "agy".into(),
+                    cwd: w.dir.to_str().unwrap().into(),
+                    channel: Some(room.into()),
+                    handle: Some(handle.into()),
+                    role,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let before = peers();
+            assert!(mgr
+                .wake_session(sid, false)
+                .await
+                .unwrap_err()
+                .contains("Another session"));
+            assert_eq!(peers(), before);
+            mgr.comms.detach_peer(&replacement.id);
+            assert!(mgr.wake_session(sid, false).await.is_err());
+            mgr.stop_session(&replacement.id).unwrap();
+        }
+        // Unmanaged derived names also occupy the room; don't disambiguate them.
+        mgr.comms
+            .join_channel("visitor", Path::new("/workspace/oak"), room)
+            .unwrap();
+        let before = peers();
+        assert_eq!(before["visitor"], "oak");
+        assert!(mgr.wake_session(sid, false).await.is_err());
+        assert_eq!(peers(), before);
+        mgr.comms.remove_peer("visitor");
+        let set_handle = |handle| {
+            let mut inner = mgr.inner.lock().unwrap();
+            inner.sessions.get_mut(sid).unwrap().summary.handle = handle;
+        };
+        set_handle(None);
+        assert!(mgr.wake_session(sid, false).await.is_err());
+        set_handle(original.handle);
+        mgr.comms.archive_channel(None, room, true).unwrap();
+        assert!(mgr.wake_session(sid, false).await.is_err());
+        mgr.comms.archive_channel(None, room, false).unwrap();
+        fs::remove_file(&runner).unwrap();
+        assert!(mgr.wake_session(sid, false).await.is_err());
+        assert!(!peers().contains_key(sid));
+        assert_eq!(mgr.session_history(sid).unwrap(), snapshot);
+        std::os::unix::fs::symlink("/bin/sh", &runner).unwrap();
+        let mut events = mgr.subscribe_events();
+        mgr.wake_session(sid, false).await.unwrap();
+        wait_for_status(&mut events, sid, SessionStatus::Idle).await;
+        assert_eq!(peers()[sid], "oak");
+        assert_eq!(mgr.session_history(sid).unwrap().1, snapshot.1);
+        mgr.stop_session(sid).unwrap();
+        mgr.shutdown_all();
+        mgr.finish_shutdown().await;
+        assert_eq!(
+            fs::read_to_string(w.dir.join("starts")).unwrap(),
+            "init\nprompt\ninit\n"
+        );
+        w.close(mgr);
+    }
+
+    #[tokio::test]
     async fn janet_pi_process_cannot_use_its_launch_until_initialized_or_after_reset() {
         use std::os::unix::fs::PermissionsExt;
         let w = World::new(false, false);

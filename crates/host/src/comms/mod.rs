@@ -654,6 +654,28 @@ pub struct ActiveGuard {
 }
 
 impl CommsInner {
+    // Detach drops the transport, not room membership. Recovery is not a
+    // new invitation, nor permission to move even a stale holder aside.
+    fn check_recovery_member(&self, sid: &str, room: &str, handle: &str) -> Result<(), String> {
+        if !self
+            .channels
+            .get(room)
+            .is_some_and(|ch| ch.active_member(sid))
+        {
+            return Err("Recovery requires existing membership in an open room.".into());
+        }
+        if self.peers.get(sid).is_some_and(|p| p.handle != handle) {
+            return Err("The session's room handle has changed.".into());
+        }
+        let pool = ConflictPool::resolve(self, sid, HandleScope::Current);
+        if self.peers.values().any(|p| {
+            p.id != sid && p.handle.eq_ignore_ascii_case(handle) && pool.contains(self, &p.id)
+        }) {
+            return Err("The saved room handle is already in use.".into());
+        }
+        Ok(())
+    }
+
     fn restore_sender(
         &mut self,
         id: &str,
@@ -1500,6 +1522,45 @@ impl CommsHub {
         Ok(displaced)
     }
 
+    pub(crate) fn check_recovery_member(
+        &self,
+        sid: &str,
+        room: &str,
+        handle: &str,
+    ) -> Result<(), String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .check_recovery_member(sid, room, handle)
+    }
+
+    /// Pin the exact transport under the same lock as the identity check.
+    /// Only a newly restored peer needs detaching if spawn fails.
+    pub(crate) fn restore_recovery_peer(
+        self: &Arc<Self>,
+        sid: &str,
+        room: &str,
+        handle: &str,
+        cwd: &Path,
+        harness: HarnessKind,
+    ) -> Result<(PushGuard, bool), String> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.check_recovery_member(sid, room, handle)?;
+        let created = !inner.peers.contains_key(sid);
+        let peer = if created {
+            let peer = ensure_peer_locked(&mut inner, sid, cwd, harness, now_ms());
+            peer.handle = handle.into();
+            peer.explicit_handle = true;
+            peer
+        } else {
+            inner.peers.get_mut(sid).unwrap()
+        };
+        let push = PushGuard {
+            _guard: self.pin_transport(peer, Some(room), |counts| &mut counts.push),
+        };
+        Ok((push, created))
+    }
+
     /// A managed driver can detach on shutdown, reset or error. Membership,
     /// cursors and watches belong to the resumable session, not its process.
     pub(crate) fn detach_peer(&self, session_id: &str) {
@@ -1676,11 +1737,20 @@ impl CommsHub {
             infer_harness(session_id),
             now_ms(),
         );
+        self.pin_transport(peer, channel, counter)
+    }
+
+    fn pin_transport(
+        self: &Arc<Self>,
+        peer: &mut PeerRecord,
+        channel: Option<&str>,
+        counter: fn(&mut TransportCounts) -> &mut usize,
+    ) -> PeerGuard {
         let channel = channel.map(str::to_owned);
         *counter(peer.transport.entry(channel.clone()).or_default()) += 1;
         PeerGuard {
             hub: self.clone(),
-            session_id: session_id.to_owned(),
+            session_id: peer.id.clone(),
             incarnation: peer.incarnation.clone(),
             counter,
             channel,

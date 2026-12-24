@@ -561,6 +561,37 @@ impl SessionsInner {
             .collect()
     }
 
+    // An Error session may have been replaced while detached. The room's
+    // peer list alone cannot see other detached or hibernated bindings.
+    fn pi_error_identity<'a>(
+        &self,
+        session: &'a SessionSummary,
+    ) -> Result<Option<(&'a str, &'a str)>, String> {
+        let Some(room) = session.channel_id.as_deref().filter(|_| {
+            session.status == SessionStatus::Error && session.driver.eq_ignore_ascii_case("pi")
+        }) else {
+            return Ok(None);
+        };
+        let handle = session
+            .handle
+            .as_deref()
+            .filter(|h| !h.is_empty() && crate::comms::sanitize_slug(h) == *h)
+            .ok_or("Recovery requires a saved room handle.")?;
+        if self.sessions.values().any(|other| {
+            let s = &other.summary;
+            s.id != session.id
+                && s.channel_id.as_deref() == Some(room)
+                && s.status != SessionStatus::Stopped
+                && ((session.role == AgentRole::Steward && s.role == AgentRole::Steward)
+                    || s.handle
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(handle)))
+        }) {
+            return Err("Another session already holds the room handle or steward role.".into());
+        }
+        Ok(Some((room, handle)))
+    }
+
     fn bound_stewards(&self, channel_id: &str) -> usize {
         self.sessions
             .values()
@@ -3346,6 +3377,9 @@ impl SessionManager {
                 return Ok(false);
             }
             let cwd_path = PathBuf::from(&entry.summary.cwd);
+            if let Some((room, handle)) = inner.pi_error_identity(&entry.summary)? {
+                self.comms.check_recovery_member(session_id, room, handle)?;
+            }
             // Register pending rebind while still holding `inner` (canonical lock
             // order: `inner` -> `pool.state`) so a concurrent `stop_session_settled`
             // either observes `Stopped` first or fences and awaits rollback.
@@ -3530,7 +3564,20 @@ impl SessionManager {
             return Err(format!("Session working directory '{}' is unavailable. Restore it or start a new session with an explicit cwd.", cwd_path.display()));
         }
         let mut push_guard: Option<PushGuard> = None;
-        if let Some(ref ch_id) = summary.channel_id {
+        let mut restored_peer = false;
+        // Recheck under the admission gate after the asynchronous pool rebind.
+        let recovery = self.inner.lock().unwrap().pi_error_identity(&summary)?;
+        if let Some((room, handle)) = recovery {
+            let (push, created) = self.comms.restore_recovery_peer(
+                session_id,
+                room,
+                handle,
+                &cwd_path,
+                driver.harness_kind(),
+            )?;
+            push_guard = Some(push);
+            restored_peer = created;
+        } else if let Some(ref ch_id) = summary.channel_id {
             let require_membership =
                 intent.automatic() || strict_native || self.comms.is_private_room(ch_id);
             self.comms
@@ -3574,6 +3621,11 @@ impl SessionManager {
                 handoff,
             },
         )
+        .inspect_err(|_| {
+            if restored_peer {
+                self.comms.detach_peer(session_id);
+            }
+        })
     }
 
     fn launch(
@@ -5475,6 +5527,8 @@ impl SessionManager {
         if clean.is_empty() {
             return Err("Handle cannot be empty.".into());
         }
+        // Serialize the room claim and saved identity with recovery admission.
+        let _gate = self.gate();
         let (cwd, channel_id) = {
             let inner = self.inner.lock().unwrap();
             let entry = inner
