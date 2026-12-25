@@ -113,8 +113,8 @@ test("CantClient reverse-RPC external capabilities, Pi worker driver, and live S
 	const dataDir = join(dir, "data");
 	mkdirSync(dataDir, { mode: 0o700 });
 	const configPath = join(dir, "config.json");
-	writeFileSync(configPath, JSON.stringify({ language: "monty" }));
-	// A private socket alone doesn't isolate the daemon's exclusive SQLite lock.
+	// Only ephemeral Monty exposes the one-shot Pi adapter worker.
+	writeFileSync(configPath, JSON.stringify({ language: "monty", persistence: { enabled: false } }));
 	const env = process.env;
 	process.env = {
 		...env,
