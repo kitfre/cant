@@ -33,17 +33,22 @@ struct Contract {
 enum Builtins {
     #[default]
     Current,
+    BeforeReadUntil,
     BeforeDataTools,
 }
 
 impl Builtins {
     fn excludes(self, path: &[String]) -> bool {
-        self == Self::BeforeDataTools
-            && matches!(path, [ns, op] if matches!(
-                (ns.as_str(), op.as_str()),
-                ("json", "encode" | "decode") | ("sqlite", "query" | "backup")
-                    | ("pty", "start" | "send" | "read" | "resize" | "close")
-            ))
+        let [ns, op] = path else { return false };
+        match (ns.as_str(), op.as_str()) {
+            ("pty", "readUntil") => self != Self::Current,
+            ("json", "encode" | "decode")
+            | ("sqlite", "query" | "backup")
+            | ("pty", "start" | "send" | "read" | "resize" | "close") => {
+                self == Self::BeforeDataTools
+            }
+            _ => false,
+        }
     }
 }
 
@@ -313,17 +318,12 @@ impl CallCatalog {
         // Keep all fixed spellings reserved. Use the same restrictions for
         // discovery and host dispatch, including raw/exact tool calls.
         let mut disabled_namespaces = disabled.to_vec();
-        if generations
-            .iter()
-            .any(|g| g.builtins == Builtins::BeforeDataTools)
-        {
-            disabled_namespaces.extend(
-                metas
-                    .iter()
-                    .filter(|m| Builtins::BeforeDataTools.excludes(&m.api_path))
-                    .map(CapabilityMeta::public_name),
-            );
-        }
+        disabled_namespaces.extend(
+            metas
+                .iter()
+                .filter(|m| generations.iter().any(|g| g.builtins.excludes(&m.api_path)))
+                .map(CapabilityMeta::public_name),
+        );
         let disabled = &disabled_namespaces;
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
         let guest = language.identity();

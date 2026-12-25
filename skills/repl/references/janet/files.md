@@ -63,17 +63,19 @@ The byte limit bounds the preview, not what a command can produce or write. Chec
 
 ## Drive an interactive terminal
 
-For an approved program that needs a terminal, check `(doc "pty/")`. This example sends one line and reads one chunk:
+For an approved program that needs a terminal, check `(doc "pty/")`. Wait for a marker only the program prints (`ready`), not the echoed input (`go`):
 
 ```janet
-(let [tty (get (pty/start ["cat"]) :id)]
+(let [tty (get (pty/start ["sh" "-c" "read line && echo ready"]) :id)]
   (pty/resize tty 24 100)
-  (pty/send tty "hello\n")
-  (def chunk (pty/read tty :timeout-ms 500))
+  (pty/send tty "go\n")
+  (def reply (pty/read-until tty "ready" :timeout-ms 1000))
   (pty/close tty)
-  chunk)
+  reply)
 ```
 
-`:output` may contain control sequences and echoed input. Empty output with `:eof` false isn't completion. For a longer interaction, keep the ID in the same live workspace and close it when done, even after EOF. A restored ID won't reconnect to a terminal.
+`pty/read-until` looks for a nonempty literal in raw UTF-8 text (including control sequences), not a rendered screen. When `:reason` is `"matched"`, `:output` includes everything through the first match, even across chunks. The rest stays available for the next read. `:timeout-ms` covers the whole call. On `"timeout"`, `"limit"` or `"eof"`, keep any partial output.
+
+For one chunk, use `(pty/read tty)`; empty output with `:eof` false isn't completion. Keep the ID in the same live workspace and close it when done, even after EOF. A restored ID won't reconnect to a terminal.
 
 Unix sockets: `net/connect` with `:unix` can connect, but `net/write`, `net/read` or `net/accept` can raise an uncaught Janet signal when they yield in Cant.

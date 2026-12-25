@@ -104,6 +104,53 @@ async fn controlling_tty_resize_raw_input_and_split_utf8() {
 }
 
 #[tokio::test]
+async fn read_until_consumes_literal_markers_and_preserves_utf8_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(&dir);
+    let handle = call(
+        &ctx,
+        "start",
+        json!({"argv":["sh","-c",r"printf 'a.* .* 🦀abc😀.tail\360\237'"]}),
+    )
+    .await
+    .unwrap();
+    let id = &handle["id"];
+    let until = |marker: &str, max: usize| {
+        call(
+            &ctx,
+            "read_until",
+            json!({"id":id,"marker":marker,"maxBytes":max,"timeoutMs":3000}),
+        )
+    };
+    assert_eq!(
+        until(".* ", 8192).await.unwrap(),
+        json!({"output":"a.* ","reason":"matched"})
+    );
+    assert_eq!(
+        until(" ", 8192).await.unwrap(),
+        json!({"output":".* ","reason":"matched"})
+    );
+    expect(&ctx, id, "🦀").await;
+    assert_eq!(
+        until("absent", 4).await.unwrap(),
+        json!({"output":"abc","reason":"limit"})
+    );
+    assert_eq!(
+        until("😀", 4).await.unwrap(),
+        json!({"output":"😀","reason":"matched"})
+    );
+    assert_eq!(
+        until("absent", 8192).await.unwrap(),
+        json!({"output":".tail�","reason":"eof"})
+    );
+    assert_eq!(
+        call(&ctx, "read", handle.clone()).await.unwrap(),
+        json!({"output":"","eof":true})
+    );
+    call(&ctx, "close", handle).await.unwrap();
+}
+
+#[tokio::test]
 async fn reset_kills_entire_group_even_with_a_live_master() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(&dir);
@@ -188,6 +235,16 @@ async fn admission_ownership_limits_and_lost_delivery() {
         json!({"id":id,"timeoutMs":5001}),
     ] {
         assert!(call(&ctx, "read", bad).await.is_err());
+    }
+    for bad in [
+        json!({"id":id}),
+        json!({"id":id,"marker":""}),
+        json!({"id":id,"marker":3}),
+        json!({"id":id,"marker":"x","maxBytes":3}),
+        json!({"id":id,"marker":"x","maxBytes":65537}),
+        json!({"id":id,"marker":"x","timeoutMs":5001}),
+    ] {
+        assert!(call(&ctx, "read_until", bad).await.is_err());
     }
     assert!(call(
         &ctx,

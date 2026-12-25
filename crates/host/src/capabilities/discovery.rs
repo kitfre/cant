@@ -21,12 +21,8 @@ pub const INTENTS: &[(&str, [&str; 2])] = &[
     ("background jobs", ["background", "start"]),
 ];
 
-pub fn intent_match(query: &str) -> impl Fn(&[String]) -> bool {
-    let preferred = INTENTS
-        .iter()
-        .find(|(label, _)| label.eq_ignore_ascii_case(query));
-    move |path| preferred.is_some_and(|(_, target)| path == target)
-}
+mod search;
+pub use search::{Rank, SearchQuery};
 
 const SEARCH_DEFAULT_LIMIT: usize = 20;
 const SEARCH_MAX_LIMIT: usize = 50;
@@ -116,11 +112,11 @@ impl Capability for CapabilitiesSearch {
     }
 
     async fn call(&self, ctx: &CallContext, args: Value) -> Result<Value, CapabilityError> {
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_lowercase();
+        let query = SearchQuery::new(
+            args.get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let namespace = args.get("namespace").and_then(Value::as_str);
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = (args
@@ -129,30 +125,27 @@ impl Capability for CapabilitiesSearch {
             .unwrap_or(SEARCH_DEFAULT_LIMIT as u64) as usize)
             .clamp(1, SEARCH_MAX_LIMIT);
 
-        let entry_point = intent_match(&query);
         let mut matches: Vec<_> = ctx
             .bindings
             .discovery()
             .into_iter()
             .filter(|b| matches_namespace(b, namespace))
-            .map(|b| (b.meta.public_name(), b))
-            .filter(|(api_path, b)| {
-                query.is_empty()
-                    || entry_point(&b.meta.api_path)
-                    || api_path.to_lowercase().contains(&query)
-                    || b.name.to_lowercase().contains(&query)
-                    || b.meta.description.to_lowercase().contains(&query)
+            .filter_map(|b| {
+                let api_path = b.meta.public_name();
+                let rank = query.rank(
+                    [b.name, &api_path],
+                    &b.meta.description,
+                    "",
+                    Some(&b.meta.api_path),
+                )?;
+                Some((rank, api_path, b))
             })
             .collect();
-        matches.sort_by(|a, b| {
-            entry_point(&b.1.meta.api_path)
-                .cmp(&entry_point(&a.1.meta.api_path))
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         let total = matches.len();
         let mut items: Vec<Value> = Vec::new();
-        for (api_path, entry) in matches.into_iter().skip(offset).take(limit) {
+        for (_, api_path, entry) in matches.into_iter().skip(offset).take(limit) {
             let (desc, desc_trunc) = compact_text(&entry.meta.description, SEARCH_DESC_BYTES);
             let (sig, sig_trunc) = compact_text(&entry.signature, SEARCH_SIG_BYTES);
             items.push(json!({
@@ -312,7 +305,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_capabilities_search".into(),
             api_path: vec!["capabilities".into(), "search".into()],
-            description: "Search callable capabilities by purpose or case-insensitive substring in API paths, bindings, or descriptions. Returns compact paginated signatures.".into(),
+            description: "Search callable capabilities by purpose, words, or case-insensitive substring in API paths, bindings, or descriptions. Returns compact paginated signatures.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

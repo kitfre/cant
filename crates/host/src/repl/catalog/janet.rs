@@ -50,19 +50,27 @@ impl Reservations {
         }
         // Match an entire known catalog, never a client-supplied subset. Replay
         // neither old declarations nor new capabilities into a retained worker.
-        for set in [Builtins::Current, Builtins::BeforeDataTools] {
+        for set in [
+            Builtins::Current,
+            Builtins::BeforeReadUntil,
+            Builtins::BeforeDataTools,
+        ] {
             let (digest, count) = fingerprint(catalog, set).ok_or(Invalid)?;
             if digest == r.builtins && count + r.entries.len() <= MAX_BINDINGS {
                 // Retired adapters still own their spellings. Reject conflicts
                 // in offline preflight, not only during a live restore.
-                if set == Builtins::BeforeDataTools {
-                    let added: HashSet<_> = catalog
+                if set != Builtins::Current {
+                    let mut added: HashSet<_> = catalog
                         .list()
                         .iter()
                         .map(|c| c.meta())
                         .filter(|m| set.excludes(&m.api_path))
                         .flat_map(|m| [m.api_path.join("/"), m.public_name(), m.tool_name.clone()])
                         .collect();
+                    // Offline preflight has no provider to project the Janet symbol.
+                    if added.contains("pty/readUntil") {
+                        added.insert("pty/read-until".to_owned());
+                    }
                     if r.entries
                         .iter()
                         .any(|Entry(path, binding, _, _, _, tool, _)| {
@@ -231,7 +239,7 @@ mod tests {
     use cant_protocol::runner::PreludeExport;
     use sha2::{Digest, Sha256};
 
-    // The real provider depends on this crate. Model one displaced builtin
+    // The real provider depends on this crate. Model displaced builtins
     // and the two distinct names of every external registration.
     struct Janet;
     impl GuestLanguage for Janet {
@@ -251,6 +259,8 @@ mod tests {
         fn binding_key(&self, path: &[String]) -> String {
             if path == ["room", "set"] {
                 "room/put".into()
+            } else if path == ["pty", "readUntil"] {
+                "pty/read-until".into()
             } else {
                 format!("tools/{}", path.join("/"))
             }
@@ -372,7 +382,7 @@ mod tests {
         let reply = cap("json/encode", "json/encode");
         assert!(claimed.admit(Owner::Reply, reply.meta(), &names(reply.meta(), &Janet), 1));
         let conflict = save(&claimed);
-        for path in ["json/encode", "sqlite/query", "pty/start"] {
+        for path in ["json/encode", "sqlite/query", "pty/start", "pty/readUntil"] {
             catalog.register(cap(path, path));
         }
         let plan = |mut g| {
@@ -402,12 +412,68 @@ mod tests {
                 .bindings()
                 .api_paths
                 .len(),
-            4
+            5
+        );
+        assert_eq!(
+            plan(GenerationContracts::unscoped_janet())
+                .bindings()
+                .api_paths,
+            old.bindings().api_paths
         );
 
         // Not an additive wildcard, even within one of the new namespaces.
         catalog.register(cap("sqlite/other", "other"));
         assert!(!catalog.accepts_checkpoint_reservations(&previous));
+    }
+
+    #[test]
+    fn data_worker_keeps_read_but_cannot_acquire_read_until() {
+        let catalog = CapabilityCatalog::new();
+        catalog.register(cap("pty/read", "__cant_pty_read"));
+        let save = |g: &GenerationContracts| g.pack(&catalog, id(&[])).unwrap();
+        let data = save(&GenerationContracts::default());
+        let mut claimed = GenerationContracts::default();
+        let alias = cap("demo/read", "pty/read-until");
+        assert!(claimed.admit(
+            Owner::Adapter(AdapterScope::Session),
+            alias.meta(),
+            &names(alias.meta(), &Janet),
+            1
+        ));
+        let conflict = save(&claimed);
+        catalog.register(cap("pty/readUntil", "__cant_pty_read_until"));
+        assert!(!catalog.accepts_checkpoint_reservations(&conflict));
+        let current = save(&GenerationContracts::default());
+        for (bytes, count) in [(&data, 1), (&current, 2)] {
+            assert!(catalog.accepts_checkpoint_reservations(bytes));
+            let mut restored =
+                GenerationContracts::unpack(bytes, &catalog, &Janet, id(&[]), &[]).unwrap();
+            let plan = CallCatalog::plan(
+                &catalog,
+                &Janet,
+                vec![
+                    (AdapterScope::Session, alias.clone()),
+                    (AdapterScope::Session, cap("demo/other", "pty.readUntil")),
+                ],
+                vec![],
+                &Snapshot::default(),
+                &[],
+                std::slice::from_mut(&mut restored),
+            );
+            assert!(plan.extra.is_empty());
+            assert_eq!(plan.bindings().api_paths.len(), count);
+            assert_eq!(plan.bindings().api_paths[0], ["pty", "read"]);
+            assert_eq!(
+                is_path_disabled(
+                    &["pty".into(), "readUntil".into()],
+                    &plan.disabled_namespaces
+                ),
+                count == 1
+            );
+            assert_eq!(&save(&restored), bytes);
+        }
+        catalog.register(cap("pty/other", "other"));
+        assert!(!catalog.accepts_checkpoint_reservations(&data));
     }
 
     #[test]

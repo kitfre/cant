@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use tokio::io::{unix::AsyncFd, Interest};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tokio::time::{timeout_at, Duration, Instant};
 
 // Open both ends CLOEXEC atomically: an unrelated concurrent spawn inheriting
 // a slave would delay EOF indefinitely. Only the master is nonblocking.
@@ -120,34 +121,188 @@ impl Stream {
             // Commit bytes before the next await. A timeout between bytes of a
             // UTF-8 scalar must not corrupt the next read or exceed its budget.
             let chunk = &pending[..max.min(pending.len())];
-            let n = match str::from_utf8(chunk) {
-                Ok(_) => chunk.len(),
-                Err(e) if e.valid_up_to() > 0 => e.valid_up_to(),
-                Err(e) => e.error_len().unwrap_or(0),
-            };
+            let n = chunk_len(chunk, false);
             if n > 0 {
                 let output = String::from_utf8_lossy(&pending[..n]).into_owned();
                 pending.drain(..n);
                 return Ok((output, false));
             }
             let mut buf = vec![0; max - pending.len()];
-            match self
-                .master
-                .async_io(Interest::READABLE, |mut f| f.read(&mut buf))
-                .await
-            {
-                Ok(0) => (),
-                Ok(n) => {
-                    pending.extend_from_slice(&buf[..n]);
-                    continue;
-                }
-                // Linux reports EIO rather than a zero read after slave close.
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => (),
-                Err(e) => return Err(e),
+            let n = self.read_bytes(&mut buf).await?;
+            if n == 0 {
+                let rest = String::from_utf8_lossy(&pending).into_owned();
+                pending.clear();
+                return Ok((rest, true));
             }
-            let rest = String::from_utf8_lossy(&pending).into_owned();
-            pending.clear();
-            return Ok((rest, true));
+            pending.extend_from_slice(&buf[..n]);
         }
     }
+
+    async fn read_bytes(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self
+            .master
+            .async_io(Interest::READABLE, |mut f| f.read(buf))
+            .await
+        {
+            // Linux reports EIO rather than a zero read after slave close.
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+            result => result,
+        }
+    }
+
+    pub(super) async fn read_until(
+        &self,
+        max: usize,
+        marker: &str,
+        wait: Duration,
+    ) -> io::Result<(String, Reason)> {
+        let deadline = Instant::now() + wait;
+        let Ok(mut pending) = timeout_at(deadline, self.pending.lock()).await else {
+            return Ok((String::new(), Reason::Timeout));
+        };
+        // Keep all raw bytes in the shared queue until we commit a result. If
+        // cancelled at any await, either kind of reader can pick up from byte 0.
+        let mut consumed = 0;
+        let mut output = String::new();
+        let mut find = matcher(marker, max);
+        let mut buf = Vec::new();
+        let mut eof = false;
+        let reason = loop {
+            let left = max - output.len();
+            let tail = &pending[consumed..];
+            let chunk = &tail[..left.min(tail.len())];
+            let n = chunk_len(chunk, eof);
+            if n > 0 {
+                // Each chunk is either valid UTF-8 or one replacement scalar.
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                if text.len() > left {
+                    break Reason::Limit;
+                }
+                if let Some(end) = find(&text) {
+                    output.push_str(&text[..end]);
+                    consumed += end.min(n);
+                    break Reason::Matched;
+                }
+                output.push_str(&text);
+                consumed += n;
+                continue;
+            }
+            // A scalar split by the byte limit belongs to the next reader.
+            if chunk.len() == left {
+                break Reason::Limit;
+            }
+            if eof {
+                break Reason::Eof;
+            }
+            // Permit one immediate poll at zero timeout, but a continuously
+            // readable master must not starve the deadline.
+            if !buf.is_empty() && Instant::now() >= deadline {
+                break Reason::Timeout;
+            }
+            buf.resize(left - chunk.len(), 0);
+            let Ok(read) = timeout_at(deadline, self.read_bytes(&mut buf)).await else {
+                break Reason::Timeout;
+            };
+            let read = read?;
+            eof = read == 0;
+            pending.extend_from_slice(&buf[..read]);
+        };
+        pending.drain(..consumed);
+        Ok((output, reason))
+    }
+}
+
+#[derive(serde::Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Reason {
+    Matched,
+    Timeout,
+    Eof,
+    Limit,
+}
+
+fn chunk_len(bytes: &[u8], eof: bool) -> usize {
+    match str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(e) if e.valid_up_to() > 0 => e.valid_up_to(),
+        Err(e) => e.error_len().unwrap_or(if eof { bytes.len() } else { 0 }),
+    }
+}
+
+// KMP: carry the length of the matching prefix across reads. Even one-byte
+// writes with a long repetitive marker never require rescanning prior output.
+fn matcher(marker: &str, max: usize) -> impl FnMut(&str) -> Option<usize> + '_ {
+    let needle = marker.as_bytes();
+    let advance = move |mut matched: usize, byte: u8, prefix: &[usize]| {
+        while matched > 0 && needle[matched] != byte {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(needle[matched] == byte)
+    };
+    let mut prefix = vec![0; needle.len().min(max)];
+    for i in 1..prefix.len() {
+        prefix[i] = advance(prefix[i - 1], needle[i], &prefix);
+    }
+    let mut matched = 0;
+    move |text| {
+        for (i, byte) in text.bytes().enumerate() {
+            matched = advance(matched, byte, &prefix);
+            if matched == needle.len() {
+                return Some(i + 1);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn cancelled_reader_releases_the_entire_prefix_and_one_lock() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r"stty raw -echo; printf '!'; read line; printf 'abX'"]);
+    let (stream, mut child) = Stream::spawn(cmd, super::size(24, 80).unwrap()).unwrap();
+    let wait = Duration::from_secs(3);
+    assert_eq!(
+        timeout_at(Instant::now() + wait, stream.read(4))
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        "!"
+    );
+    // Seed an exact chunk boundary independent of PTY scheduling.
+    stream
+        .pending
+        .lock()
+        .await
+        .extend_from_slice(b"partial\xf0\x9f");
+    assert_eq!(
+        stream
+            .read_until(64, "missing", Duration::ZERO)
+            .await
+            .unwrap(),
+        ("partial".into(), Reason::Timeout)
+    );
+    stream
+        .pending
+        .lock()
+        .await
+        .extend_from_slice(b"\x98\x80prefix:abab");
+    tokio::select! {
+        biased;
+        _ = stream.read_until(64, "missing", wait) => panic!("first reader should still be waiting"),
+        blocked = stream.read_until(64, ":", Duration::ZERO) => {
+            assert_eq!(blocked.unwrap(), (String::new(), Reason::Timeout));
+        }
+    }
+    assert_eq!(
+        stream.read_until(64, "x", Duration::ZERO).await.unwrap(),
+        ("😀prefix".into(), Reason::Matched)
+    );
+    stream.send(b"go\n").await.unwrap();
+    assert_eq!(
+        stream.read_until(64, "ababX", wait).await.unwrap(),
+        (":abababX".into(), Reason::Matched)
+    );
+    child.wait().await.unwrap();
 }

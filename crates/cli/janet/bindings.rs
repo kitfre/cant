@@ -1,6 +1,7 @@
 //! Authority lives here, not in Janet globals or the public spelling of a
 //! function. Captured functions may outlive the registration that created them.
 use crate::{error, mounts::Frozen, Reply};
+use cant_host::capabilities::discovery::{Rank, SearchQuery};
 use cant_janet_vm::{Binding, Discovery, Origin, Sample, Visible, Vm};
 use cant_lang_janet::CheckedBinding;
 use cant_protocol::runner::{PreludeExport, ReplOrigin, RunnerReplOp};
@@ -103,7 +104,7 @@ impl Registry {
             return Ok(Err(error("JanetError", "Invalid binding name or query")));
         }
         let user_only = origin.map_or(inspect && name.is_none(), |o| o == ReplOrigin::User);
-        let query = search_key(query.as_deref().unwrap_or_default());
+        let query = SearchQuery::new(query.as_deref().unwrap_or_default());
         let Discovery::Rows(rows) = vm.discover(name.as_deref()).map_err(io::Error::other)? else {
             return Ok(Err(error(
                 "JanetError",
@@ -115,7 +116,6 @@ impl Registry {
         if rows.windows(2).any(|w| w[0].name >= w[1].name) {
             return Err(io::Error::other("Inconsistent Janet discovery order"));
         }
-        let entry_point = cant_host::capabilities::discovery::intent_match(&query);
         let mut matches = Vec::new();
         let mut docs_truncated = false;
         for item in &rows {
@@ -145,11 +145,13 @@ impl Registry {
             }
             // This flag covers the entire eligible search space, including
             // nonmatches. Display clipping below never affects matching.
-            let (signature, doc) = match &owner {
-                Owner::Host(b) => (b.signature(), b.doc()),
-                Owner::Mounted(_, e) => {
-                    (e.signature.as_str(), e.doc.as_deref().unwrap_or_default())
-                }
+            let (signature, doc, path) = match &owner {
+                Owner::Host(b) => (b.signature(), b.doc(), Some(b.path())),
+                Owner::Mounted(_, e) => (
+                    e.signature.as_str(),
+                    e.doc.as_deref().unwrap_or_default(),
+                    None,
+                ),
                 Owner::Native => {
                     let doc = item.doc.as_ref().map_or("", |d| {
                         docs_truncated |= d.truncated || d.invalid;
@@ -159,29 +161,24 @@ impl Registry {
                             &d.text
                         }
                     });
-                    ("", doc)
+                    ("", doc, None)
                 }
             };
-            // Promote at most one visible host binding, before pagination.
-            if matches!(&owner, Owner::Host(b) if entry_point(b.path())) {
-                matches.insert(0, (item, owner));
-            } else if query.is_empty()
-                || search_key(&item.name).contains(&query)
-                || search_key(signature).contains(&query)
-                || search_key(doc).contains(&query)
-            {
-                matches.push((item, owner));
+            if let Some(rank) = query.rank([&item.name], doc, signature, path) {
+                matches.push((rank, item, owner));
             }
         }
         if let Some(name) = name {
             return Ok(match matches.pop() {
-                Some((item, owner)) => Ok(row(item, owner, inspect)),
+                Some((_, item, owner)) => Ok(row(item, owner, inspect)),
                 None if inspect => {
                     Ok(json!({"name":name,"kind":"missing","type":"unknown","initialized":false}))
                 }
                 None => Err(error("JanetError", "Unknown binding")),
             });
         }
+        // Stable ties preserve the VM's name order, including for empty queries.
+        matches.sort_by_key(|m| m.0);
         page(
             matches,
             inspect,
@@ -192,17 +189,8 @@ impl Registry {
     }
 }
 
-// Substrings must match independently of surrounding word boundaries. Unlike
-// str::to_lowercase, scalar lowercase never turns Σ into a contextual final ς.
-fn search_key(text: &str) -> String {
-    text.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == 'ς' { 'σ' } else { c })
-        .collect()
-}
-
 fn page(
-    matches: Vec<(&Visible, Owner<'_>)>,
+    matches: Vec<(Rank, &Visible, Owner<'_>)>,
     inspect: bool,
     docs_truncated: bool,
     offset: usize,
@@ -213,7 +201,7 @@ fn page(
     // JSON row plus its separator; never advance past an omitted row.
     let mut remaining = 32 * 1024 - 128;
     let mut items = Vec::new();
-    for (item, owner) in matches.into_iter().skip(offset).take(limit) {
+    for (_, item, owner) in matches.into_iter().skip(offset).take(limit) {
         let value = row(item, owner, inspect);
         let size = serde_json::to_vec(&value)?.len() + 1;
         if size > remaining {

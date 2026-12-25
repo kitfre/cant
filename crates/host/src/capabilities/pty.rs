@@ -195,7 +195,7 @@ impl Capability for Pty {
                 .map_err(error)?;
                 Ok(json!({"bytes":data.len()}))
             }
-            "read" => {
+            "read" | "readUntil" => {
                 let max = number("maxBytes", Some(8192))?;
                 let ms = number("timeoutMs", Some(100))?;
                 if !(4..=MAX_BYTES as u64).contains(&max) || ms > 5000 {
@@ -204,13 +204,26 @@ impl Capability for Pty {
                         "Expected maxBytes 4..=65536 and timeoutMs 0..=5000",
                     ));
                 }
-                let (output, eof) = timeout(
-                    Duration::from_millis(ms),
-                    terminals.stream(id)?.read(max as usize),
-                )
-                .await
-                .unwrap_or_else(|_| Ok((String::new(), false)))
-                .map_err(error)?;
+                let wait = Duration::from_millis(ms);
+                if op == "readUntil" {
+                    // req_str trims whitespace, but prompts and delimiters are literal.
+                    let marker = args["marker"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            Error::invalid_args(tool, "Expected a nonempty string marker")
+                        })?;
+                    let (output, reason) = terminals
+                        .stream(id)?
+                        .read_until(max as usize, marker, wait)
+                        .await
+                        .map_err(error)?;
+                    return Ok(json!({"output":output, "reason":reason}));
+                }
+                let (output, eof) = timeout(wait, terminals.stream(id)?.read(max as usize))
+                    .await
+                    .unwrap_or_else(|_| Ok((String::new(), false)))
+                    .map_err(error)?;
                 Ok(json!({"output":output, "eof":eof}))
             }
             "resize" => {
@@ -240,8 +253,13 @@ pub fn register(catalog: &CapabilityCatalog) {
     }
     let add =
         |name: &str, description: &str, required: &[&str], properties: Value, result_schema| {
+            let tool = if name == "readUntil" {
+                "read_until"
+            } else {
+                name
+            };
             catalog.register(Arc::new(Pty(CapabilityMeta {
-                tool_name: format!("__cant_pty_{name}"),
+                tool_name: format!("__cant_pty_{tool}"),
                 api_path: vec!["pty".into(), name.into()],
                 description: description.into(),
                 params_schema: json!({
@@ -255,7 +273,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     let text = json!({"type":"string"});
     let dimension = json!({"type":"integer","minimum":1,"maximum":1000});
     let boolean = json!({"type":"boolean"});
-    add("start", "Start literal argv on a 24×80 terminal (max 4 per workspace, 10 min each). Close after use, including EOF.", &["argv"],
+    add("start", "Start literal argv on a 24×80 interactive terminal (max 4 per workspace, 10 min each). Close after use, including EOF.", &["argv"],
         json!({
             "argv": {"type": "array", "items": text, "minItems": 1},
             "cwd": text, "env": {"type": "object", "additionalProperties": text},
@@ -269,13 +287,24 @@ pub fn register(catalog: &CapabilityCatalog) {
         json!({"id":text,"data":text}),
         json!({"type":"object","properties":{"bytes":{"type":"integer"}},"required":["bytes"]}),
     );
+    let mut read_args = json!({
+        "id": text,
+        "maxBytes": {"type": "integer", "minimum": 4, "maximum": MAX_BYTES},
+        "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 5000},
+    });
     add("read", "Consume one UTF-8 terminal chunk including escapes (default 8192 bytes, 100 ms). Empty output without EOF means timeout.", &["id"],
-        json!({
-            "id": text,
-            "maxBytes": {"type": "integer", "minimum": 4, "maximum": MAX_BYTES},
-            "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 5000},
-        }),
+        read_args.clone(),
         json!({"type":"object","properties":{"output":text,"eof":boolean},"required":["output","eof"]}));
+    read_args["marker"] = json!({"type":"string","minLength":1});
+    add("readUntil", "Consume UTF-8 terminal output through the first nonempty literal marker, leaving later bytes for the next read. Returns partial output on timeout, EOF or limit (default 100 ms, 8192 bytes).", &["id", "marker"],
+        read_args,
+        json!({
+            "type":"object", "required":["output","reason"],
+            "properties":{
+                "output":text,
+                "reason":{"type":"string","enum":["matched","timeout","eof","limit"]}
+            }
+        }));
     add(
         "resize",
         "Set the terminal dimensions.",

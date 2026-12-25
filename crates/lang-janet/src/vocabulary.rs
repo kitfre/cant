@@ -6,7 +6,7 @@ pub(super) const REVIEWED: &[(&str, &str)] = &[
     ("files", "read readMany grep find findMany list stats write edit replace"),
     ("json", "encode decode"),
     ("sqlite", "query backup"),
-    ("pty", "start send read resize close"),
+    ("pty", "start send read readUntil resize close"),
     ("system", "exec pipeline"),
     ("scripts", "run"),
     ("output", "tail lines search"),

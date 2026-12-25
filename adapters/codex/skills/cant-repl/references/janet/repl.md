@@ -8,11 +8,11 @@ With a string, `doc` searches names; `(doc files/read)` shows help for one symbo
 (doc "files/")
 ```
 
-Use `op=search` with an empty `query` for the current workspace’s `Here:` map, or search by purpose (`terminal`, `database`, `parse json`) and pass the exact `name` to `op=describe`. Use `op=inspect` for your own definitions. These are tool operations, not Janet calls.
+Use `op=search` with an empty `query` for the current workspace’s `Here:` map. Try a namespace (`pty`) or a task (`resize terminal`, `read a file`, `decode json`). Search can match words across a name and its help text. Pass the exact result `name` to `op=describe`. Use `op=inspect` for your own definitions. These are tool operations, not Janet calls.
 
 Unscoped startup help is conservative, and saved workspaces may retain older bindings and search order. For newer calls, open a fresh workspace without resetting the saved one.
 
-The capability catalog describes host calls, not all REPL bindings. For example, look up a file reader **without reading a file**:
+For host calls only, try `(capabilities/search "interactive terminal" :limit 1)`. The catalog doesn't include your definitions, which can shadow host names. To check a file reader **without reading a file**:
 
 ```janet
 (let [info (capabilities/describe "files/read")]

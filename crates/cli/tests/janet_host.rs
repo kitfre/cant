@@ -529,7 +529,7 @@ async fn discovery_sigma_is_context_independent() {
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["a", "b", "c", "ΟΣ", "Ος", "Οσ"], "{query}");
+        assert_eq!(names, ["ΟΣ", "Ος", "Οσ", "a", "b", "c"], "{query}");
     }
     for (name, preview) in [("ΟΣ", "1"), ("Ος", "2"), ("Οσ", "3")] {
         let exact = g.meta(json!({"op":"inspect","name":name})).await;
