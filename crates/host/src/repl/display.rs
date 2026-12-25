@@ -349,6 +349,7 @@ read -r frame
                     values: vec![console.into()],
                 }],
                 Some(display),
+                None,
             );
             redact_reply(TEST_MONTY, &mut reply);
             reply

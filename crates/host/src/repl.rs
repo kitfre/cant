@@ -799,6 +799,22 @@ impl ReplWorkspace {
             ReplRequest::History { .. } | ReplRequest::Reset | ReplRequest::Close => unreachable!(),
         };
 
+        // Once admitted, use only this call's projection. An empty search can
+        // refresh the map after policy changes without submitting source.
+        let show_map = match &runner_op {
+            RunnerReplOp::Eval { .. } => self.installed_catalog.is_none(),
+            RunnerReplOp::Search {
+                query,
+                origin,
+                offset,
+                ..
+            } => {
+                query.as_deref().unwrap_or_default().is_empty()
+                    && !matches!(origin, Some(cant_protocol::runner::ReplOrigin::User))
+                    && offset.unwrap_or_default() == 0
+            }
+            _ => false,
+        };
         let (submission_id, describe_name) = match &runner_op {
             RunnerReplOp::Eval { submission_id } => (*submission_id, None),
             RunnerReplOp::Describe { name } => (None, Some(name.clone())),
@@ -970,7 +986,13 @@ impl ReplWorkspace {
                 } else {
                     output.value
                 };
-                self.format_ok_reply(submission_id, value, &output.console, display)
+                self.format_ok_reply(
+                    submission_id,
+                    value,
+                    &output.console,
+                    display,
+                    show_map.then(|| projection.intent_map()),
+                )
             }
             Err(ExecutorError::Guest {
                 name,
@@ -1055,9 +1077,11 @@ impl ReplWorkspace {
         mut value: Value,
         console: &[ConsoleEntry],
         display: Option<Display>,
+        intent_map: Option<String>,
     ) -> ReplToolResponse {
         const ARROW: &str = "⇒ ";
         let mut leading = vec![self.header(submission_id, "ok")];
+        leading.extend(intent_map.filter(|line| !line.is_empty()));
         let mut offset = ARROW.len();
         let mut parts: Vec<String> = Vec::new();
 
@@ -2008,7 +2032,13 @@ impl ReplManager {
             reply = self.sessions.reply_routes.snapshot(id);
         }
         if contracts.is_empty() {
-            contracts.push(Default::default());
+            contracts.push(
+                if self.checkpoints && lang.identity().guest() == Some(GuestId::Janet) {
+                    GenerationContracts::unscoped_janet()
+                } else {
+                    GenerationContracts::default()
+                },
+            );
         }
         let adapters = if external {
             self.adapters.scoped_registrations(session_id)

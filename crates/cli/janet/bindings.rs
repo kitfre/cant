@@ -115,6 +115,7 @@ impl Registry {
         if rows.windows(2).any(|w| w[0].name >= w[1].name) {
             return Err(io::Error::other("Inconsistent Janet discovery order"));
         }
+        let entry_point = cant_host::capabilities::discovery::intent_match(&query);
         let mut matches = Vec::new();
         let mut docs_truncated = false;
         for item in &rows {
@@ -161,7 +162,10 @@ impl Registry {
                     ("", doc)
                 }
             };
-            if query.is_empty()
+            // Promote at most one visible host binding, before pagination.
+            if matches!(&owner, Owner::Host(b) if entry_point(b.path())) {
+                matches.insert(0, (item, owner));
+            } else if query.is_empty()
                 || search_key(&item.name).contains(&query)
                 || search_key(signature).contains(&query)
                 || search_key(doc).contains(&query)

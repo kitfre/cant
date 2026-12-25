@@ -8,6 +8,26 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Ordered entry points for common tasks. A label is only a hint: the
+/// caller must match its wire path against the visible catalog first.
+pub const INTENTS: &[(&str, [&str; 2])] = &[
+    ("read files", ["files", "read"]),
+    ("parse JSON", ["json", "decode"]),
+    ("encode JSON", ["json", "encode"]),
+    ("database", ["sqlite", "query"]),
+    ("back up database", ["sqlite", "backup"]),
+    ("terminal", ["pty", "start"]),
+    ("run commands", ["system", "exec"]),
+    ("background jobs", ["background", "start"]),
+];
+
+pub fn intent_match(query: &str) -> impl Fn(&[String]) -> bool {
+    let preferred = INTENTS
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(query));
+    move |path| preferred.is_some_and(|(_, target)| path == target)
+}
+
 const SEARCH_DEFAULT_LIMIT: usize = 20;
 const SEARCH_MAX_LIMIT: usize = 50;
 const SEARCH_MAX_BYTES: usize = 16 * 1024;
@@ -109,6 +129,7 @@ impl Capability for CapabilitiesSearch {
             .unwrap_or(SEARCH_DEFAULT_LIMIT as u64) as usize)
             .clamp(1, SEARCH_MAX_LIMIT);
 
+        let entry_point = intent_match(&query);
         let mut matches: Vec<_> = ctx
             .bindings
             .discovery()
@@ -117,12 +138,17 @@ impl Capability for CapabilitiesSearch {
             .map(|b| (b.meta.public_name(), b))
             .filter(|(api_path, b)| {
                 query.is_empty()
+                    || entry_point(&b.meta.api_path)
                     || api_path.to_lowercase().contains(&query)
                     || b.name.to_lowercase().contains(&query)
                     || b.meta.description.to_lowercase().contains(&query)
             })
             .collect();
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        matches.sort_by(|a, b| {
+            entry_point(&b.1.meta.api_path)
+                .cmp(&entry_point(&a.1.meta.api_path))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let total = matches.len();
         let mut items: Vec<Value> = Vec::new();
@@ -286,7 +312,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         meta: CapabilityMeta {
             tool_name: "__cant_capabilities_search".into(),
             api_path: vec!["capabilities".into(), "search".into()],
-            description: "Search callable capabilities by case-insensitive substring in API paths, bindings, or descriptions. Returns compact paginated signatures.".into(),
+            description: "Search callable capabilities by purpose or case-insensitive substring in API paths, bindings, or descriptions. Returns compact paginated signatures.".into(),
             params_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

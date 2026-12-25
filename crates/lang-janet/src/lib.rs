@@ -141,6 +141,10 @@ impl BindingPlan for Plan {
             .collect()
     }
 
+    fn intent_map(&self) -> String {
+        help::intent_map(&self.bindings)
+    }
+
     fn tool_description(&self) -> String {
         help::overview(&self.bindings)
     }

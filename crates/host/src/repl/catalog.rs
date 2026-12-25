@@ -81,6 +81,15 @@ fn export_globals<'a>(
 }
 
 impl GenerationContracts {
+    // ToolInfo has no authenticated workspace. Advertise the intersection of
+    // supported Janet generations, never assume a saved image is current.
+    pub(super) fn unscoped_janet() -> Self {
+        Self {
+            builtins: Builtins::BeforeDataTools,
+            ..Self::default()
+        }
+    }
+
     // Legacy runners may add host procedures before synchronizing mounts, and can keep old
     // slots after unmount. Never reuse a native name in either direction within
     // a generation. Ordinary mount refreshes don't invalidate host procedures.

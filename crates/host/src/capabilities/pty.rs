@@ -264,7 +264,7 @@ pub fn register(catalog: &CapabilityCatalog) {
         json!({"type":"object","properties":{"id":text},"required":["id"]}));
     add(
         "send",
-        "Send UTF-8 input verbatim, including control characters (max 65536 bytes; 1 s timeout).",
+        "Send UTF-8 input verbatim to the terminal, including control characters (max 65536 bytes; 1 s timeout).",
         &["id", "data"],
         json!({"id":text,"data":text}),
         json!({"type":"object","properties":{"bytes":{"type":"integer"}},"required":["bytes"]}),

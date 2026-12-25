@@ -479,7 +479,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(Sqlite(CapabilityMeta {
         tool_name: "__cant_sqlite_query".into(),
         api_path: vec!["sqlite".into(), "query".into()],
-        description: "Read one SELECT from an existing SQLite file (files.read; WAL also requires files.write for SQLite sidecar bookkeeping). Bind ? with positional scalars; booleans become 0/1. Rows follow columns, preserving duplicates. Default 100 rows, at most 1000 or 256 KiB. No PRAGMAs or virtual tables; use hex() for blobs and CAST AS TEXT for large numbers.".into(),
+        description: "Read one SELECT from an existing SQLite database file (files.read; WAL also requires files.write for SQLite sidecar bookkeeping). Bind ? with positional scalars; booleans become 0/1. Rows follow columns, preserving duplicates. Default 100 rows, at most 1000 or 256 KiB. No PRAGMAs or virtual tables; use hex() for blobs and CAST AS TEXT for large numbers.".into(),
         arguments: Arguments::positional(&["path", "sql"]),
         params_schema: json!({"type":"object", "required":["path","sql"], "additionalProperties":false, "properties":{
             "path":{"type":"string"}, "sql":{"type":"string"},
@@ -495,7 +495,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     catalog.register(Arc::new(Sqlite(CapabilityMeta {
         tool_name: "__cant_sqlite_backup".into(),
         api_path: vec!["sqlite".into(), "backup".into()],
-        description: "Create a standalone SQLite snapshot (up to 256 MiB), including committed WAL changes. SQLite may maintain WAL sidecars. Requires files.read and files.write. Destination must not exist.".into(),
+        description: "Create a standalone SQLite database snapshot (up to 256 MiB), including committed WAL changes. SQLite may maintain WAL sidecars. Requires files.read and files.write. Destination must not exist.".into(),
         arguments: Arguments::positional(&["source", "destination"]),
         params_schema: json!({"type":"object", "required":["source","destination"], "additionalProperties":false, "properties":{
             "source":{"type":"string"}, "destination":{"type":"string"}

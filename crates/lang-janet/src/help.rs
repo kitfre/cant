@@ -104,13 +104,37 @@ pub(super) fn document(
     doc
 }
 
+pub(super) fn intent_map(bindings: &[CheckedBinding]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for &(label, path) in cant_host::capabilities::discovery::INTENTS {
+        let Some(binding) = bindings.iter().find(|b| b.path() == path) else {
+            continue;
+        };
+        if let Some((namespace, _)) = binding.name().split_once('/') {
+            if seen.insert(namespace) {
+                entries.push(format!("{label} → {namespace}/"));
+            }
+        }
+    }
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("Here: {}", entries.join("; "))
+    }
+}
+
 pub(super) fn overview(bindings: &[CheckedBinding]) -> String {
     let mut text = format!(
-        "{SOURCE} {INPUTS} Use doc with a search string or symbol, or op=search/describe. \
+        "{SOURCE} {INPUTS} Search by purpose with op=search (empty query maps host namespaces). \
+         (doc \"text\") searches names; (doc symbol) or op=describe gives exact help. \
          Brackets mark optional operands. Pass :keyword value pairs, not an options map. \
          Records use keyword keys; JSON uses exact string keys. Native get returns nil for a missing key. JSON null is cant/null, distinct from false. \
          (protect expr) returns [ok value-or-error]. Tool errors have :name, :message and :binding.",
     );
+    if bindings.iter().any(|b| b.name() == "capabilities/search") {
+        text.push_str(" For host calls only, use (capabilities/search \"terminal\"). User definitions can shadow host names.");
+    }
     if bindings.iter().any(|b| b.name() == "files/read") {
         text.push_str(" Try (doc \"files/\") and (doc files/read).");
     }

@@ -2,13 +2,15 @@
 
 ## Find the callable name
 
-Search native help by prefix. Use `(doc files/read)` for one symbol.
+With a string, `doc` searches names; `(doc files/read)` shows help for one symbol.
 
 ```janet
 (doc "files/")
 ```
 
-For structured discovery use `op=search` with `query` and a small `limit`, then `op=describe` with the exact `name`, such as `files/read`, for its signature and documentation. Use `op=inspect` to check your own definitions. These are tool operations, not Janet calls.
+Use `op=search` with an empty `query` for the current workspace’s `Here:` map, or search by purpose (`terminal`, `database`, `parse json`) and pass the exact `name` to `op=describe`. Use `op=inspect` for your own definitions. These are tool operations, not Janet calls.
+
+Unscoped startup help is conservative, and saved workspaces may retain older bindings and search order. For newer calls, open a fresh workspace without resetting the saved one.
 
 The capability catalog describes host calls, not all REPL bindings. For example, look up a file reader **without reading a file**:
 
@@ -61,4 +63,5 @@ Declared result fields use keywords like `:next-offset`. JSON objects keep exact
 - **Preview:** a clipped display isn't the value. `(results/list)` lists retained results newest first. Use `(results/get id)` with a listed submission ID or `(results/last)` for the latest retained value. Both error on a miss. Retention is bounded by 16 entries and a 4 MiB budget.
 - **Live workspace:** `op=history` shows recent submissions, not saved values. `(workspace/pins)` reads local JSON scratch data. Neither history nor pins are backups.
 - **Definitions:** use `(def n 40)` for a name you need later. A compatible checkpoint can restore definitions in the same session, directory and scope. Don't assume compatibility across builds or changed mounts. After restore, check the new workspace ID and live bindings. Earlier results, history, captured output and pins aren't restored.
+- **Captured calls:** a restored helper that captured `system/run` can report `retired binding` even when a direct call still works. Check `system/run` with `op=describe`. If available, redefine just the helper using the current binding. No reset is needed.
 - **Warnings:** “live only” means the latest state won't survive worker exit. If Cant reports loss, check external effects and get approval before an explicit reset. Nothing is replayed and Cant won't fall back to an older checkpoint. `reset` and `close` discard workspace state; neither undoes external writes. Don't retry an ambiguous action.

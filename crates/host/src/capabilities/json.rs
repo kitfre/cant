@@ -87,7 +87,7 @@ pub fn register(catalog: &CapabilityCatalog) {
     );
     add(
         "decode",
-        "Decode JSON text, preserving string keys and nulls.",
+        "Parse JSON text to decode a value, preserving string keys and nulls.",
         json!({"type":"string"}),
         json!({}),
         decode,

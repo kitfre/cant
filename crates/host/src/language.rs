@@ -442,6 +442,10 @@ pub trait BindingPlan: Send + Sync {
     fn metas(&self) -> &[CapabilityMeta];
     fn descriptors(&self) -> Value;
     fn discovery(&self) -> Vec<Binding<'_>>;
+    /// Optional one-line guide to the calls admitted in this workspace.
+    fn intent_map(&self) -> String {
+        String::new()
+    }
     fn tool_description(&self) -> String;
     fn post_describe(&self, name: &str, value: Value) -> Value;
 }

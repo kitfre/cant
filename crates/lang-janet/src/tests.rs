@@ -167,6 +167,29 @@ fn entire_catalog_has_reviewed_names_lossless_keys_and_one_help_source() {
 }
 
 #[test]
+fn intent_map_only_advertises_available_operations() {
+    let lang = language();
+    assert!(lang.project(vec![]).intent_map().is_empty());
+    let plan = lang.project(
+        metas()
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m.public_name().as_str(),
+                    "json.encode" | "sqlite.backup" | "pty.close"
+                )
+            })
+            .collect(),
+    );
+    assert_eq!(
+        plan.intent_map(),
+        "Here: encode JSON → json/; back up database → sqlite/"
+    );
+    let overview = plan.tool_description();
+    assert!(overview.contains("op=search") && !overview.contains("Here:"));
+}
+
+#[test]
 fn workflow_help_tracks_the_active_subset() {
     let lang = language();
     let empty = lang.project(vec![]).tool_description();
