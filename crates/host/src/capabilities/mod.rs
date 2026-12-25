@@ -1,10 +1,13 @@
 pub mod context;
 pub mod discovery;
 pub mod files;
+mod json;
 pub mod llm;
 pub mod net;
 pub mod output;
 pub mod process;
+pub(crate) mod pty;
+mod sqlite;
 pub mod workspace;
 pub(crate) mod workspaces;
 
@@ -12,7 +15,10 @@ use crate::capability::CapabilityCatalog;
 
 pub fn register_builtin_capabilities(catalog: &CapabilityCatalog) {
     files::register(catalog);
+    json::register(catalog);
+    sqlite::register(catalog);
     process::register(catalog);
+    pty::register(catalog);
     output::register(catalog);
     workspace::register(catalog);
     workspaces::register(catalog);
@@ -43,7 +49,8 @@ mod tests {
         );
 
         // Only genuinely arbitrary JSON payloads may omit concrete object properties.
-        const DYNAMIC_ALLOWLIST: &[&str] = &["room.get", "room.document", "workspace.pins"];
+        const DYNAMIC_ALLOWLIST: &[&str] =
+            &["json.decode", "room.get", "room.document", "workspace.pins"];
 
         for meta in &metas {
             let name = meta.public_name();

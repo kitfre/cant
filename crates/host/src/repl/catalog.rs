@@ -27,8 +27,29 @@ struct Contract {
     reservation: (String, usize),
 }
 
+// A saved image runs on its exact worker. Older workers validate descriptors
+// against the builtins compiled into them, even for calls the user never makes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Builtins {
+    #[default]
+    Current,
+    BeforeDataTools,
+}
+
+impl Builtins {
+    fn excludes(self, path: &[String]) -> bool {
+        self == Self::BeforeDataTools
+            && matches!(path, [ns, op] if matches!(
+                (ns.as_str(), op.as_str()),
+                ("json", "encode" | "decode") | ("sqlite", "query" | "backup")
+                    | ("pty", "start" | "send" | "read" | "resize" | "close")
+            ))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct GenerationContracts {
+    builtins: Builtins,
     paths: HashMap<String, Contract>,
     exports: HashSet<String>,
     names: HashSet<String>,
@@ -146,6 +167,7 @@ pub(super) struct CallCatalog {
     pub(super) extra: Vec<Arc<dyn Capability>>,
     pub(super) exact_tools: HashSet<String>,
     pub(super) projection: Arc<dyn BindingPlan>,
+    pub(super) disabled_namespaces: Vec<String>,
 }
 
 // Only the visible builtin copies, before adapters and reply routes join them.
@@ -279,6 +301,21 @@ impl CallCatalog {
                 }
             }
         }
+        // Keep all fixed spellings reserved. Use the same restrictions for
+        // discovery and host dispatch, including raw/exact tool calls.
+        let mut disabled_namespaces = disabled.to_vec();
+        if generations
+            .iter()
+            .any(|g| g.builtins == Builtins::BeforeDataTools)
+        {
+            disabled_namespaces.extend(
+                metas
+                    .iter()
+                    .filter(|m| Builtins::BeforeDataTools.excludes(&m.api_path))
+                    .map(CapabilityMeta::public_name),
+            );
+        }
+        let disabled = &disabled_namespaces;
         metas.retain(|m| !is_path_disabled(&m.api_path, disabled));
         let guest = language.identity();
         let exact = guest.mounts() == Some(MountNames::Exact);
@@ -364,6 +401,7 @@ impl CallCatalog {
             extra,
             exact_tools: claims.tools.into_iter().map(str::to_owned).collect(),
             projection: language.project_live(metas, &incarnations),
+            disabled_namespaces,
         }
     }
 }

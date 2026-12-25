@@ -18,6 +18,7 @@ spec = importlib.util.spec_from_file_location("upgrade", SCRIPT)
 up = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(up)
 PREVIOUS = "cant-janet-runner-previous"
+PREVIOUS_2 = "cant-janet-runner-previous-2"
 CHECK = '''#!/usr/bin/python3 -I
 import os, sys
 from pathlib import Path
@@ -26,6 +27,7 @@ assert not any(k.startswith("CANT_") for k in os.environ)
 assert Path(os.environ["HOME"]) == Path.cwd()
 assert Path(sys.argv[0]) == Path.cwd() / "bin/cant"
 assert Path(sys.argv[0]).with_name("cant-janet-runner-previous").is_file()
+assert Path(sys.argv[0]).with_name("cant-janet-runner-previous-2").is_file()
 data = Path(sys.argv[3])
 assert data == Path.cwd() / "data"
 assert set(os.listdir(data)) == {"cant.db", "cant.db.lock", "cant.db-wal", "cant.db-shm", "janet.key", "checkpoints"}
@@ -45,7 +47,7 @@ class UpgradeTest(unittest.TestCase):
         for root in (self.bin, self.new, self.data):
             root.mkdir(mode=0o700)
         for name in up.MANAGED:
-            if name != PREVIOUS:
+            if name != PREVIOUS_2:
                 (self.bin / name).write_text("old " + name)
                 (self.bin / name).chmod(0o700)
             (self.new / name).write_text(CHECK if name == "cant" else "new " + name)
@@ -118,6 +120,16 @@ class UpgradeTest(unittest.TestCase):
                 up.upgrade(self.args)
             run.assert_not_called()
 
+    def test_require_contiguous_distinct_janet_runners(self):
+        (self.new / PREVIOUS_2).write_bytes((self.new / PREVIOUS).read_bytes())
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "duplicate Janet"):
+            up.manifest(self.args)
+        (self.new / PREVIOUS).unlink()
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "missing previous"):
+            up.manifest(self.args)
+
     def test_locks_and_existing_backup(self):
         for path in (self.bin, self.data / "cant.db.lock"):
             with up.locked(path), self.assertRaises(BlockingIOError):
@@ -138,7 +150,8 @@ class UpgradeTest(unittest.TestCase):
         self.assertFalse(self.backup.exists())
 
     def test_recheck_after_admission(self):
-        for path in (self.bin / "cant", self.new / PREVIOUS, self.data / "janet.key", self.args.manifest):
+        for path in (self.bin / "cant", self.new / PREVIOUS, self.new / PREVIOUS_2,
+                     self.data / "janet.key", self.args.manifest):
             before = path.read_bytes()
             with self.subTest(path=path.name), patch.object(up, "admit", lambda work: path.write_bytes(b"changed")):
                 with self.assertRaises(ValueError):
@@ -181,7 +194,7 @@ class UpgradeTest(unittest.TestCase):
 
         def race(src, dst, exchange=False):
             if dst == host:
-                self.assertTrue((self.bin / PREVIOUS).exists())  # host last
+                self.assertTrue((self.bin / PREVIOUS_2).exists())  # host last
                 host.write_bytes(b"concurrent")
             move(src, dst, exchange)
 

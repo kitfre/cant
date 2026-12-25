@@ -1,5 +1,7 @@
 # Files and commands in Janet
 
+After an upgrade, restored Janet images keep their original catalog. Use a fresh workspace for newly added tools such as `json/`, `sqlite/` and `pty/`. Check live help for availability.
+
 ## Read by line
 
 Use workspace-relative paths. For UTF-8 text, `:offset` is a one-based line number and `:limit` is a line count (1–2000). Start small:
@@ -20,6 +22,21 @@ If `:next-offset` is present, use its value as the next `:offset`. A chunk can s
 
 Use `:ignore-case true` for case-insensitive matching. Pass `:count-only true` (without `:context`) for exact per-file hit counts sorted by descending count then path (`:counts`, `:total-matches`, `:limit-reached`). Use `(files/stats "src")` (or `:paths [...]`) to count text files, lines, bytes and skipped binary files while respecting `.gitignore`. Narrow the search if it hits the limit. Read around a match before editing; matching lines may be clipped.
 
+## Query SQLite
+
+Check `(doc "sqlite/")`. Use an existing database file, not a URI. Both queries and backups require `files.read`. Every backup requires `files.write`, as does any query on a WAL-mode database: SQLite may create or update `-wal` and `-shm` files even for a read-only query.
+
+Run one read-only `SELECT` (a `WITH` clause is fine). Bind scalar values with `?` and `:params` instead of building SQL from input.
+
+```janet
+(let [result (sqlite/query "demo.db" "select name from items where id = ?" :params [7])]
+  [(get result :columns) (get result :rows) (get result :truncated)])
+```
+
+Rows follow column order, so duplicate names stay distinct. Check `:truncated` even with an explicit `:limit` (default 100 rows, maximum 1000). Use `hex()` for BLOBs. PRAGMAs and virtual tables aren't supported.
+
+**With approval**, `(sqlite/backup "demo.db" "snapshot.db")` creates a consistent snapshot (up to 256 MiB) including committed WAL changes. It never overwrites a file. The receipt gives the absolute `:path` and size in `:bytes`.
+
 ## Edit only with approval
 
 **Mutation example.** For a small file, save the read with `(def reviewed (files/read "README.md"))`. Review the text and its digest together. Only then, if authorized, apply the change in the same workspace:
@@ -34,7 +51,7 @@ Each literal anchor must be unique and edits must not overlap. The edit objects 
 
 ## Run an approved command
 
-**Command example.** `system/run` takes one nonempty argv sequence, not a shell string. Check the program and arguments before running it.
+Use `system/run` for a short command or see [jobs](jobs.md) for background work. Check the program and arguments first. Pass one nonempty argv sequence, not a shell string.
 
 ```janet
 (let [r (system/run ["wc" "-l" "README.md"]
@@ -43,3 +60,20 @@ Each literal anchor must be unique and edits must not overlap. The edit objects 
 ```
 
 The byte limit bounds the preview, not what a command can produce or write. Check `:exit-code`, `:timed-out` and stderr on failure. Avoid sensitive output; full streams may spill to files.
+
+## Drive an interactive terminal
+
+For an approved program that needs a terminal, check `(doc "pty/")`. This example sends one line and reads one chunk:
+
+```janet
+(let [tty (get (pty/start ["cat"]) :id)]
+  (pty/resize tty 24 100)
+  (pty/send tty "hello\n")
+  (def chunk (pty/read tty :timeout-ms 500))
+  (pty/close tty)
+  chunk)
+```
+
+`:output` may contain control sequences and echoed input. Empty output with `:eof` false isn't completion. For a longer interaction, keep the ID in the same live workspace and close it when done, even after EOF. A restored ID won't reconnect to a terminal.
+
+Unix sockets: `net/connect` with `:unix` can connect, but `net/write`, `net/read` or `net/accept` can raise an uncaught Janet signal when they yield in Cant.

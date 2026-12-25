@@ -3,6 +3,8 @@ use super::*;
 use cant_host::config::PersistenceConfig;
 use std::path::Path;
 
+#[path = "durable/data.rs"]
+mod data;
 #[path = "durable/deferred_reap.rs"]
 mod deferred_reap;
 #[path = "durable/finish.rs"]

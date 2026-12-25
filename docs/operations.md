@@ -30,9 +30,19 @@ Confirmation is permanent and happens during startup, before session recovery. I
 
 ### Guarded local upgrade (Linux)
 
-Use [upgrade-cant.py](../scripts/upgrade-cant.py) instead of installing over a persistent schema v29 deployment. It executes the **candidate**; review the build and rehearse cold starts on synthetic state first. A host must authorize the previous checkpoint producers **at build time** (`CANT_BUILD_JANET_PRODUCERS`). A producer digest alone is not enough: a clean image also authenticates the exact runner offer. For two Janet generations, use a host built with distinct `CANT_BUILD_JANET_SHA256` and `CANT_BUILD_JANET_PREVIOUS_SHA256` pins and retain both exact executables. Never infer trust from checkpoint contents or strings in a binary.
+Use [upgrade-cant.py](../scripts/upgrade-cant.py) instead of installing over a persistent schema v29 deployment. It executes the **candidate**; review the build and rehearse cold starts on synthetic state first. A host must authorize the previous checkpoint producers **at build time** (`CANT_BUILD_JANET_PRODUCERS`). A producer digest alone is not enough: a clean image also authenticates the exact runner offer. Never infer trust from checkpoint contents or strings in a binary.
 
-1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner` and `cant-janet-runner-previous`. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
+For Janet compatibility, build the host with distinct lowercase SHA-256 pins and ship the exact siblings in order, without gaps:
+
+| Build pin | Sibling |
+| --- | --- |
+| `CANT_BUILD_JANET_SHA256` | `cant-janet-runner` |
+| `CANT_BUILD_JANET_PREVIOUS_SHA256` | `cant-janet-runner-previous` |
+| `CANT_BUILD_JANET_PREVIOUS_2_SHA256` | `cant-janet-runner-previous-2` |
+
+Keep just the first two for one previous generation. To retain two, move the previous binary to `-previous-2` and the old primary to `-previous` **in the candidate directory**. Fresh sessions use the new primary. Older runners can only restore matching images; failures after selection never trigger another attempt.
+
+1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner`, `cant-janet-runner-previous` and `cant-janet-runner-previous-2`. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
 2. Finish work, disable all auto-starts and competing installers, then shut down Cant cleanly. Keep them stopped throughout. The script takes nonblocking exclusive locks on the bin directory and existing `cant.db.lock`. These are advisory: they cannot exclude e.g. `cargo install`. Use separate absolute, owned paths under trusted parents (no links); the state directory and backup parent must be `0700`. Use Python 3.11+ and a local filesystem supporting `renameat2`.
 3. Preflight, then repeat with explicit apply and a **new** backup path. Example:
 

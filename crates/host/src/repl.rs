@@ -90,6 +90,7 @@ pub struct WorkspaceMeta {
     pub(crate) language: Language,
     state: std::sync::Mutex<WorkspaceLiveState>,
     contracts: std::sync::Mutex<GenerationContracts>,
+    pub(crate) ptys: crate::capabilities::pty::Terminals,
     managed: Option<(ReplLaunchId, crate::store::janet::ScopeGuard)>,
 }
 
@@ -114,6 +115,7 @@ impl WorkspaceMeta {
             language,
             state: Default::default(),
             contracts: Default::default(),
+            ptys: Default::default(),
             managed: None,
         }
     }
@@ -300,6 +302,11 @@ impl ReplWorkspace {
     fn sync_meta(&mut self) {
         let executor = self.executor.as_ref();
         let active = executor.is_some_and(|e| e.is_alive());
+        // Reset, loss and idle reaping can preserve this metadata object. A
+        // restored guest may keep an ID, never the worker's controlling TTY.
+        if !active {
+            self.meta.ptys.clear();
+        }
         if let Some(usage) = executor.and_then(RunnerExecutor::usage) {
             self.usage = Some(usage);
         }
@@ -357,7 +364,9 @@ impl ReplWorkspace {
 
     async fn drop_executor(&mut self) -> (u64, u64) {
         let from = self.generation;
-        if let Some(mut exec) = self.executor.take() {
+        let executor = self.executor.take();
+        self.meta.ptys.shutdown().await;
+        if let Some(mut exec) = executor {
             exec.dispose().await;
         }
         self.installed_catalog = None;
@@ -682,6 +691,7 @@ impl ReplWorkspace {
             extra: extra_capabilities,
             exact_tools,
             projection,
+            disabled_namespaces,
         } = catalog;
         self.installed_catalog = Some(installed);
         *self.meta.contracts.lock().unwrap() = contracts;
@@ -690,7 +700,7 @@ impl ReplWorkspace {
             cwd: self.cwd.clone(),
             session_id: self.session_id.clone(),
             worker_driver: self.worker_driver.clone(),
-            disabled_namespaces: self.disabled_namespaces.clone(),
+            disabled_namespaces,
             env,
             file_coverage: Arc::clone(&self.file_coverage),
             outputs: Arc::clone(&self.outputs),
@@ -895,6 +905,16 @@ impl ReplWorkspace {
         }
         let started = Instant::now();
         let mut executor = self.executor.take().unwrap();
+        // A cancelled submission drops its executor without reaching sync_meta.
+        struct OnCancel(Option<Arc<WorkspaceMeta>>);
+        impl Drop for OnCancel {
+            fn drop(&mut self) {
+                if let Some(meta) = self.0.take() {
+                    meta.ptys.clear();
+                }
+            }
+        }
+        let mut cancel = OnCancel(Some(self.meta.clone()));
         let exec_res = match prepared {
             Ok(run) if attempt.is_some() => {
                 attempt
@@ -917,6 +937,7 @@ impl ReplWorkspace {
             Ok(run) => executor.execute_prepared(run, dispatch).await,
             Err(error) => Err(error),
         };
+        cancel.0 = None;
         drop(readonly_ticket);
         self.last_activity = Instant::now();
         if !executor.additive_bindings() {

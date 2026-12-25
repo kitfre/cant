@@ -43,12 +43,17 @@ Keep intermediate values local with `let`. Here `->>` passes the previous value 
   (string/join (map string/trim headings) " | "))
 ```
 
-Use keyword keys like `:next-offset` for declared result fields. Raw JSON objects keep exact string keys, even inside a record. Use `cant/null` for JSON null; a missing key gives `nil`, not `false`.
+## Round-trip JSON
+
+Check `(doc "json/")` for limits. `json/encode` returns text; `json/decode` parses it. Use strings for large integer IDs.
+
+Declared result fields use keywords like `:next-offset`. JSON objects keep exact string keys, even inside a record. JSON null is `cant/null`; a missing key gives `nil`, not `false`.
 
 ```janet
-(let [row {"buildID" "A7" "ready" false "note" cant/null}]
+(let [text (json/encode {"buildID" "A7" "ready" false "note" cant/null})
+      row (json/decode text)]
   [(get row "buildID") (get row "ready")
-   (= (get row "note") cant/null) (nil? (get row :build-id))])
+   (= (get row "note") cant/null) (nil? (get row "missing"))])
 ```
 
 ## Know what survives

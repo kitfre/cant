@@ -21,7 +21,8 @@ import sys
 import tempfile
 
 REQUIRED = {"cant", "cant-janet-runner", "cant-monty-runner"}
-MANAGED = REQUIRED | {"cant-psychoscript-runner", "cant-janet-runner-previous"}
+JANET = ("cant-janet-runner", "cant-janet-runner-previous", "cant-janet-runner-previous-2")
+MANAGED = REQUIRED | {"cant-psychoscript-runner", *JANET}
 STORE = {"cant.db", "cant.db.lock", "cant.db-wal", "cant.db-shm", "cant.db-journal",
          "janet.key", "checkpoints"}
 PHASES = {"clean": "verified", "flight": "inFlight", "unavailable": "unavailable", "evicted": "evicted"}
@@ -64,6 +65,9 @@ def manifest(args):
         require(isinstance(bins, dict) and REQUIRED <= bins.keys() <= MANAGED and
                 all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in bins.values()),
                 "invalid binary set or digest")
+        pins = [bins[name] for name in JANET if name in bins]
+        require(JANET[2] not in bins or JANET[1] in bins, "missing previous Janet runner")
+        require(len(set(pins)) == len(pins), "duplicate Janet runner digest")
     require(doc["installed"].keys() <= doc["candidate"].keys(), "cannot drop an installed runner")
     return doc["installed"], doc["candidate"]
 

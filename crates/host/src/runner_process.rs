@@ -98,7 +98,7 @@ impl RunnerCommand {
 }
 
 impl RunnerCommand {
-    /// Only the startup-pinned Janet pair can produce a second candidate.
+    /// Only the startup-pinned Janet chain can produce an older candidate.
     pub(crate) fn previous_checkpoint(&self) -> Option<Self> {
         let RunnerExecutable::Pinned(pin) = &self.executable else {
             return None;

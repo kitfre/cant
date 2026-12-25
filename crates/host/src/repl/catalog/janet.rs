@@ -19,10 +19,11 @@ struct Reservations {
 #[derive(Serialize, Deserialize)]
 struct Entry(String, String, Owner, bool, String, String, usize);
 
-fn fingerprint(catalog: &CapabilityCatalog) -> Option<([u8; 32], usize)> {
+fn fingerprint(catalog: &CapabilityCatalog, set: Builtins) -> Option<([u8; 32], usize)> {
     let mut shapes = catalog
         .metas()
         .into_iter()
+        .filter(|m| !set.excludes(&m.api_path))
         .map(|m| {
             let mut bytes = crate::adapter::contract_bytes(&m).ok()?;
             bytes.push(u8::from(m.arguments == Arguments::Spread));
@@ -39,20 +40,45 @@ fn fingerprint(catalog: &CapabilityCatalog) -> Option<([u8; 32], usize)> {
 }
 
 impl Reservations {
-    fn decode(bytes: &[u8], catalog: &CapabilityCatalog) -> Result<Self, RestoreError> {
+    fn decode(bytes: &[u8], catalog: &CapabilityCatalog) -> Result<(Self, Builtins), RestoreError> {
         if bytes.len() > MAX_RESERVATIONS || bytes.first() != Some(&b'{') {
             return Err(Invalid);
         }
         let r: Reservations = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
-        let (builtins, count) = fingerprint(catalog).ok_or(Invalid)?;
-        if r.version != VERSION
-            || builtins != r.builtins
-            || count + r.entries.len() > MAX_BINDINGS
-            || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-        {
+        if r.version != VERSION || r.entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(Invalid);
         }
-        Ok(r)
+        // Match an entire known catalog, never a client-supplied subset. Replay
+        // neither old declarations nor new capabilities into a retained worker.
+        for set in [Builtins::Current, Builtins::BeforeDataTools] {
+            let (digest, count) = fingerprint(catalog, set).ok_or(Invalid)?;
+            if digest == r.builtins && count + r.entries.len() <= MAX_BINDINGS {
+                // Retired adapters still own their spellings. Reject conflicts
+                // in offline preflight, not only during a live restore.
+                if set == Builtins::BeforeDataTools {
+                    let added: HashSet<_> = catalog
+                        .list()
+                        .iter()
+                        .map(|c| c.meta())
+                        .filter(|m| set.excludes(&m.api_path))
+                        .flat_map(|m| [m.api_path.join("/"), m.public_name(), m.tool_name.clone()])
+                        .collect();
+                    if r.entries
+                        .iter()
+                        .any(|Entry(path, binding, _, _, _, tool, _)| {
+                            added.contains(path)
+                                || added.contains(binding)
+                                || added.contains(tool)
+                                || added.contains(&crate::capability::tool_path(tool).join("/"))
+                        })
+                    {
+                        return Err(Invalid);
+                    }
+                }
+                return Ok((r, set));
+            }
+        }
+        Err(Invalid)
     }
 }
 
@@ -102,7 +128,7 @@ impl GenerationContracts {
         catalog: &CapabilityCatalog,
         mounts: MountId,
     ) -> Option<Vec<u8>> {
-        let (builtins, count) = fingerprint(catalog)?;
+        let (builtins, count) = fingerprint(catalog, self.builtins)?;
         if self.sealed || count + self.paths.len() > MAX_BINDINGS {
             return None;
         }
@@ -147,8 +173,11 @@ impl GenerationContracts {
         id: MountId,
         rows: &[MountedPrelude],
     ) -> Result<Self, RestoreError> {
-        let r = Reservations::decode(bytes, catalog)?;
-        let mut locks = Self::default();
+        let (r, builtins) = Reservations::decode(bytes, catalog)?;
+        let mut locks = Self {
+            builtins,
+            ..Self::default()
+        };
         for Entry(path, binding, owner, spread, shape, tool, cost) in r.entries {
             let api_path = path.split('/').map(str::to_owned).collect::<Vec<_>>();
             let fallback = crate::capability::tool_path(&tool).join("/");
@@ -331,6 +360,54 @@ mod tests {
                 assert!(matches!(restore(&conflicting, &conflict), Err(Invalid)));
             }
         }
+    }
+
+    #[test]
+    fn previous_worker_keeps_its_exact_catalog_across_repeated_saves() {
+        let catalog = CapabilityCatalog::new();
+        catalog.register(cap("files/read", "read"));
+        let save = |g: &GenerationContracts| g.pack(&catalog, id(&[])).unwrap();
+        let previous = save(&GenerationContracts::default());
+        let mut claimed = GenerationContracts::default();
+        let reply = cap("json/encode", "json/encode");
+        assert!(claimed.admit(Owner::Reply, reply.meta(), &names(reply.meta(), &Janet), 1));
+        let conflict = save(&claimed);
+        for path in ["json/encode", "sqlite/query", "pty/start"] {
+            catalog.register(cap(path, path));
+        }
+        let plan = |mut g| {
+            CallCatalog::plan(
+                &catalog,
+                &StubLang,
+                vec![],
+                vec![],
+                &Snapshot::default(),
+                &[],
+                std::slice::from_mut(&mut g),
+            )
+        };
+        assert!(catalog.accepts_checkpoint_reservations(&previous));
+        assert!(!catalog.accepts_checkpoint_reservations(&conflict));
+        let restored =
+            GenerationContracts::unpack(&previous, &catalog, &StubLang, id(&[]), &[]).unwrap();
+        assert_eq!(save(&restored), previous);
+        let old = plan(restored);
+        assert_eq!(old.bindings().api_paths, [["files", "read"]]);
+        assert!(is_path_disabled(
+            &["sqlite".into(), "query".into()],
+            &old.disabled_namespaces
+        ));
+        assert_eq!(
+            plan(GenerationContracts::default())
+                .bindings()
+                .api_paths
+                .len(),
+            4
+        );
+
+        // Not an additive wildcard, even within one of the new namespaces.
+        catalog.register(cap("sqlite/other", "other"));
+        assert!(!catalog.accepts_checkpoint_reservations(&previous));
     }
 
     #[test]

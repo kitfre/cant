@@ -21,7 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }
 rustix = { version = "1", features = ["fs", "process"] }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, features = ["backup", "hooks", "limits"] }
 sha1 = "0.10"
 sha2 = { workspace = true }
 tempfile = { workspace = true }

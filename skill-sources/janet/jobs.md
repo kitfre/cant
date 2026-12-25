@@ -1,5 +1,9 @@
 # Jobs in Janet
 
+Use `system/run` for a short command and `jobs/start` for background work
+with a completion notice. For interactive input or terminal resizing, use
+[`pty/start`](files.md).
+
 ## Discover jobs without starting one
 
 Check the script cancellation alias and the output contract in an enabled workspace:

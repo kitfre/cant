@@ -379,7 +379,10 @@ fn sdk_catalog_is_bounded_and_nominal_names_are_unambiguous() {
         collect(&b.result, &mut names);
         if b.result == Type::Json {
             assert!(
-                matches!(b.name.as_str(), "room.get" | "room.document"),
+                matches!(
+                    b.name.as_str(),
+                    "json.decode" | "room.get" | "room.document"
+                ),
                 "{}",
                 b.name
             );

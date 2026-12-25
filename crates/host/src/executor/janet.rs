@@ -336,7 +336,7 @@ impl Candidate {
 }
 
 /// Authenticate each packaged runner as for a cold open, without sending any
-/// admission, checkpoint data or user code. Current first, then previous if pinned.
+/// admission, checkpoint data or user code. Current first, then older pins in order.
 pub async fn checkpoint_offers(
     command: RunnerCommand,
     language: Language,
@@ -347,9 +347,8 @@ pub async fn checkpoint_offers(
     let deadline = Instant::now() + OPEN_TIMEOUT;
     timeout_at(deadline, async {
         let mounts = EncodedMounts::new(&[])?;
-        let previous = command.previous_checkpoint();
         let mut offers = Vec::new();
-        for command in std::iter::once(command).chain(previous) {
+        for command in std::iter::successors(Some(command), RunnerCommand::previous_checkpoint) {
             let candidate =
                 Candidate::probe(command, language, ReplBudgets::default(), &mounts, deadline)
                     .await
@@ -379,15 +378,15 @@ impl RunnerExecutor {
                 |command| Candidate::probe(command, expected_language, budgets, &mounts, deadline);
             let mut candidate = probe(command).await?;
             let mut loaded = candidate.load(store, scope).await?;
-            if matches!(loaded, Load::Lost(Reason::Invalid)) {
+            while matches!(loaded, Load::Lost(Reason::Invalid)) {
                 // Only cold compatibility selection, never a retry of validation,
                 // admission or execution. Even an intervening reset must not turn
-                // this second load into a fresh start with the previous runner.
+                // a fallback load into a fresh start with an older runner.
                 let previous = candidate.command.previous_checkpoint().ok_or(INVALID)?;
                 candidate.terminate().await;
                 candidate = probe(previous).await?;
                 loaded = candidate.load(store, scope).await?;
-                if !matches!(loaded, Load::Clean(..)) {
+                if !matches!(loaded, Load::Clean(..) | Load::Lost(Reason::Invalid)) {
                     return Err(INVALID);
                 }
             }
