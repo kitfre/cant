@@ -19,6 +19,7 @@ up = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(up)
 PREVIOUS = "cant-janet-runner-previous"
 PREVIOUS_2 = "cant-janet-runner-previous-2"
+PREVIOUS_3 = "cant-janet-runner-previous-3"
 CHECK = '''#!/usr/bin/python3 -I
 import os, sys
 from pathlib import Path
@@ -28,6 +29,7 @@ assert Path(os.environ["HOME"]) == Path.cwd()
 assert Path(sys.argv[0]) == Path.cwd() / "bin/cant"
 assert Path(sys.argv[0]).with_name("cant-janet-runner-previous").is_file()
 assert Path(sys.argv[0]).with_name("cant-janet-runner-previous-2").is_file()
+assert Path(sys.argv[0]).with_name("cant-janet-runner-previous-3").is_file()
 data = Path(sys.argv[3])
 assert data == Path.cwd() / "data"
 assert set(os.listdir(data)) == {"cant.db", "cant.db.lock", "cant.db-wal", "cant.db-shm", "janet.key", "checkpoints"}
@@ -47,7 +49,7 @@ class UpgradeTest(unittest.TestCase):
         for root in (self.bin, self.new, self.data):
             root.mkdir(mode=0o700)
         for name in up.MANAGED:
-            if name != PREVIOUS_2:
+            if name != PREVIOUS_3:
                 (self.bin / name).write_text("old " + name)
                 (self.bin / name).chmod(0o700)
             (self.new / name).write_text(CHECK if name == "cant" else "new " + name)
@@ -68,8 +70,16 @@ class UpgradeTest(unittest.TestCase):
 
     def pin(self):
         self.old, self.candidate = [{p.name: up.digest(p) for p in d.iterdir()} for d in (self.bin, self.new)]
-        self.args.manifest.write_text(json.dumps(dict(installed=self.old, candidate=self.candidate)))
+        self.write_manifest(self.candidate)
+
+    def write_manifest(self, candidate):
+        self.args.manifest.write_text(json.dumps(dict(installed=self.old, candidate=candidate)))
         self.args.expect_manifest = up.digest(self.args.manifest)
+
+    def add_installed_fourth_runner(self):
+        (self.bin / PREVIOUS_3).write_text("old " + PREVIOUS_3)
+        (self.bin / PREVIOUS_3).chmod(0o700)
+        self.pin()
 
     def test_preflight_only(self):
         result = subprocess.run([sys.executable, "-I", "-B", SCRIPT, "--bin-dir", self.bin,
@@ -91,6 +101,12 @@ class UpgradeTest(unittest.TestCase):
         up.check_bins(self.backup / "bin", self.old)
         self.assertEqual(self.original, up.snapshot(self.backup / "data"))
         self.assertEqual(self.original, up.snapshot(self.data))
+
+    def test_exchange_existing_fourth_runner(self):
+        self.add_installed_fourth_runner()
+        up.upgrade(self.args)
+        up.check_bins(self.bin, self.candidate)
+        up.check_bins(self.backup / "bin", self.old)
 
     def test_reject_failure_undercount_and_invalid_results(self):
         for code in ('raise SystemExit(1)', 'print("ok")', 'print("{}")',
@@ -120,15 +136,24 @@ class UpgradeTest(unittest.TestCase):
                 up.upgrade(self.args)
             run.assert_not_called()
 
+    def test_cannot_drop_fourth_runner(self):
+        self.add_installed_fourth_runner()
+        (self.new / PREVIOUS_3).unlink()
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "drop"):
+            up.manifest(self.args)
+
     def test_require_contiguous_distinct_janet_runners(self):
-        (self.new / PREVIOUS_2).write_bytes((self.new / PREVIOUS).read_bytes())
-        self.pin()
-        with self.assertRaisesRegex(ValueError, "duplicate Janet"):
-            up.manifest(self.args)
-        (self.new / PREVIOUS).unlink()
-        self.pin()
-        with self.assertRaisesRegex(ValueError, "missing previous"):
-            up.manifest(self.args)
+        for missing in ((PREVIOUS,), (PREVIOUS_2,), (PREVIOUS, PREVIOUS_2), (PREVIOUS, PREVIOUS_3)):
+            with self.subTest(missing=missing):
+                self.write_manifest({k: v for k, v in self.candidate.items() if k not in missing})
+                with self.assertRaisesRegex(ValueError, "missing previous"):
+                    up.manifest(self.args)
+        for name in (PREVIOUS_2, PREVIOUS_3):
+            with self.subTest(duplicate=name):
+                self.write_manifest({**self.candidate, name: self.candidate[PREVIOUS]})
+                with self.assertRaisesRegex(ValueError, "duplicate Janet"):
+                    up.manifest(self.args)
 
     def test_locks_and_existing_backup(self):
         for path in (self.bin, self.data / "cant.db.lock"):
@@ -150,7 +175,7 @@ class UpgradeTest(unittest.TestCase):
         self.assertFalse(self.backup.exists())
 
     def test_recheck_after_admission(self):
-        for path in (self.bin / "cant", self.new / PREVIOUS, self.new / PREVIOUS_2,
+        for path in (self.bin / "cant", self.new / PREVIOUS, self.new / PREVIOUS_2, self.new / PREVIOUS_3,
                      self.data / "janet.key", self.args.manifest):
             before = path.read_bytes()
             with self.subTest(path=path.name), patch.object(up, "admit", lambda work: path.write_bytes(b"changed")):
@@ -189,12 +214,19 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual((self.bin / "cant").read_bytes(), b"first replacement")
 
     def test_competing_install_during_exchange_restores_other_files(self):
+        self.assert_rollback()
+
+    def test_rollback_existing_fourth_runner(self):
+        self.add_installed_fourth_runner()
+        self.assert_rollback()
+
+    def assert_rollback(self):
         move = up.move
         host = self.bin / "cant"
 
         def race(src, dst, exchange=False):
             if dst == host:
-                self.assertTrue((self.bin / PREVIOUS_2).exists())  # host last
+                self.assertEqual(up.digest(self.bin / PREVIOUS_3), self.candidate[PREVIOUS_3])  # host last
                 host.write_bytes(b"concurrent")
             move(src, dst, exchange)
 

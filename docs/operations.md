@@ -39,10 +39,11 @@ For Janet compatibility, build the host with distinct lowercase SHA-256 pins and
 | `CANT_BUILD_JANET_SHA256` | `cant-janet-runner` |
 | `CANT_BUILD_JANET_PREVIOUS_SHA256` | `cant-janet-runner-previous` |
 | `CANT_BUILD_JANET_PREVIOUS_2_SHA256` | `cant-janet-runner-previous-2` |
+| `CANT_BUILD_JANET_PREVIOUS_3_SHA256` | `cant-janet-runner-previous-3` |
 
-Keep just the first two for one previous generation. To retain two, move the previous binary to `-previous-2` and the old primary to `-previous` **in the candidate directory**. Fresh sessions use the new primary. Older runners can only restore matching images; failures after selection never trigger another attempt.
+Use one row per generation, starting with the primary. To expand from two previous generations to three, **in the candidate directory** move `-previous-2` to `-previous-3`, `-previous` to `-previous-2`, and the old primary to `-previous` before adding the new primary. Fresh sessions use the new primary. Older runners can only restore matching images; failures after selection never trigger another attempt.
 
-1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner`, `cant-janet-runner-previous` and `cant-janet-runner-previous-2`. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
+1. Independently approve a JSON manifest with exactly two objects, `installed` and `candidate`. Each maps literal binary basenames to lowercase SHA-256 hex digests. Include `cant`, `cant-janet-runner`, `cant-monty-runner` and, where present, `cant-psychoscript-runner` and all previous Janet runners from the table. No installed sibling may disappear. The candidate directory must contain **only** its listed executables. Retain the SHA-256 of the exact manifest bytes separately, not computed from the files at upgrade time.
 2. Finish work, disable all auto-starts and competing installers, then shut down Cant cleanly. Keep them stopped throughout. The script takes nonblocking exclusive locks on the bin directory and existing `cant.db.lock`. These are advisory: they cannot exclude e.g. `cargo install`. Use separate absolute, owned paths under trusted parents (no links); the state directory and backup parent must be `0700`. Use Python 3.11+ and a local filesystem supporting `renameat2`.
 3. Preflight, then repeat with explicit apply and a **new** backup path. Example:
 
